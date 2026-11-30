@@ -1659,12 +1659,20 @@ impl ExecutionPlan for ClickHouseSourceExec {
         let checkpoint_buffer = Arc::new(Mutex::new(Vec::<CheckpointMessage>::new()));
         let checkpoint_buffer_for_checkpointing = checkpoint_buffer.clone();
         let checkpoint_buffer_for_data = checkpoint_buffer.clone();
+        // The split as of each Marker's batch: the live cursor runs ahead of the
+        // sinks by every row still queued downstream, so a Finalizer must
+        // persist the cursor its epoch covers, not the current one.
+        let marker_splits = Arc::new(Mutex::new(std::collections::BTreeMap::<
+            u64,
+            ClickHouseSourceSplit,
+        >::new()));
+        let marker_splits_for_checkpointing = marker_splits.clone();
 
         let scope_for_checkpointing = self.provider.scope.clone();
         builder.spawn(async move {
             let checkpointing_task = scope_for_checkpointing.spawn({
                 let reference_name = reference_name.clone();
-                let split_for_checkpointing = split.clone();
+                let marker_splits = marker_splits_for_checkpointing;
                 let state_store_for_checkpointing = state_store.clone();
                 debug!("Starting checkpointing task for {}", reference_name);
                 async move {
@@ -1695,15 +1703,20 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                     }
                                     Ok(Ok(CheckpointMessage::Finalizer(epoch))) => {
                                         debug!("Buffering checkpoint finalizer with epoch {}", epoch.0);
-                                        checkpoint_buffer_for_checkpointing.lock().unwrap().push(CheckpointMessage::Finalizer(epoch));
+                                        checkpoint_buffer_for_checkpointing.lock().unwrap().push(CheckpointMessage::Finalizer(epoch.clone()));
 
-                                        // Save split state for restart recovery
-                                        let split_clone = {
-                                            let split_guard = split_for_checkpointing.lock().unwrap();
-                                            split_guard.clone()
+                                        // Commits are cumulative, so an epoch without a
+                                        // snapshot (its Marker never rode a batch here) is skipped.
+                                        let snapshot = {
+                                            let mut snapshots = marker_splits.lock().unwrap();
+                                            let snapshot = snapshots.remove(&epoch.0);
+                                            snapshots.retain(|e, _| *e > epoch.0);
+                                            snapshot
                                         };
-                                        let result = state_store_for_checkpointing.save_split(split_clone).await;
-                                        trace!("ClickHouseSourceExec: saved split result: {:?} during checkpointing cycle", result);
+                                        if let Some(snapshot) = snapshot {
+                                            let result = state_store_for_checkpointing.save_split(snapshot).await;
+                                            trace!("ClickHouseSourceExec: saved split result: {:?} during checkpointing cycle", result);
+                                        }
                                     }
                                     Ok(Ok(_)) => {
                                     }
@@ -1823,12 +1836,21 @@ impl ExecutionPlan for ClickHouseSourceExec {
             // Clears the buffer after attaching, so messages ride exactly one batch.
             let attach_checkpoints = {
                 let buffer_arc = checkpoint_buffer_for_data.clone();
+                let split = split.clone();
                 move |batch: RecordBatch| -> RecordBatch {
                     let mut buffer = buffer_arc.lock().expect("checkpoint buffer mutex poisoned");
                     if buffer.is_empty() {
                         return batch;
                     }
                     debug!("Attaching {} buffered checkpoint messages to batch", buffer.len());
+                    // The cursor only advances after a page is fully emitted, so
+                    // here it still points at (or before) this batch's page.
+                    for message in buffer.iter() {
+                        if let CheckpointMessage::Marker { epoch, .. } = message {
+                            let snapshot = split.lock().expect("split mutex poisoned").clone();
+                            marker_splits.lock().expect("marker splits mutex poisoned").insert(epoch.0, snapshot);
+                        }
+                    }
                     let mut metadata = batch.schema().metadata().clone();
                     enrich_batch_metadata_with_checkpoints(&mut metadata, &buffer);
                     let enriched = enrich_batch_with_metadata(batch, metadata)

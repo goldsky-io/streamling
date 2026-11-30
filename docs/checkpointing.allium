@@ -137,7 +137,7 @@ config {
 -- Critical invariant: blocks until no epoch is pending.
 -- This ensures strictly sequential, non-overlapping epochs.
 -- A slow or stuck sink stalls ALL future checkpoints until
--- either the epoch finalizes or the timeout clears it.
+-- either the epoch finalizes or times out.
 rule CreateEpoch {
     when: coordinator: Coordinator.next_checkpoint_at <= now
     requires: coordinator.pending_epochs.count = 0
@@ -175,7 +175,7 @@ rule SourceSnapshotsPosition {
 -- See SinkCheckpointContract surface for the safety guarantee.
 rule SinkAcknowledgesEpoch {
     when: SinkAck(epoch, sink)
-    requires: epoch.status = pending
+    requires: epoch.status in { pending, timed_out }
     requires: sink in epoch.expected_acks
     requires: sink not in epoch.acks
     ensures: epoch.acks = epoch.acks + { sink }
@@ -190,6 +190,16 @@ rule FinalizeEpoch {
     when: epoch: Epoch.all_acked
     ensures: epoch.status = finalized
     ensures: EpochFinalized(epoch)
+}
+
+-- A finalized epoch covers every older one: each sink acks in
+-- Marker order and source commits are cumulative. Older unfinalized
+-- epochs are dropped so no Finalizer ever goes out of order.
+rule SupersedeOlderEpochs {
+    when: EpochFinalized(finalized_epoch)
+    for epoch in finalized_epoch.coordinator.epochs
+            where sequence < finalized_epoch.sequence and status != finalized:
+        ensures: not exists epoch
 }
 
 -- On finalization, each source commits its snapshotted position
@@ -214,27 +224,13 @@ rule SourceCommitsPosition {
 
 -- ── Timeout ─────────────────────────────────────────────
 
--- TODO: Spec/implementation divergence — resolve which is correct.
---
--- This rule models the epoch transitioning to timed_out, but the
--- current implementation does NOT mutate epoch state on timeout.
--- The timeout checker task only logs a warning and records a
--- checkpoint_epochs_failed metric. The EpochState enum has no
--- TimedOut variant. The producer loop spins on the pending epoch
--- indefinitely, relying on either late acks arriving or a process
--- restart to make progress.
---
--- Options:
---   (a) Update implementation to match spec: add a TimedOut state,
---       transition on timeout, let the producer skip timed-out epochs.
---   (b) Update spec to match implementation: remove timed_out from
---       the Epoch status enum and this rule; document that timeout
---       is observability-only and recovery requires late acks or restart.
-
--- If an epoch is not finalized within the timeout, it is abandoned.
--- No EpochFinalized is emitted. Sources do NOT commit positions.
--- This is the at-least-once safety net: on restart, data from
--- uncommitted epochs will be reprocessed from the last committed position.
+-- A timed-out epoch stops blocking CreateEpoch, but it is not
+-- abandoned: its Marker may be queued behind a backlog rather than
+-- lost, so late acks still finalize it (SinkAcknowledgesEpoch,
+-- FinalizeEpoch). A Marker that was truly lost (broadcast before any
+-- source subscribed) never finalizes; the next finalized epoch drops
+-- it (SupersedeOlderEpochs). Until then sources do NOT commit
+-- positions, so at-least-once holds.
 rule EpochTimesOut {
     when: epoch: Epoch.is_expired
     requires: epoch.status = pending
@@ -325,11 +321,12 @@ surface MarkerTransportContract {
 --   - A slow sink delays ALL future checkpoints (not just its own)
 --   - Data throughput is NOT affected (data plane is decoupled)
 --   - Commit frequency degrades (longer windows of un-committed data)
---   - The timeout is intended as the escape valve: after 5 min the
---     epoch should be marked failed so the producer can create a new
---     epoch (see TODO on EpochTimesOut for current implementation gap)
+--   - The timeout is the escape valve: after 5 min the epoch is
+--     marked timed_out so the producer can create a new epoch, and
+--     the timed-out epoch still finalizes if its acks arrive late
 --
--- invariant: at most 1 pending epoch at any time
+-- invariant: at most 1 pending epoch at any time (timed_out epochs
+--            may overlap it)
 -- invariant: data flow never blocks on checkpoint state
 
 ------------------------------------------------------------

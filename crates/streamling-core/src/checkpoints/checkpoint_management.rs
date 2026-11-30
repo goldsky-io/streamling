@@ -327,6 +327,12 @@ enum EpochState {
         acked_sinks: HashSet<String>,
         created_at: Instant,
     },
+    /// Missed the timeout, so it no longer blocks the producer from minting
+    /// the next epoch, but a late ack from every sink still finalizes it.
+    TimedOut {
+        acked_sinks: HashSet<String>,
+        created_at: Instant,
+    },
     Finalized,
 }
 
@@ -638,7 +644,9 @@ impl CheckpointControl {
 fn unacked_sinks(state: Option<&EpochState>, expected: &HashSet<String>) -> Vec<String> {
     let mut pending: Vec<String> = match state {
         Some(EpochState::Finalized) => Vec::new(),
-        Some(EpochState::InProgress { acked_sinks, .. }) => expected
+        Some(
+            EpochState::InProgress { acked_sinks, .. } | EpochState::TimedOut { acked_sinks, .. },
+        ) => expected
             .iter()
             .filter(|s| !acked_sinks.contains(*s))
             .cloned()
@@ -674,7 +682,7 @@ fn record_unacked_by_sink(
     }
 }
 
-/// An epoch the timeout sweep removed, with the sinks it was still waiting on.
+/// An epoch the timeout sweep expired, with the sinks it was still waiting on.
 #[derive(Debug, PartialEq)]
 struct TimedOutEpoch {
     epoch: CheckpointEpoch,
@@ -682,25 +690,50 @@ struct TimedOutEpoch {
     unacked: Vec<String>,
 }
 
-/// Remove timed-out epochs, snapshotting each one's unacked sinks before it
-/// is removed (afterwards it would read as unacked by every sink).
-fn remove_timed_out_epochs(
+/// Expire timed-out epochs into `TimedOut`, snapshotting each one's unacked
+/// sinks first.
+fn expire_timed_out_epochs(
     epochs: &mut BTreeMap<CheckpointEpoch, EpochState>,
     expected: &HashSet<String>,
     timeout: Duration,
     terminal: Option<&CheckpointEpoch>,
 ) -> Vec<TimedOutEpoch> {
-    timed_out_epochs_to_remove(epochs, timeout, terminal)
+    timed_out_epochs(epochs, timeout, terminal)
         .into_iter()
-        .map(|epoch| {
-            let state = epochs.remove(&epoch);
-            TimedOutEpoch {
-                state: unacked_state_label(state.as_ref()),
-                unacked: unacked_sinks(state.as_ref(), expected),
+        .filter_map(|epoch| {
+            let state = epochs.get_mut(&epoch)?;
+            let timed_out = TimedOutEpoch {
+                state: unacked_state_label(Some(state)),
+                unacked: unacked_sinks(Some(state), expected),
                 epoch,
-            }
+            };
+            *state = match std::mem::replace(state, EpochState::Finalized) {
+                EpochState::Started { created_at } => EpochState::TimedOut {
+                    acked_sinks: HashSet::new(),
+                    created_at,
+                },
+                EpochState::InProgress {
+                    acked_sinks,
+                    created_at,
+                } => EpochState::TimedOut {
+                    acked_sinks,
+                    created_at,
+                },
+                other => other,
+            };
+            Some(timed_out)
         })
         .collect()
+}
+
+/// Drop every unfinalized epoch older than the just-finalized `finalized`.
+/// Its Finalizer already covers them (commits are cumulative), and a late
+/// Finalizer for an older epoch would move Kafka commits backwards.
+fn prune_superseded_epochs(
+    epochs: &mut BTreeMap<CheckpointEpoch, EpochState>,
+    finalized: &CheckpointEpoch,
+) {
+    epochs.retain(|epoch, state| epoch >= finalized || matches!(state, EpochState::Finalized));
 }
 
 /// Transition every non-finalized epoch that the given (already shrunk)
@@ -717,7 +750,8 @@ fn finalize_ready_epochs(
             // A Started epoch has no acks yet; it can only be considered
             // complete if no sinks remain to ack it at all.
             EpochState::Started { .. } => expected.is_empty(),
-            EpochState::InProgress { acked_sinks, .. } => {
+            EpochState::InProgress { acked_sinks, .. }
+            | EpochState::TimedOut { acked_sinks, .. } => {
                 expected.iter().all(|s| acked_sinks.contains(s))
             }
             EpochState::Finalized => false,
@@ -727,19 +761,19 @@ fn finalize_ready_epochs(
             newly_finalized.push(epoch.clone());
         }
     }
+    if let Some(newest) = newly_finalized.last() {
+        prune_superseded_epochs(&mut epochs_guard, newest);
+    }
     newly_finalized
 }
 
-/// Collect the epochs a timeout sweep should remove: `Started`/`InProgress`
+/// Collect the epochs a timeout sweep should expire: `Started`/`InProgress`
 /// epochs older than `timeout`, excluding the terminal epoch (its lifecycle
-/// is owned by the shutdown path's bounded wait, which must be able to
-/// observe it until that wait expires).
+/// is owned by the shutdown path's bounded wait).
 ///
-/// Extracted as a free function so the removal decision is unit-testable
-/// without driving the timeout task's sleep loop. The caller removes the
-/// returned epochs from the map under the same lock it used to build the
-/// snapshot.
-fn timed_out_epochs_to_remove(
+/// Extracted as a free function so the expiry decision is unit-testable
+/// without driving the timeout task's sleep loop.
+fn timed_out_epochs(
     epochs: &BTreeMap<CheckpointEpoch, EpochState>,
     timeout: Duration,
     terminal: Option<&CheckpointEpoch>,
@@ -906,6 +940,10 @@ impl CheckpointCoordinator {
                                     EpochState::InProgress {
                                         acked_sinks,
                                         created_at,
+                                    }
+                                    | EpochState::TimedOut {
+                                        acked_sinks,
+                                        created_at,
                                     } => {
                                         let ack_latency = created_at.elapsed();
                                         metrics_recorder.record_time_w_tags(
@@ -946,6 +984,9 @@ impl CheckpointCoordinator {
                                     "Received ack from '{}' for unknown epoch: {} (not in epochs map)",
                                     sink_id, epoch.0
                                 );
+                            }
+                            if finalized_epoch_duration.is_some() {
+                                prune_superseded_epochs(&mut epochs_guard, &epoch);
                             }
                         }
 
@@ -1041,7 +1082,7 @@ impl CheckpointCoordinator {
                     break;
                 }
 
-                // Wait for previous epoch to be finalized before creating a new one
+                // Wait for the previous epoch to finalize or time out before creating a new one
                 let finalization_start = Instant::now();
                 let mut last_log = Instant::now();
                 debug!("Checkpoint producer checking for previous epoch finalization");
@@ -1050,7 +1091,9 @@ impl CheckpointCoordinator {
                         let epochs_guard = epochs.lock();
                         let entry = epochs_guard.iter().next_back();
                         let finalized = entry
-                            .map(|(_, state)| matches!(state, EpochState::Finalized))
+                            .map(|(_, state)| {
+                                matches!(state, EpochState::Finalized | EpochState::TimedOut { .. })
+                            })
                             .unwrap_or(true); // No previous epoch means we can proceed
                         let debug_info = entry
                             .map(|(e, state)| format!("epoch={}, state={:?}", e.0, state))
@@ -1115,8 +1158,8 @@ impl CheckpointCoordinator {
                     }
                     let epoch_num = next_epoch_counter.fetch_add(1, Ordering::SeqCst);
                     let new_epoch = CheckpointEpoch(epoch_num);
-                    // Previous epoch is finalized; clear it before inserting the new one
-                    epochs_guard.clear();
+                    // Timed-out epochs stay so a late ack can still finalize them.
+                    epochs_guard.retain(|_, state| matches!(state, EpochState::TimedOut { .. }));
                     epochs_guard.insert(new_epoch.clone(), EpochState::Started { created_at });
                     new_epoch
                 };
@@ -1162,22 +1205,23 @@ impl CheckpointCoordinator {
         });
         self.handles.push(producer_handle);
 
-        // Timeout checker task — periodically REMOVES stalled epochs so the
+        // Timeout checker task — periodically EXPIRES stalled epochs so the
         // timer producer (which waits for the newest epoch to finalize before
         // minting the next one) can never wedge permanently on an epoch whose
         // Marker was lost. A Marker is lost when the broadcast reaches no
         // source subscriber — e.g. the producer's first interval fires while a
         // large plan (many sources, plugin UDF compilation) is still being
-        // built, so no source `execute()` has subscribed yet. No batch ever
-        // carries that epoch's Marker, no sink can ack it, and without removal
-        // the producer waits on it forever while data continues to flow
-        // uncheckpointed. Removing the epoch restores liveness: the next
-        // minted epoch's Marker reaches the (by then live) subscribers and
-        // finalizes normally. Removal is safe under the Finalizer consumer
-        // contract at the top of this file: Finalizers can be skipped, and
-        // commit/cleanup semantics are cumulative, so the offsets a removed
-        // epoch covered stay uncommitted until the next finalized epoch covers
-        // them (at-least-once preserved). The terminal epoch is exempt — its
+        // built, so no source `execute()` has subscribed yet. Expiring the
+        // epoch restores liveness: the next minted epoch's Marker reaches the
+        // (by then live) subscribers and finalizes normally.
+        //
+        // An expired epoch stays in the map, because its Marker may instead be
+        // queued behind a backlog (a slow handler transform) and still reach
+        // every sink. Its late acks finalize it; dropping them would leave a
+        // pipeline whose Markers always take longer than the timeout with no
+        // checkpoint at all. Any finalization prunes the older unfinalized
+        // epochs, so lost Markers don't accumulate once checkpoints succeed
+        // and Finalizers stay monotonic. The terminal epoch is exempt — its
         // lifecycle is owned by the shutdown path's bounded wait.
         let epochs = Arc::clone(&self.epochs);
         let expected_sinks_timeout = Arc::clone(&expected_sinks);
@@ -1214,14 +1258,14 @@ impl CheckpointCoordinator {
                 let terminal: Option<CheckpointEpoch> =
                     { terminal_epoch_for_timeout.lock().clone() };
 
-                // Collect, remove, and count in-flight under a single lock to
+                // Collect, expire, and count in-flight under a single lock to
                 // avoid a race where the ack handler finalizes an epoch
                 // between these phases.
-                let (removed, in_flight) = {
+                let (expired, in_flight) = {
                     let mut epochs_guard = epochs.lock();
                     // epochs -> expected_sinks is the sanctioned lock order.
                     let expected = expected_sinks_timeout.lock().clone();
-                    let removed = remove_timed_out_epochs(
+                    let expired = expire_timed_out_epochs(
                         &mut epochs_guard,
                         &expected,
                         timeout_duration,
@@ -1231,7 +1275,7 @@ impl CheckpointCoordinator {
                         .values()
                         .filter(|s| !matches!(s, EpochState::Finalized))
                         .count();
-                    (removed, in_flight)
+                    (expired, in_flight)
                 };
                 metrics_recorder.record_gauge("checkpoint_epochs_in_flight", in_flight as u64);
 
@@ -1239,20 +1283,18 @@ impl CheckpointCoordinator {
                     epoch,
                     state,
                     unacked,
-                } in &removed
+                } in &expired
                 {
                     warn!(
-                        "Checkpoint epoch {} ({}) timed out after {:?} waiting on sink(s) {:?}; removed so a \
-                         fresh epoch can be minted (its Marker may never have reached a live source — \
-                         late acks for it will be ignored, and its offsets stay uncommitted until the \
-                         next finalized epoch covers them)",
+                        "Checkpoint epoch {} ({}) timed out after {:?} waiting on sink(s) {:?}; minting a \
+                         fresh epoch (a late ack from every sink still finalizes this one)",
                         epoch.0, state, timeout_duration, unacked
                     );
                     record_unacked_by_sink(&metrics_recorder, state, unacked);
                 }
 
-                if !removed.is_empty() {
-                    metrics_recorder.record_count("checkpoint_epochs_failed", removed.len() as u64);
+                if !expired.is_empty() {
+                    metrics_recorder.record_count("checkpoint_epochs_failed", expired.len() as u64);
                 }
             }
         });
@@ -1940,7 +1982,7 @@ mod tests {
     }
 
     #[test]
-    fn test_timed_out_epochs_to_remove_selects_only_stale_non_terminal() {
+    fn test_timed_out_epochs_selects_only_stale_non_terminal() {
         let timeout = Duration::from_secs(60);
         let stale = Instant::now() - Duration::from_secs(120);
         let fresh = Instant::now();
@@ -1970,19 +2012,19 @@ mod tests {
         );
 
         let terminal = CheckpointEpoch(5);
-        let removed = timed_out_epochs_to_remove(&epochs, timeout, Some(&terminal));
+        let expired = timed_out_epochs(&epochs, timeout, Some(&terminal));
         assert_eq!(
-            removed,
+            expired,
             vec![CheckpointEpoch(1), CheckpointEpoch(2)],
-            "stale Started and InProgress epochs are removed; fresh, finalized, \
+            "stale Started and InProgress epochs expire; fresh, finalized, \
              and terminal epochs are kept"
         );
 
-        let removed_no_terminal = timed_out_epochs_to_remove(&epochs, timeout, None);
+        let expired_no_terminal = timed_out_epochs(&epochs, timeout, None);
         assert_eq!(
-            removed_no_terminal,
+            expired_no_terminal,
             vec![CheckpointEpoch(1), CheckpointEpoch(2), CheckpointEpoch(5)],
-            "without a terminal epoch, every stale epoch is removed"
+            "without a terminal epoch, every stale epoch expires"
         );
     }
 
@@ -2026,7 +2068,7 @@ mod tests {
     }
 
     #[test]
-    fn test_remove_timed_out_epochs_reports_unacked_before_removal() {
+    fn test_expire_timed_out_epochs_reports_unacked_and_keeps_acks() {
         let timeout = Duration::from_secs(1);
         let stale = Instant::now() - Duration::from_secs(5);
         let expected: HashSet<String> = ["a", "b"].into_iter().map(String::from).collect();
@@ -2049,10 +2091,10 @@ mod tests {
             },
         );
 
-        let removed = remove_timed_out_epochs(&mut epochs, &expected, timeout, None);
+        let expired = expire_timed_out_epochs(&mut epochs, &expected, timeout, None);
 
         assert_eq!(
-            removed,
+            expired,
             vec![
                 TimedOutEpoch {
                     epoch: CheckpointEpoch(1),
@@ -2067,20 +2109,33 @@ mod tests {
             ],
             "a partially acked epoch blames only the sink that never acked"
         );
-        assert_eq!(
-            epochs.keys().cloned().collect::<Vec<_>>(),
-            vec![CheckpointEpoch(3)],
-            "only the fresh epoch remains"
+        assert!(
+            matches!(
+                epochs.get(&CheckpointEpoch(2)),
+                Some(EpochState::TimedOut { acked_sinks, .. }) if acked_sinks.contains("a")
+            ),
+            "an expired epoch stays in the map with the acks it already had"
+        );
+        assert!(
+            matches!(
+                epochs.get(&CheckpointEpoch(3)),
+                Some(EpochState::Started { .. })
+            ),
+            "the fresh epoch is untouched"
+        );
+        assert!(
+            timed_out_epochs(&epochs, timeout, None).is_empty(),
+            "an already-expired epoch is not expired (and counted as failed) again"
         );
     }
 
     #[tokio::test]
     #[serial]
-    async fn test_timeout_sweep_removes_stale_epoch_and_unwedges() {
+    async fn test_timeout_sweep_expires_lost_epoch_until_a_newer_one_finalizes() {
         // An epoch whose Marker never reached any source (broadcast before the
-        // sources subscribed) can never be acked. The timeout sweep must remove
-        // it so the producer's finalization wait unblocks, and a later epoch
-        // must still finalize normally through the regular ack path.
+        // sources subscribed) can never be acked. The timeout sweep must expire
+        // it so the producer's finalization wait unblocks, and the next epoch
+        // to finalize must drop it so a stray ack can't commit it out of order.
         let mut coordinator = CheckpointCoordinator::with_timeout(1);
         let stale_epoch = CheckpointEpoch(7);
         {
@@ -2101,18 +2156,17 @@ mod tests {
         loop {
             {
                 let epochs = coordinator.epochs.lock();
-                if !epochs.contains_key(&stale_epoch) {
+                if matches!(epochs.get(&stale_epoch), Some(EpochState::TimedOut { .. })) {
                     break;
                 }
             }
             assert!(
                 Instant::now() < deadline,
-                "stale epoch was not removed by the timeout sweep"
+                "stale epoch was not expired by the timeout sweep"
             );
             sleep(Duration::from_millis(100)).await;
         }
 
-        // The pipeline is un-wedged: a later epoch finalizes via a normal ack.
         let next_epoch = CheckpointEpoch(8);
         {
             let mut epochs = coordinator.epochs.lock();
@@ -2136,8 +2190,76 @@ mod tests {
             let epochs = coordinator.epochs.lock();
             assert!(
                 matches!(epochs.get(&next_epoch), Some(EpochState::Finalized)),
-                "the epoch after a removed one must finalize normally"
+                "the epoch after an expired one must finalize normally"
             );
+            assert!(
+                !epochs.contains_key(&stale_epoch),
+                "a newer finalized epoch supersedes the expired one"
+            );
+        }
+
+        coordinator.stop().await;
+    }
+
+    /// Regression: an epoch whose Marker is queued behind a backlog (a slow
+    /// handler transform) reaches the sinks after the timeout. Its late acks
+    /// used to hit "unknown epoch", so a pipeline whose Markers always took
+    /// longer than the timeout never committed a checkpoint.
+    #[tokio::test]
+    #[serial]
+    async fn test_late_acks_finalize_a_timed_out_epoch() {
+        let finalizers = crate::checkpoints::channels::subscribe(CHECKPOINT_COORDINATOR_CHANNEL);
+        let mut coordinator = CheckpointCoordinator::with_timeout(1);
+        coordinator.start(
+            1,
+            vec!["sink_a_late".to_string(), "sink_b_late".to_string()],
+        );
+
+        // Nothing acks epoch 1 in time: it expires and the producer moves on.
+        let first = CheckpointEpoch(1);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            {
+                let epochs = coordinator.epochs.lock();
+                if matches!(epochs.get(&first), Some(EpochState::TimedOut { .. }))
+                    && epochs.contains_key(&CheckpointEpoch(2))
+                {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "epoch 1 did not time out, or the producer did not mint epoch 2"
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
+
+        for sink_id in ["sink_a_late", "sink_b_late"] {
+            send(
+                CHECKPOINT_COORDINATOR_CHANNEL,
+                CheckpointMessage::Ack {
+                    epoch: first.clone(),
+                    sink_id: sink_id.to_string(),
+                },
+            )
+            .unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        'wait: loop {
+            // try_recv, not recv_timeout: a blocking wait would starve the
+            // coordinator tasks on this single-threaded test runtime.
+            while let Ok(message) = finalizers.try_recv() {
+                if let CheckpointMessage::Finalizer(epoch) = message {
+                    assert_eq!(epoch, first, "only the late-acked epoch finalizes");
+                    break 'wait;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "late acks for a timed-out epoch must still send its Finalizer"
+            );
+            sleep(Duration::from_millis(50)).await;
         }
 
         coordinator.stop().await;
