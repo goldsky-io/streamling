@@ -22,6 +22,7 @@ use streamling_config::ExternalHttpHandlerConfig;
 use streamling_core::checkpoints::checkpoint_management::{
     extract_checkpoint_messages, now_ms, process_checkpoint_acks,
 };
+use streamling_core::operators::egress_guard::EgressGuard;
 use streamling_core::operators::external_handlers::{
     ExternalHandlerClient, ExternalHandlerExecutionOutcome,
 };
@@ -58,7 +59,7 @@ impl HttpSink {
         num_records_before_stop: Option<u64>,
         source_name: String,
         metric_metadata_id: String,
-    ) -> Self {
+    ) -> streamling_core::error::Result<Self> {
         let skip_on_error = skip_on_error.unwrap_or(false);
         let client = ExternalHandlerClient::new(
             schema.clone(),
@@ -72,8 +73,9 @@ impl HttpSink {
             skip_on_error,
             false,
             Some(metric_metadata_id.clone()),
-        );
-        Self {
+            EgressGuard::from_config(&config),
+        )?;
+        Ok(Self {
             url,
             client,
             schema,
@@ -82,7 +84,7 @@ impl HttpSink {
             source_name,
             buffer_size: config.buffer_size,
             metric_metadata_id,
-        }
+        })
     }
 }
 
@@ -314,7 +316,7 @@ impl TableProvider for HttpTableProvider {
             self.num_records_before_stop,
             self.source_name.clone(),
             self.metric_metadata_id.clone(),
-        ));
+        )?);
         let telemetry_data_sink = Arc::new(WrappingDataSink::new(
             http_sink,
             self.metric_metadata_id.clone(),
