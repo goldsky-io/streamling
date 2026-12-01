@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 use streamling_config::preprocessors::{Preprocessor, PreprocessorError};
 pub use streamling_plugin::PluginMsg;
+use streamling_plugin::ffi::PluginMsg_NE;
 use streamling_plugin::{PluginChannel, PluginChannels};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::warn;
@@ -156,14 +157,12 @@ async fn exchange_topology(
     .map_err(|e| {
         PreprocessorError::PluginError(format!("Topology response wait panicked: {}", e))
     })?;
-    let response = match response {
-        Ok(response) => response,
-        Err(RecvTimeoutError::Timeout) => {
-            return Err(PreprocessorError::PluginError(format!(
-                "No topology response from preprocessor '{}' within {:?}; raise its preprocessor option '{}' if it needs longer",
-                plugin_type, topology_response_timeout, TOPOLOGY_RESPONSE_TIMEOUT_SECS_OPTION
-            )));
-        }
+    let result_config = match response {
+        Ok(response) => decode_topology_response(response),
+        Err(RecvTimeoutError::Timeout) => Err(PreprocessorError::PluginError(format!(
+            "No topology response from preprocessor '{}' within {:?}; raise its preprocessor option '{}' if it needs longer",
+            plugin_type, topology_response_timeout, TOPOLOGY_RESPONSE_TIMEOUT_SECS_OPTION
+        ))),
         // The plugin drops its output sender only when its execution ends.
         Err(RecvTimeoutError::Disconnected) => {
             let outcome = match execution_handle.await {
@@ -177,22 +176,14 @@ async fn exchange_topology(
             )));
         }
     };
-
-    let result_config = match response.into_enum() {
-        Ok(PluginMsg::Topology { config }) => config.into_string(),
-        Ok(PluginMsg::Error { message }) => {
-            return Err(PreprocessorError::PluginError(message.into_string()));
-        }
-        Ok(other) => {
-            return Err(PreprocessorError::PluginError(format!(
-                "Expected Topology response, got: {:?}",
-                other
-            )));
-        }
-        Err(_) => {
-            return Err(PreprocessorError::PluginError(
-                "Malformed message wrapper".to_string(),
-            ));
+    let result_config = match result_config {
+        Ok(config) => config,
+        Err(e) => {
+            // Abort cannot interrupt a plugin blocked in a synchronous wait for
+            // Terminate (e.g. one that answered just after the timeout), and the
+            // plugin's own input sender keeps that wait connected.
+            let _ = input_sender.try_send(NonExhaustive::new(PluginMsg::Terminate));
+            return Err(e);
         }
     };
 
@@ -210,6 +201,24 @@ async fn exchange_topology(
         .map_err(|e| PreprocessorError::PluginError(format!("Plugin execution failed: {}", e)))?;
 
     Ok(result_config)
+}
+
+fn decode_topology_response(
+    response: PluginMsg_NE,
+) -> std::result::Result<String, PreprocessorError> {
+    match response.into_enum() {
+        Ok(PluginMsg::Topology { config }) => Ok(config.into_string()),
+        Ok(PluginMsg::Error { message }) => {
+            Err(PreprocessorError::PluginError(message.into_string()))
+        }
+        Ok(other) => Err(PreprocessorError::PluginError(format!(
+            "Expected Topology response, got: {:?}",
+            other
+        ))),
+        Err(_) => Err(PreprocessorError::PluginError(
+            "Malformed message wrapper".to_string(),
+        )),
+    }
 }
 
 /// Builds registered preprocessors in configured order.
@@ -405,6 +414,60 @@ mod tests {
             .await
             .expect("the execution future is dropped after the timeout")
             .expect_err("the future is cancelled, not completed");
+    }
+
+    /// A plugin that blocks its thread (abort cannot interrupt it), answers
+    /// after the host gave up, then parks in a blocking wait for Terminate.
+    /// Like a real plugin it holds its own input sender, so the host dropping
+    /// its sender never disconnects that wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_responding_preprocessor_is_terminated() {
+        let channels = create_channels_with_caps(1, 1, 1);
+        let plugin_side = channels.clone();
+        let (outcome_tx, outcome_rx) = std::sync::mpsc::channel();
+        let execution_future: ExecutionFuture = Box::pin(async move {
+            let msg = plugin_side
+                .input
+                .receiver
+                .recv()
+                .map_err(|e| e.to_string())?;
+            let Ok(PluginMsg::Topology { config }) = msg.into_enum() else {
+                return Err("expected Topology".to_string());
+            };
+            std::thread::sleep(Duration::from_secs(1));
+            let _ = plugin_side
+                .output
+                .sender
+                .try_send(NonExhaustive::new(PluginMsg::Topology { config }));
+            let next = plugin_side
+                .input
+                .receiver
+                .recv_timeout(Duration::from_secs(5))
+                .map(|m| matches!(m.into_enum(), Ok(PluginMsg::Terminate)));
+            let _ = outcome_tx.send(next);
+            Ok(())
+        });
+
+        exchange_topology(
+            "late_preprocessor",
+            execution_future,
+            channels,
+            "topology".to_string(),
+            Duration::from_millis(250),
+        )
+        .await
+        .expect_err("the response arrives after the timeout");
+
+        let outcome =
+            tokio::task::spawn_blocking(move || outcome_rx.recv_timeout(Duration::from_secs(10)))
+                .await
+                .expect("wait task")
+                .expect("the plugin reports what ended its wait");
+        assert_eq!(
+            outcome,
+            Ok(true),
+            "the plugin must receive Terminate, not wait out its timeout"
+        );
     }
 
     #[tokio::test]
