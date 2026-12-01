@@ -130,7 +130,7 @@ stateDiagram-v2
     InProgress --> TimedOut: Timeout (5 min default)
     TimedOut --> Finalized: All expected sinks acked (late)
     Finalized --> [*]: Cleared when next epoch starts
-    TimedOut --> [*]: Dropped when a newer epoch finalizes
+    TimedOut --> [*]: Dropped when a newer epoch finalizes, or oldest past the 64-epoch cap
 
     note right of TimedOut
         A TimedOut epoch no longer blocks the producer, so the
@@ -244,7 +244,7 @@ if epoch.created_at + timeout_duration < now:
 
 - Default timeout: **5 minutes** (`DEFAULT_CHECKPOINT_TIMEOUT_SEC = 300`)
 - The producer treats a `TimedOut` newest epoch like a finalized one and mints the next epoch, so a lost Marker (broadcast before any source subscribed) cannot wedge checkpointing
-- A `TimedOut` epoch stays in the map. Its Marker may be queued behind a backlog rather than lost (for example a slow handler transform holds every row ahead of it). When every sink acks it late, it finalizes and its Finalizer commits source positions
+- A `TimedOut` epoch stays in the map (at most 64; the oldest is dropped first). Its Marker may be queued behind a backlog rather than lost (for example a slow handler transform holds every row ahead of it). When every sink acks it late, it finalizes and its Finalizer commits source positions
 - Any finalization drops older unfinalized epochs: sinks ack in Marker order and source commits are cumulative, so the newer Finalizer covers them, and Finalizers never go out of order
 - **No Finalizer is sent** for an epoch that never gets every ack — sources don't commit (at-least-once holds)
 

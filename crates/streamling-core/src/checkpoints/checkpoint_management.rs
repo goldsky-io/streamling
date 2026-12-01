@@ -733,6 +733,22 @@ fn prune_superseded_epochs(
     epochs.retain(|epoch, state| epoch >= finalized || matches!(state, EpochState::Finalized));
 }
 
+// ponytail: fixed cap. Dropping is safe because commits are cumulative (see
+// the Finalizer contract above); 64 × (timeout + interval) ≈ 5.9 h of Marker
+// latency at 300 s vs. 28 min seen in prod. Derive it from observed latency if
+// that ceiling is ever hit.
+const MAX_RETAINED_TIMED_OUT_EPOCHS: usize = 64;
+const _: () = assert!(MAX_RETAINED_TIMED_OUT_EPOCHS >= 8);
+
+/// Keep only `TimedOut` epochs (a late ack can still finalize them), at most
+/// `max` of them, dropping the oldest first.
+fn retain_timed_out_epochs(epochs: &mut BTreeMap<CheckpointEpoch, EpochState>, max: usize) {
+    epochs.retain(|_, state| matches!(state, EpochState::TimedOut { .. }));
+    while epochs.len() > max {
+        epochs.pop_first();
+    }
+}
+
 /// Lets a test interleave another finalization at the exact point where
 /// `finalize_ready_epochs` broadcasts its Finalizers.
 #[cfg(test)]
@@ -1179,8 +1195,7 @@ impl CheckpointCoordinator {
                     }
                     let epoch_num = next_epoch_counter.fetch_add(1, Ordering::SeqCst);
                     let new_epoch = CheckpointEpoch(epoch_num);
-                    // Timed-out epochs stay so a late ack can still finalize them.
-                    epochs_guard.retain(|_, state| matches!(state, EpochState::TimedOut { .. }));
+                    retain_timed_out_epochs(&mut epochs_guard, MAX_RETAINED_TIMED_OUT_EPOCHS);
                     epochs_guard.insert(new_epoch.clone(), EpochState::Started { created_at });
                     new_epoch
                 };
@@ -1242,7 +1257,8 @@ impl CheckpointCoordinator {
         // pipeline whose Markers always take longer than the timeout with no
         // checkpoint at all. Any finalization prunes the older unfinalized
         // epochs, so lost Markers don't accumulate once checkpoints succeed
-        // and Finalizers stay monotonic. The terminal epoch is exempt — its
+        // and Finalizers stay monotonic; when nothing finalizes,
+        // `MAX_RETAINED_TIMED_OUT_EPOCHS` bounds them. The terminal epoch is exempt — its
         // lifecycle is owned by the shutdown path's bounded wait.
         let epochs = Arc::clone(&self.epochs);
         let expected_sinks_timeout = Arc::clone(&expected_sinks);
@@ -2401,6 +2417,59 @@ mod tests {
             order,
             vec![older.0, newer.0],
             "Finalizers left out of epoch order"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn retain_timed_out_epochs_caps_oldest_first_and_late_acks_still_finalize() {
+        // `#[serial]` because `finalize_ready_epochs` broadcasts a Finalizer.
+        let max = 4;
+        let timed_out = || EpochState::TimedOut {
+            acked_sinks: HashSet::new(),
+            created_at: Instant::now(),
+        };
+        let mut epochs: BTreeMap<CheckpointEpoch, EpochState> = (1..=max as u64 + 3)
+            .map(|e| (CheckpointEpoch(e), timed_out()))
+            .collect();
+        epochs.insert(CheckpointEpoch(100), EpochState::Finalized);
+        epochs.insert(
+            CheckpointEpoch(101),
+            EpochState::Started {
+                created_at: Instant::now(),
+            },
+        );
+
+        retain_timed_out_epochs(&mut epochs, max);
+
+        assert_eq!(
+            epochs.keys().map(|e| e.0).collect::<Vec<_>>(),
+            vec![4, 5, 6, 7],
+            "only the newest `max` TimedOut epochs survive"
+        );
+        assert!(
+            epochs
+                .values()
+                .all(|s| matches!(s, EpochState::TimedOut { .. }))
+        );
+
+        // A late full ack still finalizes the oldest retained epoch.
+        if let Some(EpochState::TimedOut { acked_sinks, .. }) = epochs.get_mut(&CheckpointEpoch(4))
+        {
+            acked_sinks.insert("a".to_string());
+        }
+        let epochs = Arc::new(Mutex::new(epochs));
+        let finalized = finalize_ready_epochs(&epochs, &HashSet::from(["a".to_string()]));
+        assert_eq!(finalized, vec![CheckpointEpoch(4)]);
+        let guard = epochs.lock();
+        assert!(matches!(
+            guard.get(&CheckpointEpoch(4)),
+            Some(EpochState::Finalized)
+        ));
+        assert_eq!(
+            guard.keys().map(|e| e.0).collect::<Vec<_>>(),
+            vec![4, 5, 6, 7],
+            "newer TimedOut epochs remain"
         );
     }
 }
