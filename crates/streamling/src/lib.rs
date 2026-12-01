@@ -1396,7 +1396,8 @@ impl Streamling {
                             .with_scope(
                                 shutdown_controller
                                     .scope(format!("clickhouse-source:{reference_name}")),
-                            ),
+                            )
+                            .with_checkpoint_control(checkpoint_control.clone()),
                     );
                     let extracted_pk = clickhouse_source_provider.get_extracted_primary_key();
 

@@ -32,8 +32,9 @@ use futures::executor::block_on;
 use reqwest;
 use streamling_core::checkpoints::channels::{subscribe_with_id, unsubscribe};
 use streamling_core::checkpoints::checkpoint_management::{
-    CHECKPOINT_COORDINATOR_CHANNEL, CheckpointMessage, enrich_batch_metadata_with_checkpoints,
-    extract_checkpoint_messages, now_ms, process_checkpoint_acks,
+    CHECKPOINT_COORDINATOR_CHANNEL, CheckpointControl, CheckpointMessage,
+    enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages, now_ms,
+    process_checkpoint_acks,
 };
 use streamling_core::utils::batch::enrich_batch_with_metadata;
 
@@ -385,6 +386,9 @@ pub struct ClickHouseTableProvider {
     /// spawns through it so the teardown drain ladder tracks it. `None` in
     /// tests (direct construction).
     scope: Arc<streamling_core::shutdown::ComponentScope>,
+    /// Closes a standalone source with a terminal checkpoint. Left unset inside
+    /// the hybrid source, which emits its own.
+    checkpoint_control: Option<CheckpointControl>,
 }
 
 #[derive(Clone, Debug)]
@@ -830,6 +834,7 @@ impl ClickHouseTableProvider {
             sink_params: None,
             metric_metadata_id,
             scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
+            checkpoint_control: None,
         })
     }
 
@@ -838,6 +843,11 @@ impl ClickHouseTableProvider {
     /// before the provider is wrapped in an `Arc`.
     pub fn with_scope(mut self, scope: Arc<streamling_core::shutdown::ComponentScope>) -> Self {
         self.scope = scope;
+        self
+    }
+
+    pub fn with_checkpoint_control(mut self, control: CheckpointControl) -> Self {
+        self.checkpoint_control = Some(control);
         self
     }
 
@@ -929,6 +939,7 @@ impl ClickHouseTableProvider {
             sink_params: Some(sink_params),
             metric_metadata_id,
             scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
+            checkpoint_control: None,
         })
     }
 
@@ -1692,6 +1703,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
         let marker_splits_for_checkpointing = marker_splits.clone();
 
         let scope_for_checkpointing = self.provider.scope.clone();
+        let checkpoint_control = self.provider.checkpoint_control.clone();
         builder.spawn(async move {
             let checkpointing_task = scope_for_checkpointing.spawn({
                 let reference_name = reference_name.clone();
@@ -1838,6 +1850,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
             );
 
             let mut page_count = 0;
+            let mut scan_failed = false;
             let mut query_retry_attempts: u32 = 0;
             let mut query_retry_backoff_ms: u64 = 100;
 
@@ -1986,6 +1999,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                         warn!("ClickHouseSourceExec: receiver dropped while sending error");
                                     }
                                     stream_failed = true;
+                                    scan_failed = true;
                                     break;
                                 }
                             }
@@ -2019,6 +2033,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                     range_start, upper_bound, page_size, total_rows_in_page,
                                     MAX_PAGE_BYTES, total_page_bytes
                                 ))))).await;
+                                scan_failed = true;
                                 break;
                             }
                             // Probe the exact row count for this range so the next
@@ -2109,6 +2124,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                                         ),
                                                     ))))
                                                     .await;
+                                                scan_failed = true;
                                                 break;
                                             }
                                         }
@@ -2142,6 +2158,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                         Ok(p) => emit_batches = p,
                                         Err(e) => {
                                             let _ = task_wait.send(tx.send(Err(e))).await;
+                                            scan_failed = true;
                                             break;
                                         }
                                     }
@@ -2269,6 +2286,25 @@ impl ExecutionPlan for ClickHouseSourceExec {
             }
             debug!("Checkpointing task completed for {}", reference_name);
 
+            // Unsubscribe from checkpoint channel before dropping the receiver
+            // to avoid SendError when the coordinator tries to send to this channel
+            unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, checkpoint_subscriber_id);
+            debug!("ClickHouseSourceExec: unsubscribed from checkpoint channel for {}", reference_name);
+
+            // With the checkpointing task gone, Finalizers for epochs still
+            // draining downstream never reach `save_split`. A terminal epoch whose
+            // Marker rides the flush below, after all data, covers them. As in the
+            // file source, a shutdown-stopped scan closes with one too (its cursor
+            // covers only fully emitted pages); a failed scan does not.
+            let terminal = checkpoint_control.filter(|_| !scan_failed).map(|control| {
+                let epoch = control.begin_terminal_checkpoint();
+                checkpoint_buffer_for_data
+                    .lock()
+                    .expect("checkpoint buffer mutex poisoned")
+                    .push(CheckpointMessage::Marker { epoch: epoch.clone(), created_at_ms: now_ms() });
+                (control, epoch, split.lock().expect("split mutex poisoned").clone())
+            });
+
             // Flush any checkpoint messages buffered after the last data batch.
             // attach_checkpoints only drains onto an outgoing data batch; a Marker
             // that arrived during the final pages (or after the scan loop exited)
@@ -2287,13 +2323,32 @@ impl ExecutionPlan for ClickHouseSourceExec {
                         "ClickHouseSourceExec: receiver dropped before final checkpoint flush for {}",
                         reference_name
                     );
+                    return Ok(());
                 }
             }
 
-            // Unsubscribe from checkpoint channel before dropping the receiver
-            // to avoid SendError when the coordinator tries to send to this channel
-            unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, checkpoint_subscriber_id);
-            debug!("ClickHouseSourceExec: unsubscribed from checkpoint channel for {}", reference_name);
+            if let Some((control, epoch, final_split)) = terminal {
+                // A wait on the sinks is neither input, work, nor a send.
+                if !task_wait.untimed(control.await_terminal_finalized_on_completion()).await {
+                    // Persisting would move the cursor past rows no sink confirmed.
+                    warn!(
+                        "[{}] terminal epoch {} did not finalize (sinks that never acked: {:?}); \
+                         SKIPPING the final split persist so the tail is re-read on restart",
+                        reference_name, epoch.0, control.pending_terminal_ack_sinks()
+                    );
+                    return Ok(());
+                }
+                if let Err(e) = state_store.save_split(final_split).await {
+                    error!("[{}] failed to persist the final split: {} (the tail is re-read on restart)", reference_name, e);
+                }
+                let finalizer = build_checkpoint_flush_batch(
+                    &mut vec![CheckpointMessage::Finalizer(epoch)],
+                    empty_batch_schema.clone(),
+                );
+                if let Some(batch) = finalizer {
+                    let _ = task_wait.send(tx.send(Ok(batch))).await;
+                }
+            }
 
             Ok(())
         });
@@ -5942,6 +5997,7 @@ mod tests {
             sink_params: None,
             metric_metadata_id: "test_metric".to_string(),
             scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
+            checkpoint_control: None,
         };
 
         let session = SessionContext::new();
@@ -5959,6 +6015,127 @@ mod tests {
             source_exec.split.args, initial_split_args,
             "scan should seed execution split with initial start args"
         );
+    }
+
+    /// A standalone source over a mock ClickHouse whose every query returns the
+    /// single key `5`: the max-key probe, the count probe and the one page.
+    async fn terminal_checkpoint_source(
+        server: &mut mockito::Server,
+        control: CheckpointControl,
+    ) -> (Arc<dyn ExecutionPlan>, Arc<ClickHouseSourceStateStore>) {
+        use datafusion::execution::context::SessionContext;
+        use streamling_state::StateOperatorBackendFactory;
+        use streamling_state::in_memory::InMemoryStateOperatorBackendFactory;
+
+        server
+            .mock("GET", "/")
+            .match_query(mockito::Matcher::Any)
+            .with_status(200)
+            .with_body(create_test_arrow_ipc_bytes(&[5]))
+            .create_async()
+            .await;
+        let state_store = Arc::new(ClickHouseSourceStateStore {
+            reference_name: "terminal_source".to_string(),
+            state_backend: InMemoryStateOperatorBackendFactory::new()
+                .expect("in-memory state backend factory")
+                .create::<ClickHouseSourceSplit>("terminal_ns"),
+        });
+        let provider = ClickHouseTableProvider {
+            reference_name: "terminal_source".to_string(),
+            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            client: create_test_client(&server.url()),
+            source_params: Some(SourceParams {
+                query_builder: ClickHouseQueryBuilder::of(
+                    "test_table".to_string(),
+                    vec!["id".to_string()],
+                    None,
+                    Some(ClickHousePaginationConfig {
+                        sorting_keys: vec!["id".to_string()],
+                        page_size: 1000,
+                    }),
+                ),
+                sorting_keys: vec!["id".to_string()],
+                initial_split_args: vec![],
+                state_store: state_store.clone(),
+                datafusion_buffer_size: 16,
+                record_batch_size: 1000,
+                sort_key_range: Some(1_000_000),
+                table_name: "test_table".to_string(),
+                has_persisted_split: false,
+                dedup_version_column: None,
+                project_out_version_index: None,
+            }),
+            sink_params: None,
+            metric_metadata_id: "terminal_metric".to_string(),
+            scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
+            checkpoint_control: None,
+        }
+        .with_checkpoint_control(control);
+        let plan = provider
+            .scan(&SessionContext::new().state(), None, &[], None)
+            .await
+            .expect("scan should succeed");
+        (plan, state_store)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn completed_scan_persists_the_final_split_only_once_the_terminal_epoch_finalizes() {
+        use streamling_core::checkpoints::checkpoint_management::{
+            CheckpointCoordinator, send_checkpoint_ack,
+        };
+        const SINK: &str = "ch_terminal_sink";
+        let mut coordinator = CheckpointCoordinator::with_timeout(300);
+        coordinator.start(3600, vec![SINK.to_string()]);
+        let control = coordinator.control();
+        let mut server = mockito::Server::new_async().await;
+        let (plan, state_store) = terminal_checkpoint_source(&mut server, control.clone()).await;
+        let mut stream = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute should succeed");
+
+        // The sink holds back its acks until the stream stalls on them.
+        let mut markers = Vec::new();
+        while let Ok(next) = tokio::time::timeout(Duration::from_millis(500), stream.next()).await {
+            let batch = next
+                .expect("the stream ended without waiting on the terminal epoch")
+                .expect("batch");
+            markers.extend(
+                extract_checkpoint_messages(batch.schema().metadata())
+                    .into_iter()
+                    .filter(|message| matches!(message, CheckpointMessage::Marker { .. })),
+            );
+        }
+        assert!(
+            !markers.is_empty(),
+            "the terminal marker must reach the sink"
+        );
+        assert!(
+            state_store.load_split().await.is_none(),
+            "nothing may be persisted before the sinks ack the terminal epoch"
+        );
+
+        for marker in markers {
+            if let CheckpointMessage::Marker { epoch, .. } = marker {
+                send_checkpoint_ack(epoch, SINK);
+            }
+        }
+        while let Some(batch) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("the stream must end once the terminal epoch finalizes")
+        {
+            batch.expect("batch");
+        }
+        let persisted = state_store
+            .load_split()
+            .await
+            .expect("the scan-end split must be persisted");
+        assert!(
+            persisted.range_start().expect("a range_start") > 5,
+            "the persisted cursor must be past max_key 5, got {:?}",
+            persisted.range_start()
+        );
+        coordinator.stop().await;
     }
 
     #[tokio::test]
