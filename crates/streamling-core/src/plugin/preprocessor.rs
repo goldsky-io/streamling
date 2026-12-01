@@ -3,11 +3,13 @@ use crate::error::Result;
 use crate::streamling_user_err;
 use abi_stable::derive_macro_reexports::NonExhaustive;
 use abi_stable::traits::IntoReprC;
+use crossbeam::channel::RecvTimeoutError;
 use std::collections::HashMap;
 use std::time::Duration;
 use streamling_config::preprocessors::{Preprocessor, PreprocessorError};
 pub use streamling_plugin::PluginMsg;
 use streamling_plugin::{PluginChannel, PluginChannels};
+use tokio_util::task::AbortOnDropHandle;
 use tracing::warn;
 
 use super::{ExecutionFuture, create_preprocessor_plugin, registered_plugin_ids};
@@ -105,27 +107,30 @@ async fn exchange_topology(
     topology_response_timeout: Duration,
 ) -> std::result::Result<String, PreprocessorError> {
     // Spawn the execution future so the dispatcher starts running immediately.
-    // Sanctioned: structured concurrency — `execution_handle` is awaited
-    // at the end of this function (runs pre-pipeline, no controller yet).
+    // Sanctioned: structured concurrency — the task is awaited on success and
+    // aborted on drop by every early return (runs pre-pipeline, no controller
+    // yet).
     #[allow(clippy::disallowed_methods)]
-    let execution_handle = tokio::spawn(execution_future);
+    let execution_handle = AbortOnDropHandle::new(tokio::spawn(execution_future));
 
     // Drop the channel halves we don't use. The host only sends on input and
     // receives on output. Keeping our copy of output.sender alive would prevent
     // recv() from returning RecvError if the plugin panics, causing a deadlock.
+    // Explicit drops: a `_` pattern would keep the field alive in `channels`.
     let PluginChannels {
         input,
         output,
-        metrics: _,
+        metrics,
     } = channels;
     let PluginChannel {
         sender: input_sender,
-        receiver: _,
+        receiver: input_receiver,
     } = input;
     let PluginChannel {
-        sender: _,
+        sender: output_sender,
         receiver: output_receiver,
     } = output;
+    drop((input_receiver, output_sender, metrics));
 
     // Send Topology config. Bounded: the channel is freshly created, so a
     // refused send means the dispatcher never started consuming — error
@@ -142,15 +147,36 @@ async fn exchange_topology(
     // Wait for the Topology response, bounded: a preprocessor that never
     // responds (bug, wedged API call inside the plugin) used to stall
     // startup forever — and no signal handling exists yet at this point,
-    // so SIGTERM was unobservable.
-    let response = output_receiver
-        .recv_timeout(topology_response_timeout)
-        .map_err(|e| {
-            PreprocessorError::PluginError(format!(
-                "Failed to receive topology response from preprocessor '{}' within {:?}: {}",
-                plugin_type, topology_response_timeout, e
-            ))
-        })?;
+    // so SIGTERM was unobservable. Off the async thread: on a current-thread
+    // runtime a blocking wait would starve the plugin's execution future.
+    let response = tokio::task::spawn_blocking(move || {
+        output_receiver.recv_timeout(topology_response_timeout)
+    })
+    .await
+    .map_err(|e| {
+        PreprocessorError::PluginError(format!("Topology response wait panicked: {}", e))
+    })?;
+    let response = match response {
+        Ok(response) => response,
+        Err(RecvTimeoutError::Timeout) => {
+            return Err(PreprocessorError::PluginError(format!(
+                "No topology response from preprocessor '{}' within {:?}; raise its preprocessor option '{}' if it needs longer",
+                plugin_type, topology_response_timeout, TOPOLOGY_RESPONSE_TIMEOUT_SECS_OPTION
+            )));
+        }
+        // The plugin drops its output sender only when its execution ends.
+        Err(RecvTimeoutError::Disconnected) => {
+            let outcome = match execution_handle.await {
+                Ok(Ok(())) => "it exited cleanly".to_string(),
+                Ok(Err(e)) => format!("it failed: {}", e),
+                Err(e) => format!("it panicked: {}", e),
+            };
+            return Err(PreprocessorError::PluginError(format!(
+                "Preprocessor '{}' exited without a topology response; {}",
+                plugin_type, outcome
+            )));
+        }
+    };
 
     let result_config = match response.into_enum() {
         Ok(PluginMsg::Topology { config }) => config.into_string(),
@@ -178,7 +204,6 @@ async fn exchange_topology(
         Duration::from_secs(5),
     );
 
-    // Await execution future
     execution_handle
         .await
         .map_err(|e| PreprocessorError::PluginError(format!("Plugin execution panicked: {}", e)))?
@@ -283,7 +308,10 @@ mod tests {
         let err = PluginPreprocessorAdapter::new(app_config, "some_preprocessor".to_string())
             .err()
             .expect("invalid option must fail construction");
-        assert!(!err.is_internal(), "a bad option is the user's error: {err}");
+        assert!(
+            !err.is_internal(),
+            "a bad option is the user's error: {err}"
+        );
         let err = err.to_string();
         assert!(err.contains(TOPOLOGY_RESPONSE_TIMEOUT_SECS_OPTION), "{err}");
         assert!(err.contains("some_preprocessor"), "{err}");
@@ -318,7 +346,9 @@ mod tests {
         (execution_future, channels)
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    /// Current-thread runtime: the wait for the response must not block the
+    /// only thread the plugin's execution future can run on.
+    #[tokio::test]
     async fn preprocessor_faster_than_timeout_succeeds() {
         let (execution_future, channels) = fake_preprocessor(Duration::ZERO);
         let result = exchange_topology(
@@ -333,7 +363,7 @@ mod tests {
         assert_eq!(result, "topology");
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn preprocessor_slower_than_timeout_fails_naming_it_and_the_timeout() {
         let (execution_future, channels) = fake_preprocessor(Duration::from_millis(500));
         let err = exchange_topology(
@@ -348,6 +378,61 @@ mod tests {
         .to_string();
         assert!(err.contains("'slow_preprocessor'"), "{err}");
         assert!(err.contains("within 50ms"), "{err}");
+        assert!(err.contains(TOPOLOGY_RESPONSE_TIMEOUT_SECS_OPTION), "{err}");
+    }
+
+    #[tokio::test]
+    async fn timed_out_preprocessor_execution_is_cancelled() {
+        let channels = create_channels_with_caps(1, 1, 1);
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        let execution_future: ExecutionFuture = Box::pin(async move {
+            let _dropped_on_cancel = dropped_tx;
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            Ok(())
+        });
+
+        exchange_topology(
+            "wedged_preprocessor",
+            execution_future,
+            channels,
+            "topology".to_string(),
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("no response arrives");
+
+        tokio::time::timeout(Duration::from_secs(5), dropped_rx)
+            .await
+            .expect("the execution future is dropped after the timeout")
+            .expect_err("the future is cancelled, not completed");
+    }
+
+    #[tokio::test]
+    async fn preprocessor_exiting_without_response_reports_its_error() {
+        let channels = create_channels_with_caps(1, 1, 1);
+        let input_receiver = channels.input.receiver.clone();
+        let output_sender = channels.output.sender.clone();
+        let execution_future: ExecutionFuture = Box::pin(async move {
+            let _output_sender = output_sender;
+            tokio::task::spawn_blocking(move || input_receiver.recv())
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            Err("schema registry unreachable".to_string())
+        });
+
+        let err = exchange_topology(
+            "failing_preprocessor",
+            execution_future,
+            channels,
+            "topology".to_string(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("the plugin exits without a response")
+        .to_string();
+        assert!(err.contains("'failing_preprocessor'"), "{err}");
+        assert!(err.contains("schema registry unreachable"), "{err}");
     }
 
     fn ids(values: &[&str]) -> Vec<String> {
