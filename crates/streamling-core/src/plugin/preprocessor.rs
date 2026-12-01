@@ -1,6 +1,6 @@
 use crate::app_config::AppConfig;
 use crate::error::Result;
-use crate::streamling_err;
+use crate::streamling_user_err;
 use abi_stable::derive_macro_reexports::NonExhaustive;
 use abi_stable::traits::IntoReprC;
 use std::collections::HashMap;
@@ -37,7 +37,7 @@ impl PluginPreprocessorAdapter {
             .cloned()
             .unwrap_or_default();
         let topology_response_timeout = topology_response_timeout(&options).map_err(|reason| {
-            streamling_err!(
+            streamling_user_err!(
                 "invalid preprocessor option '{}' for preprocessor '{}': {}",
                 TOPOLOGY_RESPONSE_TIMEOUT_SECS_OPTION,
                 plugin_type,
@@ -282,8 +282,9 @@ mod tests {
 
         let err = PluginPreprocessorAdapter::new(app_config, "some_preprocessor".to_string())
             .err()
-            .expect("invalid option must fail construction")
-            .to_string();
+            .expect("invalid option must fail construction");
+        assert!(!err.is_internal(), "a bad option is the user's error: {err}");
+        let err = err.to_string();
         assert!(err.contains(TOPOLOGY_RESPONSE_TIMEOUT_SECS_OPTION), "{err}");
         assert!(err.contains("some_preprocessor"), "{err}");
         assert!(err.contains("'ten'"), "{err}");
