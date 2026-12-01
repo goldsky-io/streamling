@@ -1815,6 +1815,17 @@ plugin:
       key: value
 ```
 
+Each preprocessor's options are passed to the plugin. The host also reads one key
+from them:
+
+- `topology_response_timeout_secs`: how long the host waits for the plugin's
+  topology response, as a positive integer of seconds. Default: `120`. Any other
+  value fails startup with a configuration error.
+
+Set an option through the environment with
+`STREAMLING__PLUGIN__PREPROCESSOR_OPTIONS__<PREPROCESSOR_ID>__<KEY>`, for example
+`STREAMLING__PLUGIN__PREPROCESSOR_OPTIONS__SUBGRAPH_ENTITY_PREPROCESSOR__TOPOLOGY_RESPONSE_TIMEOUT_SECS=600`.
+
 Preprocessors run in the configured order. An id that is not registered by the
 loaded plugin bundle is skipped with a warning. This allows shared configuration
 to add preprocessors without breaking older images that do not include them.

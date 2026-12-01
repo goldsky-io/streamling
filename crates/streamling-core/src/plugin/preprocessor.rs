@@ -1,24 +1,71 @@
 use crate::app_config::AppConfig;
+use crate::error::Result;
+use crate::streamling_err;
 use abi_stable::derive_macro_reexports::NonExhaustive;
 use abi_stable::traits::IntoReprC;
+use std::collections::HashMap;
+use std::time::Duration;
 use streamling_config::preprocessors::{Preprocessor, PreprocessorError};
 pub use streamling_plugin::PluginMsg;
 use streamling_plugin::{PluginChannel, PluginChannels};
 use tracing::warn;
 
-use super::{create_preprocessor_plugin, registered_plugin_ids};
+use super::{ExecutionFuture, create_preprocessor_plugin, registered_plugin_ids};
+
+/// Preprocessor option that bounds how long the host waits for the plugin's
+/// Topology response, in whole seconds.
+pub const TOPOLOGY_RESPONSE_TIMEOUT_SECS_OPTION: &str = "topology_response_timeout_secs";
+
+/// Applies when a preprocessor does not set
+/// [`TOPOLOGY_RESPONSE_TIMEOUT_SECS_OPTION`]. Generous because dataset
+/// preprocessors legitimately make API calls.
+const DEFAULT_TOPOLOGY_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct PluginPreprocessorAdapter {
     app_config: AppConfig,
     plugin_type: String,
+    options: HashMap<String, String>,
+    topology_response_timeout: Duration,
 }
 
 impl PluginPreprocessorAdapter {
-    pub fn new(app_config: AppConfig, plugin_type: String) -> Self {
-        Self {
+    pub fn new(app_config: AppConfig, plugin_type: String) -> Result<Self> {
+        let options = app_config
+            .plugin
+            .preprocessor_options
+            .get(&plugin_type)
+            .cloned()
+            .unwrap_or_default();
+        let topology_response_timeout = topology_response_timeout(&options).map_err(|reason| {
+            streamling_err!(
+                "invalid preprocessor option '{}' for preprocessor '{}': {}",
+                TOPOLOGY_RESPONSE_TIMEOUT_SECS_OPTION,
+                plugin_type,
+                reason
+            )
+        })?;
+        Ok(Self {
             app_config,
             plugin_type,
-        }
+            options,
+            topology_response_timeout,
+        })
+    }
+}
+
+/// Reads [`TOPOLOGY_RESPONSE_TIMEOUT_SECS_OPTION`]; an invalid value is an
+/// error so a typo never silently falls back to the default.
+fn topology_response_timeout(
+    options: &HashMap<String, String>,
+) -> std::result::Result<Duration, String> {
+    let Some(raw) = options.get(TOPOLOGY_RESPONSE_TIMEOUT_SECS_OPTION) else {
+        return Ok(DEFAULT_TOPOLOGY_RESPONSE_TIMEOUT);
+    };
+    match raw.parse::<u64>() {
+        Ok(secs) if secs > 0 => Ok(Duration::from_secs(secs)),
+        _ => Err(format!(
+            "expected a positive integer number of seconds, got '{raw}'"
+        )),
     }
 }
 
@@ -33,112 +80,121 @@ impl Preprocessor for PluginPreprocessorAdapter {
             &self.app_config,
             reference_name,
             self.plugin_type.clone(),
-            self.app_config
-                .plugin
-                .preprocessor_options
-                .get(&self.plugin_type)
-                .cloned()
-                .unwrap_or_default(),
+            self.options.clone(),
         )
         .map_err(|e| PreprocessorError::PluginError(format!("{}", e)))?;
 
-        // Spawn the execution future so the dispatcher starts running immediately.
-        // Sanctioned: structured concurrency — `execution_handle` is awaited
-        // at the end of this function (runs pre-pipeline, no controller yet).
-        #[allow(clippy::disallowed_methods)]
-        let execution_handle = tokio::spawn(plugin.execution_future);
-
-        // Drop the channel halves we don't use. The host only sends on input and
-        // receives on output. Keeping our copy of output.sender alive would prevent
-        // recv() from returning RecvError if the plugin panics, causing a deadlock.
-        let PluginChannels {
-            input,
-            output,
-            metrics: _,
-        } = plugin.channels;
-        let PluginChannel {
-            sender: input_sender,
-            receiver: _,
-        } = input;
-        let PluginChannel {
-            sender: _,
-            receiver: output_receiver,
-        } = output;
-
-        // Send Topology config. Bounded: the channel is freshly created, so a
-        // refused send means the dispatcher never started consuming — error
-        // out instead of parking startup (§1.2).
-        input_sender
-            .send_timeout(
-                NonExhaustive::new(PluginMsg::Topology {
-                    config: config.into_c(),
-                }),
-                std::time::Duration::from_secs(5),
-            )
-            .map_err(|e| {
-                PreprocessorError::PluginError(format!("Failed to send Topology: {}", e))
-            })?;
-
-        // Wait for the Topology response, bounded: a preprocessor that never
-        // responds (bug, wedged API call inside the plugin) used to stall
-        // startup forever — and no signal handling exists yet at this point,
-        // so SIGTERM was unobservable.
-        // Generous bound: dataset preprocessors legitimately make API calls.
-        const TOPOLOGY_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-        let response = output_receiver
-            .recv_timeout(TOPOLOGY_RESPONSE_TIMEOUT)
-            .map_err(|e| {
-                PreprocessorError::PluginError(format!(
-                    "Failed to receive topology response from preprocessor '{}' within {:?}: {}",
-                    self.plugin_type, TOPOLOGY_RESPONSE_TIMEOUT, e
-                ))
-            })?;
-
-        let result_config = match response.into_enum() {
-            Ok(PluginMsg::Topology { config }) => config.into_string(),
-            Ok(PluginMsg::Error { message }) => {
-                return Err(PreprocessorError::PluginError(message.into_string()));
-            }
-            Ok(other) => {
-                return Err(PreprocessorError::PluginError(format!(
-                    "Expected Topology response, got: {:?}",
-                    other
-                )));
-            }
-            Err(_) => {
-                return Err(PreprocessorError::PluginError(
-                    "Malformed message wrapper".to_string(),
-                ));
-            }
-        };
-
-        // Send Terminate. Bounded: a preprocessor wedged mid-Topology with a
-        // full input channel must not park startup forever (§1.2) — the
-        // execution-future await below has its own error path.
-        let _ = input_sender.send_timeout(
-            NonExhaustive::new(PluginMsg::Terminate),
-            std::time::Duration::from_secs(5),
-        );
-
-        // Await execution future
-        execution_handle
-            .await
-            .map_err(|e| {
-                PreprocessorError::PluginError(format!("Plugin execution panicked: {}", e))
-            })?
-            .map_err(|e| {
-                PreprocessorError::PluginError(format!("Plugin execution failed: {}", e))
-            })?;
-
-        Ok(result_config)
+        exchange_topology(
+            &self.plugin_type,
+            plugin.execution_future,
+            plugin.channels,
+            config,
+            self.topology_response_timeout,
+        )
+        .await
     }
+}
+
+/// Drives one Topology request/response with a running preprocessor plugin,
+/// then terminates it and awaits its execution future.
+async fn exchange_topology(
+    plugin_type: &str,
+    execution_future: ExecutionFuture,
+    channels: PluginChannels,
+    config: String,
+    topology_response_timeout: Duration,
+) -> std::result::Result<String, PreprocessorError> {
+    // Spawn the execution future so the dispatcher starts running immediately.
+    // Sanctioned: structured concurrency — `execution_handle` is awaited
+    // at the end of this function (runs pre-pipeline, no controller yet).
+    #[allow(clippy::disallowed_methods)]
+    let execution_handle = tokio::spawn(execution_future);
+
+    // Drop the channel halves we don't use. The host only sends on input and
+    // receives on output. Keeping our copy of output.sender alive would prevent
+    // recv() from returning RecvError if the plugin panics, causing a deadlock.
+    let PluginChannels {
+        input,
+        output,
+        metrics: _,
+    } = channels;
+    let PluginChannel {
+        sender: input_sender,
+        receiver: _,
+    } = input;
+    let PluginChannel {
+        sender: _,
+        receiver: output_receiver,
+    } = output;
+
+    // Send Topology config. Bounded: the channel is freshly created, so a
+    // refused send means the dispatcher never started consuming — error
+    // out instead of parking startup (§1.2).
+    input_sender
+        .send_timeout(
+            NonExhaustive::new(PluginMsg::Topology {
+                config: config.into_c(),
+            }),
+            Duration::from_secs(5),
+        )
+        .map_err(|e| PreprocessorError::PluginError(format!("Failed to send Topology: {}", e)))?;
+
+    // Wait for the Topology response, bounded: a preprocessor that never
+    // responds (bug, wedged API call inside the plugin) used to stall
+    // startup forever — and no signal handling exists yet at this point,
+    // so SIGTERM was unobservable.
+    let response = output_receiver
+        .recv_timeout(topology_response_timeout)
+        .map_err(|e| {
+            PreprocessorError::PluginError(format!(
+                "Failed to receive topology response from preprocessor '{}' within {:?}: {}",
+                plugin_type, topology_response_timeout, e
+            ))
+        })?;
+
+    let result_config = match response.into_enum() {
+        Ok(PluginMsg::Topology { config }) => config.into_string(),
+        Ok(PluginMsg::Error { message }) => {
+            return Err(PreprocessorError::PluginError(message.into_string()));
+        }
+        Ok(other) => {
+            return Err(PreprocessorError::PluginError(format!(
+                "Expected Topology response, got: {:?}",
+                other
+            )));
+        }
+        Err(_) => {
+            return Err(PreprocessorError::PluginError(
+                "Malformed message wrapper".to_string(),
+            ));
+        }
+    };
+
+    // Send Terminate. Bounded: a preprocessor wedged mid-Topology with a
+    // full input channel must not park startup forever (§1.2) — the
+    // execution-future await below has its own error path.
+    let _ = input_sender.send_timeout(
+        NonExhaustive::new(PluginMsg::Terminate),
+        Duration::from_secs(5),
+    );
+
+    // Await execution future
+    execution_handle
+        .await
+        .map_err(|e| PreprocessorError::PluginError(format!("Plugin execution panicked: {}", e)))?
+        .map_err(|e| PreprocessorError::PluginError(format!("Plugin execution failed: {}", e)))?;
+
+    Ok(result_config)
 }
 
 /// Builds registered preprocessors in configured order.
 ///
 /// Unknown ids are skipped so shared configuration remains compatible with
 /// older plugin bundles. The warning keeps the mismatch visible to callers.
-pub fn build_plugin_preprocessors(app_config: &AppConfig) -> Vec<Box<dyn Preprocessor>> {
+///
+/// Fails when a preprocessor's options are invalid, so a bad value surfaces at
+/// startup instead of being replaced by a default.
+pub fn build_plugin_preprocessors(app_config: &AppConfig) -> Result<Vec<Box<dyn Preprocessor>>> {
     let registered = registered_plugin_ids();
     let (available, skipped) =
         split_available_preprocessor_ids(&app_config.plugin.preprocessor_ids, &registered);
@@ -155,8 +211,8 @@ pub fn build_plugin_preprocessors(app_config: &AppConfig) -> Vec<Box<dyn Preproc
     available
         .into_iter()
         .map(|id| {
-            Box::new(PluginPreprocessorAdapter::new(app_config.clone(), id))
-                as Box<dyn Preprocessor>
+            PluginPreprocessorAdapter::new(app_config.clone(), id)
+                .map(|adapter| Box::new(adapter) as Box<dyn Preprocessor>)
         })
         .collect()
 }
@@ -175,6 +231,123 @@ fn split_available_preprocessor_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::create_channels_with_caps;
+
+    fn options(value: Option<&str>) -> HashMap<String, String> {
+        value
+            .map(|v| {
+                HashMap::from([(
+                    TOPOLOGY_RESPONSE_TIMEOUT_SECS_OPTION.to_string(),
+                    v.to_string(),
+                )])
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn topology_response_timeout_defaults_when_absent() {
+        assert_eq!(
+            topology_response_timeout(&options(None)),
+            Ok(Duration::from_secs(120))
+        );
+    }
+
+    #[test]
+    fn topology_response_timeout_reads_configured_seconds() {
+        assert_eq!(
+            topology_response_timeout(&options(Some("600"))),
+            Ok(Duration::from_secs(600))
+        );
+    }
+
+    #[test]
+    fn topology_response_timeout_rejects_invalid_values() {
+        for raw in ["0", "-5", "", "10s", "1.5", " 60"] {
+            let err = topology_response_timeout(&options(Some(raw)))
+                .expect_err(&format!("'{raw}' must be rejected"));
+            assert!(
+                err.contains(&format!("'{raw}'")),
+                "error names the value: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn adapter_with_invalid_timeout_option_is_a_config_error() {
+        let mut app_config = AppConfig::load().expect("embedded config must load");
+        app_config
+            .plugin
+            .preprocessor_options
+            .insert("some_preprocessor".to_string(), options(Some("ten")));
+
+        let err = PluginPreprocessorAdapter::new(app_config, "some_preprocessor".to_string())
+            .err()
+            .expect("invalid option must fail construction")
+            .to_string();
+        assert!(err.contains(TOPOLOGY_RESPONSE_TIMEOUT_SECS_OPTION), "{err}");
+        assert!(err.contains("some_preprocessor"), "{err}");
+        assert!(err.contains("'ten'"), "{err}");
+    }
+
+    /// In-process stand-in for a preprocessor plugin: echoes the Topology
+    /// config back after `delay`, then waits for Terminate.
+    fn fake_preprocessor(delay: Duration) -> (ExecutionFuture, PluginChannels) {
+        let channels = create_channels_with_caps(1, 1, 1);
+        let input_receiver = channels.input.receiver.clone();
+        let output_sender = channels.output.sender.clone();
+        let execution_future: ExecutionFuture = Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let msg = input_receiver.recv().map_err(|e| e.to_string())?;
+                let Ok(PluginMsg::Topology { config }) = msg.into_enum() else {
+                    return Err("expected Topology".to_string());
+                };
+                std::thread::sleep(delay);
+                // The host may already have given up and dropped its receiver.
+                let _ = output_sender.send_timeout(
+                    NonExhaustive::new(PluginMsg::Topology { config }),
+                    Duration::from_secs(5),
+                );
+                // Returns on Terminate, or once the host drops its sender.
+                let _ = input_receiver.recv();
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        });
+        (execution_future, channels)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn preprocessor_faster_than_timeout_succeeds() {
+        let (execution_future, channels) = fake_preprocessor(Duration::ZERO);
+        let result = exchange_topology(
+            "fast_preprocessor",
+            execution_future,
+            channels,
+            "topology".to_string(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("response arrives within the timeout");
+        assert_eq!(result, "topology");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn preprocessor_slower_than_timeout_fails_naming_it_and_the_timeout() {
+        let (execution_future, channels) = fake_preprocessor(Duration::from_millis(500));
+        let err = exchange_topology(
+            "slow_preprocessor",
+            execution_future,
+            channels,
+            "topology".to_string(),
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("response arrives after the timeout")
+        .to_string();
+        assert!(err.contains("'slow_preprocessor'"), "{err}");
+        assert!(err.contains("within 50ms"), "{err}");
+    }
 
     fn ids(values: &[&str]) -> Vec<String> {
         values.iter().map(|v| v.to_string()).collect()
@@ -213,6 +386,10 @@ mod tests {
         let mut app_config = AppConfig::load().expect("embedded config must load");
         app_config.plugin.preprocessor_ids = ids(&["new_optional_preprocessor"]);
 
-        assert!(build_plugin_preprocessors(&app_config).is_empty());
+        assert!(
+            build_plugin_preprocessors(&app_config)
+                .expect("valid options must build")
+                .is_empty()
+        );
     }
 }
