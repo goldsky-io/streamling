@@ -201,6 +201,35 @@ pub(crate) fn build_checkpoint_flush_batch(
     Some(enriched)
 }
 
+/// The split as of each Marker's batch, keyed by epoch. The live cursor runs
+/// ahead of the sinks by every row still queued downstream, so a Finalizer must
+/// persist the cursor its epoch covers, not the current one.
+///
+/// Extracted from `execute`'s closures so the marker-time snapshot semantics
+/// are unit-testable without a ClickHouse connection.
+#[derive(Default)]
+pub(crate) struct MarkerSplits(std::collections::BTreeMap<u64, ClickHouseSourceSplit>);
+
+impl MarkerSplits {
+    /// Snapshot `split` under every Marker in `buffer` (the messages about to
+    /// ride one batch).
+    pub(crate) fn record(&mut self, buffer: &[CheckpointMessage], split: &ClickHouseSourceSplit) {
+        for message in buffer {
+            if let CheckpointMessage::Marker { epoch, .. } = message {
+                self.0.insert(epoch.0, split.clone());
+            }
+        }
+    }
+
+    /// Commits are cumulative, so older snapshots are dropped, and an epoch
+    /// without a snapshot (its Marker never rode a batch here) yields `None`.
+    pub(crate) fn take_for_finalizer(&mut self, epoch: u64) -> Option<ClickHouseSourceSplit> {
+        let snapshot = self.0.remove(&epoch);
+        self.0.retain(|e, _| *e > epoch);
+        snapshot
+    }
+}
+
 /// Drop the column at `drop_idx` and re-tag the batch with `target_schema`.
 /// Strips a dedup-only version column (force-included because the configured
 /// columns omit it) before emission, so the external schema is unchanged.
@@ -1659,13 +1688,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
         let checkpoint_buffer = Arc::new(Mutex::new(Vec::<CheckpointMessage>::new()));
         let checkpoint_buffer_for_checkpointing = checkpoint_buffer.clone();
         let checkpoint_buffer_for_data = checkpoint_buffer.clone();
-        // The split as of each Marker's batch: the live cursor runs ahead of the
-        // sinks by every row still queued downstream, so a Finalizer must
-        // persist the cursor its epoch covers, not the current one.
-        let marker_splits = Arc::new(Mutex::new(std::collections::BTreeMap::<
-            u64,
-            ClickHouseSourceSplit,
-        >::new()));
+        let marker_splits = Arc::new(Mutex::new(MarkerSplits::default()));
         let marker_splits_for_checkpointing = marker_splits.clone();
 
         let scope_for_checkpointing = self.provider.scope.clone();
@@ -1705,14 +1728,10 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                         debug!("Buffering checkpoint finalizer with epoch {}", epoch.0);
                                         checkpoint_buffer_for_checkpointing.lock().expect("checkpoint buffer mutex poisoned").push(CheckpointMessage::Finalizer(epoch.clone()));
 
-                                        // Commits are cumulative, so an epoch without a
-                                        // snapshot (its Marker never rode a batch here) is skipped.
-                                        let snapshot = {
-                                            let mut snapshots = marker_splits.lock().expect("marker splits mutex poisoned");
-                                            let snapshot = snapshots.remove(&epoch.0);
-                                            snapshots.retain(|e, _| *e > epoch.0);
-                                            snapshot
-                                        };
+                                        let snapshot = marker_splits
+                                            .lock()
+                                            .expect("marker splits mutex poisoned")
+                                            .take_for_finalizer(epoch.0);
                                         if let Some(snapshot) = snapshot {
                                             let result = state_store_for_checkpointing.save_split(snapshot).await;
                                             trace!("ClickHouseSourceExec: saved split result: {:?} during checkpointing cycle", result);
@@ -1845,12 +1864,10 @@ impl ExecutionPlan for ClickHouseSourceExec {
                     debug!("Attaching {} buffered checkpoint messages to batch", buffer.len());
                     // The cursor only advances after a page is fully emitted, so
                     // here it still points at (or before) this batch's page.
-                    for message in buffer.iter() {
-                        if let CheckpointMessage::Marker { epoch, .. } = message {
-                            let snapshot = split.lock().expect("split mutex poisoned").clone();
-                            marker_splits.lock().expect("marker splits mutex poisoned").insert(epoch.0, snapshot);
-                        }
-                    }
+                    marker_splits.lock().expect("marker splits mutex poisoned").record(
+                        &buffer,
+                        &split.lock().expect("split mutex poisoned"),
+                    );
                     let mut metadata = batch.schema().metadata().clone();
                     enrich_batch_metadata_with_checkpoints(&mut metadata, &buffer);
                     let enriched = enrich_batch_with_metadata(batch, metadata)
@@ -6440,6 +6457,51 @@ mod tests {
             )),
             "flushed batch must carry epoch 42 marker"
         );
+    }
+
+    #[test]
+    fn marker_splits_finalizer_persists_marker_time_split_not_live_cursor() {
+        fn split_at(start: i64) -> ClickHouseSourceSplit {
+            ClickHouseSourceSplit {
+                sorting_keys: vec!["block_number".to_string()],
+                args: vec![ScalarValue::Int64(Some(start))],
+            }
+        }
+        let marker = |e: u64| CheckpointMessage::Marker {
+            epoch: CheckpointEpoch(e),
+            created_at_ms: 0,
+        };
+        let mut splits = MarkerSplits::default();
+        let mut live = split_at(100);
+        splits.record(&[marker(1)], &live);
+        live.update_args(vec![ScalarValue::Int64(Some(300))]);
+        splits.record(
+            &[marker(2), CheckpointMessage::Finalizer(CheckpointEpoch(0))],
+            &live,
+        );
+        live.update_args(vec![ScalarValue::Int64(Some(500))]);
+        assert_eq!(live.range_start(), Some(500));
+
+        // The old code saved the live cursor (500) on Finalizer(1).
+        assert_eq!(
+            splits.take_for_finalizer(1).and_then(|s| s.range_start()),
+            Some(100)
+        );
+        assert!(
+            splits.take_for_finalizer(1).is_none(),
+            "snapshot is taken once"
+        );
+
+        // A Finalizer with no snapshot saves nothing and prunes older epochs.
+        assert!(splits.take_for_finalizer(7).is_none());
+        assert!(
+            splits.take_for_finalizer(2).is_none(),
+            "epoch 2 pruned by Finalizer(7)"
+        );
+
+        // Finalizers alone record nothing.
+        splits.record(&[CheckpointMessage::Finalizer(CheckpointEpoch(9))], &live);
+        assert!(splits.take_for_finalizer(9).is_none());
     }
 }
 
