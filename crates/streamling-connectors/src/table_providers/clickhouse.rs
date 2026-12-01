@@ -1703,12 +1703,12 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                     }
                                     Ok(Ok(CheckpointMessage::Finalizer(epoch))) => {
                                         debug!("Buffering checkpoint finalizer with epoch {}", epoch.0);
-                                        checkpoint_buffer_for_checkpointing.lock().unwrap().push(CheckpointMessage::Finalizer(epoch.clone()));
+                                        checkpoint_buffer_for_checkpointing.lock().expect("checkpoint buffer mutex poisoned").push(CheckpointMessage::Finalizer(epoch.clone()));
 
                                         // Commits are cumulative, so an epoch without a
                                         // snapshot (its Marker never rode a batch here) is skipped.
                                         let snapshot = {
-                                            let mut snapshots = marker_splits.lock().unwrap();
+                                            let mut snapshots = marker_splits.lock().expect("marker splits mutex poisoned");
                                             let snapshot = snapshots.remove(&epoch.0);
                                             snapshots.retain(|e, _| *e > epoch.0);
                                             snapshot
