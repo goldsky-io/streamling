@@ -388,6 +388,12 @@ pub struct CheckpointControl {
     finalized_notify: Arc<tokio::sync::Notify>,
 }
 
+impl std::fmt::Debug for CheckpointControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckpointControl").finish_non_exhaustive()
+    }
+}
+
 /// Lock discipline for [`CheckpointControl`]'s fields:
 /// `begin_terminal_checkpoint` is the only method allowed to hold `epochs`
 /// and `terminal_epoch` simultaneously (acquired in that order). Every other
