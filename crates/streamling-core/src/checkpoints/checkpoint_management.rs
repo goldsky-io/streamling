@@ -401,7 +401,8 @@ pub struct CheckpointControl {
 /// acquiring the next — see `is_terminal_finalized` for the match-scrutinee
 /// temporary that silently violates this. The subscriber/producer paths lock
 /// `epochs` then `expected_sinks`, so no method here may hold
-/// `expected_sinks` while acquiring `epochs`.
+/// `expected_sinks` while acquiring `epochs`. `send` may be called under
+/// `epochs`: `CHECKPOINT_CHANNELS` is a leaf lock.
 impl CheckpointControl {
     /// Mark a sink as drained: it will never ack again, so drop it from the
     /// expected-ack set and finalize any in-flight epoch the remaining live
@@ -450,10 +451,6 @@ impl CheckpointControl {
             metrics_recorder.record_count("checkpoint_epochs_succeeded", 1);
             metrics_recorder.record_count("checkpoint_finalizers_sent", 1);
             info!("Epoch {} finalized after sink completion", epoch.0);
-            let _ = send(
-                CHECKPOINT_COORDINATOR_CHANNEL,
-                CheckpointMessage::Finalizer(epoch),
-            );
         }
         self.finalized_notify.notify_waiters();
         record_in_flight_gauge(&self.epochs, &metrics_recorder);
@@ -736,9 +733,21 @@ fn prune_superseded_epochs(
     epochs.retain(|epoch, state| epoch >= finalized || matches!(state, EpochState::Finalized));
 }
 
+/// Lets a test interleave another finalization at the exact point where
+/// `finalize_ready_epochs` broadcasts its Finalizers.
+#[cfg(test)]
+static BEFORE_FINALIZER_SEND_HOOK: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn run_before_finalizer_send_hook() {
+    if let Some(hook) = BEFORE_FINALIZER_SEND_HOOK.lock().as_ref() {
+        hook();
+    }
+}
+
 /// Transition every non-finalized epoch that the given (already shrunk)
-/// expected-sink set has fully acked into `Finalized`, returning the epochs
-/// that newly finalized so the caller can broadcast their `Finalizer`.
+/// expected-sink set has fully acked into `Finalized` and broadcast their
+/// Finalizers, returning the newly finalized epochs.
 fn finalize_ready_epochs(
     epochs: &Arc<Mutex<BTreeMap<CheckpointEpoch, EpochState>>>,
     expected: &HashSet<String>,
@@ -763,6 +772,16 @@ fn finalize_ready_epochs(
     }
     if let Some(newest) = newly_finalized.last() {
         prune_superseded_epochs(&mut epochs_guard, newest);
+    }
+    #[cfg(test)]
+    run_before_finalizer_send_hook();
+    // Sent before the guard drops so a concurrent ack-arm finalization of a
+    // newer epoch cannot broadcast first.
+    for epoch in &newly_finalized {
+        let _ = send(
+            CHECKPOINT_COORDINATOR_CHANNEL,
+            CheckpointMessage::Finalizer(epoch.clone()),
+        );
     }
     newly_finalized
 }
@@ -987,6 +1006,15 @@ impl CheckpointCoordinator {
                             }
                             if finalized_epoch_duration.is_some() {
                                 prune_superseded_epochs(&mut epochs_guard, &epoch);
+                                info!("Epoch finalized: {}", epoch.0);
+                                // Sent under the epochs lock so Finalizers
+                                // leave in finalization order. Best-effort: a
+                                // receiver dropped during shutdown must not
+                                // panic the coordinator.
+                                let _ = send(
+                                    CHECKPOINT_COORDINATOR_CHANNEL,
+                                    CheckpointMessage::Finalizer(epoch.clone()),
+                                );
                             }
                         }
 
@@ -997,13 +1025,6 @@ impl CheckpointCoordinator {
                             metrics_recorder.record_count("checkpoint_epochs_succeeded", 1);
                             metrics_recorder.record_count("checkpoint_finalizers_sent", 1);
 
-                            info!("Epoch finalized: {}", epoch.0);
-                            // Best-effort: a receiver dropped during shutdown
-                            // must not panic the coordinator.
-                            let _ = send(
-                                CHECKPOINT_COORDINATOR_CHANNEL,
-                                CheckpointMessage::Finalizer(epoch),
-                            );
                             finalized_notify_sub.notify_waiters();
 
                             record_in_flight_gauge(&epochs, &metrics_recorder);
@@ -2296,5 +2317,90 @@ mod tests {
         }
 
         coordinator.stop().await;
+    }
+
+    /// Finalizers must leave in epoch order even when `sink_completed` and
+    /// the ack arm finalize adjacent epochs concurrently: Kafka commits the
+    /// offsets of each Finalizer, so an older one arriving last moves the
+    /// committed position backwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn test_concurrent_finalizers_stay_in_epoch_order() {
+        let older = CheckpointEpoch(7001);
+        let newer = CheckpointEpoch(7002);
+        let (finalizers, finalizers_id) = subscribe_with_id(CHECKPOINT_COORDINATOR_CHANNEL);
+        let mut coordinator = CheckpointCoordinator::with_timeout(300);
+        coordinator.start(
+            3600,
+            vec![
+                "sink_a_order".to_string(),
+                "sink_b_order".to_string(),
+                "sink_s_order".to_string(),
+            ],
+        );
+        {
+            let mut epochs = coordinator.epochs.lock();
+            for (epoch, acked) in [
+                (&older, vec!["sink_a_order", "sink_b_order"]),
+                (&newer, vec!["sink_a_order"]),
+            ] {
+                epochs.insert(
+                    epoch.clone(),
+                    EpochState::InProgress {
+                        acked_sinks: acked.into_iter().map(String::from).collect(),
+                        created_at: Instant::now(),
+                    },
+                );
+            }
+        }
+
+        let hook_newer = newer.clone();
+        *BEFORE_FINALIZER_SEND_HOOK.lock() = Some(Box::new(move || {
+            let (probe, probe_id) = subscribe_with_id(CHECKPOINT_COORDINATOR_CHANNEL);
+            send(
+                CHECKPOINT_COORDINATOR_CHANNEL,
+                CheckpointMessage::Ack {
+                    epoch: hook_newer.clone(),
+                    sink_id: "sink_b_order".to_string(),
+                },
+            )
+            .unwrap();
+            // Give the ack arm the chance to finalize `newer` first. Once the
+            // send happens under the epochs lock the ack arm blocks and this
+            // wait just times out.
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                match probe.recv_timeout(left) {
+                    Ok(CheckpointMessage::Finalizer(epoch)) if epoch == hook_newer => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, probe_id);
+        }));
+
+        let control = coordinator.control();
+        let completer = std::thread::spawn(move || control.sink_completed("sink_s_order"));
+        completer.join().unwrap();
+        *BEFORE_FINALIZER_SEND_HOOK.lock() = None;
+
+        let mut order = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while order.len() < 2 && Instant::now() < deadline {
+            match finalizers.recv_timeout(Duration::from_millis(50)) {
+                Ok(CheckpointMessage::Finalizer(epoch)) if epoch == older || epoch == newer => {
+                    order.push(epoch.0)
+                }
+                _ => {}
+            }
+        }
+        unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, finalizers_id);
+        coordinator.stop().await;
+
+        assert_eq!(
+            order,
+            vec![older.0, newer.0],
+            "Finalizers left out of epoch order"
+        );
     }
 }
