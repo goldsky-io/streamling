@@ -124,7 +124,7 @@ entity PersistedPosition {
 
 config {
     checkpoint_interval: Duration = 5.seconds   -- time between epoch creation attempts
-    checkpoint_timeout: Duration = 5.minutes    -- max wait before epoch is abandoned
+    checkpoint_timeout: Duration = 5.minutes    -- max wait before epoch is marked timed out
 }
 
 ------------------------------------------------------------
@@ -359,7 +359,7 @@ surface MarkerTransportContract {
 -- FM5: Duplicate ack (same sink, same epoch)
 -- Effect: Coordinator logs warning, no state change.
 --         Already-finalized epoch ignores late acks.
---         Ack for unknown epoch (already cleared) is warned and ignored.
+--         Ack for unknown epoch (already superseded or dropped) is warned and ignored.
 
 -- FM6: Unexpected sink ack (sink not in expected_sinks)
 -- Effect: Coordinator logs warning and skips the ack entirely.

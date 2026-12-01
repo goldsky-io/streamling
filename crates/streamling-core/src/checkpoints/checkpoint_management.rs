@@ -34,9 +34,10 @@ pub struct CheckpointEpoch(pub u64);
 /// - Finalizers can be delivered more than once for the same epoch.
 /// - Finalizers can be SKIPPED entirely: a timer epoch still in flight when a
 ///   terminal checkpoint begins is retained but may never collect its
-///   remaining acks (a completed source can no longer carry its marker), and
-///   a terminal epoch that never finalizes has its Finalizer withheld
-///   deliberately.
+///   remaining acks (a completed source can no longer carry its marker), a
+///   timed-out epoch is dropped when a newer epoch finalizes (or by the
+///   retained-epoch cap) and never gets one, and a terminal epoch that never
+///   finalizes has its Finalizer withheld deliberately.
 /// - Commit/cleanup semantics must therefore be cumulative (offsets, current
 ///   state snapshots) or range-based (`<= N-1` truncation), so a later
 ///   Finalizer covers any skipped one.
@@ -350,7 +351,7 @@ fn get_checkpoint_metrics_recorder() -> Arc<ControlPlaneMetricsRecorder> {
 pub struct CheckpointCoordinator {
     epochs: Arc<Mutex<BTreeMap<CheckpointEpoch, EpochState>>>,
     /// Monotonically increasing epoch counter. Never reuses epoch numbers,
-    /// even if previous epochs are removed due to timeout.
+    /// even if previous epochs time out or are dropped.
     next_epoch: Arc<AtomicU64>,
     /// The sinks the coordinator waits on to ack an epoch before finalizing it.
     /// Mutable so a sink whose upstream source has completed can be dropped
@@ -504,10 +505,11 @@ impl CheckpointControl {
         // for no benefit.
         //
         // An epoch whose remaining markers can no longer reach a sink (the
-        // sink is fed only by the completed source) simply never finalizes:
-        // nothing waits on timer epochs — the run loop awaits only the
-        // terminal epoch — so the cost is a `checkpoint_epochs_failed` metric
-        // from the timeout checker, and `stop()` clears the map at teardown.
+        // sink is fed only by the completed source) never finalizes: nothing
+        // waits on timer epochs — the run loop awaits only the terminal
+        // epoch — so the sweep marks it `TimedOut` (a
+        // `checkpoint_epochs_failed` metric), and the terminal epoch's
+        // finalization prunes it, as does the retained-epoch cap.
         //
         // Skipped Finalizers remain safe for every audited consumer (all
         // fire-and-forget; none matches an exact epoch in a way that can
@@ -515,8 +517,11 @@ impl CheckpointControl {
         // - Kafka source: exact-match offset lookup with a silent no-op on
         //   miss; commits are cumulative, so the next finalized epoch covers
         //   any skipped one (bounded replay, never a wait).
-        // - ClickHouse source: persists its CURRENT split state on any
-        //   Finalizer; a skipped epoch delays persistence to the next one.
+        // - ClickHouse source: persists the split snapshotted at the
+        //   finalized epoch's Marker (`MarkerSplits`), dropping older ones;
+        //   a skipped epoch delays persistence to the next one. The
+        //   standalone source also persists its final split once its own
+        //   terminal epoch finalizes.
         // - Postgres sink: range truncation (`DELETE <= N-1`).
         // - Plugin operators/sinks: Finalizers are forwarded to the plugin,
         //   whose contract requires idempotent, non-blocking handling.
@@ -637,7 +642,7 @@ impl CheckpointControl {
 }
 
 /// Expected sinks that have not acked an epoch in `state`, sorted. A missing
-/// epoch (no acks yet, or already removed) counts as unacked by every sink.
+/// epoch (no acks yet, or already dropped) counts as unacked by every sink.
 fn unacked_sinks(state: Option<&EpochState>, expected: &HashSet<String>) -> Vec<String> {
     let mut pending: Vec<String> = match state {
         Some(EpochState::Finalized) => Vec::new(),
@@ -2316,8 +2321,8 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn test_timeout_sweep_never_removes_terminal_epoch() {
-        // The terminal epoch is exempt from timeout removal — the shutdown
+    async fn test_timeout_sweep_never_expires_terminal_epoch() {
+        // The terminal epoch is exempt from timeout expiry — the shutdown
         // path's bounded wait owns its lifecycle.
         let mut coordinator = CheckpointCoordinator::with_timeout(1);
         let control = coordinator.control();
