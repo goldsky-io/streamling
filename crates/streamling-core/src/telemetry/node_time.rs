@@ -50,6 +50,10 @@ struct Clock {
     /// Nothing accrues from here until `resume`, whichever spans open or
     /// close meanwhile; with the work counter then.
     paused_at: Option<(Instant, u64)>,
+    /// Ended pauses inside the open span, after its last bank. Their wall
+    /// time is not the span's. Kept as intervals, not folded into
+    /// `open_since`: a running poll can end the accrual before a pause ends.
+    pauses: Vec<(Instant, Instant)>,
     /// A poll that runs the node's own work started here, with the work
     /// counter then. Its compute is recorded only when it ends, so nothing
     /// past its start is banked before that.
@@ -169,6 +173,7 @@ impl NodeTime {
                 .paused_at
                 .unwrap_or_else(|| (Instant::now(), self.work_nanos()));
             clock.open_since = Some(at);
+            clock.pauses.clear();
             clock.work_mark = work;
             clock.span_banked = Duration::ZERO;
         }
@@ -180,6 +185,7 @@ impl NodeTime {
         let mut clock = self.clock.lock();
         self.bank(&mut clock);
         clock.open_since = None;
+        clock.pauses.clear();
     }
 
     /// Stop accruing until `resume`. An open span stays open: whether it is
@@ -209,8 +215,8 @@ impl NodeTime {
     pub(crate) fn resume(&self) {
         let mut clock = self.clock.lock();
         if let Some((paused_at, paused_work)) = clock.paused_at.take() {
-            if let Some(since) = clock.open_since {
-                clock.open_since = Some(since + paused_at.elapsed());
+            if clock.open_since.is_some() {
+                clock.pauses.push((paused_at, Instant::now()));
             }
             clock.work_mark += self.work_nanos().saturating_sub(paused_work);
         }
@@ -219,7 +225,9 @@ impl NodeTime {
     /// End the open span without reporting its unflushed part: the wait ended
     /// in end-of-stream or an error, so it was teardown, not a wait for data.
     pub fn discard(&self) {
-        self.clock.lock().open_since = None;
+        let mut clock = self.clock.lock();
+        clock.open_since = None;
+        clock.pauses.clear();
     }
 
     /// Everything accrued so far, the open span included: what a flush now
@@ -254,7 +262,14 @@ impl NodeTime {
                 clock
                     .open_since
                     .map_or((Duration::ZERO, Duration::ZERO), |since| {
-                        let wall = now - since;
+                        let paused: Duration = clock
+                            .pauses
+                            .iter()
+                            .map(|&(start, end)| {
+                                end.min(now).saturating_duration_since(start.max(since))
+                            })
+                            .sum();
+                        let wall = now.saturating_duration_since(since).saturating_sub(paused);
                         (
                             wall.saturating_sub(work_done),
                             work_done.saturating_sub(wall).min(clock.span_banked),
@@ -275,6 +290,11 @@ impl NodeTime {
         clock.span_banked = clock.span_banked + add - take_back;
         if clock.open_since.is_some() {
             clock.open_since = Some(now);
+            // Only the part of a pause after the new start is still to come.
+            clock.pauses.retain_mut(|(start, end)| {
+                *start = (*start).max(now);
+                *end > now
+            });
         }
         clock.work_mark = work;
     }
@@ -617,6 +637,41 @@ mod tests {
         compute.add_duration(Duration::from_secs(1));
         starved.close();
         assert_eq!(starved.total(), wait);
+    }
+
+    /// A SQL transform's forwarder sends a batch (the wrapper's input wakes:
+    /// pause) and at once polls its subtree for the next one. The wrapper
+    /// resumes and takes the batch while that poll still runs. The wait up to
+    /// the wake is `starved`, whether or not the next poll started in the pause.
+    #[test]
+    fn a_poll_started_in_a_pause_keeps_the_wait_before_it() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let plan_metrics = ExecutionPlanMetricsSet::new();
+        let _compute = MetricBuilder::new(&plan_metrics).elapsed_compute(0);
+        let starved = NodeTime::wall_excluding(
+            get_metrics_recorder(),
+            "node_time::poll_in_pause",
+            "starved",
+            OwnWork::new(plan_metrics.clone_inner(), 0),
+        );
+
+        let before_open = Instant::now();
+        starved.open();
+        let after_open = Instant::now();
+        std::thread::sleep(Duration::from_millis(40));
+        let inner = after_open.elapsed();
+        starved.pause();
+        let outer = before_open.elapsed();
+        std::thread::sleep(Duration::from_millis(5));
+        starved.poll_started();
+        std::thread::sleep(Duration::from_millis(20));
+        starved.resume();
+        starved.close();
+        let total = starved.total();
+        assert!(
+            total >= inner && total <= outer,
+            "the wait before the wake ({inner:?}..{outer:?}) is starved, got {total:?}"
+        );
     }
 
     /// A pause drops its wall time from the span, so the work done during it
