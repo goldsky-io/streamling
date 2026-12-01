@@ -1627,17 +1627,23 @@ impl Streamling {
                             )
                         }
                     };
-                    let plugin_source_provider: Arc<PluginSourceProvider> =
-                        Arc::new(PluginSourceProvider::new(
-                            output_schema,
-                            instances,
-                            app_config.internal_buffer_size,
-                            metric_key(&application_id, reference_name.as_str()),
-                            shutdown_controller.scope_at(
-                                format!("plugin-forwarders:{reference_name}"),
-                                streamling_core::shutdown::DrainStage::PostPlugin,
-                            ),
-                        ));
+                    let plugin_source_provider = PluginSourceProvider::new(
+                        output_schema,
+                        instances,
+                        app_config.internal_buffer_size,
+                        metric_key(&application_id, reference_name.as_str()),
+                        shutdown_controller.scope_at(
+                            format!("plugin-forwarders:{reference_name}"),
+                            streamling_core::shutdown::DrainStage::PostPlugin,
+                        ),
+                    );
+                    // Same terminal checkpointing as the Kafka source: under
+                    // the drain policy a SIGTERM checkpoints the shutdown point.
+                    let plugin_source_provider = Arc::new(if drain_on_shutdown {
+                        plugin_source_provider.with_checkpoint_control(checkpoint_control.clone())
+                    } else {
+                        plugin_source_provider
+                    });
 
                     let provider_with_telemetry = Arc::new(WrappingSourceTableProvider::new(
                         plugin_source_provider,
