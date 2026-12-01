@@ -242,7 +242,7 @@ if epoch.created_at + timeout_duration < now:
     epoch.state = TimedOut   // keeps its acks so far
 ```
 
-- Default timeout: **5 minutes** (`DEFAULT_CHECKPOINT_TIMEOUT_SEC = 300`)
+- Default timeout: **5 minutes**, set by `checkpoint_timeout_sec` (env `STREAMLING__CHECKPOINT_TIMEOUT_SEC`, default `300`)
 - The producer treats a `TimedOut` newest epoch like a finalized one and mints the next epoch, so a lost Marker (broadcast before any source subscribed) cannot wedge checkpointing
 - A `TimedOut` epoch stays in the map (at most 64; the oldest is dropped first). Its Marker may be queued behind a backlog rather than lost (for example a slow handler transform holds every row ahead of it). When every sink acks it late, it finalizes and its Finalizer commits source positions
 - Any finalization drops older unfinalized epochs: sinks ack in Marker order and source commits are cumulative, so the newer Finalizer covers them, and Finalizers never go out of order

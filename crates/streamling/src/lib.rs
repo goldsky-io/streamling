@@ -1209,7 +1209,8 @@ impl Streamling {
         // physical planning; their execution futures are collected after it.
         let mut partitioned_plugins: Vec<Arc<PartitionedPlugin>> = Vec::new();
 
-        let mut checkpoint_coordinator = CheckpointCoordinator::new();
+        let mut checkpoint_coordinator =
+            CheckpointCoordinator::with_timeout(app_config.checkpoint_timeout_sec);
         // Control handle shared with bounded sources (to begin the terminal
         // checkpoint) and sink futures (to signal completion). Valid before the
         // coordinator is started since it shares the coordinator's state.
