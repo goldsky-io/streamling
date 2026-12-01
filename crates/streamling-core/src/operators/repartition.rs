@@ -249,10 +249,18 @@ async fn route_input_partition(
 
         let messages = extract_checkpoint_messages(batch.schema().metadata());
 
-        // A zero-row batch carries no keys to hash — it exists only to carry
-        // markers (or a heartbeat), so every output gets a copy.
+        // A zero-row batch carries no keys to hash. With markers, every output
+        // needs the epoch. Without, it is an idle tick: a copy per output would
+        // multiply it by the width at every exchange, so one output takes it.
         if batch.num_rows() == 0 {
-            for tx in &txs {
+            let targets = if messages.is_empty() {
+                let chosen = next_output;
+                next_output = (next_output + 1) % output_partitions;
+                &txs[chosen..=chosen]
+            } else {
+                &txs[..]
+            };
+            for tx in targets {
                 if tx.send(Ok(batch.clone())).await.is_err() {
                     return;
                 }
@@ -914,6 +922,65 @@ mod tests {
         }
         let rows: usize = outputs.iter().map(|(ids, _)| ids.len()).sum();
         assert_eq!(rows, 2, "the rows themselves go to exactly one output");
+    }
+
+    /// Zero-row batches each output receives, and the markers they carry.
+    async fn drain_empty_batches(
+        exec: &StreamingRepartitionExec,
+        outputs: usize,
+    ) -> Vec<(usize, usize)> {
+        let ctx = SessionContext::new();
+        let streams: Vec<_> = (0..outputs)
+            .map(|p| exec.execute(p, ctx.task_ctx()).unwrap())
+            .collect();
+        let mut results = Vec::new();
+        for mut stream in streams {
+            let (mut empty, mut markers) = (0, 0);
+            while let Some(batch) = stream.next().await {
+                let batch = batch.unwrap();
+                if batch.num_rows() == 0 {
+                    empty += 1;
+                    markers += extract_checkpoint_messages(batch.schema().metadata()).len();
+                }
+            }
+            results.push((empty, markers));
+        }
+        results
+    }
+
+    /// A source ticks an empty batch on every idle poll. Copying each tick to
+    /// every output multiplied it by the width at every exchange (10 x 10 in a
+    /// chain of two), so a marker-less empty batch goes to one output.
+    #[tokio::test]
+    async fn a_marker_less_empty_batch_goes_to_one_output() {
+        let empty = || MarkerSourceExec::batch(vec![], &[]);
+        let source = Arc::new(MarkerSourceExec::new(vec![vec![empty(), empty(), empty()]]));
+        let exec = StreamingRepartitionExec::new(source, id_hash(), 3, 10);
+
+        let outputs = drain_empty_batches(&exec, 3).await;
+
+        assert_eq!(
+            outputs.iter().map(|(empty, _)| *empty).collect::<Vec<_>>(),
+            vec![1, 1, 1],
+            "each empty batch reaches exactly one output, in turn"
+        );
+    }
+
+    /// A zero-row batch that carries a marker must still reach every output:
+    /// each output's aligner waits for the epoch from every input.
+    #[tokio::test]
+    async fn an_empty_batch_with_a_marker_reaches_every_output() {
+        let source = Arc::new(MarkerSourceExec::new(vec![vec![MarkerSourceExec::batch(
+            vec![],
+            &[marker(1)],
+        )]]));
+        let exec = StreamingRepartitionExec::new(source, id_hash(), 3, 10);
+
+        let outputs = drain_empty_batches(&exec, 3).await;
+
+        for (index, (_, markers)) in outputs.iter().enumerate() {
+            assert_eq!(*markers, 1, "output {index} must see epoch 1");
+        }
     }
 
     /// An input that is already the right width needs no exchange at all when
