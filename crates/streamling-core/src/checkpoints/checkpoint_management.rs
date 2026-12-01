@@ -658,8 +658,10 @@ fn unacked_sinks(state: Option<&EpochState>, expected: &HashSet<String>) -> Vec<
 /// Marker may never have reached a source); `in_progress` means some did.
 fn unacked_state_label(state: Option<&EpochState>) -> &'static str {
     match state {
-        Some(EpochState::InProgress { .. }) => "in_progress",
-        _ => "started",
+        None | Some(EpochState::Started { .. }) => "started",
+        Some(EpochState::InProgress { .. } | EpochState::Finalized) => "in_progress",
+        Some(EpochState::TimedOut { acked_sinks, .. }) if acked_sinks.is_empty() => "started",
+        Some(EpochState::TimedOut { .. }) => "in_progress",
     }
 }
 
@@ -2063,6 +2065,16 @@ mod tests {
             vec![CheckpointEpoch(1), CheckpointEpoch(2), CheckpointEpoch(5)],
             "without a terminal epoch, every stale epoch expires"
         );
+    }
+
+    #[test]
+    fn test_unacked_state_label_tracks_ack_progress_of_timed_out_epochs() {
+        let timed_out = |acked: &[&str]| EpochState::TimedOut {
+            acked_sinks: acked.iter().map(|s| s.to_string()).collect(),
+            created_at: Instant::now(),
+        };
+        assert_eq!(unacked_state_label(Some(&timed_out(&["a"]))), "in_progress");
+        assert_eq!(unacked_state_label(Some(&timed_out(&[]))), "started");
     }
 
     #[test]
