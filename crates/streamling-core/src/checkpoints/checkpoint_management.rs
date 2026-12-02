@@ -962,7 +962,7 @@ impl CheckpointCoordinator {
 
                                         let acked_sinks = HashSet::from([sink_id.clone()]);
                                         let ack_count = acked_sinks.len() as u32;
-                                        info!(
+                                        debug!(
                                             "Epoch {} ack {}/{} from '{}' (age {:?})",
                                             epoch.0,
                                             ack_count,
@@ -1002,7 +1002,7 @@ impl CheckpointCoordinator {
 
                                         acked_sinks.insert(sink_id.clone());
                                         let ack_count = acked_sinks.len() as u32;
-                                        info!(
+                                        debug!(
                                             "Epoch {} ack {}/{} from '{}' (age {:?})",
                                             epoch.0,
                                             ack_count,
@@ -1215,7 +1215,7 @@ impl CheckpointCoordinator {
 
                 record_in_flight_gauge(&epochs, &metrics_recorder);
 
-                info!("Sending checkpoint with epoch: {}", new_epoch.0);
+                debug!("Sending checkpoint with epoch: {}", new_epoch.0);
                 match send(
                     CHECKPOINT_COORDINATOR_CHANNEL,
                     CheckpointMessage::Marker {
