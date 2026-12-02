@@ -233,6 +233,8 @@ async fn route_input_partition(
     let mut hashes: Vec<u64> = Vec::new();
     let mut indices: Vec<Vec<u32>> = Vec::new();
     let mut next_output = 0;
+    // Separate from `next_output` so idle ticks never shift the data rotation.
+    let mut next_idle_output = 0;
 
     while let Some(batch) = stream.next().await {
         let batch = match batch {
@@ -254,8 +256,8 @@ async fn route_input_partition(
         // multiply it by the width at every exchange, so one output takes it.
         if batch.num_rows() == 0 {
             let targets = if messages.is_empty() {
-                let chosen = next_output;
-                next_output = (next_output + 1) % output_partitions;
+                let chosen = next_idle_output;
+                next_idle_output = (next_idle_output + 1) % output_partitions;
                 &txs[chosen..=chosen]
             } else {
                 &txs[..]
@@ -948,9 +950,7 @@ mod tests {
         results
     }
 
-    /// A source ticks an empty batch on every idle poll. Copying each tick to
-    /// every output multiplied it by the width at every exchange (10 x 10 in a
-    /// chain of two), so a marker-less empty batch goes to one output.
+    /// A marker-less empty batch goes to exactly one output, in turn.
     #[tokio::test]
     async fn a_marker_less_empty_batch_goes_to_one_output() {
         let empty = || MarkerSourceExec::batch(vec![], &[]);
@@ -964,6 +964,39 @@ mod tests {
             vec![1, 1, 1],
             "each empty batch reaches exactly one output, in turn"
         );
+    }
+
+    /// Idle ticks must not shift where round-robin sends the rows: with an
+    /// even width, data and ticks in turn would otherwise put every row on
+    /// one output.
+    #[tokio::test]
+    async fn idle_ticks_do_not_skew_round_robin_data() {
+        let tick = || MarkerSourceExec::batch(vec![], &[]);
+        let data = |id| MarkerSourceExec::batch(vec![id], &[]);
+        let source = Arc::new(MarkerSourceExec::new(vec![vec![
+            data(1),
+            tick(),
+            data(2),
+            tick(),
+            data(3),
+            tick(),
+            data(4),
+            tick(),
+        ]]));
+        let exec = StreamingRepartitionExec::new(source, Exchange::RoundRobin, 2, 10);
+        let ctx = SessionContext::new();
+
+        let mut rows = Vec::new();
+        for partition in 0..2 {
+            let mut stream = exec.execute(partition, ctx.task_ctx()).unwrap();
+            let mut count = 0;
+            while let Some(batch) = stream.next().await {
+                count += batch.unwrap().num_rows();
+            }
+            rows.push(count);
+        }
+
+        assert_eq!(rows, vec![2, 2], "rows per output");
     }
 
     /// A zero-row batch that carries a marker must still reach every output:
