@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use streamling_config::AppConfig;
 use streamling_core::checkpoints::channels::{subscribe_with_id, unsubscribe};
 use streamling_core::checkpoints::checkpoint_management::{
-    CHECKPOINT_COORDINATOR_CHANNEL, CheckpointControl, CheckpointMessage,
-    enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages, now_ms,
+    CHECKPOINT_COORDINATOR_CHANNEL, CheckpointControl, CheckpointEpoch, CheckpointMessage,
+    enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages, last_marker_epoch, now_ms,
 };
 use streamling_core::data::COLUMN_NAME_OP;
 use streamling_core::error::{ResultExt, StreamlingError};
@@ -139,6 +139,10 @@ pub struct HybridTableProvider {
     schema: SchemaRef,
     state_backend: Arc<dyn StateOperatorBackend<HybridSourceState>>,
     pub state: Arc<RwLock<HybridSourceState>>,
+    /// The phase the persisted state names. It trails `state.current_phase`
+    /// until a Finalizer covers the finished phase's tail. The lock also
+    /// serializes state writes.
+    committed_phase: Arc<tokio::sync::Mutex<usize>>,
     reference_name: String,
     session_manager: SessionManager,
     /// Control handle for the checkpoint coordinator. When set, this source
@@ -216,6 +220,7 @@ impl HybridTableProvider {
             schema,
             state_backend,
             state: Arc::new(RwLock::new(initial_state)),
+            committed_phase: Arc::default(),
             reference_name,
             session_manager,
             checkpoint_control: None,
@@ -630,6 +635,7 @@ impl HybridTableProvider {
             .await
         {
             Ok(Some(saved_state)) => {
+                *self.committed_phase.lock().await = saved_state.current_phase;
                 let mut state = self.state.write().await;
                 *state = saved_state;
                 info!("Loaded hybrid source state: {:?}", *state);
@@ -796,9 +802,40 @@ impl HybridTableProvider {
         self.save_state().await
     }
 
+    /// Persist the live state as is. Only for load-time recovery, before any
+    /// data is in flight.
     async fn save_state(&self) -> DataFusionResult<()> {
-        let state = self.state.read().await;
-        info!("Saving hybrid source state: {:?}", *state);
+        let mut committed = self.committed_phase.lock().await;
+        let state = self.state.read().await.clone();
+        *committed = state.current_phase;
+        self.put_state(state).await
+    }
+
+    /// Persist the phase advance through `phase` once a Finalizer covers the
+    /// finished phase's tail. Cumulative: a lower phase is a no-op.
+    pub async fn commit_phase(&self, phase: usize) -> DataFusionResult<()> {
+        let mut committed = self.committed_phase.lock().await;
+        if phase <= *committed {
+            return Ok(());
+        }
+        *committed = phase;
+        self.persist_committed(phase).await
+    }
+
+    async fn persist_committed(&self, phase: usize) -> DataFusionResult<()> {
+        let unbounded_offsets = self.state.read().await.unbounded_offsets.clone();
+        self.put_state(HybridSourceState {
+            current_phase: phase,
+            completed_phases: (0..self.config.bounded_sources.len())
+                .map(|i| i < phase)
+                .collect(),
+            unbounded_offsets,
+        })
+        .await
+    }
+
+    async fn put_state(&self, state: HybridSourceState) -> DataFusionResult<()> {
+        info!("Saving hybrid source state: {:?}", state);
 
         let key = StateKey(format!("hybrid_source_{}_v1", self.reference_name));
         let backoffs = [
@@ -917,9 +954,13 @@ impl HybridTableProvider {
         );
         state.unbounded_offsets = Some(offsets);
         drop(state);
-        self.save_state().await
+        // The snapshot predates the final scan, so it is safe to persist with
+        // any committed phase; the in-memory phase may not be acked yet.
+        let committed = self.committed_phase.lock().await;
+        self.persist_committed(*committed).await
     }
 
+    /// Advance in memory only; `commit_phase` makes the advance durable.
     pub async fn advance_to_next_phase(&self) -> DataFusionResult<()> {
         let mut state = self.state.write().await;
         let from_phase = state.current_phase;
@@ -960,8 +1001,7 @@ impl HybridTableProvider {
                 info!("Seeded Kafka offsets: {:?}", offsets);
             }
         }
-        drop(state);
-        self.save_state().await
+        Ok(())
     }
 
     pub async fn get_current_execution_stream(
@@ -1285,6 +1325,9 @@ impl ExecutionPlan for HybridSourceExec {
         // to stay responsive to shutdown (same pattern as
         // `ClickHouseSourceExec::execute`'s `checkpointing_task`).
         let pending_for_drain = pending_markers.clone();
+        let commits: Arc<Mutex<PhaseCommits>> = Arc::default();
+        let commits_for_drain = commits.clone();
+        let provider_for_drain = provider.clone();
         let scope = provider.scope.clone();
         let forwarder_handle = scope.spawn(async move {
             loop {
@@ -1297,6 +1340,19 @@ impl ExecutionPlan for HybridSourceExec {
                     _ = forwarder_shutdown_rx.changed() => break,
                     res = recv => match res {
                         Ok(Ok(msg)) => {
+                            if let CheckpointMessage::Finalizer(epoch) = &msg {
+                                let phase = commits_for_drain.lock().expect("phase commits mutex poisoned").finalized(epoch.0);
+                                if let Some(phase) = phase
+                                    && let Err(e) = provider_for_drain.commit_phase(phase).await
+                                {
+                                    // The next Finalizer cannot retry this phase, so
+                                    // a restart replays its tail (duplicates only).
+                                    error!(
+                                        "Hybrid source '{}': persisting phase {} failed: {:?}",
+                                        provider_for_drain.reference_name, phase, e
+                                    );
+                                }
+                            }
                             if matches!(
                                 msg,
                                 CheckpointMessage::Marker { .. }
@@ -1460,6 +1516,9 @@ impl ExecutionPlan for HybridSourceExec {
                                 }
                             };
                             let merged = merge_pending_markers(normalized, &pending_for_main);
+                            commits.lock().expect("phase commits mutex poisoned").sent(last_marker_epoch(
+                                &extract_checkpoint_messages(merged.schema().metadata()),
+                            ));
                             if reserved_meter.send(tx.send(Ok(merged))).await.is_err() {
                                 break 'outer;
                             }
@@ -1478,7 +1537,7 @@ impl ExecutionPlan for HybridSourceExec {
                 // into the next iteration of the loop and the next inner
                 // source's `execute()` runs, any marker that arrived in this
                 // window is invisible to the data stream forever.
-                flush_pending_to_synth_batch(
+                let flushed = flush_pending_to_synth_batch(
                     &pending_for_main,
                     &schema_for_synth,
                     &tx,
@@ -1486,6 +1545,7 @@ impl ExecutionPlan for HybridSourceExec {
                     &reference_name_for_spawn,
                 )
                 .await;
+                commits.lock().expect("phase commits mutex poisoned").sent(flushed);
 
                 let shutdown_requested =
                     shutdown_rx.as_ref().map(|rx| *rx.borrow()).unwrap_or(false);
@@ -1513,7 +1573,7 @@ impl ExecutionPlan for HybridSourceExec {
                             &schema_for_synth,
                             &tx,
                             &reserved_meter,
-                            &reference_name_for_spawn,
+                            &provider,
                         )
                         .await;
                     }
@@ -1537,7 +1597,7 @@ impl ExecutionPlan for HybridSourceExec {
                             &schema_for_synth,
                             &tx,
                             &reserved_meter,
-                            &reference_name_for_spawn,
+                            &provider,
                         )
                         .await;
                     }
@@ -1549,6 +1609,7 @@ impl ExecutionPlan for HybridSourceExec {
                         let state = provider.state.read().await;
                         let now_unbounded =
                             state.current_phase >= provider.config.bounded_sources.len();
+                        commits.lock().expect("phase commits mutex poisoned").phase_ended(state.current_phase);
                         drop(state);
 
                         if now_unbounded && provider.config.job_mode {
@@ -1567,7 +1628,7 @@ impl ExecutionPlan for HybridSourceExec {
                                     &schema_for_synth,
                                     &tx,
                                     &reserved_meter,
-                                    &reference_name_for_spawn,
+                                    &provider,
                                 )
                                 .await;
                             }
@@ -1581,8 +1642,7 @@ impl ExecutionPlan for HybridSourceExec {
                     Err(e) => {
                         error!(
                             "Hybrid source '{}': advance_to_next_phase failed; \
-                             hybrid state may not have persisted the phase advance. \
-                             The next restart will probe per-phase state for recovery: {:?}",
+                             the next restart resumes the last committed phase: {:?}",
                             provider.reference_name, e
                         );
                         let _ = reserved_meter.send(tx.send(Err(e))).await;
@@ -1628,6 +1688,41 @@ impl ExecutionPlan for HybridSourceExec {
         });
 
         Ok(builder.build())
+    }
+}
+
+/// Holds each finished phase until a Finalizer covers its tail. A Marker sent
+/// before the tail can be acked before the tail is, so only a Finalizer for an
+/// epoch above every Marker sent by then qualifies.
+#[derive(Default)]
+struct PhaseCommits {
+    last_sent_marker: Option<u64>,
+    /// (phase reached, highest Marker epoch sent when the previous one ended)
+    pending: Vec<(usize, Option<u64>)>,
+}
+
+impl PhaseCommits {
+    fn sent(&mut self, marker: Option<CheckpointEpoch>) {
+        if let Some(CheckpointEpoch(epoch)) = marker {
+            self.last_sent_marker = self.last_sent_marker.max(Some(epoch));
+        }
+    }
+
+    fn phase_ended(&mut self, reached: usize) {
+        self.pending.push((reached, self.last_sent_marker));
+    }
+
+    /// The highest phase whose advance epoch `finalized` covers, if any.
+    fn finalized(&mut self, finalized: u64) -> Option<usize> {
+        let covered = |floor: &Option<u64>| floor.is_none_or(|f| finalized > f);
+        let phase = self
+            .pending
+            .iter()
+            .filter(|(_, floor)| covered(floor))
+            .map(|(phase, _)| *phase)
+            .max();
+        self.pending.retain(|(_, floor)| !covered(floor));
+        phase
     }
 }
 
@@ -1749,8 +1844,9 @@ async fn emit_terminal_checkpoint(
     schema_for_synth: &SchemaRef,
     tx: &tokio::sync::mpsc::Sender<DataFusionResult<RecordBatch>>,
     meter: &ReservedMeter,
-    reference_name: &str,
+    provider: &HybridTableProvider,
 ) {
+    let reference_name = provider.reference_name.as_str();
     let terminal = control.begin_terminal_checkpoint();
 
     pending
@@ -1798,6 +1894,16 @@ async fn emit_terminal_checkpoint(
         .expect("pending markers mutex poisoned")
         .push(CheckpointMessage::Finalizer(terminal));
     flush_pending_to_synth_batch(pending, schema_for_synth, tx, meter, reference_name).await;
+
+    // The terminal Marker rode after every batch, so its finalization covers
+    // any phase advance still awaiting a Finalizer.
+    let phase = provider.state.read().await.current_phase;
+    if let Err(e) = provider.commit_phase(phase).await {
+        error!(
+            "Hybrid source '{}': persisting phase {} after the terminal checkpoint failed: {:?}",
+            reference_name, phase, e
+        );
+    }
 }
 
 /// Flush any markers currently buffered in `pending` to the downstream
@@ -1819,13 +1925,13 @@ async fn flush_pending_to_synth_batch(
     tx: &tokio::sync::mpsc::Sender<DataFusionResult<RecordBatch>>,
     meter: &ReservedMeter,
     reference_name: &str,
-) {
+) -> Option<CheckpointEpoch> {
     let drained: Vec<CheckpointMessage> = {
         let mut g = pending.lock().expect("pending markers mutex poisoned");
         std::mem::take(&mut *g)
     };
     if drained.is_empty() {
-        return;
+        return None;
     }
     // Dedup by epoch within the flush: the terminal path can buffer the same
     // Finalizer twice (once forwarded from the checkpoint channel by the
@@ -1869,6 +1975,7 @@ async fn flush_pending_to_synth_batch(
             to_flush.len()
         );
     }
+    last_marker_epoch(&to_flush)
 }
 
 struct ClickHouseSchemaAdapter {
@@ -2256,7 +2363,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             rx.recv().await
         };
-        let ((), _) = tokio::join!(
+        let (_, _) = tokio::join!(
             flush_pending_to_synth_batch(&pending, &schema, &tx, &meter, "blocked_test"),
             drain
         );
@@ -4366,6 +4473,110 @@ mod tests {
         }
     }
 
+    /// The bounded phase's last batches are still queued downstream when its
+    /// stream ends. Persisting the advance then lets a restart skip that
+    /// unacked tail, so it is persisted only on a Finalizer for a Marker that
+    /// rode a batch after the tail.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_phase_advance_persists_only_after_post_tail_finalizer() {
+        use datafusion::arrow::array::{Int32Array, StringArray};
+        use streamling_core::checkpoints::channels::send;
+        use streamling_core::checkpoints::checkpoint_management::CheckpointEpoch;
+
+        // Far above the epochs other tests broadcast on the shared channel.
+        let pre_tail = CheckpointEpoch(7_000_001);
+        let mut md = HashMap::new();
+        enrich_batch_metadata_with_checkpoints(
+            &mut md,
+            &[CheckpointMessage::Marker {
+                epoch: pre_tail.clone(),
+                created_at_ms: now_ms(),
+            }],
+        );
+        let bounded_schema = Arc::new(create_test_schema().as_ref().clone().with_metadata(md));
+        let tail = RecordBatch::try_new(
+            bounded_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["tail"])),
+            ],
+        )
+        .unwrap();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let state_backend = create_state_backend("test_advance_after_finalizer").await;
+        let provider = HybridTableProvider::new(
+            "test_advance_after_finalizer".to_string(),
+            HybridSourceConfig {
+                bounded_sources: vec![Arc::new(
+                    datafusion::datasource::MemTable::try_new(bounded_schema, vec![vec![tail]])
+                        .unwrap(),
+                )],
+                unbounded_source: Arc::new(ShutdownGatedMockProvider {
+                    schema: create_test_schema(),
+                    shutdown: shutdown_rx,
+                }),
+                offset_provider: None,
+                job_mode: false,
+            },
+            create_test_schema(),
+            state_backend.clone(),
+            SESSION_MANAGER.clone(),
+        )
+        .unwrap();
+
+        let plan = provider
+            .scan(&SESSION_MANAGER.session_state(), None, &[], None)
+            .await
+            .unwrap();
+        let mut stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+        // The bounded tail, then the unbounded phase's first batch.
+        for _ in 0..2 {
+            stream.next().await.expect("a batch").unwrap();
+        }
+        assert_eq!(provider.state.read().await.current_phase, 1);
+
+        let persisted_phase = || async {
+            state_backend
+                .get(StateKey(
+                    "hybrid_source_test_advance_after_finalizer_v1".to_string(),
+                ))
+                .await
+                .unwrap()
+                .map(|s| s.current_phase)
+        };
+        assert_eq!(
+            persisted_phase().await,
+            Some(0),
+            "the advance must not be durable while the tail is unacked"
+        );
+
+        send(
+            CHECKPOINT_COORDINATOR_CHANNEL,
+            CheckpointMessage::Finalizer(pre_tail),
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        assert_eq!(
+            persisted_phase().await,
+            Some(0),
+            "a Finalizer for a Marker ahead of the tail does not cover the tail"
+        );
+
+        send(
+            CHECKPOINT_COORDINATOR_CHANNEL,
+            CheckpointMessage::Finalizer(CheckpointEpoch(7_000_002)),
+        )
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while persisted_phase().await != Some(1) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a post-tail Finalizer must persist the advance"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_hybrid_source_execute_continues_to_unbounded_without_job_mode() {
         let bounded_sources: Vec<Arc<dyn TableProvider>> =
@@ -4613,12 +4824,13 @@ mod tests {
         .unwrap();
 
         // The snapshot's own save hits the same injected fault, so set it
-        // in memory: the handoff must reach its save_state.
+        // in memory: the handoff needs it.
         hybrid_provider.state.write().await.unbounded_offsets =
             Some(HashMap::from([(0, 1000), (1, 2000)]));
 
+        hybrid_provider.advance_to_next_phase().await.unwrap();
         let err = hybrid_provider
-            .advance_to_next_phase()
+            .commit_phase(1)
             .await
             .expect_err("save_state should fail due to injected fault");
         assert!(
@@ -4698,6 +4910,7 @@ mod tests {
 
         // Advance through bounded to unbounded
         hybrid_provider.advance_to_next_phase().await.unwrap();
+        hybrid_provider.commit_phase(1).await.unwrap();
         let state = hybrid_provider.state.read().await;
         assert_eq!(state.current_phase, 1, "should be in unbounded phase");
         drop(state);
@@ -4790,8 +5003,9 @@ mod tests {
         )
         .unwrap();
 
-        // advance_to_next_phase should succeed because retry recovers
-        let result = hybrid_provider.advance_to_next_phase().await;
+        // The commit should succeed because retry recovers
+        hybrid_provider.advance_to_next_phase().await.unwrap();
+        let result = hybrid_provider.commit_phase(1).await;
         assert!(
             result.is_ok(),
             "should succeed after retry: {:?}",
@@ -4846,7 +5060,8 @@ mod tests {
         )
         .unwrap();
 
-        let result = hybrid_provider.advance_to_next_phase().await;
+        hybrid_provider.advance_to_next_phase().await.unwrap();
+        let result = hybrid_provider.commit_phase(1).await;
         assert!(
             result.is_err(),
             "should fail after all retry attempts exhausted"
