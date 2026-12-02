@@ -234,7 +234,8 @@ async fn route_input_partition(
     let mut indices: Vec<Vec<u32>> = Vec::new();
     let mut next_output = 0;
     // Separate from `next_output` so idle ticks never shift the data rotation.
-    let mut next_idle_output = 0;
+    // Offset per input so inputs that tick together spread across the outputs.
+    let mut next_idle_output = input_partition % output_partitions;
 
     while let Some(batch) = stream.next().await {
         let batch = match batch {
@@ -783,27 +784,40 @@ mod tests {
 
     /// Drains every output partition concurrently — the operator's contract
     /// requires it, since the input readers are shared.
-    async fn drain_all(exec: &StreamingRepartitionExec, outputs: usize) -> Vec<(Vec<i32>, usize)> {
+    async fn drain_all(exec: &StreamingRepartitionExec, outputs: usize) -> Vec<Drained> {
         let ctx = SessionContext::new();
         let streams: Vec<_> = (0..outputs)
             .map(|p| exec.execute(p, ctx.task_ctx()).unwrap())
             .collect();
         let mut results = Vec::new();
         for mut stream in streams {
-            let (mut ids, mut markers) = (Vec::new(), 0);
+            let mut drained = Drained::default();
             while let Some(batch) = stream.next().await {
                 let batch = batch.unwrap();
-                markers += extract_checkpoint_messages(batch.schema().metadata()).len();
+                drained.markers += extract_checkpoint_messages(batch.schema().metadata()).len();
+                if batch.num_rows() == 0 {
+                    drained.empty += 1;
+                }
                 let column = batch
                     .column(0)
                     .as_any()
                     .downcast_ref::<Int32Array>()
                     .unwrap();
-                ids.extend((0..batch.num_rows()).map(|i| column.value(i)));
+                drained
+                    .ids
+                    .extend((0..batch.num_rows()).map(|i| column.value(i)));
             }
-            results.push((ids, markers));
+            results.push(drained);
         }
         results
+    }
+
+    /// What one output received.
+    #[derive(Default)]
+    struct Drained {
+        ids: Vec<i32>,
+        markers: usize,
+        empty: usize,
     }
 
     /// The exchange must disappear when the input already places rows that way,
@@ -897,11 +911,11 @@ mod tests {
         let outputs = drain_all(&exec, 2).await;
 
         assert_eq!(
-            outputs[0].0,
+            outputs[0].ids,
             vec![1, 3],
             "batches alternate between outputs"
         );
-        assert_eq!(outputs[1].0, vec![2, 4]);
+        assert_eq!(outputs[1].ids, vec![2, 4]);
     }
 
     /// Rows go to one output, but a marker has to reach *every* output: each one
@@ -916,38 +930,14 @@ mod tests {
 
         let outputs = drain_all(&exec, 3).await;
 
-        for (index, (_, markers)) in outputs.iter().enumerate() {
+        for (index, output) in outputs.iter().enumerate() {
             assert_eq!(
-                *markers, 1,
+                output.markers, 1,
                 "output {index} must see epoch 1 even though it got no rows"
             );
         }
-        let rows: usize = outputs.iter().map(|(ids, _)| ids.len()).sum();
+        let rows: usize = outputs.iter().map(|output| output.ids.len()).sum();
         assert_eq!(rows, 2, "the rows themselves go to exactly one output");
-    }
-
-    /// Zero-row batches each output receives, and the markers they carry.
-    async fn drain_empty_batches(
-        exec: &StreamingRepartitionExec,
-        outputs: usize,
-    ) -> Vec<(usize, usize)> {
-        let ctx = SessionContext::new();
-        let streams: Vec<_> = (0..outputs)
-            .map(|p| exec.execute(p, ctx.task_ctx()).unwrap())
-            .collect();
-        let mut results = Vec::new();
-        for mut stream in streams {
-            let (mut empty, mut markers) = (0, 0);
-            while let Some(batch) = stream.next().await {
-                let batch = batch.unwrap();
-                if batch.num_rows() == 0 {
-                    empty += 1;
-                    markers += extract_checkpoint_messages(batch.schema().metadata()).len();
-                }
-            }
-            results.push((empty, markers));
-        }
-        results
     }
 
     /// A marker-less empty batch goes to exactly one output, in turn.
@@ -957,12 +947,34 @@ mod tests {
         let source = Arc::new(MarkerSourceExec::new(vec![vec![empty(), empty(), empty()]]));
         let exec = StreamingRepartitionExec::new(source, id_hash(), 3, 10);
 
-        let outputs = drain_empty_batches(&exec, 3).await;
+        let outputs = drain_all(&exec, 3).await;
 
         assert_eq!(
-            outputs.iter().map(|(empty, _)| *empty).collect::<Vec<_>>(),
+            outputs
+                .iter()
+                .map(|output| output.empty)
+                .collect::<Vec<_>>(),
             vec![1, 1, 1],
             "each empty batch reaches exactly one output, in turn"
+        );
+    }
+
+    /// Inputs that tick together must not all pick the same output.
+    #[tokio::test]
+    async fn inputs_that_tick_together_spread_across_the_outputs() {
+        let empty = || MarkerSourceExec::batch(vec![], &[]);
+        let source = Arc::new(MarkerSourceExec::new(vec![vec![empty()], vec![empty()]]));
+        let exec = StreamingRepartitionExec::new(source, id_hash(), 2, 10);
+
+        let outputs = drain_all(&exec, 2).await;
+
+        assert_eq!(
+            outputs
+                .iter()
+                .map(|output| output.empty)
+                .collect::<Vec<_>>(),
+            vec![1, 1],
+            "one tick per output, not both on one"
         );
     }
 
@@ -984,19 +996,17 @@ mod tests {
             tick(),
         ]]));
         let exec = StreamingRepartitionExec::new(source, Exchange::RoundRobin, 2, 10);
-        let ctx = SessionContext::new();
 
-        let mut rows = Vec::new();
-        for partition in 0..2 {
-            let mut stream = exec.execute(partition, ctx.task_ctx()).unwrap();
-            let mut count = 0;
-            while let Some(batch) = stream.next().await {
-                count += batch.unwrap().num_rows();
-            }
-            rows.push(count);
-        }
+        let outputs = drain_all(&exec, 2).await;
 
-        assert_eq!(rows, vec![2, 2], "rows per output");
+        assert_eq!(
+            outputs
+                .iter()
+                .map(|output| output.ids.len())
+                .collect::<Vec<_>>(),
+            vec![2, 2],
+            "rows per output"
+        );
     }
 
     /// A zero-row batch that carries a marker must still reach every output:
@@ -1009,10 +1019,10 @@ mod tests {
         )]]));
         let exec = StreamingRepartitionExec::new(source, id_hash(), 3, 10);
 
-        let outputs = drain_empty_batches(&exec, 3).await;
+        let outputs = drain_all(&exec, 3).await;
 
-        for (index, (_, markers)) in outputs.iter().enumerate() {
-            assert_eq!(*markers, 1, "output {index} must see epoch 1");
+        for (index, output) in outputs.iter().enumerate() {
+            assert_eq!(output.markers, 1, "output {index} must see epoch 1");
         }
     }
 
@@ -1091,7 +1101,10 @@ mod tests {
 
         let outputs = drain_all(&exec, 3).await;
 
-        let mut all: Vec<i32> = outputs.iter().flat_map(|(ids, _)| ids.clone()).collect();
+        let mut all: Vec<i32> = outputs
+            .iter()
+            .flat_map(|output| output.ids.clone())
+            .collect();
         all.sort();
         assert_eq!(
             all,
@@ -1100,7 +1113,10 @@ mod tests {
         );
 
         for key in 1..=5 {
-            let holders = outputs.iter().filter(|(ids, _)| ids.contains(&key)).count();
+            let holders = outputs
+                .iter()
+                .filter(|output| output.ids.contains(&key))
+                .count();
             assert_eq!(holders, 1, "key {key} must live on exactly one output");
         }
     }
@@ -1118,14 +1134,15 @@ mod tests {
 
         let outputs = drain_all(&exec, 4).await;
 
-        for (index, (ids, _)) in outputs.iter().enumerate() {
+        for (index, output) in outputs.iter().enumerate() {
+            let ids = &output.ids;
             assert!(
                 ids.windows(2).all(|pair| pair[0] < pair[1]),
                 "output {index} reordered its rows: {ids:?}"
             );
         }
         assert_eq!(
-            outputs.iter().map(|(ids, _)| ids.len()).sum::<usize>(),
+            outputs.iter().map(|output| output.ids.len()).sum::<usize>(),
             64,
             "every row must still be accounted for"
         );
@@ -1141,9 +1158,9 @@ mod tests {
         ]));
         let exec = StreamingRepartitionExec::new(source, id_hash(), 2, 10);
 
-        for (index, (_, markers)) in drain_all(&exec, 2).await.into_iter().enumerate() {
+        for (index, output) in drain_all(&exec, 2).await.into_iter().enumerate() {
             assert_eq!(
-                markers, 1,
+                output.markers, 1,
                 "output {index} must forward exactly one copy of epoch 1"
             );
         }
