@@ -1254,7 +1254,7 @@ impl ExecutionPlan for HybridSourceExec {
                     res = recv => match res {
                         Ok(Ok(msg)) => {
                             if let CheckpointMessage::Finalizer(epoch) = &msg {
-                                let phase = commits_for_drain.lock().unwrap().finalized(epoch.0);
+                                let phase = commits_for_drain.lock().expect("phase commits mutex poisoned").finalized(epoch.0);
                                 if let Some(phase) = phase
                                     && let Err(e) = provider_for_drain.commit_phase(phase).await
                                 {
@@ -1424,7 +1424,7 @@ impl ExecutionPlan for HybridSourceExec {
                                 }
                             };
                             let merged = merge_pending_markers(normalized, &pending_for_main);
-                            commits.lock().unwrap().sent(last_marker_epoch(
+                            commits.lock().expect("phase commits mutex poisoned").sent(last_marker_epoch(
                                 &extract_checkpoint_messages(merged.schema().metadata()),
                             ));
                             if reserved_meter.send(tx.send(Ok(merged))).await.is_err() {
@@ -1453,7 +1453,7 @@ impl ExecutionPlan for HybridSourceExec {
                     &reference_name_for_spawn,
                 )
                 .await;
-                commits.lock().unwrap().sent(flushed);
+                commits.lock().expect("phase commits mutex poisoned").sent(flushed);
 
                 let shutdown_requested =
                     shutdown_rx.as_ref().map(|rx| *rx.borrow()).unwrap_or(false);
@@ -1517,7 +1517,7 @@ impl ExecutionPlan for HybridSourceExec {
                         let state = provider.state.read().await;
                         let now_unbounded =
                             state.current_phase >= provider.config.bounded_sources.len();
-                        commits.lock().unwrap().phase_ended(state.current_phase);
+                        commits.lock().expect("phase commits mutex poisoned").phase_ended(state.current_phase);
                         drop(state);
 
                         if now_unbounded && provider.config.job_mode {
