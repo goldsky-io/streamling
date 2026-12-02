@@ -235,25 +235,10 @@ pub async fn preprocess_bigint_binary_ops_with_schema(
         )
     })?;
 
-    let mut decimal_arb_cols: HashSet<String> = HashSet::new();
-    let mut all_columns: HashSet<String> = HashSet::new();
-    let mut struct_leaves: HashSet<String> = HashSet::new();
-    let mut by_qualifier: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut record_table = |table: &str, columns: TableColumns| {
-        decimal_arb_cols.extend(columns.decimal_arb.iter().cloned());
-        all_columns.extend(columns.all);
-        struct_leaves.extend(columns.struct_leaves);
-        // Keyed by the full name and by the last segment, so `schema.t.c`,
-        // `t.c` and an alias (added below) all resolve.
-        by_qualifier.insert(table.to_string(), columns.decimal_arb.clone());
-        if let Some(last) = table.rsplit('.').next() {
-            by_qualifier.insert(last.to_string(), columns.decimal_arb);
-        }
-    };
-    record_table(
-        &tables[0],
+    let mut columns = vec![(
+        tables[0].clone(),
         TableColumns::of(table_provider.schema().as_ref()),
-    );
+    )];
     // Joined tables contribute their decimal_arb columns too; one that
     // cannot be resolved here is left for DataFusion to report.
     for table in tables.iter().skip(1) {
@@ -265,7 +250,29 @@ pub async fn preprocess_bigint_binary_ops_with_schema(
         let Ok(Some(provider)) = schema.table(table_name).await else {
             continue;
         };
-        record_table(table, TableColumns::of(provider.schema().as_ref()));
+        columns.push((table.clone(), TableColumns::of(provider.schema().as_ref())));
+    }
+    rewrite_decimal_arb_statement(&mut stmt, columns);
+    Ok(stmt.to_string())
+}
+
+/// The schema-dependent rewrites of [`preprocess_bigint_binary_ops_with_schema`],
+/// given the columns of each table `stmt` references.
+fn rewrite_decimal_arb_statement(stmt: &mut Statement, tables: Vec<(String, TableColumns)>) {
+    let mut decimal_arb_cols: HashSet<String> = HashSet::new();
+    let mut all_columns: HashSet<String> = HashSet::new();
+    let mut struct_leaves: HashSet<String> = HashSet::new();
+    let mut by_qualifier: HashMap<String, HashSet<String>> = HashMap::new();
+    for (table, columns) in tables {
+        decimal_arb_cols.extend(columns.decimal_arb.iter().cloned());
+        all_columns.extend(columns.all);
+        struct_leaves.extend(columns.struct_leaves);
+        // Keyed by the full name and by the last segment, so `schema.t.c`,
+        // `t.c` and an alias (added below) all resolve.
+        if let Some(last) = table.rsplit('.').next() {
+            by_qualifier.insert(last.to_string(), columns.decimal_arb.clone());
+        }
+        by_qualifier.insert(table, columns.decimal_arb);
     }
     // Every alias a table is given resolves to that table's columns.
     let mut aliases = TableAliases {
@@ -322,7 +329,7 @@ pub async fn preprocess_bigint_binary_ops_with_schema(
         }
     }
 
-    if let Statement::Query(query) = &mut stmt {
+    if let Statement::Query(query) = stmt {
         // Process CTEs (their projections may yield decimal_arb columns
         // referenced by the main query, but the CAST-to-string rewrite
         // only requires the source-table column set — CTE column tracking
@@ -335,10 +342,8 @@ pub async fn preprocess_bigint_binary_ops_with_schema(
         rewrite_setexpr(&mut query.body, &scope);
     }
 
-    let names = DecimalArbNames::collect(&stmt, scope);
-    quote_inexact_literals_near_decimal_arb(&mut stmt, &names);
-
-    Ok(stmt.to_string())
+    let names = DecimalArbNames::collect(stmt, scope);
+    quote_inexact_literals_near_decimal_arb(stmt, &names);
 }
 
 /// Recursively walk a SQL expression tree and rewrite any
@@ -1470,6 +1475,37 @@ pub async fn preprocess_bigint_sql(ctx: &SessionContext, sql: &str) -> Result<St
     let cast_rewritten = preprocess_bigint_decimal_casts(sql);
     let rewritten = preprocess_bigint_binary_ops_with_schema(ctx, &cast_rewritten).await?;
     Ok(rewritten)
+}
+
+/// The table a predicate is planned against in [`preprocess_bigint_predicate`].
+const PREDICATE_TABLE: &str = "__streamling_predicate_input";
+
+/// [`preprocess_bigint_sql`] for a boolean expression over the columns of
+/// `schema`: the expression is rewritten as the `WHERE` of a query over a
+/// table with that schema.
+pub fn preprocess_bigint_predicate(
+    predicate: &SqlExpr,
+    schema: &arrow_schema::Schema,
+) -> Result<SqlExpr> {
+    let sql = preprocess_bigint_decimal_casts(&format!(
+        "SELECT * FROM {PREDICATE_TABLE} WHERE {predicate}"
+    ));
+    let mut stmt = parse_single_statement(&sql)
+        .ok_or_else(|| streamling_user_err!("failed to parse predicate: {}", predicate))?;
+    rewrite_decimal_arb_statement(
+        &mut stmt,
+        vec![(PREDICATE_TABLE.to_string(), TableColumns::of(schema))],
+    );
+    if let Statement::Query(query) = stmt
+        && let SetExpr::Select(select) = *query.body
+        && let Some(selection) = select.selection
+    {
+        return Ok(selection);
+    }
+    Err(streamling_user_err!(
+        "predicate is not a single expression: {}",
+        predicate
+    ))
 }
 
 #[cfg(test)]
