@@ -8,18 +8,18 @@ use arrow::datatypes::SchemaRef;
 use datafusion::catalog::empty::EmptyTable;
 use datafusion::catalog::memory::MemorySchemaProvider;
 use datafusion::catalog::{SchemaProvider, Session, TableProvider};
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema, config::ConfigExtension, extensions_options};
 use datafusion::datasource::provider_as_source;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionStateDefaults;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::{FunctionRegistry, SessionState, SessionStateBuilder};
+use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::lit;
 use datafusion::logical_expr::planner::ExprPlanner;
-use datafusion::logical_expr::simplify::SimplifyContext;
+use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, ScalarUDF, col};
-use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_expr::{PhysicalExpr, create_physical_expr};
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use datafusion::scalar::ScalarValue;
@@ -553,36 +553,22 @@ impl SessionManager {
         self.ctx.clone()
     }
 
-    /// Plans a source's `filter` over the rows of `schema` the way a SQL
-    /// transform plans its `WHERE`: the same SQL rewrites, analyzer rules and
-    /// expression simplification, so a filter is accepted and evaluated as
-    /// `SELECT * FROM source WHERE <filter>` would be.
+    /// Plans a source's `filter` over the rows of `schema` with the SQL
+    /// rewrites and analyzer rules a SQL transform's `WHERE` goes through, so a
+    /// filter that plans there plans here.
     pub fn plan_source_filter(
         &self,
         filter: &str,
         schema: &SchemaRef,
     ) -> Result<Arc<dyn PhysicalExpr>> {
         let state = self.ctx.state();
-        let dialect = state.config_options().sql_parser.dialect;
-        let parsed = state.sql_to_expr_with_alias(filter, &dialect)?;
-        let rewritten = SQLExprWithAlias {
-            expr: preprocess_bigint_predicate(&parsed.expr, schema)?,
-            alias: parsed.alias,
-        };
-        let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
-        let predicate = state.create_logical_expr_from_sql_expr(rewritten, &df_schema)?;
-        predicate.apply(|expr| {
-            if let Expr::Column(column) = expr
-                && schema.field_with_name(&column.name).is_err()
-            {
-                return Err(streamling_user_err!(
-                    "column '{}' in the source filter does not exist in the source schema",
-                    column.name
-                )
-                .into());
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
+        let predicate =
+            Self::source_filter_expr(&state, filter, schema).map_err(|e| match e.find_root() {
+                DataFusionError::SQL(..) | DataFusionError::SchemaError(..) => {
+                    streamling_user_err!("invalid source filter `{filter}`: {e}").into()
+                }
+                _ => e,
+            })?;
 
         // Function rewrites must run before type coercion, as in the analyzer;
         // `SessionState::create_physical_expr` runs them after.
@@ -597,18 +583,25 @@ impl SessionManager {
         else {
             return Err(streamling_err!("analyzed source filter is not a filter plan").into());
         };
-        // Some functions (`coalesce`, `nvl2`, `arrow_cast`) execute only once
-        // simplified, which the SQL optimizer does for a `WHERE`.
         let input_schema = filter.input.schema();
-        let simplifier = ExprSimplifier::new(
-            SimplifyContext::builder()
-                .with_schema(Arc::clone(input_schema))
-                .with_config_options(Arc::clone(state.config_options()))
-                .with_query_execution_start_time(state.execution_props().query_execution_start_time)
-                .build(),
-        );
-        let predicate = simplifier.simplify(filter.predicate)?;
+        let context = SimplifyContext::builder()
+            .with_schema(Arc::clone(input_schema))
+            .with_config_options(Arc::clone(state.config_options()))
+            .with_query_execution_start_time(state.execution_props().query_execution_start_time)
+            .build();
+        let predicate = simplify_functions(filter.predicate, &context)?;
         create_physical_expr(&predicate, input_schema, state.execution_props())
+    }
+
+    fn source_filter_expr(state: &SessionState, filter: &str, schema: &SchemaRef) -> Result<Expr> {
+        let dialect = state.config_options().sql_parser.dialect;
+        let parsed = state.sql_to_expr_with_alias(filter, &dialect)?;
+        let rewritten = SQLExprWithAlias {
+            expr: preprocess_bigint_predicate(&parsed.expr, schema)?,
+            alias: parsed.alias,
+        };
+        let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
+        state.create_logical_expr_from_sql_expr(rewritten, &df_schema)
     }
 
     /// Registers a schema with the given name in the default catalog (or returns it if it already exists).
@@ -649,6 +642,32 @@ impl SessionManager {
             None => (DEFAULT_SCHEMA_NAME, full_table_name),
         }
     }
+}
+
+/// Rewrites every function call to the form its `simplify` gives. Some
+/// functions (`coalesce`, `nvl2`, `arrow_cast`) execute only in that form.
+///
+/// The full `ExprSimplifier` is not used: in DataFusion 54 it unwraps casts
+/// that round or truncate, so `CAST(amount AS DECIMAL(10, 0)) = 4` becomes
+/// `amount = 4.00` and no longer selects 3.99.
+fn simplify_functions(expr: Expr, context: &SimplifyContext) -> Result<Expr> {
+    expr.transform_up(|expr| match expr {
+        Expr::ScalarFunction(ScalarFunction { func, args }) => {
+            match func.simplify(args, context)? {
+                ExprSimplifyResult::Original(args) => {
+                    Ok(Transformed::no(Expr::ScalarFunction(ScalarFunction {
+                        func,
+                        args,
+                    })))
+                }
+                ExprSimplifyResult::Simplified(expr) => {
+                    Ok(Transformed::yes(simplify_functions(expr, context)?))
+                }
+            }
+        }
+        expr => Ok(Transformed::no(expr)),
+    })
+    .map(|transformed| transformed.data)
 }
 
 /// The table a source filter is planned against in
@@ -802,9 +821,8 @@ mod tests {
             assert!(failures.is_empty(), "{}", failures.join("\n"));
         }
 
-        /// The rewrites leave filters that planned before as they were: the
-        /// same rows and the same physical predicate as planning the
-        /// expression directly.
+        /// Filters that planned before select the same rows as planning the
+        /// expression directly, and as a SQL `WHERE`.
         #[tokio::test]
         async fn filters_that_planned_before_are_unchanged() {
             let batch = tokens();
@@ -856,28 +874,42 @@ mod tests {
             assert!(failures.is_empty(), "{}", failures.join("\n"));
         }
 
+        /// A comparison over a cast that rounds or truncates selects the rows
+        /// the cast value matches. DataFusion 54's simplifier would unwrap
+        /// `CAST(amount AS DECIMAL(10, 0)) = 4` into `amount = 4.00` and drop
+        /// 3.99.
         #[test]
-        fn unknown_column_fails_naming_it() {
-            let err = session()
-                .plan_source_filter("amout > 0", &tokens().schema())
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("amout"), "{err}");
+        fn a_lossy_cast_comparison_selects_what_the_cast_matches() {
+            let batch = tokens();
+            let cases = [
+                ("CAST(amount AS DECIMAL(10, 0)) = 4", vec!["d"]),
+                ("CAST(amount AS DECIMAL(10, 1)) = 4.0", vec!["d"]),
+                ("CAST(amount AS BIGINT) = 3", vec!["d"]),
+                ("CAST(amount AS BIGINT) > 2", vec!["d"]),
+                ("CAST(amount AS INT) IN (2, 3)", vec!["b", "d"]),
+            ];
+            let mut failures = Vec::new();
+            for (filter, expected) in cases {
+                let selected = session()
+                    .plan_source_filter(filter, &batch.schema())
+                    .and_then(|predicate| selected_ids(&batch, predicate.as_ref()));
+                if !matches!(&selected, Ok(ids) if *ids == expected) {
+                    failures.push(format!("{filter}: {selected:?}, expected {expected:?}"));
+                }
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
         }
 
-        /// DataFusion's simplifier unwraps the rounding cast into `amount = 4.00`,
-        /// so SQL drops 3.99 where the unsimplified predicate kept it; a source
-        /// filter now answers as SQL does.
-        #[tokio::test]
-        async fn a_rounding_decimal_cast_comparison_selects_what_sql_selects() {
-            let batch = tokens();
-            let filter = "CAST(amount AS DECIMAL(10, 0)) = 4";
-            let predicate = session()
-                .plan_source_filter(filter, &batch.schema())
-                .unwrap();
-            let source = selected_ids(&batch, predicate.as_ref()).unwrap();
-            assert_eq!(source, sql_ids(&batch, filter).await);
-            assert!(source.is_empty(), "{source:?}");
+        #[test]
+        fn a_filter_the_user_mistyped_is_a_user_error() {
+            for filter in ["amout > 0", "decimals >", "decimals > 0) OR (true"] {
+                let err = session()
+                    .plan_source_filter(filter, &tokens().schema())
+                    .unwrap_err();
+                let err = crate::error::StreamlingError::from(err);
+                assert!(!err.is_internal(), "{filter}: {err}");
+                assert!(err.to_string().contains(filter), "{filter}: {err}");
+            }
         }
 
         #[test]
