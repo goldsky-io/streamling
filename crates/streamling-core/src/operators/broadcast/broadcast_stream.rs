@@ -30,6 +30,9 @@ const SHUTDOWN_STALLED_CONSUMER_WINDOW: tokio::time::Duration =
 pub struct BroadcastStream {
     inner: Arc<BroadcastState>,
     stopped: Arc<AtomicBool>,
+    /// Set right before closing consumer channels when `source_stream` returns
+    /// `None` (natural upstream EOF, as opposed to an explicit `stop()`).
+    eof: Arc<AtomicBool>,
     channel_capacity: usize,
     /// `metric_metadata_id` (metric_key form `"{app}::{name}"`) of the producer
     /// feeding this broadcast. Per-consumer blocked-send time is emitted as
@@ -77,6 +80,7 @@ impl BroadcastStream {
                 consumers: Mutex::new(Vec::new()),
             }),
             stopped: Arc::new(AtomicBool::new(false)),
+            eof: Arc::new(AtomicBool::new(false)),
             channel_capacity,
             upstream_metadata_id: None,
         }
@@ -239,6 +243,7 @@ impl BroadcastStream {
                     }
                 }
                 None => {
+                    self.eof.store(true, Ordering::SeqCst);
                     break;
                 }
             }
@@ -326,6 +331,24 @@ impl BroadcastStream {
                 DataFusionError::Execution(other.to_string())
             }
         }
+    }
+
+    pub fn is_eof(&self) -> bool {
+        self.eof.load(Ordering::SeqCst)
+    }
+
+    /// Poison every active consumer so none can observe a clean EOF (`None`),
+    /// then stop the broadcast and drop all consumer senders. Used on fail-fast
+    /// teardown so sibling sinks racing against `JoinSet::abort_all()` cannot
+    /// synchronously see `Poll::Ready(None)`, flush a truncated stream, and ack
+    /// checkpoints over undelivered batches.
+    pub fn abort(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        let mut guard = self.inner.consumers.lock().unwrap();
+        for slot in guard.iter() {
+            slot.abandoned.store(true, Ordering::SeqCst);
+        }
+        guard.clear();
     }
 
     pub fn stop(&self) {
