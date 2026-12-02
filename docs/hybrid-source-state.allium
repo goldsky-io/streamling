@@ -216,8 +216,10 @@ rule HybridSourceRecoversAsFirstRun {
 -- ---- Phase advancement -------------------------------------------------
 
 -- When the active bounded phase's stream ends, the hybrid source
--- advances to the next phase. The phase state is persisted to the
--- state backend immediately after the in-memory advance.
+-- advances to the next phase in memory at once. The advance is persisted
+-- only on a Finalizer for an epoch above every Marker sent before the
+-- phase's tail (or on the terminal checkpoint), so a restart never skips
+-- an unacked tail; until then the persisted phase is the previous one.
 --
 -- The bounded source's own resume cursor was already saved during the
 -- most recent epoch finalization (see checkpointing.allium). Phase state
@@ -433,8 +435,8 @@ surface HybridStateWriteContract {
         -- retry exhaustion it MUST log at ERROR including
         -- reference_name and the attempt count. Callers that
         -- propagate or swallow save_state's error MUST also log at
-        -- ERROR; the canonical call site is the advance-to-next-
-        -- phase loop in the source's execution path.
+        -- ERROR; the canonical call site is the phase commit on a
+        -- Finalizer in the source's checkpoint forwarder.
         --
         -- Retryable errors before exhaustion MAY log at WARN; the
         -- terminal failure MUST log ERROR.

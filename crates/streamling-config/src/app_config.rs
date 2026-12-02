@@ -1017,6 +1017,7 @@ pub struct AppConfig {
     // Some supported sinks will stop polling after this many records have been processed
     pub num_records_before_stop: Option<u64>,
     pub checkpoint_interval_sec: u64,
+    pub checkpoint_timeout_sec: u64,
     #[serde(default)]
     pub enforce_primary_keys: bool,
     pub state_backend: StateBackendConfig,
@@ -1919,6 +1920,7 @@ coerce_to: bigint_truncated
         // Overridden key wins; unspecified keys still come from the embedded baseline.
         assert_eq!(config.application_id, "from_file");
         assert_eq!(config.checkpoint_interval_sec, 5);
+        assert_eq!(config.checkpoint_timeout_sec, 300);
     }
 
     /// Environment variables win over both the external file and the embedded baseline
