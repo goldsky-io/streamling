@@ -24,17 +24,15 @@ type SubjectCacheSlot = Arc<OnceCell<IdToVersionMap>>;
 /// subject-local version number. Used to decide whether a writer schema is newer than a reader
 /// schema for the same subject, without depending on monotonically-increasing global IDs.
 ///
-/// The mapping `(subject, id) -> version` is immutable in the schema registry: once a schema is
-/// registered, neither its id nor its position in the subject's version list ever changes. Newly
-/// registered schemas only add new pairs. The cache therefore needs no invalidation for known ids.
-///
-/// Schemas registered *after* the cache populated will not be present; `version_for_id` returns
-/// `Ok(None)` in that case so callers can decide what to do (`is_writer_schema_ahead` treats an
-/// unknown writer id as semantically newer than the reader, which produces the same fail-fast
-/// "restart to refetch" path on-call already expects during a schema rollout).
+/// The cache holds the subject's *active* versions. It goes stale two ways: a schema registered
+/// after it populated (new id, missing), and a version soft-deleted after it populated (id still
+/// cached). [`Self::refreshed_version_for_id`] re-reads the active list for the first case.
 pub struct SubjectVersionsClient {
     settings: SrSettings,
     cache: DashMap<String, SubjectCacheSlot>,
+    /// `(subject, id)` pairs confirmed absent from the active list after a fresh fetch, so a
+    /// stream of messages framed with a soft-deleted id does not re-fetch on every message.
+    absent_after_refresh: DashMap<(String, u32), ()>,
 }
 
 impl SubjectVersionsClient {
@@ -42,12 +40,12 @@ impl SubjectVersionsClient {
         Self {
             settings,
             cache: DashMap::new(),
+            absent_after_refresh: DashMap::new(),
         }
     }
 
-    /// Returns the subject-local version for a schema id, or `Ok(None)` when the id is not in the
-    /// subject's version list. The `None` case happens for schemas registered after the cache was
-    /// populated; callers decide whether that's an error or a signal (see `is_writer_schema_ahead`).
+    /// Returns the subject-local version for a schema id from the cached active list, or
+    /// `Ok(None)` when the id is not in it.
     pub async fn version_for_id(
         &self,
         subject: &str,
@@ -64,6 +62,28 @@ impl SubjectVersionsClient {
             .await?;
 
         Ok(map.get(&id).copied())
+    }
+
+    /// Re-reads the subject's active versions, replaces the cached map, and looks `id` up in it.
+    /// `Ok(None)` means the id is not an active version of this subject even now (soft-deleted,
+    /// or registered under another subject), so a restart's `latest` lookup cannot reach it.
+    pub async fn refreshed_version_for_id(
+        &self,
+        subject: &str,
+        id: u32,
+    ) -> streamling_core::error::Result<Option<u32>> {
+        let key = (subject.to_owned(), id);
+        if self.absent_after_refresh.contains_key(&key) {
+            return Ok(None);
+        }
+        let map = Self::fetch_subject_map(&self.settings, subject).await?;
+        let version = map.get(&id).copied();
+        self.cache
+            .insert(subject.to_owned(), Arc::new(OnceCell::new_with(Some(map))));
+        if version.is_none() {
+            self.absent_after_refresh.insert(key, ());
+        }
+        Ok(version)
     }
 
     async fn fetch_subject_map(
@@ -109,6 +129,7 @@ impl SubjectVersionsClient {
             // any url; we never call out to it because the cell is pre-populated.
             settings: SrSettings::new("http://test.invalid".to_string()),
             cache,
+            absent_after_refresh: DashMap::new(),
         }
     }
 }
@@ -158,21 +179,22 @@ where
     .await
 }
 
-/// Returns true when the writer schema is registered after the reader schema for the same subject.
+/// Returns true when restarting would fetch a reader schema at least as new as the writer, i.e.
+/// the writer is a later *active* version of the same subject than the reader.
 ///
 /// Compares the writer's and reader's *subject-local versions* (not the global schema IDs), which
-/// works correctly regardless of whether the registry assigns monotonically increasing IDs. The
-/// `(subject, id) → version` mapping is immutable in the registry, so the
-/// `SubjectVersionsClient` cache amortizes lookups to a single fetch per subject.
+/// works correctly regardless of whether the registry assigns monotonically increasing IDs.
 ///
 /// Unknown-id handling follows the *signal vs noise* split:
 ///
-/// - *Writer id missing* is a positive signal — the schema was registered after the cache
-///   populated, so the writer is ahead. Return `Ok(true)`.
+/// - *Writer id missing from the cache* re-reads the subject's active versions. Found → compare
+///   versions (registered after the cache populated). Still missing → the writer version was
+///   soft-deleted or lives under another subject; a restart refetches the same `latest` and hits
+///   the same message forever, so return `Ok(false)` and let Avro resolution decode it.
 /// - *Reader id missing* is registry weirdness (subject recreated, soft-delete, partial response).
 ///   It says nothing about the message itself, and the reader schema bytes are still cached
 ///   locally. Return `Ok(false)` so the caller falls through to Avro resolution against the cached
-///   reader schema — same outcome the pre-version-comparison code path took for everything.
+///   reader schema.
 pub async fn is_writer_schema_ahead(
     versions_client: &SubjectVersionsClient,
     subject: &str,
@@ -187,7 +209,23 @@ pub async fn is_writer_schema_ahead(
         .await?
     {
         Some(v) => v,
-        None => return Ok(true),
+        None => match versions_client
+            .refreshed_version_for_id(subject, writer_schema_id)
+            .await?
+        {
+            Some(v) => v,
+            None => {
+                tracing::warn!(
+                    subject,
+                    reader_schema_id,
+                    writer_schema_id,
+                    "writer schema id is not an active version of the subject (soft-deleted or \
+                     registered under another subject) — restarting cannot fetch it as the \
+                     reader, falling through to Avro resolution against the reader schema."
+                );
+                return Ok(false);
+            }
+        },
     };
     let reader_v = match versions_client
         .version_for_id(subject, reader_schema_id)
@@ -388,18 +426,79 @@ mod tests {
         assert_eq!(client.version_for_id(subject, 999).await.unwrap(), None);
     }
 
-    #[tokio::test]
-    async fn is_writer_schema_ahead_treats_unknown_writer_as_ahead() {
-        // Reader id is in the cache; writer id is not (e.g. registered after pipeline started).
-        // is_writer_schema_ahead must return Ok(true) so the consumer fails fast and refetches.
-        let mut id_to_version = HashMap::new();
-        id_to_version.insert(100u32, 1u32);
-        let client = SubjectVersionsClient::with_seeded("topic-value", id_to_version);
+    /// Mocks an active version list where version `n` (1-based) has id `ids[n-1]`.
+    async fn mock_active_versions(
+        server: &mut Server,
+        subject: &str,
+        ids: &[u32],
+        hits: usize,
+    ) -> mockito::Mock {
+        let list: Vec<String> = (1..=ids.len()).map(|v| v.to_string()).collect();
+        let versions = server
+            .mock("GET", format!("/subjects/{subject}/versions").as_str())
+            .with_status(200)
+            .with_body(format!("[{}]", list.join(",")))
+            .expect(hits)
+            .create_async()
+            .await;
+        for (i, id) in ids.iter().enumerate() {
+            let v = (i + 1) as u32;
+            server
+                .mock("GET", format!("/subjects/{subject}/versions/{v}").as_str())
+                .with_status(200)
+                .with_body(version_response(*id, v, subject))
+                .create_async()
+                .await;
+        }
+        versions
+    }
 
-        let ahead = is_writer_schema_ahead(&client, "topic-value", 999, 100)
+    #[tokio::test]
+    async fn is_writer_schema_ahead_treats_newly_registered_writer_as_ahead() {
+        // Cache knows only the reader; the writer was registered afterwards. The refresh finds it
+        // at a later version, so the consumer must fail fast and refetch.
+        let mut server = Server::new_async().await;
+        let subject = "topic-value";
+        let m = mock_active_versions(&mut server, subject, &[100, 999], 1).await;
+        let client = SubjectVersionsClient::new(mk_settings(&server));
+        client.cache.insert(
+            subject.into(),
+            Arc::new(OnceCell::new_with(Some(Arc::new(HashMap::from([(
+                100, 1,
+            )]))))),
+        );
+
+        let ahead = is_writer_schema_ahead(&client, subject, 999, 100)
             .await
             .unwrap();
-        assert!(ahead, "unknown writer id should be reported as ahead");
+        assert!(
+            ahead,
+            "writer registered after the cache populated should be ahead"
+        );
+        m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn is_writer_schema_ahead_falls_through_on_soft_deleted_writer() {
+        // lyra-mainnet.raw.receipt_transactions_v2-value: v1=724, v2=859 active, v3=6217
+        // soft-deleted while messages framed with 6217 stayed in the topic. Treating 6217 as
+        // ahead restarted the pod forever, since `latest` stays 859.
+        let mut server = Server::new_async().await;
+        let subject = "lyra-value";
+        // One fetch to populate, one refresh; later messages hit neither.
+        let m = mock_active_versions(&mut server, subject, &[724, 859], 2).await;
+        let client = SubjectVersionsClient::new(mk_settings(&server));
+
+        for _ in 0..3 {
+            let ahead = is_writer_schema_ahead(&client, subject, 6217, 859)
+                .await
+                .unwrap();
+            assert!(
+                !ahead,
+                "soft-deleted writer must fall through to Avro resolution"
+            );
+        }
+        m.assert_async().await;
     }
 
     #[tokio::test]
