@@ -126,17 +126,17 @@ stateDiagram-v2
     Started --> InProgress: First sink acks (if multiple sinks)
     Started --> Finalized: Single sink acks (if only 1 sink)
     InProgress --> Finalized: All expected sinks acked
-    Started --> TimedOut: Timeout (5 min default) [spec only — see note]
-    InProgress --> TimedOut: Timeout (5 min default) [spec only — see note]
+    Started --> TimedOut: Timeout (5 min default)
+    InProgress --> TimedOut: Timeout (5 min default)
+    TimedOut --> Finalized: All expected sinks acked (late)
     Finalized --> [*]: Cleared when next epoch starts
-    TimedOut --> [*]: Stays in map, blocks new epoch until cleared
+    TimedOut --> [*]: Dropped when a newer epoch finalizes, or oldest past the 64-epoch cap
 
     note right of TimedOut
-        The TimedOut state exists in the Allium spec but NOT
-        in the current implementation. The timeout checker only
-        logs + records a metric; it does not transition state.
-        The producer blocks until late acks arrive or the
-        process restarts. See TODO in checkpointing.allium.
+        A TimedOut epoch no longer blocks the producer, so the
+        next epoch is minted. Its Marker may still be queued
+        behind a backlog: late acks finalize it and send its
+        Finalizer. A newer epoch finalizing drops it.
     end note
 ```
 
@@ -239,17 +239,16 @@ A background task checks every 30 seconds for stalled epochs:
 if epoch.created_at + timeout_duration < now:
     warn!("Checkpoint epoch {} timed out", epoch)
     record_metric("checkpoint_epochs_failed")
-    // NOTE: epoch state is NOT changed — it stays Started/InProgress
+    epoch.state = TimedOut   // keeps its acks so far
 ```
 
-- Default timeout: **5 minutes** (`DEFAULT_CHECKPOINT_TIMEOUT_SEC = 300`)
-- The timeout checker **only logs and records a metric** — it does not transition epoch state
-- There is no `TimedOut` variant in `EpochState`; the epoch stays `Started` or `InProgress`
-- The producer checks `matches!(state, EpochState::Finalized)` — a timed-out epoch is NOT finalized
-- **The producer blocks indefinitely** until either late acks arrive or the process restarts
-- **No Finalizer is sent** for stuck epochs — sources don't commit (at-least-once holds)
+- Default timeout: **5 minutes**, set by `checkpoint_timeout_sec` (env `STREAMLING__CHECKPOINT_TIMEOUT_SEC`, default `300`)
+- The producer treats a `TimedOut` newest epoch like a finalized one and mints the next epoch, so a lost Marker (broadcast before any source subscribed) cannot wedge checkpointing
+- A `TimedOut` epoch stays in the map (at most 64; the oldest is dropped first). Its Marker may be queued behind a backlog rather than lost (for example a slow handler transform holds every row ahead of it). When every sink acks it late, it finalizes and its Finalizer commits source positions
+- Any finalization drops older unfinalized epochs: sinks ack in Marker order and source commits are cumulative, so the newer Finalizer covers them, and Finalizers never go out of order
+- **No Finalizer is sent** for an epoch that never gets every ack — sources don't commit (at-least-once holds)
 
-**Implication:** The timeout is currently observability-only. It alerts operators that something is stuck, but does not unblock the checkpoint pipeline. Recovery requires either the slow sink eventually catching up, or a process restart. The Allium spec (`checkpointing.allium`) models a `timed_out` state transition that would unblock the producer — see the TODO there for the planned resolution.
+**Implication:** A pipeline whose Markers always take longer than the timeout still checkpoints, one epoch per timeout period, each committing when its late acks arrive. `checkpoint_epochs_failed` counts every timeout, including epochs that later finalize and count in `checkpoint_epochs_succeeded`.
 
 ---
 
@@ -282,7 +281,7 @@ Source (receives Marker, snapshots offsets, CRASH)
 A sink might send duplicate acks (e.g., batch accumulator splits a batch). Protections:
 - `strip_checkpoint_messages()` removes markers from remainder slices after batch splitting
 - Coordinator logs a warning for acks to already-finalized epochs but doesn't crash
-- Acks from unknown epochs (not in the `epochs` map) are warned and ignored
+- Acks from unknown epochs (not in the `epochs` map: cleared after finalizing, or dropped when a newer epoch finalized) are warned and ignored
 
 ### 4. Unexpected Sink Acks
 

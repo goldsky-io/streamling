@@ -875,6 +875,13 @@ pub struct ExternalHttpHandlerConfig {
     pub trigger_max_count: u32,
     pub operator_timeout_sec: u32,
     pub buffer_size: u32,
+    /// Refuse webhook/handler destinations that are, or resolve to, private or
+    /// internal addresses (loopback, RFC 1918, link-local, ...).
+    #[serde(default)]
+    pub block_private_destinations: bool,
+    /// Exact hostnames exempt from `block_private_destinations`.
+    #[serde(default, deserialize_with = "deserialize_string_list")]
+    pub allowed_private_hosts: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1017,6 +1024,7 @@ pub struct AppConfig {
     // Some supported sinks will stop polling after this many records have been processed
     pub num_records_before_stop: Option<u64>,
     pub checkpoint_interval_sec: u64,
+    pub checkpoint_timeout_sec: u64,
     #[serde(default)]
     pub enforce_primary_keys: bool,
     pub state_backend: StateBackendConfig,
@@ -1505,6 +1513,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn external_http_handler_private_destination_guard_defaults_off() {
+        let config = base_app_config();
+        assert!(!config.external_http_handler.block_private_destinations);
+        assert!(
+            config
+                .external_http_handler
+                .allowed_private_hosts
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn external_http_handler_private_destination_guard_env_overridable() {
+        let _guard = env_guard();
+
+        let vars = [
+            (
+                "STREAMLING__EXTERNAL_HTTP_HANDLER__BLOCK_PRIVATE_DESTINATIONS",
+                "true",
+            ),
+            (
+                "STREAMLING__EXTERNAL_HTTP_HANDLER__ALLOWED_PRIVATE_HOSTS",
+                "a.internal, b.internal",
+            ),
+        ];
+        let previous: Vec<_> = vars
+            .iter()
+            .map(|(name, _)| (*name, std::env::var(name).ok()))
+            .collect();
+
+        // SAFETY: we hold ENV_LOCK, serializing all env-var mutation in this test module.
+        unsafe {
+            for (name, value) in vars {
+                std::env::set_var(name, value);
+            }
+        }
+
+        let result = std::panic::catch_unwind(|| {
+            AppConfig::load().expect("embedded defaults plus env overrides must load")
+        });
+
+        // SAFETY: see above.
+        unsafe {
+            for (name, value) in previous {
+                match value {
+                    Some(v) => std::env::set_var(name, v),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+
+        let config = result.expect("test body panicked");
+        assert!(config.external_http_handler.block_private_destinations);
+        assert_eq!(
+            config.external_http_handler.allowed_private_hosts,
+            vec!["a.internal", "b.internal"]
+        );
+    }
+
     /// A typo in the interval env var must fail startup, not survive until the
     /// first ClickHouse sink is planned (which for a job-mode backfill can be
     /// minutes of source setup later).
@@ -1956,6 +2024,7 @@ coerce_to: bigint_truncated
         // Overridden key wins; unspecified keys still come from the embedded baseline.
         assert_eq!(config.application_id, "from_file");
         assert_eq!(config.checkpoint_interval_sec, 5);
+        assert_eq!(config.checkpoint_timeout_sec, 300);
     }
 
     /// Environment variables win over both the external file and the embedded baseline
