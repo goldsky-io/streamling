@@ -24,6 +24,10 @@ pub const TOPOLOGY_RESPONSE_TIMEOUT_SECS_OPTION: &str = "topology_response_timeo
 /// preprocessors legitimately make API calls.
 const DEFAULT_TOPOLOGY_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// A plugin that closed its output is ending, so its exit reason is worth a
+/// short wait, but a plugin that keeps running must not park startup.
+const CLOSED_OUTPUT_EXIT_GRACE: Duration = Duration::from_secs(5);
+
 pub struct PluginPreprocessorAdapter {
     app_config: AppConfig,
     plugin_type: String,
@@ -163,15 +167,23 @@ async fn exchange_topology(
             "No topology response from preprocessor '{}' within {:?}; raise its preprocessor option '{}' if it needs longer",
             plugin_type, topology_response_timeout, TOPOLOGY_RESPONSE_TIMEOUT_SECS_OPTION
         ))),
-        // The plugin drops its output sender only when its execution ends.
+        // A plugin normally drops its output sender only when its execution
+        // ends, but a buggy one can drop it and keep running.
         Err(RecvTimeoutError::Disconnected) => {
-            let outcome = match execution_handle.await {
-                Ok(Ok(())) => "it exited cleanly".to_string(),
-                Ok(Err(e)) => format!("it failed: {}", e),
-                Err(e) => format!("it panicked: {}", e),
-            };
+            let outcome =
+                match tokio::time::timeout(CLOSED_OUTPUT_EXIT_GRACE, execution_handle).await {
+                    Ok(Ok(Ok(()))) => "it exited cleanly".to_string(),
+                    Ok(Ok(Err(e))) => format!("it failed: {}", e),
+                    Ok(Err(e)) => format!("it panicked: {}", e),
+                    // Dropping the handle aborts the task; Terminate reaches a
+                    // plugin blocked in a synchronous wait, which abort cannot.
+                    Err(_) => {
+                        let _ = input_sender.try_send(NonExhaustive::new(PluginMsg::Terminate));
+                        format!("it did not exit within {:?}", CLOSED_OUTPUT_EXIT_GRACE)
+                    }
+                };
             return Err(PreprocessorError::PluginError(format!(
-                "Preprocessor '{}' exited without a topology response; {}",
+                "Preprocessor '{}' closed its output without a topology response; {}",
                 plugin_type, outcome
             )));
         }
@@ -496,6 +508,46 @@ mod tests {
         .to_string();
         assert!(err.contains("'failing_preprocessor'"), "{err}");
         assert!(err.contains("schema registry unreachable"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preprocessor_closing_output_without_exiting_is_cancelled() {
+        let channels = create_channels_with_caps(1, 1, 1);
+        let input_receiver = channels.input.receiver.clone();
+        let output_sender = channels.output.sender.clone();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        let execution_future: ExecutionFuture = Box::pin(async move {
+            let _dropped_on_cancel = dropped_tx;
+            let _input_receiver = input_receiver;
+            drop(output_sender);
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(60),
+            exchange_topology(
+                "closed_output_preprocessor",
+                execution_future,
+                channels,
+                "topology".to_string(),
+                Duration::from_secs(120),
+            ),
+        )
+        .await
+        .expect("the host must not wait unbounded for a plugin that closed its output")
+        .expect_err("no response arrives")
+        .to_string();
+        assert!(err.contains("'closed_output_preprocessor'"), "{err}");
+        assert!(
+            err.contains("closed its output without a topology response"),
+            "{err}"
+        );
+        assert!(err.contains("did not exit within 5s"), "{err}");
+
+        dropped_rx
+            .await
+            .expect_err("the execution future is cancelled, not completed");
     }
 
     fn ids(values: &[&str]) -> Vec<String> {
