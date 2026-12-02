@@ -1476,6 +1476,43 @@ mod tests {
         assert_eq!(config.clickhouse_sink.batch_flush_interval, "500ms");
     }
 
+    /// Preprocessor options are documented as settable per preprocessor id via
+    /// env vars; the id and key segments must arrive lowercased and intact.
+    #[test]
+    fn preprocessor_options_are_env_overridable() {
+        let _guard = env_guard();
+
+        const NAME: &str = "STREAMLING__PLUGIN__PREPROCESSOR_OPTIONS__SUBGRAPH_ENTITY_PREPROCESSOR__TOPOLOGY_RESPONSE_TIMEOUT_SECS";
+        let previous = std::env::var(NAME).ok();
+
+        // SAFETY: we hold ENV_LOCK, serializing all env-var mutation in this test module.
+        unsafe {
+            std::env::set_var(NAME, "600");
+        }
+
+        let result = std::panic::catch_unwind(|| {
+            AppConfig::load().expect("embedded defaults plus env overrides must load")
+        });
+
+        // SAFETY: see above.
+        unsafe {
+            match previous {
+                Some(v) => std::env::set_var(NAME, v),
+                None => std::env::remove_var(NAME),
+            }
+        }
+
+        let config = result.expect("test body panicked");
+        assert_eq!(
+            config
+                .plugin
+                .preprocessor_options
+                .get("subgraph_entity_preprocessor")
+                .and_then(|options| options.get("topology_response_timeout_secs")),
+            Some(&"600".to_string())
+        );
+    }
+
     #[test]
     fn external_http_handler_private_destination_guard_defaults_off() {
         let config = base_app_config();
