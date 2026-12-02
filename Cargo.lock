@@ -6989,6 +6989,7 @@ dependencies = [
  "mockito",
  "object_store",
  "once_cell",
+ "percent-encoding",
  "rdkafka",
  "regex",
  "reqwest 0.12.28",

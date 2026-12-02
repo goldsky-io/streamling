@@ -1,16 +1,22 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use dashmap::DashMap;
 use futures::future::try_join_all;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use reqwest::StatusCode;
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use schema_registry_converter::async_impl::schema_registry::{
     SrSettings, get_all_versions, perform_sr_call,
 };
 use schema_registry_converter::error::SRCError;
 use schema_registry_converter::schema_registry_common::SrCall;
+use serde::Deserialize;
+use streamling_config::KafkaConfig;
 use streamling_core::error::StreamlingError;
 use streamling_core::retry::retry_if_retriable_until_cancelled;
-use streamling_core::streamling_err;
+use streamling_core::{streamling_err, streamling_user_err};
 use tokio::sync::OnceCell;
 
 /// `(schema_id -> subject-local version)` map for a single subject.
@@ -156,6 +162,255 @@ where
         &mut shutdown,
     )
     .await
+}
+
+const SCHEMA_REGISTRY_CONTENT_TYPE: &str = "application/vnd.schemaregistry.v1+json";
+/// Kept below `DEFAULT_SHUTDOWN_BUDGET_SECS` (25s) so even a first-attempt-always
+/// request during SIGTERM drain cannot outlive the shutdown watchdog.
+const SCHEMA_REGISTRY_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const SCHEMA_REGISTRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_ERROR_BODY_CHARS: usize = 512;
+
+/// RFC 3986 unreserved characters (`ALPHA / DIGIT / "-" / "." / "_" / "~"`) stay
+/// unencoded; every other byte — including `/`, `;` (Jetty/Jersey matrix-param
+/// delimiter), `?`, `#`, `%`, spaces, and non-ASCII UTF-8 — is percent-encoded
+/// so a subject name always stays a single path segment.
+const SUBJECT_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+fn schema_registry_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(SCHEMA_REGISTRY_HTTP_TIMEOUT)
+            .connect_timeout(SCHEMA_REGISTRY_CONNECT_TIMEOUT)
+            .build()
+            .expect("failed to build Schema Registry HTTP client")
+    })
+}
+
+#[derive(Deserialize)]
+struct PostSchemaResponse {
+    id: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct SchemaRegistryErrorBody {
+    error_code: Option<i64>,
+    message: Option<String>,
+}
+
+fn build_subject_versions_url(
+    base_url: &str,
+    subject: &str,
+) -> streamling_core::error::Result<String> {
+    let mut parsed = reqwest::Url::parse(base_url)
+        .map_err(|e| streamling_user_err!("invalid schema_registry_url '{}': {}", base_url, e))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(streamling_user_err!(
+            "invalid schema_registry_url '{}': expected an http(s) URL with a host",
+            base_url
+        ));
+    }
+    if parsed.cannot_be_a_base() {
+        return Err(streamling_user_err!(
+            "invalid schema_registry_url '{}': URL cannot be used as a base path",
+            base_url
+        ));
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let base = parsed.as_str().trim_end_matches('/');
+    let encoded_subject = utf8_percent_encode(subject, SUBJECT_SEGMENT_ENCODE_SET);
+    Ok(format!("{base}/subjects/{encoded_subject}/versions"))
+}
+
+fn format_registry_error_body(body: &str) -> String {
+    if let Ok(parsed) = serde_json::from_str::<SchemaRegistryErrorBody>(body) {
+        match (parsed.error_code, parsed.message) {
+            (Some(code), Some(msg)) => return format!("error_code={code}, message={msg}"),
+            (Some(code), None) => return format!("error_code={code}"),
+            (None, Some(msg)) => return msg,
+            (None, None) => {}
+        }
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        "<empty response body>".to_string()
+    } else if trimmed.chars().count() > MAX_ERROR_BODY_CHARS {
+        let prefix: String = trimmed.chars().take(MAX_ERROR_BODY_CHARS).collect();
+        format!("{prefix}... (truncated)")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Register an Avro schema with Confluent-compatible Schema Registry, retrying
+/// transient HTTP/transport failures (`500`/`502`/`503`/`504` including Confluent
+/// `50002` register timeouts, `408`, `429`, and connection/timeout errors) until
+/// shutdown.
+///
+/// Replaces `schema_registry_converter::post_schema`, which ignores HTTP status
+/// codes, swallows `error_code`/`message` into `"Could not get id from response"`,
+/// and marks every non-200 JSON error as non-retriable.
+pub(crate) async fn post_avro_schema_with_retry(
+    config: &KafkaConfig,
+    subject: &str,
+    schema_json: &str,
+) -> streamling_core::error::Result<u32> {
+    let shutdown = streamling_core::shutdown::subscribe();
+    post_avro_schema_with_retry_cancellable(config, subject, schema_json, shutdown).await
+}
+
+/// [`post_avro_schema_with_retry`] with an explicit shutdown watch so unit tests
+/// can cancel retries without toggling the process-global signal.
+pub(crate) async fn post_avro_schema_with_retry_cancellable(
+    config: &KafkaConfig,
+    subject: &str,
+    schema_json: &str,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> streamling_core::error::Result<u32> {
+    let base_url = config
+        .schema_registry_url
+        .as_deref()
+        .ok_or_else(|| streamling_user_err!("schema_registry_url is required for Avro format"))?;
+    let url = build_subject_versions_url(base_url, subject)?;
+    let payload = serde_json::json!({
+        "schema": schema_json,
+        "schemaType": "AVRO",
+    })
+    .to_string();
+    let client = schema_registry_http_client();
+    let op_name = format!("schema-registry post_schema(subject='{subject}')");
+    let attempt_shutdown = shutdown.clone();
+
+    let url_ref = url.as_str();
+    let payload_ref = payload.as_str();
+
+    retry_if_retriable_until_cancelled(
+        || {
+            let mut in_flight_shutdown = attempt_shutdown.clone();
+            async move {
+                let already_shutting_down = *in_flight_shutdown.borrow_and_update();
+                let req_fut = post_avro_schema_once(
+                    client,
+                    url_ref,
+                    config.schema_registry_username.as_deref(),
+                    config.schema_registry_password.as_deref(),
+                    subject,
+                    payload_ref,
+                );
+                if already_shutting_down {
+                    // Preserve the first-attempt-always drain rule when shutdown
+                    // was already active on entry (bounded by HTTP timeout).
+                    req_fut.await
+                } else {
+                    tokio::select! {
+                        res = req_fut => res,
+                        _ = async {
+                            if in_flight_shutdown.wait_for(|&v| v).await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        } => Err(streamling_err!(
+                            "cancelled Schema Registry registration for subject '{subject}' due to shutdown"
+                        )),
+                    }
+                }
+            }
+        },
+        &op_name,
+        &mut shutdown,
+    )
+    .await
+}
+
+async fn post_avro_schema_once(
+    client: &reqwest::Client,
+    url: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+    subject: &str,
+    payload: &str,
+) -> streamling_core::error::Result<u32> {
+    let mut req = client
+        .post(url)
+        .header(CONTENT_TYPE, SCHEMA_REGISTRY_CONTENT_TYPE)
+        .header(ACCEPT, SCHEMA_REGISTRY_CONTENT_TYPE)
+        .body(payload.to_owned());
+
+    if let Some(user) = username {
+        req = req.basic_auth(user, password);
+    }
+
+    let resp = req.send().await.map_err(|e| {
+        if e.is_builder() {
+            streamling_user_err!("invalid Schema Registry request for subject '{subject}': {e}")
+        } else {
+            StreamlingError::retriable_with_cause(
+                format!("HTTP request to Schema Registry failed for subject '{subject}'"),
+                e,
+            )
+        }
+    })?;
+
+    let status = resp.status();
+    let body = resp.text().await.map_err(|e| {
+        StreamlingError::retriable_with_cause(
+            format!(
+                "failed reading Schema Registry response body (HTTP {status}) for subject '{subject}'"
+            ),
+            e,
+        )
+    })?;
+
+    if status.is_success() {
+        return match serde_json::from_str::<PostSchemaResponse>(&body) {
+            Ok(PostSchemaResponse { id: Some(id) }) => Ok(id),
+            _ => Err(streamling_err!(
+                "Schema Registry returned HTTP {} for subject '{}' without a schema id: {}",
+                status,
+                subject,
+                format_registry_error_body(&body)
+            )),
+        };
+    }
+
+    let detail = format_registry_error_body(&body);
+    let retriable = matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    );
+
+    if retriable {
+        Err(StreamlingError::retriable(format!(
+            "Schema Registry returned HTTP {status} registering subject '{subject}': {detail}"
+        )))
+    } else if status == StatusCode::CONFLICT {
+        Err(streamling_user_err!(
+            "failed to register schema with Schema Registry (subject: '{subject}', HTTP {status}: {detail}). \
+             A schema already registered for this subject must be compatible with the one this sink writes \
+             under the subject's compatibility level"
+        ))
+    } else if matches!(
+        status,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        Err(streamling_user_err!(
+            "failed to register schema with Schema Registry (subject: '{subject}', HTTP {status}: {detail})"
+        ))
+    } else {
+        Err(streamling_err!(
+            "failed to register schema with Schema Registry (subject: '{subject}', HTTP {status}: {detail})"
+        ))
+    }
 }
 
 /// Returns true when the writer schema is registered after the reader schema for the same subject.
@@ -771,6 +1026,407 @@ mod tests {
                 1293,
             )
             .await;
+        }
+    }
+
+    mod post_avro_schema_tests {
+        use super::*;
+        use mockito::Matcher;
+
+        fn test_kafka_config(url: Option<String>, auth: Option<(&str, &str)>) -> KafkaConfig {
+            KafkaConfig {
+                brokers: "localhost:9092".to_string(),
+                security_protocol: "PLAINTEXT".to_string(),
+                sasl_mechanism: None,
+                sasl_username: None,
+                sasl_password: None,
+                schema_registry_url: url,
+                schema_registry_username: auth.map(|(u, _)| u.to_string()),
+                schema_registry_password: auth.map(|(_, p)| p.to_string()),
+                consumer_group_id: None,
+                client_id: None,
+                lag_report_interval_ms: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn post_avro_schema_succeeds_with_auth_and_encoded_subject() {
+            let mut server = Server::new_async().await;
+            let schema =
+                r#"{"type":"record","name":"v3","fields":[{"name":"id","type":"string"}]}"#;
+            let expected_body = serde_json::json!({
+                "schema": schema,
+                "schemaType": "AVRO",
+            });
+            let mock = server
+                .mock("POST", "/subjects/team%2Fraw.blocks-value/versions")
+                .match_header("content-type", SCHEMA_REGISTRY_CONTENT_TYPE)
+                .match_header("accept", SCHEMA_REGISTRY_CONTENT_TYPE)
+                .match_header("authorization", "Basic dXNlcjpwYXNz")
+                .match_body(Matcher::Json(expected_body))
+                .with_status(200)
+                .with_header("content-type", SCHEMA_REGISTRY_CONTENT_TYPE)
+                .with_body(r#"{"id": 6248}"#)
+                .expect(1)
+                .create_async()
+                .await;
+
+            // Trailing slash on base URL must be normalized cleanly.
+            let cfg = test_kafka_config(Some(format!("{}/", server.url())), Some(("user", "pass")));
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+
+            let id =
+                post_avro_schema_with_retry_cancellable(&cfg, "team/raw.blocks-value", schema, rx)
+                    .await
+                    .expect("registration should succeed");
+
+            assert_eq!(id, 6248);
+            mock.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn post_avro_schema_retries_http_500_register_timeout_and_succeeds() {
+            let mut server = Server::new_async().await;
+            let fail = server
+                .mock(
+                    "POST",
+                    "/subjects/ethereum.prism.raw_blocks.v3-value/versions",
+                )
+                .with_status(500)
+                .with_header("content-type", SCHEMA_REGISTRY_CONTENT_TYPE)
+                .with_body(r#"{"error_code":50002,"message":"Register operation timed out"}"#)
+                .expect(1)
+                .create_async()
+                .await;
+            let ok = server
+                .mock(
+                    "POST",
+                    "/subjects/ethereum.prism.raw_blocks.v3-value/versions",
+                )
+                .with_status(200)
+                .with_header("content-type", SCHEMA_REGISTRY_CONTENT_TYPE)
+                .with_body(r#"{"id":6248}"#)
+                .expect(1)
+                .create_async()
+                .await;
+
+            let cfg = test_kafka_config(Some(server.url()), None);
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+
+            let id = post_avro_schema_with_retry_cancellable(
+                &cfg,
+                "ethereum.prism.raw_blocks.v3-value",
+                r#"{"type":"string"}"#,
+                rx,
+            )
+            .await
+            .expect("transient 50002 register timeout must retry and succeed");
+
+            assert_eq!(id, 6248);
+            fail.assert_async().await;
+            ok.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn post_avro_schema_retries_http_429_and_succeeds() {
+            let mut server = Server::new_async().await;
+            let throttled = server
+                .mock("POST", "/subjects/rate.limited-value/versions")
+                .with_status(429)
+                .with_body("too many requests")
+                .expect(1)
+                .create_async()
+                .await;
+            let ok = server
+                .mock("POST", "/subjects/rate.limited-value/versions")
+                .with_status(200)
+                .with_body(r#"{"id":99}"#)
+                .expect(1)
+                .create_async()
+                .await;
+
+            let cfg = test_kafka_config(Some(server.url()), None);
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+
+            let id = post_avro_schema_with_retry_cancellable(
+                &cfg,
+                "rate.limited-value",
+                r#"{"type":"string"}"#,
+                rx,
+            )
+            .await
+            .expect("429 should retry and succeed");
+
+            assert_eq!(id, 99);
+            throttled.assert_async().await;
+            ok.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn post_avro_schema_does_not_retry_http_409_and_surfaces_compat_detail() {
+            let mut server = Server::new_async().await;
+            let conflict = server
+                .mock("POST", "/subjects/incompat-value/versions")
+                .with_status(409)
+                .with_header("content-type", SCHEMA_REGISTRY_CONTENT_TYPE)
+                .with_body(r#"{"error_code":409,"message":"Schema being registered is incompatible with an earlier schema"}"#)
+                .expect(1)
+                .create_async()
+                .await;
+
+            let cfg = test_kafka_config(Some(server.url()), None);
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+
+            let err = post_avro_schema_with_retry_cancellable(
+                &cfg,
+                "incompat-value",
+                r#"{"type":"string"}"#,
+                rx,
+            )
+            .await
+            .expect_err("409 incompatibility must fail immediately without retry");
+
+            let msg = format!("{err:#}");
+            assert!(msg.contains("409"), "expected HTTP 409 in error: {msg}");
+            assert!(
+                msg.contains("incompatible with an earlier schema"),
+                "expected registry message in error: {msg}"
+            );
+            assert!(
+                msg.contains("compatibility level"),
+                "expected compatibility guidance for 409: {msg}"
+            );
+            conflict.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn post_avro_schema_does_not_retry_http_422_and_surfaces_real_error() {
+            let mut server = Server::new_async().await;
+            let invalid = server
+                .mock("POST", "/subjects/invalid-value/versions")
+                .with_status(422)
+                .with_header("content-type", SCHEMA_REGISTRY_CONTENT_TYPE)
+                .with_body(
+                    r#"{"error_code":42201,"message":"Input schema is an invalid Avro schema"}"#,
+                )
+                .expect(1)
+                .create_async()
+                .await;
+
+            let cfg = test_kafka_config(Some(server.url()), None);
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+
+            let err = post_avro_schema_with_retry_cancellable(
+                &cfg,
+                "invalid-value",
+                r#"{"type":"bogus"}"#,
+                rx,
+            )
+            .await
+            .expect_err("422 invalid schema must fail immediately");
+
+            let msg = format!("{err:#}");
+            assert!(msg.contains("422"), "expected HTTP 422 in error: {msg}");
+            assert!(msg.contains("42201"), "expected error_code in error: {msg}");
+            assert!(
+                msg.contains("invalid Avro schema"),
+                "expected registry message in error: {msg}"
+            );
+            assert!(
+                !msg.contains("compatibility level"),
+                "non-409 error must not print misleading compatibility prose: {msg}"
+            );
+            invalid.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn post_avro_schema_stops_retrying_on_shutdown_with_real_error() {
+            let mut server = Server::new_async().await;
+            let _always_500 = server
+                .mock("POST", "/subjects/outage-value/versions")
+                .with_status(500)
+                .with_body(r#"{"error_code":50002,"message":"Register operation timed out"}"#)
+                .expect_at_least(1)
+                .create_async()
+                .await;
+
+            let cfg = test_kafka_config(Some(server.url()), None);
+            // Already cancelled before call: first attempt still runs and returns
+            // the actual HTTP 500 / 50002 error instead of looping forever.
+            let (_tx, rx) = tokio::sync::watch::channel(true);
+
+            let err = post_avro_schema_with_retry_cancellable(
+                &cfg,
+                "outage-value",
+                r#"{"type":"string"}"#,
+                rx,
+            )
+            .await
+            .expect_err("cancelled retry must surface the transient error");
+
+            let msg = format!("{err:#}");
+            assert!(msg.contains("500"), "expected HTTP 500 in error: {msg}");
+            assert!(
+                msg.contains("50002") && msg.contains("Register operation timed out"),
+                "expected real Confluent error detail in error: {msg}"
+            );
+        }
+
+        #[tokio::test]
+        async fn post_avro_schema_rejects_200_missing_id() {
+            let mut server = Server::new_async().await;
+            let _ok_no_id = server
+                .mock("POST", "/subjects/no-id-value/versions")
+                .with_status(200)
+                .with_body(r#"{"unexpected":true}"#)
+                .expect(1)
+                .create_async()
+                .await;
+
+            let cfg = test_kafka_config(Some(server.url()), None);
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+
+            let err = post_avro_schema_with_retry_cancellable(
+                &cfg,
+                "no-id-value",
+                r#"{"type":"string"}"#,
+                rx,
+            )
+            .await
+            .expect_err("200 response missing id must fail");
+
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("without a schema id") && msg.contains("unexpected"),
+                "expected diagnostic body in error: {msg}"
+            );
+        }
+
+        #[tokio::test]
+        async fn post_avro_schema_rejects_malformed_url_immediately_as_user_error() {
+            for bad_url in ["", "localhost:8081", "ftp://registry.local:8081", "http://"] {
+                let cfg = test_kafka_config(Some(bad_url.to_string()), None);
+                let (_tx, rx) = tokio::sync::watch::channel(false);
+                let err = post_avro_schema_with_retry_cancellable(
+                    &cfg,
+                    "bad.url-value",
+                    r#"{"type":"string"}"#,
+                    rx,
+                )
+                .await
+                .expect_err("malformed schema_registry_url must fail fast");
+
+                assert!(
+                    !err.is_internal(),
+                    "malformed schema_registry_url '{bad_url}' should be a user error, got: {err:#}"
+                );
+                assert!(
+                    !err.is_retriable(),
+                    "malformed schema_registry_url '{bad_url}' must not be retriable"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn post_avro_schema_encodes_semicolons_and_spaces_in_subject() {
+            let mut server = Server::new_async().await;
+            let mock = server
+                .mock("POST", "/subjects/sub%3Bmatrix%20name-value/versions")
+                .with_status(200)
+                .with_body(r#"{"id":77}"#)
+                .expect(1)
+                .create_async()
+                .await;
+
+            // Query string / fragment on base URL must not corrupt the path.
+            let cfg = test_kafka_config(Some(format!("{}/?ignored=1#frag", server.url())), None);
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+
+            let id = post_avro_schema_with_retry_cancellable(
+                &cfg,
+                "sub;matrix name-value",
+                r#"{"type":"string"}"#,
+                rx,
+            )
+            .await
+            .expect("encoded subject must match");
+
+            assert_eq!(id, 77);
+            mock.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn post_avro_schema_does_not_retry_401_403_501_and_retries_503() {
+            let mut server = Server::new_async().await;
+            for (status, subject, expect_user_err) in [
+                (401, "unauth-value", true),
+                (403, "forbidden-value", true),
+                (501, "not-impl-value", false),
+            ] {
+                let mock = server
+                    .mock("POST", format!("/subjects/{subject}/versions").as_str())
+                    .with_status(status)
+                    .with_body("rejected")
+                    .expect(1)
+                    .create_async()
+                    .await;
+                let cfg = test_kafka_config(Some(server.url()), None);
+                let (_tx, rx) = tokio::sync::watch::channel(false);
+                let err = post_avro_schema_with_retry_cancellable(
+                    &cfg,
+                    subject,
+                    r#"{"type":"string"}"#,
+                    rx,
+                )
+                .await
+                .expect_err("non-retriable status must fail immediately");
+                assert_eq!(
+                    !err.is_internal(),
+                    expect_user_err,
+                    "HTTP {status} user-error classification mismatch: {err:#}"
+                );
+                mock.assert_async().await;
+            }
+
+            let unavailable = server
+                .mock("POST", "/subjects/flaky-value/versions")
+                .with_status(503)
+                .with_body("service unavailable")
+                .expect(1)
+                .create_async()
+                .await;
+            let ok = server
+                .mock("POST", "/subjects/flaky-value/versions")
+                .with_status(200)
+                .with_body(r#"{"id":123}"#)
+                .expect(1)
+                .create_async()
+                .await;
+            let cfg = test_kafka_config(Some(server.url()), None);
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            let id = post_avro_schema_with_retry_cancellable(
+                &cfg,
+                "flaky-value",
+                r#"{"type":"string"}"#,
+                rx,
+            )
+            .await
+            .expect("503 must retry and succeed");
+            assert_eq!(id, 123);
+            unavailable.assert_async().await;
+            ok.assert_async().await;
+        }
+
+        #[test]
+        fn format_registry_error_body_handles_empty_and_truncates_long_bodies() {
+            assert_eq!(format_registry_error_body("   "), "<empty response body>");
+            let long = "x".repeat(MAX_ERROR_BODY_CHARS + 50);
+            let formatted = format_registry_error_body(&long);
+            assert!(formatted.ends_with("... (truncated)"));
+            assert_eq!(
+                formatted.len(),
+                MAX_ERROR_BODY_CHARS + "... (truncated)".len()
+            );
         }
     }
 }
