@@ -6,6 +6,7 @@
 pub mod broadcast;
 pub mod checkpointable;
 pub mod coalesce;
+pub mod egress_guard;
 pub mod external_handlers;
 pub mod filter;
 pub mod inspect;

@@ -2,6 +2,7 @@ use crate::data::RowKind;
 use crate::error::StreamlingError;
 use crate::formats::json::{FromArrowToJsonConverter, JsonToArrowConverter};
 use crate::formats::{FromArrowConverter, ToArrowConverter};
+use crate::operators::egress_guard::{EgressGuard, find_refusal};
 use crate::retry::retry_if_retriable_until_cancelled;
 use crate::utils::batch::enrich_batch_with_metadata;
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
@@ -47,6 +48,7 @@ pub struct ExternalHandlerConfig {
     pub schema_override: Option<BTreeMap<String, Option<String>>>,
     pub buffer_size: u32,
     pub metric_metadata_id: String,
+    pub egress_guard: Option<EgressGuard>,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Hash)]
@@ -239,7 +241,8 @@ impl ExecutionPlan for ExternalHandlerExec {
             false,
             true,
             Some(self.config.metric_metadata_id.clone()),
-        );
+            self.config.egress_guard.clone(),
+        )?;
 
         let task_wait = TaskWaitMeter::claim(&context);
         let input_stream = self.input.execute(partition, context)?;
@@ -427,18 +430,24 @@ impl ExternalHandlerClient {
         skip_on_error: bool,
         is_output_expected: bool,
         metric_metadata_id: Option<String>,
-    ) -> Self {
+        egress_guard: Option<EgressGuard>,
+    ) -> crate::error::Result<Self> {
         let one_row_per_request = one_row_per_request.unwrap_or(DEFAULT_ONE_ROW_PER_REQUEST);
         let payload_version = payload_version.unwrap_or(DEFAULT_PAYLOAD_VERSION);
 
-        let client = reqwest::Client::builder()
+        let mut client_builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(operator_timeout_sec as u64))
             .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(20))
             .pool_max_idle_per_host(4)
-            .tcp_keepalive(Duration::from_secs(15))
-            .build()
-            .expect("failed to build HTTP client");
+            .tcp_keepalive(Duration::from_secs(15));
+        if let Some(guard) = egress_guard {
+            guard
+                .check_url(&url)
+                .map_err(|e| StreamlingError::user(e.to_string()))?;
+            client_builder = guard.install(client_builder);
+        }
+        let client = client_builder.build().expect("failed to build HTTP client");
 
         let mut headers = if let Some(headers) = &headers {
             // Converting to HashMap since reqwest expects it
@@ -475,7 +484,7 @@ impl ExternalHandlerClient {
             "skip_on_error is not compatible with output-producing handlers"
         );
 
-        Self {
+        Ok(Self {
             schema,
             url,
             client,
@@ -489,7 +498,7 @@ impl ExternalHandlerClient {
             to_json_converter,
             is_output_expected,
             metric_metadata_id,
-        }
+        })
     }
 
     fn create_request_builder(&self) -> reqwest::RequestBuilder {
@@ -536,6 +545,18 @@ impl ExternalHandlerClient {
                         .send()
                         .await
                         .map_err(|e| {
+                            // Retrying cannot make a refused destination acceptable.
+                            if let Some(refusal) = find_refusal(&e) {
+                                self.record_http_request_metric(
+                                    metrics_recorder.as_ref(),
+                                    "non_retriable_error",
+                                    "blocked_destination",
+                                    request_started_at,
+                                );
+                                return StreamlingError::user(format!(
+                                    "{operation_name}: {refusal}"
+                                ));
+                            }
                             let status_class = if e.is_timeout() {
                                 "timeout"
                             } else {
@@ -919,8 +940,9 @@ mod tests {
 
     mod test_helpers {
         use super::*;
-        use axum::extract::State;
+        use axum::extract::{RawQuery, State};
         use axum::http::StatusCode;
+        use axum::http::header::{HeaderName, LOCATION};
         use axum::routing::post;
         use axum::{Json, Router};
         use serde::{Deserialize, Serialize};
@@ -1054,6 +1076,7 @@ mod tests {
                     post(http_handler_retriable_error),
                 )
                 .route("/handler_slow_batch", post(http_handler_slow_batch))
+                .route("/redirect", post(http_handler_redirect))
                 .with_state(state.clone());
 
             let port = find_available_port().unwrap();
@@ -1170,6 +1193,16 @@ mod tests {
 
         pub const SLOW_HANDLER_DELAY: Duration = Duration::from_millis(40);
 
+        /// Redirects (307, keeping the POST) to the URL given as the raw query.
+        async fn http_handler_redirect(
+            RawQuery(target): RawQuery,
+        ) -> (StatusCode, [(HeaderName, String); 1]) {
+            (
+                StatusCode::TEMPORARY_REDIRECT,
+                [(LOCATION, target.unwrap_or_default())],
+            )
+        }
+
         async fn http_handler_slim_test_message_batch_with_envelope(
             State(state): State<HttpAppState>,
             Json(payloads): Json<Vec<SlimTestMessageEnvelope>>,
@@ -1222,7 +1255,9 @@ mod tests {
             false,
             true,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1271,7 +1306,9 @@ mod tests {
             false,
             true,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1320,7 +1357,9 @@ mod tests {
             false,
             true,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1369,7 +1408,9 @@ mod tests {
             false,
             true,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1419,7 +1460,9 @@ mod tests {
             false,
             true,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             TestMessage::schema(),
@@ -1467,7 +1510,9 @@ mod tests {
             false,
             true,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1514,7 +1559,9 @@ mod tests {
             false,
             false,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1571,7 +1618,9 @@ mod tests {
             true,
             false,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1607,7 +1656,9 @@ mod tests {
             true,
             false,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1641,7 +1692,9 @@ mod tests {
             true,
             false,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1677,7 +1730,9 @@ mod tests {
             false,
             false,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1697,6 +1752,122 @@ mod tests {
             result.is_err(),
             "expected timeout since retries should continue forever on connection errors"
         );
+    }
+
+    fn guarded_client(
+        url: String,
+        allowed_private_hosts: &[&str],
+        skip_on_error: bool,
+    ) -> crate::error::Result<ExternalHandlerClient> {
+        ExternalHandlerClient::new(
+            SlimTestMessage::schema(),
+            url,
+            None,
+            Some(true),
+            Some(0),
+            DEFAULT_TRIGGER_MAX_COUNT,
+            2,
+            None,
+            skip_on_error,
+            !skip_on_error,
+            None,
+            Some(EgressGuard::new(allowed_private_hosts)),
+        )
+    }
+
+    fn one_row_batch() -> RecordBatch {
+        RecordBatch::try_new(
+            SlimTestMessage::schema(),
+            vec![
+                Arc::new(StringArray::from(vec!["1"])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["alpha"])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["i"])) as ArrayRef,
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn guard_refuses_private_ip_literal_before_dialing() {
+        for url in ["http://10.100.0.1/", "http://[::1]:8080/hook"] {
+            let err = match guarded_client(url.to_string(), &[], false) {
+                Ok(_) => panic!("{url} must be refused at construction"),
+                Err(err) => err,
+            };
+            assert!(!err.is_retriable(), "{url}: {err}");
+            assert!(
+                err.to_string()
+                    .contains("resolves to a private or internal address"),
+                "{url}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_refuses_hostname_resolving_to_loopback_without_retrying() {
+        let (http_server_address, http_server_state) = start_http_server().await;
+        let port = http_server_address.0.rsplit(':').next().unwrap();
+        let url = format!("http://localhost:{port}/handler_slim_test_message");
+
+        // Skip mode retries transport failures forever, so it must not swallow
+        // or retry a refusal either.
+        for skip_on_error in [false, true] {
+            let client = guarded_client(url.clone(), &[], skip_on_error).unwrap();
+            let err = tokio::time::timeout(
+                Duration::from_secs(10),
+                client.execute_with_stats(one_row_batch()),
+            )
+            .await
+            .expect("a refused destination must fail, not retry")
+            .err()
+            .expect("a refused destination must fail");
+            assert!(
+                err.to_string()
+                    .contains("refusing to send to localhost: resolves to a private"),
+                "skip_on_error={skip_on_error}: {err}"
+            );
+        }
+        assert_eq!(http_server_state.total_requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn guard_allows_allowlisted_private_host() {
+        let (http_server_address, http_server_state) = start_http_server().await;
+        let port = http_server_address.0.rsplit(':').next().unwrap();
+        let client = guarded_client(
+            format!("http://localhost:{port}/handler_slim_test_message"),
+            &["LOCALHOST."],
+            false,
+        )
+        .unwrap();
+
+        let batch = client.execute(one_row_batch()).await.unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(http_server_state.total_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn guard_refuses_redirect_to_private_ip_literal() {
+        let (http_server_address, http_server_state) = start_http_server().await;
+        let port = http_server_address.0.rsplit(':').next().unwrap();
+        let client = guarded_client(
+            format!(
+                "http://localhost:{port}/redirect?http://127.0.0.1:{port}/handler_slim_test_message"
+            ),
+            &["localhost"],
+            false,
+        )
+        .unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(10), client.execute(one_row_batch()))
+            .await
+            .expect("a refused redirect must fail, not retry")
+            .expect_err("a refused redirect must fail");
+        assert!(
+            err.to_string().contains("refusing to send to 127.0.0.1"),
+            "{err}"
+        );
+        assert_eq!(http_server_state.total_requests(), 0);
     }
 
     /// A slow endpoint is the handler's own work, not upstream wait. Under a
@@ -1748,6 +1919,7 @@ mod tests {
                 // One batch per request round, so the requests run back to back.
                 buffer_size: 1,
                 metric_metadata_id: node_id.to_string(),
+                egress_guard: None,
             },
         ));
         let wrapping = Arc::new(WrappingExec::new(

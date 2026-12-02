@@ -551,6 +551,12 @@ following key features:
     parameter).
   - Integrates with Streamling's checkpointing system.
 
+- **Destination Guard** (applies to the HTTP handler transform and the Webhook sink):
+  - Off by default. With `external_http_handler.block_private_destinations: true`, requests to loopback, private,
+    link-local, shared, multicast, or reserved addresses are refused, whether the URL names an IP directly, a host that
+    resolves to one, or a redirect target. A refusal fails the node instead of being retried.
+  - `external_http_handler.allowed_private_hosts` (list or comma-separated string) exempts exact host names.
+
 Sample configuration:
 
 ```yaml
