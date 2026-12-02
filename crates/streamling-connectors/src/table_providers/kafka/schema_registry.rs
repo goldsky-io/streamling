@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use futures::future::try_join_all;
@@ -20,6 +21,10 @@ type IdToVersionMap = Arc<HashMap<u32, u32>>;
 /// callers that miss for the same subject share one HTTP fetch instead of stampeding the registry.
 type SubjectCacheSlot = Arc<OnceCell<IdToVersionMap>>;
 
+/// How long a writer id confirmed absent stays memoized before the next message re-reads the
+/// subject. Bounds how long a re-registered (restored) version is decoded with the stale reader.
+const ABSENT_WRITER_TTL: Duration = Duration::from_secs(300);
+
 /// Read-only wrapper over the schema registry that resolves a `(subject, schema_id)` pair to its
 /// subject-local version number. Used to decide whether a writer schema is newer than a reader
 /// schema for the same subject, without depending on monotonically-increasing global IDs.
@@ -30,9 +35,11 @@ type SubjectCacheSlot = Arc<OnceCell<IdToVersionMap>>;
 pub struct SubjectVersionsClient {
     settings: SrSettings,
     cache: DashMap<String, SubjectCacheSlot>,
-    /// `(subject, id)` pairs confirmed absent from the active list after a fresh fetch, so a
-    /// stream of messages framed with a soft-deleted id does not re-fetch on every message.
-    absent_after_refresh: DashMap<(String, u32), ()>,
+    /// `(subject, id)` pairs confirmed absent from the active list after a fresh fetch, with the
+    /// fetch time. Saves a re-fetch per message for a soft-deleted id; expires after
+    /// `absent_ttl` so a restored version is picked up as ahead.
+    absent_after_refresh: DashMap<(String, u32), Instant>,
+    absent_ttl: Duration,
 }
 
 impl SubjectVersionsClient {
@@ -41,6 +48,7 @@ impl SubjectVersionsClient {
             settings,
             cache: DashMap::new(),
             absent_after_refresh: DashMap::new(),
+            absent_ttl: ABSENT_WRITER_TTL,
         }
     }
 
@@ -73,7 +81,11 @@ impl SubjectVersionsClient {
         id: u32,
     ) -> streamling_core::error::Result<Option<u32>> {
         let key = (subject.to_owned(), id);
-        if self.absent_after_refresh.contains_key(&key) {
+        if self
+            .absent_after_refresh
+            .get(&key)
+            .is_some_and(|at| at.elapsed() < self.absent_ttl)
+        {
             return Ok(None);
         }
         let map = Self::fetch_subject_map(&self.settings, subject).await?;
@@ -81,14 +93,21 @@ impl SubjectVersionsClient {
         self.cache
             .insert(subject.to_owned(), Arc::new(OnceCell::new_with(Some(map))));
         if version.is_none() {
-            self.absent_after_refresh.insert(key, ());
-            tracing::warn!(
-                subject,
-                writer_schema_id = id,
-                "writer schema id is not an active version of the subject (soft-deleted or \
-                 registered under another subject); decoding it against the reader schema. \
-                 Logged once per subject and id."
-            );
+            if self
+                .absent_after_refresh
+                .insert(key, Instant::now())
+                .is_none()
+            {
+                tracing::warn!(
+                    subject,
+                    writer_schema_id = id,
+                    "writer schema id is not an active version of the subject (soft-deleted or \
+                     registered under another subject); decoding it against the reader schema. \
+                     Logged once per subject and id."
+                );
+            }
+        } else {
+            self.absent_after_refresh.remove(&key);
         }
         Ok(version)
     }
@@ -137,6 +156,7 @@ impl SubjectVersionsClient {
             settings: SrSettings::new("http://test.invalid".to_string()),
             cache,
             absent_after_refresh: DashMap::new(),
+            absent_ttl: ABSENT_WRITER_TTL,
         }
     }
 }
@@ -496,6 +516,35 @@ mod tests {
             );
         }
         m.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn is_writer_schema_ahead_detects_restored_writer_after_absent_ttl() {
+        // Re-registering a soft-deleted schema adds a new version with the same global id. Once
+        // the absent memo expires, the restored writer must be ahead so the pod refetches it as
+        // the reader instead of silently dropping its fields.
+        let mut server = Server::new_async().await;
+        let subject = "lyra-value";
+        let before = mock_active_versions(&mut server, subject, &[724, 859], 2).await;
+        let mut client = SubjectVersionsClient::new(mk_settings(&server));
+        client.absent_ttl = Duration::ZERO;
+
+        assert!(
+            !is_writer_schema_ahead(&client, subject, 6217, 859)
+                .await
+                .unwrap()
+        );
+        before.assert_async().await;
+        before.remove_async().await;
+
+        let after = mock_active_versions(&mut server, subject, &[724, 859, 6217], 1).await;
+        assert!(
+            is_writer_schema_ahead(&client, subject, 6217, 859)
+                .await
+                .unwrap(),
+            "restored writer at v3 must be ahead of reader v2 once the memo expires"
+        );
+        after.assert_async().await;
     }
 
     #[tokio::test]
