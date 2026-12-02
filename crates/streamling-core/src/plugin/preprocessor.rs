@@ -24,9 +24,10 @@ pub const TOPOLOGY_RESPONSE_TIMEOUT_SECS_OPTION: &str = "topology_response_timeo
 /// preprocessors legitimately make API calls.
 const DEFAULT_TOPOLOGY_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// A plugin that closed its output is ending, so its exit reason is worth a
-/// short wait, but a plugin that keeps running must not park startup.
-const CLOSED_OUTPUT_EXIT_GRACE: Duration = Duration::from_secs(5);
+/// How long the host waits for a plugin to exit once it should be ending:
+/// after it closed its output (to report its exit reason) or after Terminate
+/// following its answer. A plugin that keeps running must not park startup.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
 
 pub struct PluginPreprocessorAdapter {
     app_config: AppConfig,
@@ -170,18 +171,17 @@ async fn exchange_topology(
         // A plugin normally drops its output sender only when its execution
         // ends, but a buggy one can drop it and keep running.
         Err(RecvTimeoutError::Disconnected) => {
-            let outcome =
-                match tokio::time::timeout(CLOSED_OUTPUT_EXIT_GRACE, execution_handle).await {
-                    Ok(Ok(Ok(()))) => "it exited cleanly".to_string(),
-                    Ok(Ok(Err(e))) => format!("it failed: {}", e),
-                    Ok(Err(e)) => format!("it panicked: {}", e),
-                    // Dropping the handle aborts the task; Terminate reaches a
-                    // plugin blocked in a synchronous wait, which abort cannot.
-                    Err(_) => {
-                        let _ = input_sender.try_send(NonExhaustive::new(PluginMsg::Terminate));
-                        format!("it did not exit within {:?}", CLOSED_OUTPUT_EXIT_GRACE)
-                    }
-                };
+            let outcome = match tokio::time::timeout(EXIT_GRACE, execution_handle).await {
+                Ok(Ok(Ok(()))) => "it exited cleanly".to_string(),
+                Ok(Ok(Err(e))) => format!("it failed: {}", e),
+                Ok(Err(e)) => format!("it panicked: {}", e),
+                // Dropping the handle aborts the task; Terminate reaches a
+                // plugin blocked in a synchronous wait, which abort cannot.
+                Err(_) => {
+                    let _ = input_sender.try_send(NonExhaustive::new(PluginMsg::Terminate));
+                    format!("it did not exit within {:?}", EXIT_GRACE)
+                }
+            };
             return Err(PreprocessorError::PluginError(format!(
                 "Preprocessor '{}' closed its output without a topology response; {}",
                 plugin_type, outcome
@@ -207,10 +207,25 @@ async fn exchange_topology(
         Duration::from_secs(5),
     );
 
-    execution_handle
-        .await
-        .map_err(|e| PreprocessorError::PluginError(format!("Plugin execution panicked: {}", e)))?
-        .map_err(|e| PreprocessorError::PluginError(format!("Plugin execution failed: {}", e)))?;
+    // The answer already arrived, so a plugin that ignores Terminate is
+    // dropped (aborting its task) rather than failing startup.
+    match tokio::time::timeout(EXIT_GRACE, execution_handle).await {
+        Ok(joined) => {
+            joined
+                .map_err(|e| {
+                    PreprocessorError::PluginError(format!("Plugin execution panicked: {}", e))
+                })?
+                .map_err(|e| {
+                    PreprocessorError::PluginError(format!("Plugin execution failed: {}", e))
+                })?;
+        }
+        Err(_) => warn!(
+            preprocessor_id = %plugin_type,
+            "Preprocessor '{}' did not exit within {:?} of Terminate; cancelling it",
+            plugin_type,
+            EXIT_GRACE
+        ),
+    }
 
     Ok(result_config)
 }
@@ -544,6 +559,51 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("did not exit within 5s"), "{err}");
+
+        dropped_rx
+            .await
+            .expect_err("the execution future is cancelled, not completed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preprocessor_ignoring_terminate_after_answering_is_cancelled() {
+        let channels = create_channels_with_caps(1, 1, 1);
+        let input_receiver = channels.input.receiver.clone();
+        let output_sender = channels.output.sender.clone();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        let execution_future: ExecutionFuture = Box::pin(async move {
+            let _dropped_on_cancel = dropped_tx;
+            let _input_receiver = input_receiver.clone();
+            let _output_sender = output_sender.clone();
+            tokio::task::spawn_blocking(move || {
+                let msg = input_receiver.recv().map_err(|e| e.to_string())?;
+                let Ok(PluginMsg::Topology { config }) = msg.into_enum() else {
+                    return Err("expected Topology".to_string());
+                };
+                output_sender
+                    .try_send(NonExhaustive::new(PluginMsg::Topology { config }))
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(60),
+            exchange_topology(
+                "deaf_preprocessor",
+                execution_future,
+                channels,
+                "topology".to_string(),
+                Duration::from_secs(120),
+            ),
+        )
+        .await
+        .expect("the host must not wait unbounded for a plugin that ignores Terminate")
+        .expect("the topology already arrived");
+        assert_eq!(result, "topology");
 
         dropped_rx
             .await
