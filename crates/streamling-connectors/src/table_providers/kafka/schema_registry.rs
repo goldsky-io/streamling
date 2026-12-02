@@ -82,6 +82,13 @@ impl SubjectVersionsClient {
             .insert(subject.to_owned(), Arc::new(OnceCell::new_with(Some(map))));
         if version.is_none() {
             self.absent_after_refresh.insert(key, ());
+            tracing::warn!(
+                subject,
+                writer_schema_id = id,
+                "writer schema id is not an active version of the subject (soft-deleted or \
+                 registered under another subject); decoding it against the reader schema. \
+                 Logged once per subject and id."
+            );
         }
         Ok(version)
     }
@@ -214,17 +221,7 @@ pub async fn is_writer_schema_ahead(
             .await?
         {
             Some(v) => v,
-            None => {
-                tracing::warn!(
-                    subject,
-                    reader_schema_id,
-                    writer_schema_id,
-                    "writer schema id is not an active version of the subject (soft-deleted or \
-                     registered under another subject) — restarting cannot fetch it as the \
-                     reader, falling through to Avro resolution against the reader schema."
-                );
-                return Ok(false);
-            }
+            None => return Ok(false),
         },
     };
     let reader_v = match versions_client
