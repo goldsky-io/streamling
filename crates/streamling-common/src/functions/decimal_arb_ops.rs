@@ -704,9 +704,14 @@ decimal_arb_cmp_op!(DecimalArbGteFunc, "decimal_arb_gte", |o: Ordering| o
 /// extension metadata. Without
 /// the metadata the function errors — the caller must thread the metadata
 /// through (see `postgres/projection.rs` for the typical wiring).
+///
+/// [`DecimalArbToStringFunc::compact`] (`decimal_arb_to_compact_string`)
+/// renders [`DecimalArbValue::to_compact_string`] instead, for sinks with
+/// `compact_decimals` set.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct DecimalArbToStringFunc {
     signature: Signature,
+    compact: bool,
 }
 
 impl Default for DecimalArbToStringFunc {
@@ -717,6 +722,14 @@ impl Default for DecimalArbToStringFunc {
 
 impl DecimalArbToStringFunc {
     pub fn new() -> Self {
+        Self::with_form(false)
+    }
+
+    pub fn compact() -> Self {
+        Self::with_form(true)
+    }
+
+    fn with_form(compact: bool) -> Self {
         Self {
             // Accept LargeBinary; the field-metadata check happens in
             // invoke_with_args because Signature can't introspect metadata.
@@ -724,13 +737,18 @@ impl DecimalArbToStringFunc {
                 vec![TypeSignature::Exact(vec![DataType::LargeBinary])],
                 Volatility::Immutable,
             ),
+            compact,
         }
     }
 }
 
 impl ScalarUDFImpl for DecimalArbToStringFunc {
     fn name(&self) -> &str {
-        "decimal_arb_to_string"
+        if self.compact {
+            "decimal_arb_to_compact_string"
+        } else {
+            "decimal_arb_to_string"
+        }
     }
 
     fn signature(&self) -> &Signature {
@@ -796,7 +814,11 @@ impl ScalarUDFImpl for DecimalArbToStringFunc {
                 DecimalArbValue::from_canonical_bytes_at_scale(bytes, scale).map_err(|e| {
                     streamling_user_err!("decimal_arb_to_string: failed at row {}: {}", i, e)
                 })?;
-            builder.append_value(value.to_canonical_string());
+            builder.append_value(if self.compact {
+                value.to_compact_string()
+            } else {
+                value.to_canonical_string()
+            });
         }
 
         Ok(ColumnarValue::Array(Arc::new(builder.finish())))
@@ -3441,6 +3463,47 @@ mod tests {
         assert!(s.is_null(1));
         assert_eq!(s.value(2), "-0.0001");
         assert_eq!(s.value(3), "0");
+    }
+
+    #[test]
+    fn compact_variant_drops_fractional_trailing_zeros() {
+        let values = [Some("5"), Some("1000"), Some("1.5"), None, Some("0.123456789012345678")];
+        let arr = build_array(100, 18, &values);
+        let field = DecimalArbType::field("amount", 100, 18, true).unwrap();
+        let render = |func: DecimalArbToStringFunc| {
+            let args = ScalarFunctionArgs {
+                args: vec![ColumnarValue::Array(Arc::new(arr.clone()))],
+                arg_fields: vec![Arc::new(field.clone())],
+                number_rows: values.len(),
+                return_field: Arc::new(Field::new("out", DataType::Utf8, true)),
+                config_options: ::std::sync::Arc::new(
+                    ::datafusion::config::ConfigOptions::default(),
+                ),
+            };
+            let ColumnarValue::Array(out) = func.invoke_with_args(args).unwrap() else {
+                panic!("expected array");
+            };
+            let s = out.as_any().downcast_ref::<StringArray>().unwrap().clone();
+            (0..s.len())
+                .map(|i| (!s.is_null(i)).then(|| s.value(i).to_string()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(DecimalArbToStringFunc::compact().name(), "decimal_arb_to_compact_string");
+        assert_eq!(
+            render(DecimalArbToStringFunc::compact()),
+            vec![
+                Some("5".into()),
+                Some("1000".into()),
+                Some("1.5".into()),
+                None,
+                Some("0.123456789012345678".into()),
+            ]
+        );
+        assert_eq!(
+            render(DecimalArbToStringFunc::new())[0].as_deref(),
+            Some("5.000000000000000000"),
+            "the default form keeps the column scale"
+        );
     }
 
     #[test]
