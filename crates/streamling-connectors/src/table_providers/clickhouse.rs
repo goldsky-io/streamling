@@ -374,6 +374,19 @@ fn matching_close_paren(engine_full: &str, open: usize) -> Option<usize> {
     None
 }
 
+/// The column a `system.data_skipping_indices.expr` names, if it is a bare
+/// (optionally quoted) column rather than an expression.
+fn index_expr_column(expr: &str) -> Option<String> {
+    let expr = expr.trim();
+    for q in ['`', '"'] {
+        if let Some(name) = expr.strip_prefix(q).and_then(|e| e.strip_suffix(q)) {
+            return Some(name.to_string());
+        }
+    }
+    (!expr.is_empty() && expr.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+        .then(|| expr.to_string())
+}
+
 #[derive(Clone, Debug)]
 pub struct ClickHouseTableProvider {
     reference_name: String,
@@ -744,6 +757,22 @@ impl ClickHouseTableProvider {
             Some(pagination_config),
         );
         query_builder.set_is_deleted_column(inferred_is_deleted_column.clone());
+        if filter.is_some() {
+            match client.fetch_text_indexed_columns(&database_name, table_name) {
+                Ok(columns) => {
+                    if query_builder.rewrite_prefix_likes(&columns) {
+                        info!(
+                            "[{}] prefix LIKE on text-indexed column(s) {:?} pushed down as substring equality",
+                            reference_name, columns
+                        );
+                    }
+                }
+                Err(e) => warn!(
+                    "[{}] could not list text-indexed columns ({}); filter pushed down as written",
+                    reference_name, e
+                ),
+            }
+        }
         let state_store = Arc::new(ClickHouseSourceStateStore {
             reference_name: reference_name.clone(),
             state_backend,
@@ -2861,6 +2890,34 @@ impl ClickHouseClient {
         Ok(scalar.to_string())
     }
 
+    /// Columns of the table that carry a `text` skipping index on the bare
+    /// column (not on an expression of it).
+    pub fn fetch_text_indexed_columns(
+        &self,
+        database_name: &str,
+        table_name: &str,
+    ) -> streamling_core::error::Result<Vec<String>> {
+        let query = format!(
+            "SELECT expr FROM system.data_skipping_indices WHERE database = '{}' AND table = '{}' \
+             AND type = 'text' FORMAT TabSeparated",
+            database_name, table_name
+        );
+        let bytes = block_on(async {
+            let response_result = self.send_query(reqwest::Method::GET, query.as_str()).await;
+            self.process_http_response(response_result, query.as_str(), "text indexes")
+                .await
+        })?;
+        let body = String::from_utf8_lossy(&bytes);
+        if CLICKHOUSE_ERROR_RE.is_match(&body) {
+            return Err(streamling_err!(
+                "ClickHouse returned an error body while listing text indexes of '{}': {}",
+                table_name,
+                body.lines().next().unwrap_or_default()
+            ));
+        }
+        Ok(body.lines().filter_map(index_expr_column).collect())
+    }
+
     pub async fn fetch_max_sorting_key(
         &self,
         table_name: &str,
@@ -4181,6 +4238,14 @@ mod tests {
             .expect("plain variant should parse");
         assert_eq!(d.version_column.as_deref(), Some("insert_time"));
         assert_eq!(d.is_deleted_column, None);
+    }
+
+    #[test]
+    fn index_expr_column_accepts_only_bare_columns() {
+        assert_eq!(index_expr_column("topics").as_deref(), Some("topics"));
+        assert_eq!(index_expr_column("`my col`").as_deref(), Some("my col"));
+        assert_eq!(index_expr_column("lower(topics)"), None);
+        assert_eq!(index_expr_column("a || b"), None);
     }
 
     #[test]

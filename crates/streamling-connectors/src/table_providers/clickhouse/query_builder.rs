@@ -83,7 +83,7 @@ impl ClickHouseQueryBuilder {
             query: String::new(),
             table_name,
             columns,
-            where_clause: where_clause.map(|w| rewrite_prefix_likes(&w).into_owned()),
+            where_clause,
             pagination_config: config,
             current_keyset: None,
             sort_key_range_upper_bound: None,
@@ -107,6 +107,18 @@ impl ClickHouseQueryBuilder {
     pub fn set_is_deleted_column(&mut self, col: Option<String>) -> &mut Self {
         self.is_deleted_column = col;
         self
+    }
+
+    /// Apply [`rewrite_prefix_likes`] for `columns` to the filter. Returns
+    /// whether anything was rewritten.
+    pub fn rewrite_prefix_likes(&mut self, columns: &[String]) -> bool {
+        if let Some(filter) = &self.where_clause
+            && let Cow::Owned(rewritten) = rewrite_prefix_likes(filter, columns)
+        {
+            self.where_clause = Some(rewritten);
+            return true;
+        }
+        false
     }
 
     /// The virtual `_gs_op` column: 'i' for a live row, 'd' for a tombstone.
@@ -211,16 +223,21 @@ impl ClickHouseQueryBuilder {
     }
 }
 
-/// Rewrite every `<column> LIKE '<prefix>%'` in a pushed-down filter to the
-/// equivalent `(substring(<column>, 1, <prefix bytes>) = '<prefix>')`.
+/// Rewrite every `<column> LIKE '<prefix>%'` whose column is in `columns` to
+/// the equivalent `(substring(<column>, 1, <prefix bytes>) = '<prefix>')`.
 ///
-/// With a pure-prefix LIKE in the filter, ClickHouse stopped pruning by the
-/// filter's own `block_number` bounds and archive reads timed out; the
-/// `substring` form prunes.
+/// Callers pass only the columns that carry a `text` skipping index. For a
+/// pure-prefix LIKE, ClickHouse's analysis of that index can run for minutes
+/// before any data is read, and the index ignores `substring`. Any other column
+/// keeps its LIKE, which unlike `substring` still prunes by primary key and
+/// ngram/token indexes.
 ///
 /// Only a bare column operand and a literal with no wildcard but the trailing
 /// `%` and no escapes is rewritten; anything else is left untouched.
-fn rewrite_prefix_likes(filter: &str) -> Cow<'_, str> {
+fn rewrite_prefix_likes<'a>(filter: &'a str, columns: &[String]) -> Cow<'a, str> {
+    if columns.is_empty() {
+        return Cow::Borrowed(filter);
+    }
     let Some(tokens) = lex(filter) else {
         return Cow::Borrowed(filter);
     };
@@ -242,6 +259,12 @@ fn rewrite_prefix_likes(filter: &str) -> Cow<'_, str> {
         let Some(first) = column_start(filter, &tokens, k) else {
             continue;
         };
+        if !columns
+            .iter()
+            .any(|c| c == tokens[k - 1].ident_name(filter))
+        {
+            continue;
+        }
         if first > 0 {
             let before = &tokens[first - 1];
             if !(before.is_punct(b'(')
@@ -274,6 +297,7 @@ enum TokenKind {
     Word,
     QuotedIdent,
     Str,
+    Heredoc,
     Punct(u8),
 }
 
@@ -295,6 +319,14 @@ impl Token {
 
     fn is_logical(&self, src: &str) -> bool {
         self.is_word(src, "AND") || self.is_word(src, "OR")
+    }
+
+    /// The identifier this token names, without its quotes.
+    fn ident_name<'a>(&self, src: &'a str) -> &'a str {
+        match self.kind {
+            TokenKind::QuotedIdent => &src[self.start + 1..self.end - 1],
+            _ => &src[self.start..self.end],
+        }
     }
 
     fn is_column_part(&self, src: &str) -> bool {
@@ -332,7 +364,8 @@ fn pure_prefix<'a>(src: &'a str, tok: &Token) -> Option<&'a str> {
 }
 
 /// ClickHouse-flavoured lexer: just enough to tell code from string literals,
-/// quoted identifiers and comments. `None` on an unterminated quote or comment.
+/// heredocs, quoted identifiers and comments. `None` on an unterminated quote,
+/// heredoc or comment.
 fn lex(src: &str) -> Option<Vec<Token>> {
     let b = src.as_bytes();
     let mut tokens = Vec::new();
@@ -380,12 +413,19 @@ fn lex(src: &str) -> Option<Vec<Token>> {
                     TokenKind::QuotedIdent
                 }
             }
-            _ if c.is_ascii_alphanumeric() || c == b'_' || !c.is_ascii() => {
-                while i < b.len()
-                    && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || !b[i].is_ascii())
-                {
-                    i += 1;
+            b'$' => match heredoc_tag_len(&b[i..]) {
+                Some(n) => {
+                    let tag = &src[i..i + n];
+                    i += n + src[i + n..].find(tag)? + n;
+                    TokenKind::Heredoc
                 }
+                None => {
+                    i = word_end(b, i);
+                    TokenKind::Word
+                }
+            },
+            _ if is_word_byte(c) => {
+                i = word_end(b, i);
                 TokenKind::Word
             }
             _ => {
@@ -400,6 +440,25 @@ fn lex(src: &str) -> Option<Vec<Token>> {
         });
     }
     Some(tokens)
+}
+
+fn is_word_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || !c.is_ascii()
+}
+
+fn word_end(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && is_word_byte(b[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// Length of the `$tag$` opening a heredoc at the start of `b`, if one does.
+fn heredoc_tag_len(b: &[u8]) -> Option<usize> {
+    let tag = b[1..]
+        .iter()
+        .position(|&c| !(c.is_ascii_alphanumeric() || c == b'_'))?;
+    (b[1 + tag] == b'$').then_some(tag + 2)
 }
 
 #[cfg(test)]
@@ -864,6 +923,10 @@ mod tests {
 
     const T0: &str = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
+    fn cols(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
     #[test]
     fn prefix_like_is_rewritten_to_substring_equality() {
         let filter = format!(
@@ -871,7 +934,7 @@ mod tests {
              AND address = '0x9216f67a276b4bf1d883c4ec24095c2bc53c2ef4' AND topics LIKE '{T0}%'"
         );
         assert_eq!(
-            rewrite_prefix_likes(&filter),
+            rewrite_prefix_likes(&filter, &cols(&["topics"])),
             format!(
                 "block_number >= 10156394 AND block_number <= 10176394 \
                  AND address = '0x9216f67a276b4bf1d883c4ec24095c2bc53c2ef4' \
@@ -882,6 +945,7 @@ mod tests {
 
     #[test]
     fn prefix_like_rewrite_handles_operand_and_boundary_shapes() {
+        let columns = cols(&["topics", "my col", "name", "a"]);
         for (filter, expected) in [
             (
                 "(topics like '0xa%' OR topics LIKE '0xbc%')",
@@ -902,12 +966,27 @@ mod tests {
                 "if((substring(a, 1, 1) = 'x'), 1, 0) = 1",
             ),
         ] {
-            assert_eq!(rewrite_prefix_likes(filter), expected, "filter: {filter}");
+            assert_eq!(
+                rewrite_prefix_likes(filter, &columns),
+                expected,
+                "filter: {filter}"
+            );
         }
     }
 
     #[test]
+    fn only_listed_columns_are_rewritten() {
+        let filter = "address LIKE '0x9%' AND Topics LIKE '0xb%' AND topics LIKE '0xa%'";
+        assert_eq!(
+            rewrite_prefix_likes(filter, &cols(&["topics"])),
+            "address LIKE '0x9%' AND Topics LIKE '0xb%' AND (substring(topics, 1, 3) = '0xa')"
+        );
+        assert_eq!(rewrite_prefix_likes(filter, &[]), filter);
+    }
+
+    #[test]
     fn non_prefix_or_ambiguous_likes_are_left_untouched() {
+        let columns = cols(&["topics"]);
         for filter in [
             // not a pure prefix
             format!("topics LIKE '{T0},%,%'"),
@@ -916,6 +995,7 @@ mod tests {
             "topics LIKE '0xa\\%%'".to_string(),
             "topics LIKE '0xa'".to_string(),
             "topics LIKE '0xa%' ESCAPE '!'".to_string(),
+            "topics LIKE $$0xa%$$".to_string(),
             // other operators
             "topics NOT LIKE '0xa%'".to_string(),
             "topics ILIKE '0xa%'".to_string(),
@@ -923,13 +1003,16 @@ mod tests {
             "lower(topics) LIKE '0xa%'".to_string(),
             "'a' || topics LIKE '0xa%'".to_string(),
             "topics LIKE '0xa%' = 1".to_string(),
-            // LIKE inside a literal or comment is not code
+            // LIKE inside a literal, heredoc or comment is not code
             "note = 'topics LIKE ''0xa%''' AND x = 1".to_string(),
+            "note = $$topics LIKE '0xa%'$$ AND x = 1".to_string(),
+            "note = $t$topics LIKE '0xa%'$t$ AND x = 1".to_string(),
             "x = 1 -- topics LIKE '0xa%'".to_string(),
-            // unterminated literal
+            // unterminated literal or heredoc
             "topics LIKE '0xa%".to_string(),
+            "note = $$x AND topics LIKE '0xa%'".to_string(),
         ] {
-            assert_eq!(rewrite_prefix_likes(&filter), filter.as_str());
+            assert_eq!(rewrite_prefix_likes(&filter, &columns), filter.as_str());
         }
     }
 
@@ -941,6 +1024,12 @@ mod tests {
             Some(format!("topics LIKE '{T0}%'")),
             None,
         );
+        assert!(!builder.rewrite_prefix_likes(&cols(&["address"])));
+        assert_eq!(
+            builder.where_clause(),
+            Some(format!("topics LIKE '{T0}%'").as_str())
+        );
+        assert!(builder.rewrite_prefix_likes(&cols(&["topics"])));
         let rewritten = format!("(substring(topics, 1, 66) = '{T0}')");
         assert_eq!(builder.where_clause(), Some(rewritten.as_str()));
         assert!(
