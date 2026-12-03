@@ -143,10 +143,9 @@ impl<'de> SerdeDeserialize<'de> for DynamicTableBackendType {
         match normalized.as_str() {
             "inmemory" => Ok(DynamicTableBackendType::InMemory),
             "postgres" => Ok(DynamicTableBackendType::Postgres),
-            _ => Err(DeError::custom(format!(
-                "invalid dynamic table backend_type '{}' (expected 'Postgres' or 'InMemory')",
-                s
-            ))),
+            _ => Err(DeError::custom(
+                "invalid dynamic table backend_type (expected 'Postgres' or 'InMemory')",
+            )),
         }
     }
 }
@@ -386,10 +385,9 @@ impl<'de> SerdeDeserialize<'de> for KafkaCompression {
             "none" => Ok(KafkaCompression::None),
             "gzip" => Ok(KafkaCompression::Gzip),
             "lz4" => Ok(KafkaCompression::Lz4),
-            other => Err(DeError::custom(format!(
-                "unknown Kafka compression `{}`; expected `none`, `gzip`, or `lz4`",
-                other
-            ))),
+            _ => Err(DeError::custom(
+                "unknown Kafka compression; expected `none`, `gzip`, or `lz4`",
+            )),
         }
     }
 }
@@ -418,10 +416,9 @@ impl<'de> SerdeDeserialize<'de> for ClickHouseCompression {
             "zstd" => Ok(ClickHouseCompression::Zstd),
             "gzip" => Ok(ClickHouseCompression::Gzip),
             "lz4" => Ok(ClickHouseCompression::Lz4),
-            other => Err(DeError::custom(format!(
-                "unknown ClickHouse compression `{}`; expected `none`, `gzip`, `zstd`, or `lz4`",
-                other
-            ))),
+            _ => Err(DeError::custom(
+                "unknown ClickHouse compression; expected `none`, `gzip`, `zstd`, or `lz4`",
+            )),
         }
     }
 }
@@ -451,9 +448,8 @@ impl<'de> SerdeDeserialize<'de> for GzipCompressionLevel {
         let level = u32::deserialize(deserializer)?;
         if level > Self::MAX {
             return Err(DeError::custom(format!(
-                "compression_level must be 0–{}, got {}",
-                Self::MAX,
-                level
+                "compression_level must be 0–{}",
+                Self::MAX
             )));
         }
         Ok(Self(level))
@@ -996,10 +992,13 @@ where
             } else {
                 serde_json::from_str::<Vec<ColumnDirective>>(trimmed)
                     .map(Some)
+                    // The serde_json message quotes the offending value.
                     .map_err(|e| {
                         D::Error::custom(format!(
-                            "failed to parse columns as JSON list of ColumnDirective: {}",
-                            e
+                            "failed to parse columns as JSON list of ColumnDirective: {:?} error at line {}, column {}",
+                            e.classify(),
+                            e.line(),
+                            e.column()
                         ))
                     })
             }

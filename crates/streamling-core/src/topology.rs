@@ -1295,32 +1295,36 @@ fn masked_config_error(error: config::ConfigError) -> crate::error::StreamlingEr
 /// Masks the value in a serde type mismatch or unknown enum variant. Any value
 /// in a topology may be a credential, and serde echoes the one it could not use.
 ///
+/// Only a message that starts with one of serde's markers is rewritten: a
+/// marker found further in may sit inside a quoted value. Custom messages carry
+/// no value, or one masked where they were built.
+///
 /// Depends on serde's message contract for `de::Error::invalid_type` and
 /// `invalid_value`: `invalid type: <unexpected>, expected <what>`, where
 /// `<unexpected>` is a kind word followed by the value in quotes or backticks
 /// (`string "x"`, ``integer `1` ``) or a bare kind (`sequence`); and for
 /// `unknown_variant`: ``unknown variant `<value>`, expected <variants>`` or
-/// ``unknown variant `<value>`, there are no variants``.
+/// ``unknown variant `<value>`, there are no variants``. The value precedes the
+/// last `, expected `, so masking up to it covers the whole value.
 fn mask_unexpected_value(message: &str) -> String {
     const UNKNOWN_VARIANT: &str = "unknown variant ";
-    if let Some(start) = message
-        .find(UNKNOWN_VARIANT)
-        .map(|at| at + UNKNOWN_VARIANT.len())
-        && let Some(end) = message[start..]
-            .rfind(", expected ")
-            .or_else(|| message[start..].rfind(", there are no variants"))
-            .map(|at| at + start)
-    {
-        return format!("{}[REDACTED]{}", &message[..start], &message[end..]);
+    const NO_VARIANTS: &str = ", there are no variants";
+    if let Some(rest) = message.strip_prefix(UNKNOWN_VARIANT) {
+        let tail = if rest.ends_with(NO_VARIANTS) {
+            NO_VARIANTS
+        } else {
+            rest.rfind(", expected ").map_or("", |at| &rest[at..])
+        };
+        return format!("{UNKNOWN_VARIANT}[REDACTED]{tail}");
     }
     for marker in ["invalid type: ", "invalid value: "] {
-        let Some(start) = message.find(marker).map(|at| at + marker.len()) else {
+        let Some(rest) = message.strip_prefix(marker) else {
             continue;
         };
-        let Some(end) = message[start..].rfind(", expected ").map(|at| at + start) else {
-            continue;
+        let Some(end) = rest.rfind(", expected ") else {
+            return format!("{marker}[REDACTED]");
         };
-        let unexpected = &message[start..end];
+        let unexpected = &rest[..end];
         let kind = unexpected
             .split(['`', '"'])
             .next()
@@ -1331,7 +1335,7 @@ fn mask_unexpected_value(message: &str) -> String {
         } else {
             format!("{kind} [REDACTED]")
         };
-        return format!("{}{masked}{}", &message[..start], &message[end..]);
+        return format!("{marker}{masked}{}", &rest[end..]);
     }
     message.to_string()
 }
@@ -1817,6 +1821,75 @@ sinks:
         assert!(
             rendered.contains("expected a map"),
             "cause lost: {rendered}"
+        );
+    }
+
+    #[test]
+    fn test_deserialize_error_masks_a_value_holding_a_diagnostic_marker() {
+        for headers in [
+            "sk-live-123 unknown variant `x`, expected a map",
+            "sk-live-123 invalid value: string \"x\", expected a map",
+        ] {
+            let yaml = format!(
+                r#"
+sources: {{}}
+transforms: {{}}
+sinks:
+  out:
+    type: webhook
+    from: src
+    url: https://example.com/hook
+    headers: '{headers}'
+"#
+            );
+            let error = PipelineTopology::load_from_string(&yaml).unwrap_err();
+            let rendered = format!("{error:?} {error}");
+
+            assert!(!rendered.contains("sk-live-123"), "leaked: {rendered}");
+            assert!(rendered.contains("headers"), "field lost: {rendered}");
+        }
+    }
+
+    #[test]
+    fn test_deserialize_error_hides_a_value_rejected_by_a_custom_deserializer() {
+        let yaml = r#"
+sources:
+  src: { type: kafka, topic: t, primary_key: id }
+transforms:
+  dt:
+    type: dynamic_table
+    backend_type: sk-live-backend-secret
+    backend_entity_name: tbl
+    time_column: updated_at
+sinks: {}
+"#;
+        let error = PipelineTopology::load_from_string(yaml).unwrap_err();
+        let rendered = format!("{error:?} {error}");
+
+        assert!(
+            !rendered.contains("sk-live-backend-secret"),
+            "leaked: {rendered}"
+        );
+        assert!(rendered.contains("backend_type"), "field lost: {rendered}");
+        assert!(
+            rendered.contains("expected 'Postgres' or 'InMemory'"),
+            "allowed values lost: {rendered}"
+        );
+    }
+
+    #[test]
+    fn test_deserialize_error_masks_a_wrong_typed_top_level_section() {
+        let yaml = r#"
+sources: "sk-live-section-secret"
+transforms: {}
+sinks: {}
+"#;
+        let error = PipelineTopology::load_from_string(yaml).unwrap_err();
+        let rendered = format!("{error:?} {error}");
+
+        assert!(
+            !rendered.contains("sk-live-section-secret"),
+            "leaked: {rendered}"
         );
     }
 
