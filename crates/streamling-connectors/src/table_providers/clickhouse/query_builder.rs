@@ -223,11 +223,17 @@ pub(super) fn index_bypass_eligible(filter: &str) -> bool {
     let Some(tokens) = lex(filter) else {
         return false;
     };
+    // A quoted identifier called as a function may be any function, so fail closed.
     let calls_text_search = tokens.windows(2).any(|w| {
-        w[0].kind == TokenKind::Word && w[1].is_punct(b'(') && {
-            let name = filter[w[0].start..w[0].end].to_ascii_lowercase();
-            name.contains("token") || name.contains("phrase") || name.starts_with("search")
-        }
+        w[1].is_punct(b'(')
+            && match w[0].kind {
+                TokenKind::QuotedIdent => true,
+                TokenKind::Word => {
+                    let name = filter[w[0].start..w[0].end].to_ascii_lowercase();
+                    name.contains("token") || name.contains("phrase") || name.starts_with("search")
+                }
+                _ => false,
+            }
     });
     !calls_text_search
         && tokens.windows(2).enumerate().any(|(k, w)| {
@@ -873,6 +879,8 @@ mod tests {
             "note = $$x$$ AND topics LIKE 'abc%'".to_string(),
             // a column named like a text-search function is not a call
             "tokens = 1 AND topics LIKE 'abc%'".to_string(),
+            // a quoted column is fine
+            "\"topics\" LIKE 'abc%' AND `address` = '0x1' AND \"x\" IN (1, 2)".to_string(),
         ] {
             assert!(index_bypass_eligible(&filter), "filter: {filter}");
         }
@@ -904,6 +912,8 @@ mod tests {
             "topics LIKE 'abc%' AND hasToken(topics, 'abc')".to_string(),
             "topics LIKE 'abc%' AND matchPhrase(topics, 'abc')".to_string(),
             "topics LIKE 'abc%' AND searchAny(topics, ['abc'])".to_string(),
+            "topics LIKE 'ABC%' AND \"hasPhrase\"(topics, 'abc def')".to_string(),
+            "topics LIKE 'ABC%' AND `hasPhrase` (topics, 'abc def')".to_string(),
             // LIKE inside a literal, heredoc or comment is not code
             "note = 'topics LIKE ''0xa%''' AND x = 1".to_string(),
             "note = $$topics LIKE '0xa%'$$ AND x = 1".to_string(),

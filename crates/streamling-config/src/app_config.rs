@@ -558,9 +558,11 @@ pub struct ClickHouseSourceConfig {
     /// source whose filter has a single-token prefix `LIKE '<prefix>%'` and no
     /// text-search function call (`hasPhrase`, `hasAnyTokens`, ...).
     /// Analysing a `splitByNonAlpha` text index for such a LIKE can take
-    /// minutes before any data is read. Unset by default; needs ClickHouse with
-    /// the `ignore_data_skipping_indices` setting. Override with
-    /// `STREAMLING__CLICKHOUSE_SOURCE__PREFIX_LIKE_IGNORED_INDEXES`.
+    /// minutes before any data is read. Unset by default. Needs ClickHouse with
+    /// the `ignore_data_skipping_indices` setting, and a source user allowed to
+    /// change it: not `readonly = 1`, unless its profile marks the setting
+    /// `CHANGEABLE_IN_READONLY`. Otherwise every query of the source fails.
+    /// Override with `STREAMLING__CLICKHOUSE_SOURCE__PREFIX_LIKE_IGNORED_INDEXES`.
     pub prefix_like_ignored_indexes: Option<String>,
 }
 
