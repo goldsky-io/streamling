@@ -3558,6 +3558,47 @@ impl KafkaSink {
 
         Ok((Arc::new(avro_schema), schema_id))
     }
+
+    /// Wait for startup initialization (`ensure_topic_and_schema_exist`) while
+    /// still observing terminal upstream errors on `data`.
+    ///
+    /// `ParallelSinkExec` prefetches `data` on a sibling task and forwards
+    /// upstream source/transform errors through the input stream rather than to
+    /// the app separately. Polling `data` concurrently during startup ensures a
+    /// prefetched upstream failure surfaces immediately (triggering pipeline
+    /// drain) even while Schema Registry registration is retrying a transient
+    /// outage.
+    ///
+    /// Buffers at most one `Ok(batch)` so backpressure into upstream stays
+    /// intact; if `data` ends cleanly (`None`), startup still completes and
+    /// `input_exhausted` prevents polling `data` again afterward.
+    async fn init_while_observing_input(
+        &self,
+        data: &mut SendableRecordBatchStream,
+    ) -> Result<(Option<RegisteredAvroSchema>, Option<RecordBatch>, bool)> {
+        let init_fut = self.ensure_topic_and_schema_exist();
+        tokio::pin!(init_fut);
+
+        let mut buffered_batch: Option<RecordBatch> = None;
+        let mut input_exhausted = false;
+
+        let registered_avro = loop {
+            if buffered_batch.is_some() || input_exhausted {
+                break init_fut.await?;
+            }
+            tokio::select! {
+                biased;
+                res = &mut init_fut => break res?,
+                next = data.next() => match next {
+                    Some(Ok(batch)) => buffered_batch = Some(batch),
+                    Some(Err(err)) => return Err(err),
+                    None => input_exhausted = true,
+                },
+            }
+        };
+
+        Ok((registered_avro, buffered_batch, input_exhausted))
+    }
 }
 
 #[async_trait]
@@ -3577,7 +3618,8 @@ impl DataSink for KafkaSink {
     ) -> Result<u64> {
         let mut row_count = 0;
 
-        let registered_avro = self.ensure_topic_and_schema_exist().await?;
+        let (registered_avro, mut buffered_batch, input_exhausted) =
+            self.init_while_observing_input(&mut data).await?;
 
         // One producer per write stream, inside SafeKafkaProducer so its
         // rdkafka teardown runs on a detached OS thread and can never deadlock
@@ -3606,7 +3648,17 @@ impl DataSink for KafkaSink {
             },
         };
 
-        while let Some(batch) = data.next().await.transpose()? {
+        loop {
+            let batch = if let Some(batch) = buffered_batch.take() {
+                batch
+            } else if input_exhausted {
+                break;
+            } else {
+                match data.next().await.transpose()? {
+                    Some(batch) => batch,
+                    None => break,
+                }
+            };
             let arrival_time_ms = now_ms();
 
             if batch.num_rows() != 0 {
@@ -4853,5 +4905,356 @@ mod kafka_sink_single_flight_tests {
         // not re-run initialization serially after the leader failed.
         get_mock.assert_async().await;
         post_conflict.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn kafka_sink_reuses_already_registered_schema_without_posting() {
+        let mut server = mockito::Server::new_async().await;
+        let topic = "ethereum.prism.raw_blocks.singleflight.reuse";
+        let subject = format!("{topic}-value");
+
+        let sink = mk_avro_sink(server.url(), topic);
+        let expected_avro_schema = post_process_avro_schema_for_writing(
+            to_avro(topic, &sink.schema.fields),
+            sink.primary_key.clone(),
+        );
+        let expected_schema_json = serde_json::to_string(&expected_avro_schema).unwrap();
+
+        let get_body = serde_json::json!({
+            "subject": subject,
+            "version": 3,
+            "id": 4242,
+            "schema": expected_schema_json,
+        });
+        let get_mock = server
+            .mock(
+                "GET",
+                format!("/subjects/{subject}/versions/latest").as_str(),
+            )
+            .with_status(200)
+            .with_header("content-type", "application/vnd.schemaregistry.v1+json")
+            .with_body(get_body.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        // Disallow POST: a sink with read-only Schema Registry permissions must
+        // start cleanly when the latest registered schema already matches.
+        let post_mock = server
+            .mock("POST", format!("/subjects/{subject}/versions").as_str())
+            .expect(0)
+            .create_async()
+            .await;
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let results = futures::future::join_all((0..4).map(|_| {
+            let sink = Arc::clone(&sink);
+            let barrier = Arc::clone(&barrier);
+            async move {
+                barrier.wait().await;
+                sink.ensure_avro_schema_exists().await
+            }
+        }))
+        .await;
+
+        for result in results {
+            let (schema, id) = result
+                .expect("all concurrent partitions should reuse the existing schema")
+                .expect("Avro sink must return reused schema and id");
+            assert_eq!(id, 4242);
+
+            let record = apache_avro::types::Value::Union(
+                1,
+                Box::new(apache_avro::types::Value::Record(vec![
+                    (
+                        "id".to_string(),
+                        apache_avro::types::Value::String("0xdef".to_string()),
+                    ),
+                    ("number".to_string(), apache_avro::types::Value::Long(99)),
+                ])),
+            );
+            let framed = encode_confluent_avro_value(&schema, id, record)
+                .expect("direct Confluent Avro encode must succeed");
+            assert_eq!(framed[0], 0x00);
+            assert_eq!(u32::from_be_bytes(framed[1..5].try_into().unwrap()), 4242);
+        }
+
+        get_mock.assert_async().await;
+        post_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn encode_confluent_avro_value_matches_legacy_avro_encoder_bytes() {
+        use schema_registry_converter::async_impl::avro::AvroEncoder;
+
+        let mut server = mockito::Server::new_async().await;
+        let topic = "ethereum.prism.raw_blocks.wire_parity";
+        let subject = format!("{topic}-value");
+        let schema_id = 6248u32;
+
+        let sink = mk_avro_sink(server.url(), topic);
+        let avro_schema = post_process_avro_schema_for_writing(
+            to_avro(topic, &sink.schema.fields),
+            sink.primary_key.clone(),
+        );
+        let schema_json = serde_json::to_string(&avro_schema).unwrap();
+
+        let get_body = serde_json::json!({
+            "subject": subject,
+            "version": 1,
+            "id": schema_id,
+            "schema": schema_json,
+        });
+        let get_mock = server
+            .mock(
+                "GET",
+                format!("/subjects/{subject}/versions/latest").as_str(),
+            )
+            .with_status(200)
+            .with_header("content-type", "application/vnd.schemaregistry.v1+json")
+            .with_body(get_body.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let record = apache_avro::types::Value::Union(
+            1,
+            Box::new(apache_avro::types::Value::Record(vec![
+                (
+                    "id".to_string(),
+                    apache_avro::types::Value::String("0xabc123".to_string()),
+                ),
+                (
+                    "number".to_string(),
+                    apache_avro::types::Value::Long(19_876_543),
+                ),
+            ])),
+        );
+
+        let direct_bytes = encode_confluent_avro_value(&avro_schema, schema_id, record.clone())
+            .expect("direct encoding must succeed");
+
+        let legacy_encoder = AvroEncoder::new(SrSettings::new(server.url()));
+        let legacy_bytes = legacy_encoder
+            .encode_value(
+                record,
+                &SubjectNameStrategy::TopicNameStrategy(topic.to_string(), false),
+            )
+            .await
+            .expect("legacy AvroEncoder must succeed");
+
+        assert_eq!(
+            direct_bytes, legacy_bytes,
+            "direct Confluent Avro framing must match legacy AvroEncoder byte-for-byte"
+        );
+        get_mock.assert_async().await;
+    }
+
+    #[derive(Debug)]
+    struct GatedErrorExec {
+        schema: SchemaRef,
+        trigger: tokio::sync::watch::Receiver<bool>,
+        error_message: String,
+        properties: Arc<PlanProperties>,
+    }
+
+    impl GatedErrorExec {
+        fn new(
+            schema: SchemaRef,
+            trigger: tokio::sync::watch::Receiver<bool>,
+            error_message: impl Into<String>,
+        ) -> Self {
+            let properties = Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(Arc::clone(&schema)),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Incremental,
+                Boundedness::Unbounded {
+                    requires_infinite_memory: false,
+                },
+            ));
+            Self {
+                schema,
+                trigger,
+                error_message: error_message.into(),
+                properties,
+            }
+        }
+    }
+
+    impl DisplayAs for GatedErrorExec {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
+            write!(f, "GatedErrorExec")
+        }
+    }
+
+    impl ExecutionPlan for GatedErrorExec {
+        fn name(&self) -> &'static str {
+            "GatedErrorExec"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.properties
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            _context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+            let mut trigger = self.trigger.clone();
+            let msg = self.error_message.clone();
+            let stream = futures::stream::once(async move {
+                let _ = trigger.wait_for(|&v| v).await;
+                Err(datafusion::error::DataFusionError::Execution(msg))
+            });
+            Ok(Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                stream,
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn kafka_sink_surfaces_prefetched_upstream_error_during_sustained_registry_failure() {
+        use datafusion::physical_plan::collect;
+        use datafusion::prelude::SessionContext;
+
+        let mut server = mockito::Server::new_async().await;
+        let topic = "ethereum.prism.raw_blocks.upstream_err";
+        let subject = format!("{topic}-value");
+
+        let _get_404 = server
+            .mock(
+                "GET",
+                format!("/subjects/{subject}/versions/latest").as_str(),
+            )
+            .with_status(404)
+            .with_body(r#"{"error_code":40401,"message":"Subject not found"}"#)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+
+        // Release the upstream error only after the first failing POST has been
+        // served so the sink is deterministically inside its retry loop.
+        let (post_seen_tx, post_seen_rx) = tokio::sync::watch::channel(false);
+        let post_500 = server
+            .mock("POST", format!("/subjects/{subject}/versions").as_str())
+            .with_status(500)
+            .with_body_from_request(move |_| {
+                let _ = post_seen_tx.send(true);
+                r#"{"error_code":50002,"message":"Register operation timed out"}"#.into()
+            })
+            .expect_at_least(1)
+            .create_async()
+            .await;
+
+        let sink = mk_avro_sink(server.url(), topic);
+        // Skip Kafka broker admin metadata/topic creation in this unit test so
+        // `write_all` enters Schema Registry registration immediately.
+        sink.topic_ready
+            .set(Ok(()))
+            .expect("topic_ready should be empty");
+
+        let input: Arc<dyn ExecutionPlan> = Arc::new(GatedErrorExec::new(
+            Arc::clone(&sink.schema),
+            post_seen_rx,
+            "upstream source exploded",
+        ));
+        let exec: Arc<dyn ExecutionPlan> = Arc::new(ParallelSinkExec::new(
+            input,
+            sink,
+            "kafka_sink_upstream_err_test".to_string(),
+        ));
+
+        let ctx = SessionContext::new();
+        let err = tokio::time::timeout(Duration::from_secs(3), collect(exec, ctx.task_ctx()))
+            .await
+            .expect(
+                "prefetched upstream error must surface promptly while registration is retrying",
+            )
+            .expect_err("upstream error must fail ParallelSinkExec");
+
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("upstream source exploded"),
+            "expected upstream error message, got: {msg}"
+        );
+        post_500.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn kafka_sink_init_buffers_first_batch_while_waiting_for_registration() {
+        let mut server = mockito::Server::new_async().await;
+        let topic = "ethereum.prism.raw_blocks.buffer_first_batch";
+        let subject = format!("{topic}-value");
+
+        let _get_404 = server
+            .mock(
+                "GET",
+                format!("/subjects/{subject}/versions/latest").as_str(),
+            )
+            .with_status(404)
+            .with_body(r#"{"error_code":40401,"message":"Subject not found"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let _post_500 = server
+            .mock("POST", format!("/subjects/{subject}/versions").as_str())
+            .with_status(500)
+            .with_body(r#"{"error_code":50002,"message":"Register operation timed out"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let _post_ok = server
+            .mock("POST", format!("/subjects/{subject}/versions").as_str())
+            .with_status(200)
+            .with_body(r#"{"id":9001}"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let sink = mk_avro_sink(server.url(), topic);
+        sink.topic_ready
+            .set(Ok(()))
+            .expect("topic_ready should be empty");
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&sink.schema),
+            vec![
+                Arc::new(arrow::array::StringArray::from(vec!["row-1"])),
+                Arc::new(arrow::array::Int64Array::from(vec![7])),
+            ],
+        )
+        .unwrap();
+
+        let mut data: SendableRecordBatchStream = Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                Arc::clone(&sink.schema),
+                futures::stream::iter(vec![Ok(batch.clone())]),
+            ),
+        );
+
+        let (registered, buffered, exhausted) = sink
+            .init_while_observing_input(&mut data)
+            .await
+            .expect("registration should retry and succeed while preserving first batch");
+
+        let (_, schema_id) = registered.expect("Avro schema should be registered");
+        assert_eq!(schema_id, 9001);
+        let buffered = buffered.expect("first batch arriving during retry must be buffered");
+        assert_eq!(buffered.num_rows(), 1);
+        assert!(!exhausted);
     }
 }
