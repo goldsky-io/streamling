@@ -332,3 +332,56 @@ impl TableProvider for HttpTableProvider {
         )))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion::physical_plan::displayable;
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::prelude::SessionContext;
+
+    #[tokio::test]
+    async fn webhook_plan_does_not_show_url_credentials() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let provider = HttpTableProvider::new(
+            ExternalHttpHandlerConfig {
+                trigger_max_count: 1,
+                operator_timeout_sec: 1,
+                buffer_size: 1,
+                block_private_destinations: false,
+                allowed_private_hosts: vec![],
+            },
+            "https://hooks.example.com/in/hook-path-secret?token=hook-query-secret".to_string(),
+            None,
+            None,
+            None,
+            None,
+            schema.clone(),
+            None,
+            "src".to_string(),
+            "app::out".to_string(),
+            None,
+        );
+        let plan = provider
+            .insert_into(
+                &SessionContext::new().state(),
+                Arc::new(EmptyExec::new(schema)),
+                InsertOp::Append,
+            )
+            .await
+            .unwrap();
+
+        let rendered = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(
+            rendered.contains("HttpSink (url=https://hooks.example.com/[REDACTED])"),
+            "sink line missing from plan:\n{rendered}"
+        );
+        for secret in ["hook-path-secret", "hook-query-secret"] {
+            assert!(
+                !rendered.contains(secret),
+                "{secret} leaked in plan:\n{rendered}"
+            );
+        }
+    }
+}

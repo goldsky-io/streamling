@@ -1275,14 +1275,49 @@ pub fn redact_url(url: &str) -> String {
     format!("{}://{host}{port}/[REDACTED]", parsed.scheme())
 }
 
+/// Node fields whose keys are user data rather than schema. A key under one of
+/// them may be a credential, so it is masked in an error path. Must list every
+/// map-typed node field.
+const USER_KEYED_FIELDS: &[&str] = &[
+    "labels",
+    "headers",
+    "options",
+    "schema",
+    "schema_override",
+    "group_by",
+    "aggregate",
+];
+
 /// A node's deserialize error as `<field path>: <cause>`, with the offending
-/// value masked. The path is what locates the mistake once the value is gone.
+/// value and any user-chosen map key masked. Field names and sequence indices
+/// locate the mistake once the value is gone.
 fn located_error(error: &serde_path_to_error::Error<serde_yaml::Error>) -> String {
+    use serde_path_to_error::Segment;
+
     let cause = mask_unexpected_value(&error.inner().to_string());
-    match error.path().to_string().as_str() {
-        // serde_path_to_error's rendering of "at the node itself".
-        "." => cause,
-        path => format!("{path}: {cause}"),
+    let mut path = String::new();
+    let mut user_keyed = false;
+    for segment in error.path().iter() {
+        let shown = match segment {
+            Segment::Seq { index } => {
+                path.push_str(&format!("[{index}]"));
+                continue;
+            }
+            Segment::Map { .. } if user_keyed => "[REDACTED]",
+            Segment::Map { key } => key.as_str(),
+            Segment::Enum { variant } => variant.as_str(),
+            Segment::Unknown => "?",
+        };
+        user_keyed = !user_keyed && USER_KEYED_FIELDS.contains(&shown);
+        if !path.is_empty() {
+            path.push('.');
+        }
+        path.push_str(shown);
+    }
+    if path.is_empty() {
+        cause
+    } else {
+        format!("{path}: {cause}")
     }
 }
 
@@ -1934,9 +1969,12 @@ sinks:
         let rendered = format!("{error:?} {error}");
 
         assert!(!rendered.contains("123456789"), "leaked: {rendered}");
-        // The config crate lowercases keys before the node is deserialized.
         assert!(
-            rendered.contains("headers.x-api-key"),
+            !rendered.contains("x-api-key"),
+            "header name shown: {rendered}"
+        );
+        assert!(
+            rendered.contains("headers.[REDACTED]"),
             "field lost: {rendered}"
         );
         assert!(
@@ -1961,6 +1999,31 @@ sinks:
 
         assert!(!rendered.contains("plugin-secret"), "leaked: {rendered}");
         assert!(rendered.contains("parallelism"), "field lost: {rendered}");
+    }
+
+    #[test]
+    fn test_deserialize_error_masks_a_user_chosen_map_key_in_the_path() {
+        let yaml = r#"
+sources: {}
+transforms: {}
+sinks:
+  out:
+    type: test_sink_plugin
+    from: src
+    telemetry:
+      labels:
+        sk-live-label-key: 987650001
+"#;
+        let error = PipelineTopology::load_from_string(yaml).unwrap_err();
+        let rendered = format!("{error:?} {error}");
+
+        for secret in ["sk-live-label-key", "987650001"] {
+            assert!(!rendered.contains(secret), "{secret} leaked: {rendered}");
+        }
+        assert!(
+            rendered.contains("telemetry.labels.[REDACTED]"),
+            "field path lost: {rendered}"
+        );
     }
 
     #[test]
