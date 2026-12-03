@@ -80,10 +80,7 @@ static CLICKHOUSE_ERROR_RE: Lazy<Regex> =
 
 mod query_builder;
 mod range_controller;
-use query_builder::{
-    ClickHousePaginationConfig, ClickHouseQueryBuilder, prefix_like_columns,
-    text_index_only_columns,
-};
+use query_builder::{ClickHousePaginationConfig, ClickHouseQueryBuilder, has_prefix_like};
 use range_controller::RangeController;
 
 fn scalar_to_i128(value: &ScalarValue) -> Option<i128> {
@@ -603,7 +600,14 @@ impl ClickHouseTableProvider {
         let database_name = config.connection.database.clone();
         let page_size = config.page_size.unwrap_or(Self::DEFAULT_PAGE_SIZE);
         let sort_key_range_config = config.sort_key_range;
-        let client = ClickHouseClient::new(config.connection.clone());
+        let ignored_indexes = config
+            .prefix_like_ignored_indexes
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && filter.as_deref().is_some_and(has_prefix_like))
+            .map(str::to_string);
+        let client =
+            ClickHouseClient::new(config.connection.clone()).with_ignored_indexes(ignored_indexes);
 
         // Infer the ReplacingMergeTree version column from engine_full so the
         // scan can deduplicate by max version (keyed on the table's ORDER BY),
@@ -747,26 +751,11 @@ impl ClickHouseTableProvider {
             Some(pagination_config),
         );
         query_builder.set_is_deleted_column(inferred_is_deleted_column.clone());
-        if let Some(filter) = &filter {
-            let candidates = prefix_like_columns(filter);
-            if !candidates.is_empty() {
-                match client.fetch_table_definition(&database_name, table_name) {
-                    Ok((create_query, keys)) => {
-                        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-                        let columns = text_index_only_columns(&create_query, &keys, &candidates);
-                        if query_builder.rewrite_prefix_likes(&columns) {
-                            info!(
-                                "[{}] prefix LIKE on column(s) {:?} with only a splitByNonAlpha text index pushed down as substring equality",
-                                reference_name, columns
-                            );
-                        }
-                    }
-                    Err(e) => warn!(
-                        "[{}] could not read the table definition ({}); filter pushed down as written",
-                        reference_name, e
-                    ),
-                }
-            }
+        if client.ignored_indexes.is_some() {
+            info!(
+                "[{}] filter has a single-token prefix LIKE; ignoring skipping indexes {:?}",
+                reference_name, client.ignored_indexes
+            );
         }
         let state_store = Arc::new(ClickHouseSourceStateStore {
             reference_name: reference_name.clone(),
@@ -2584,6 +2573,8 @@ pub struct ClickHouseClient {
     http_client: reqwest::Client,
     compression: ClickHouseCompression,
     compression_level: GzipCompressionLevel,
+    /// Sent as `ignore_data_skipping_indices` with every query when set.
+    ignored_indexes: Option<String>,
 }
 
 impl ClickHouseClient {
@@ -2607,7 +2598,13 @@ impl ClickHouseClient {
             http_client: SHARED_HTTP_CLIENT.clone(),
             compression,
             compression_level,
+            ignored_indexes: None,
         }
+    }
+
+    pub fn with_ignored_indexes(mut self, ignored_indexes: Option<String>) -> Self {
+        self.ignored_indexes = ignored_indexes;
+        self
     }
 
     pub async fn send_query(
@@ -2622,6 +2619,9 @@ impl ClickHouseClient {
             .header(Self::DATABASE_HEADER, &self.creds.database)
             .query(&[(Self::ARROW_STRING_AS_STRING, "1")])
             .timeout(Duration::from_secs(Self::DEFAULT_TIMEOUT_SECS));
+        if let Some(indexes) = &self.ignored_indexes {
+            request = request.query(&[("ignore_data_skipping_indices", indexes)]);
+        }
 
         request = match method {
             reqwest::Method::POST => request.body(query.to_string()),
@@ -2883,43 +2883,6 @@ impl ClickHouseClient {
         let scalar = ScalarValue::try_from_array(&batch.column(0), 0)
             .streamling_context("failed to extract engine_full from query result")?;
         Ok(scalar.to_string())
-    }
-
-    /// `create_table_query` and the partition, sorting and primary key
-    /// expressions of one table. Best effort, so the wait is capped.
-    pub fn fetch_table_definition(
-        &self,
-        database_name: &str,
-        table_name: &str,
-    ) -> streamling_core::error::Result<(String, Vec<String>)> {
-        const TIMEOUT: Duration = Duration::from_secs(10);
-        let query = format!(
-            "SELECT create_table_query, partition_key, sorting_key, primary_key FROM system.tables \
-             WHERE database = '{}' AND name = '{}' FORMAT Arrow",
-            database_name, table_name
-        );
-        let response_bytes = block_on(async {
-            tokio::time::timeout(TIMEOUT, async {
-                let response_result = self.send_query(reqwest::Method::GET, query.as_str()).await;
-                self.process_http_response(response_result, query.as_str(), "table definition")
-                    .await
-            })
-            .await
-            .map_err(|_| streamling_err!("table definition query timed out after {:?}", TIMEOUT))?
-        })?;
-        let mut reader = self.create_arrow_reader(response_bytes, &query)?;
-        let batch = reader
-            .next()
-            .ok_or_else(|| streamling_err!("no rows returned for table definition query"))??;
-        let mut values = (0..4)
-            .map(|i| {
-                ScalarValue::try_from_array(batch.column(i), 0)
-                    .map(|v| v.to_string())
-                    .streamling_context("failed to extract table definition from query result")
-            })
-            .collect::<streamling_core::error::Result<Vec<String>>>()?;
-        let create_query = values.remove(0);
-        Ok((create_query, values))
     }
 
     pub async fn fetch_max_sorting_key(
