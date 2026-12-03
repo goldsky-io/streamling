@@ -48,7 +48,7 @@ impl FromArrowToIpcConverter {
             let mut new_fields: Vec<Field> = Vec::with_capacity(batch.num_columns());
             let mut new_columns: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());
             for (idx, field) in batch.schema().fields().iter().enumerate() {
-                let (nf, na) = decimal_arb_leaves_to_text(field, batch.column(idx))?;
+                let (nf, na) = decimal_arb_leaves_to_text(field, batch.column(idx), false)?;
                 new_fields.push(nf);
                 new_columns.push(na);
             }
@@ -180,7 +180,7 @@ impl FromIpcToArrowConverter {
             return Ok(source.clone());
         }
         let overlaid = overlay_decimal_arb_metadata(source_field, target);
-        let (_, text) = decimal_arb_leaves_to_text(&overlaid, source)?;
+        let (_, text) = decimal_arb_leaves_to_text(&overlaid, source, false)?;
         let text_target = decimal_arb_leaves_as_text_field(target);
         let shaped = Self::shape_like(&text_target, &text)?;
         decimal_arb_leaves_from_text(target, &shaped)

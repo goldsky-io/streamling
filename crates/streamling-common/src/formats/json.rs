@@ -30,11 +30,22 @@ use crate::streamling_user_err;
 pub struct NoDelimiter {}
 impl JsonFormat for NoDelimiter {}
 
-pub struct FromArrowToJsonConverter {}
+pub struct FromArrowToJsonConverter {
+    compact_decimals: bool,
+}
 
 impl FromArrowToJsonConverter {
     pub fn new() -> Self {
-        Self {}
+        Self {
+            compact_decimals: false,
+        }
+    }
+
+    /// Render `decimal_arb` values without fractional trailing zeros (the
+    /// `compact_decimals` sink option). Values stay JSON strings.
+    pub fn with_compact_decimals(mut self, compact: bool) -> Self {
+        self.compact_decimals = compact;
+        self
     }
 
     fn to_json(&self, batch: &RecordBatch) -> Result<Vec<u8>> {
@@ -59,7 +70,7 @@ impl FromArrowToJsonConverter {
             let mut new_fields: Vec<Field> = Vec::with_capacity(batch.num_columns());
             let mut new_columns: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());
             for (idx, field) in batch.schema().fields().iter().enumerate() {
-                let (nf, na) = decimal_arb_leaves_to_text(field, batch.column(idx))?;
+                let (nf, na) = decimal_arb_leaves_to_text(field, batch.column(idx), self.compact_decimals)?;
                 new_fields.push(nf);
                 new_columns.push(na);
             }
@@ -653,6 +664,52 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let json_str = String::from_utf8(rows[0].clone()).unwrap();
         assert_eq!(json_str, format!(r#"{{"amount":"{}"}}"#, s));
+    }
+
+    #[test]
+    fn compact_decimals_drop_fractional_trailing_zeros_in_json() {
+        let amount = DecimalArbType::field("amount", 100, 18, true).unwrap();
+        // A nested leaf gets the same form as a top-level column.
+        let nested = Field::new(
+            "nested",
+            DataType::Struct(vec![DecimalArbType::field("v", 100, 18, true).unwrap()].into()),
+            true,
+        );
+        let schema = Arc::new(Schema::new(vec![amount, nested.clone()]));
+        let values = ["5", "1.5", "1000", "0.123456789012345678"];
+        let leaf = || {
+            let mut b = DecimalArbArrayBuilder::with_capacity(values.len(), "x", 100, 18).unwrap();
+            for v in values {
+                b.append_str(v).unwrap();
+            }
+            Arc::new(b.finish().into_inner().0) as ArrayRef
+        };
+        let DataType::Struct(children) = nested.data_type() else {
+            unreachable!()
+        };
+        let nested_col =
+            datafusion::arrow::array::StructArray::try_new(children.clone(), vec![leaf()], None)
+                .unwrap();
+        let batch =
+            RecordBatch::try_new(schema, vec![leaf(), Arc::new(nested_col) as ArrayRef]).unwrap();
+
+        let render = |converter: FromArrowToJsonConverter| {
+            converter
+                .convert_from_batch(&batch)
+                .unwrap()
+                .into_iter()
+                .map(|r| String::from_utf8(r).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let compact = render(FromArrowToJsonConverter::new().with_compact_decimals(true));
+        for (row, v) in compact.iter().zip(values) {
+            assert_eq!(row, &format!(r#"{{"amount":"{v}","nested":{{"v":"{v}"}}}}"#));
+        }
+        assert_eq!(
+            render(FromArrowToJsonConverter::new())[0],
+            r#"{"amount":"5.000000000000000000","nested":{"v":"5.000000000000000000"}}"#,
+            "the default keeps the column scale"
+        );
     }
 
     /// A row missing a declared column decodes as null. With `coerce_primitive` on, a number
