@@ -212,15 +212,16 @@ where
 }
 
 const SCHEMA_REGISTRY_CONTENT_TYPE: &str = "application/vnd.schemaregistry.v1+json";
-/// Matches `schema_registry_converter`'s 30s request timeout on `main` so slow
-/// registries answering in 15–30s still succeed during normal startup.
+/// Matches `schema_registry_converter`'s 30s total request timeout on `main`
+/// (with no shorter separate connect timeout) so slow connections or registries
+/// answering in 15–30s still succeed during normal startup.
 const SCHEMA_REGISTRY_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
-/// Maximum time an in-flight attempt 1 is allowed to keep running once SIGTERM
-/// arrives, kept below `DEFAULT_SHUTDOWN_BUDGET_SECS` (25s) so a hung registry
-/// cannot outlive the shutdown watchdog while a healthy registration still
-/// finishes cleanly.
+/// Upper ceiling on how long an in-flight attempt 1 may continue once SIGTERM
+/// arrives. Also capped dynamically by `shutdown::remaining_budget()` minus
+/// `SHUTDOWN_DRAIN_MARGIN` so a hung registry can never outlive the watchdog
+/// even if SIGTERM arrived earlier during the preceding GET lookup.
 const SCHEMA_REGISTRY_SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
-const SCHEMA_REGISTRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_DRAIN_MARGIN: Duration = Duration::from_secs(5);
 /// Upper bound on attempts for startup Avro schema registration so a wrong
 /// `schema_registry_url`, broken TLS, or permanent HTTP 500 fails startup
 /// instead of stalling the sink indefinitely while the pipeline looks running.
@@ -261,7 +262,6 @@ fn schema_registry_http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(SCHEMA_REGISTRY_HTTP_TIMEOUT)
-            .connect_timeout(SCHEMA_REGISTRY_CONNECT_TIMEOUT)
             .build()
             .expect("failed to build Schema Registry HTTP client")
     })
@@ -451,9 +451,30 @@ pub(crate) async fn post_avro_schema_with_retry_bounded(
     config: &KafkaConfig,
     subject: &str,
     schema_json: &str,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    max_attempts: u32,
+    retry_budget: Duration,
+) -> streamling_core::error::Result<u32> {
+    post_avro_schema_with_retry_bounded_with_grace(
+        config,
+        subject,
+        schema_json,
+        shutdown,
+        max_attempts,
+        retry_budget,
+        SCHEMA_REGISTRY_SHUTDOWN_GRACE,
+    )
+    .await
+}
+
+async fn post_avro_schema_with_retry_bounded_with_grace(
+    config: &KafkaConfig,
+    subject: &str,
+    schema_json: &str,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     max_attempts: u32,
     retry_budget: Duration,
+    max_shutdown_grace: Duration,
 ) -> streamling_core::error::Result<u32> {
     let base_url = config
         .schema_registry_url
@@ -497,7 +518,16 @@ pub(crate) async fn post_avro_schema_with_retry_bounded(
                 res = req_fut => res,
                 _ = async {
                     wait_for_shutdown(&mut in_flight_shutdown).await;
-                    tokio::time::sleep(SCHEMA_REGISTRY_SHUTDOWN_GRACE).await;
+                    // Pace the first-attempt grace against the process watchdog's
+                    // remaining budget (leaving `SHUTDOWN_DRAIN_MARGIN` for sink
+                    // teardown) so a SIGTERM that arrived earlier during GET
+                    // cannot push this POST past the hard-exit deadline.
+                    let remaining_for_post = streamling_core::shutdown::remaining_budget()
+                        .saturating_sub(SHUTDOWN_DRAIN_MARGIN);
+                    let grace = max_shutdown_grace.min(remaining_for_post);
+                    if !grace.is_zero() {
+                        tokio::time::sleep(grace).await;
+                    }
                 } => return Err(streamling_err!(
                     "cancelled Schema Registry registration for subject '{subject}' after shutdown grace period"
                 )),
@@ -2306,6 +2336,60 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn post_avro_schema_cancels_stalled_first_attempt_after_shutdown_grace() {
+            use tokio::io::AsyncReadExt;
+            use tokio::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+
+            #[allow(clippy::disallowed_methods)]
+            let server_task = tokio::spawn(async move {
+                // Accept attempt 1 and stall indefinitely without responding.
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = accepted_tx.send(());
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                drop(stream);
+            });
+
+            let cfg = test_kafka_config(Some(format!("http://{addr}")), None);
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+            #[allow(clippy::disallowed_methods)]
+            let trigger_shutdown = tokio::spawn(async move {
+                let _ = accepted_rx.await;
+                let _ = shutdown_tx.send(true);
+            });
+
+            let err = tokio::time::timeout(
+                Duration::from_secs(5),
+                post_avro_schema_with_retry_bounded_with_grace(
+                    &cfg,
+                    "stalled-first-attempt-value",
+                    r#"{"type":"string"}"#,
+                    shutdown_rx,
+                    3,
+                    Duration::from_secs(60),
+                    Duration::from_millis(120),
+                ),
+            )
+            .await
+            .expect("stalled first attempt must abort after shutdown grace, not wait 30s")
+            .expect_err("expired shutdown grace must return an error");
+
+            server_task.abort();
+            trigger_shutdown.await.unwrap();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("after shutdown grace period"),
+                "expected shutdown grace expiry message: {msg}"
+            );
+        }
+
+        #[tokio::test]
         async fn post_avro_schema_cancels_in_flight_retry_on_shutdown() {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             use tokio::net::TcpListener;
@@ -2469,41 +2553,71 @@ mod tests {
 
         #[tokio::test]
         async fn post_avro_schema_cancels_retry_after_sleep_on_shutdown() {
-            let mut server = Server::new_async().await;
-            let throttled = server
-                .mock("POST", "/subjects/retry-after-cancel-value/versions")
-                .with_status(429)
-                .with_header("retry-after", "30")
-                .with_body("rate limited")
-                .expect(1)
-                .create_async()
-                .await;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
 
-            let cfg = test_kafka_config(Some(server.url()), None);
-            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_srv = Arc::clone(&hits);
+            let (response_sent_tx, response_sent_rx) = tokio::sync::oneshot::channel();
 
             #[allow(clippy::disallowed_methods)]
-            let trigger = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                let _ = shutdown_tx.send(true);
+            let server_task = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = s1.read(&mut buf).await;
+                let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 12\r\nConnection: close\r\n\r\nrate limited";
+                let _ = s1.write_all(resp.as_bytes()).await;
+                let _ = s1.shutdown().await;
+                let _ = response_sent_tx.send(());
+
+                // Keep listening so an unexpected second POST would increment `hits`.
+                if let Ok((_s2, _)) = listener.accept().await {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                }
             });
 
-            let err = tokio::time::timeout(
-                Duration::from_secs(3),
-                post_avro_schema_with_retry_cancellable(
-                    &cfg,
-                    "retry-after-cancel-value",
-                    r#"{"type":"string"}"#,
-                    shutdown_rx,
-                ),
-            )
-            .await
-            .expect("shutdown must cancel a long Retry-After sleep promptly")
-            .expect_err("cancelled retry must return an error");
+            let cfg = test_kafka_config(Some(format!("http://{addr}")), None);
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-            trigger.await.unwrap();
+            let fut = post_avro_schema_with_retry_cancellable(
+                &cfg,
+                "retry-after-cancel-value",
+                r#"{"type":"string"}"#,
+                shutdown_rx,
+            );
+            tokio::pin!(fut);
+
+            // Drive `fut` until the 429 response has been sent AND the loop is
+            // parked inside the 30s Retry-After sleep (stays Pending for 100ms
+            // after the response completes).
+            let parked_in_cooldown = async {
+                let _ = response_sent_rx.await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            tokio::select! {
+                res = &mut fut => panic!("registration exited before cooldown sleep began: {res:?}"),
+                _ = parked_in_cooldown => {}
+            }
+
+            // Now signal shutdown while parked in the 30s Retry-After sleep; it
+            // must cancel immediately without issuing a second POST.
+            let _ = shutdown_tx.send(true);
+            let err = tokio::time::timeout(Duration::from_secs(3), fut)
+                .await
+                .expect("shutdown must cancel a long Retry-After sleep promptly")
+                .expect_err("cancelled retry must return an error");
+
+            server_task.abort();
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "cancelling during Retry-After sleep must not issue a second POST"
+            );
             assert!(format!("{err:#}").contains("429"));
-            throttled.assert_async().await;
         }
 
         #[tokio::test]
