@@ -892,7 +892,7 @@ pub struct WasmScriptConfig {
     pub runtime_wasm_file_path: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct PluginConfig {
     pub path: Option<String>,
     #[serde(default = "default_plugin_channel_capacity")]
@@ -905,6 +905,35 @@ pub struct PluginConfig {
     pub side_output_ids: Vec<String>,
     #[serde(default)]
     pub side_output_options: HashMap<String, HashMap<String, String>>,
+}
+
+// Plugin options are opaque to the host and may be credentials, so `Debug`
+// prints the option names only.
+impl std::fmt::Debug for PluginConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        fn option_names(
+            options: &HashMap<String, HashMap<String, String>>,
+        ) -> std::collections::BTreeMap<&str, std::collections::BTreeSet<&str>> {
+            options
+                .iter()
+                .map(|(id, options)| (id.as_str(), options.keys().map(String::as_str).collect()))
+                .collect()
+        }
+        f.debug_struct("PluginConfig")
+            .field("path", &self.path)
+            .field("channel_capacity", &self.channel_capacity)
+            .field("preprocessor_ids", &self.preprocessor_ids)
+            .field(
+                "preprocessor_option_names",
+                &option_names(&self.preprocessor_options),
+            )
+            .field("side_output_ids", &self.side_output_ids)
+            .field(
+                "side_output_option_names",
+                &option_names(&self.side_output_options),
+            )
+            .finish()
+    }
 }
 
 fn default_plugin_channel_capacity() -> u32 {
@@ -1478,6 +1507,33 @@ mod tests {
 
     /// Preprocessor options are documented as settable per preprocessor id via
     /// env vars; the id and key segments must arrive lowercased and intact.
+    #[test]
+    fn plugin_config_debug_shows_option_names_but_not_values() {
+        let config = PluginConfig {
+            path: None,
+            channel_capacity: 50,
+            preprocessor_ids: vec!["enricher".to_string()],
+            preprocessor_options: HashMap::from([(
+                "enricher".to_string(),
+                HashMap::from([("api_key".to_string(), "preprocessor-secret".to_string())]),
+            )]),
+            side_output_ids: vec!["dlq".to_string()],
+            side_output_options: HashMap::from([(
+                "dlq".to_string(),
+                HashMap::from([("password".to_string(), "side-output-secret".to_string())]),
+            )]),
+        };
+
+        let logged = format!("{config:?}");
+
+        for secret in ["preprocessor-secret", "side-output-secret"] {
+            assert!(!logged.contains(secret), "{secret} leaked: {logged}");
+        }
+        for name in ["enricher", "api_key", "dlq", "password"] {
+            assert!(logged.contains(name), "{name} missing: {logged}");
+        }
+    }
+
     #[test]
     fn preprocessor_options_are_env_overridable() {
         let _guard = env_guard();

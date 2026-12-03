@@ -1062,6 +1062,9 @@ impl PipelineTopology {
             .build()
             .streamling_context("failed to build config")?
             .try_deserialize()
+            // serde quotes a wrong-typed string value in its message, and any
+            // string in the topology may be a credential.
+            .map_err(|e| crate::streamling_err!("{}", redact_quoted_strings(&e.to_string())))
             .streamling_context("failed to deserialize config")?;
         config.validate_labels()?;
         info!("PipelineTopology: {:?}", config.redacted_for_logging());
@@ -1220,6 +1223,7 @@ impl PipelineTopology {
         for (_name, transform) in redacted.transforms.iter_mut() {
             match transform {
                 Transform::handler(handler) => {
+                    handler.url = redact_url_credentials(&handler.url);
                     if let Some(h) = handler.headers.as_mut() {
                         for (_k, v) in h.iter_mut() {
                             *v = "[REDACTED]".to_string();
@@ -1234,6 +1238,7 @@ impl PipelineTopology {
         for (_name, sink) in redacted.sinks.iter_mut() {
             match sink {
                 Sink::webhook(webhook) => {
+                    webhook.url = redact_url_credentials(&webhook.url);
                     if let Some(h) = webhook.headers.as_mut() {
                         for (_k, v) in h.iter_mut() {
                             *v = "[REDACTED]".to_string();
@@ -1248,23 +1253,58 @@ impl PipelineTopology {
     }
 }
 
-// Plugin options are opaque to the host, so any value in them may be a credential.
+// Plugin options are opaque to the host: any value may be a credential, and
+// so may a key nested inside one. Only the option names are kept.
 fn redact_plugin_options(options: &mut Option<HashMap<String, serde_yaml::Value>>) {
     for value in options.iter_mut().flat_map(|o| o.values_mut()) {
-        redact_yaml_scalars(value);
+        *value = serde_yaml::Value::String("[REDACTED]".to_string());
     }
 }
 
-fn redact_yaml_scalars(value: &mut serde_yaml::Value) {
-    match value {
-        serde_yaml::Value::String(_) | serde_yaml::Value::Number(_) => {
-            *value = serde_yaml::Value::String("[REDACTED]".to_string());
-        }
-        serde_yaml::Value::Sequence(seq) => seq.iter_mut().for_each(redact_yaml_scalars),
-        serde_yaml::Value::Mapping(map) => map.values_mut().for_each(redact_yaml_scalars),
-        serde_yaml::Value::Tagged(tagged) => redact_yaml_scalars(&mut tagged.value),
-        serde_yaml::Value::Null | serde_yaml::Value::Bool(_) => {}
+/// Masks the userinfo and the query string, the two places a URL carries
+/// credentials. A value that does not parse as a URL is masked whole.
+fn redact_url_credentials(url: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return "[REDACTED]".to_string();
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        // Both setters fail only for URLs that cannot carry userinfo, which
+        // then have none to mask.
+        let _ = parsed.set_username("REDACTED");
+        let _ = parsed.set_password(None);
     }
+    if parsed.query().is_some() {
+        parsed.set_query(Some("REDACTED"));
+    }
+    parsed.to_string()
+}
+
+/// Replaces the content of every double-quoted span, which is how serde
+/// renders a string value (`invalid type: string "..."`). Field and variant
+/// names are backtick-quoted and stay readable.
+fn redact_quoted_strings(message: &str) -> String {
+    let mut redacted = String::with_capacity(message.len());
+    let mut chars = message.chars();
+    while let Some(c) = chars.next() {
+        redacted.push(c);
+        if c != '"' {
+            continue;
+        }
+        redacted.push_str("[REDACTED]");
+        // Skip to the closing quote; an unterminated span is masked to the end.
+        let mut escaped = false;
+        for c in chars.by_ref() {
+            match c {
+                '"' if !escaped => {
+                    redacted.push('"');
+                    break;
+                }
+                '\\' if !escaped => escaped = true,
+                _ => escaped = false,
+            }
+        }
+    }
+    redacted
 }
 
 #[cfg(test)]
@@ -1724,6 +1764,83 @@ sinks:
 
         for secret in ["src-secret", "sink-secret"] {
             assert!(!rendered.contains(secret), "{secret} leaked: {rendered}");
+        }
+    }
+
+    #[test]
+    fn test_deserialize_error_does_not_quote_a_wrong_typed_value() {
+        let yaml = r#"
+sources: {}
+transforms: {}
+sinks:
+  out:
+    type: webhook
+    from: src
+    url: https://example.com/hook
+    headers: "Authorization: Bearer sk-live-123"
+"#;
+        let error = PipelineTopology::load_from_string(yaml).unwrap_err();
+        let rendered = format!("{error:?} {error}");
+
+        assert!(!rendered.contains("sk-live-123"), "leaked: {rendered}");
+        assert!(rendered.contains("webhook"), "node kind lost: {rendered}");
+        assert!(
+            rendered.contains("expected a map"),
+            "cause lost: {rendered}"
+        );
+    }
+
+    #[test]
+    fn test_redacted_for_logging_hides_nested_plugin_option_keys() {
+        let yaml = r#"
+sources: {}
+transforms: {}
+sinks:
+  out:
+    type: test_sink_plugin
+    from: src
+    options:
+      tenants:
+        sk-live-abc123: tenant_a
+"#;
+        let topology = PipelineTopology::load_from_string(yaml).unwrap();
+        let logged = format!("{:?}", topology.redacted_for_logging());
+
+        assert!(!logged.contains("sk-live-abc123"), "leaked: {logged}");
+        assert!(logged.contains("tenants"), "option name missing: {logged}");
+    }
+
+    #[test]
+    fn test_redacted_for_logging_hides_url_credentials() {
+        let yaml = r#"
+sources: {}
+transforms:
+  enrich:
+    type: handler
+    primary_key: id
+    from: src
+    url: https://handler-user:handler-pass@handler.example.com/run?token=handler-token
+sinks:
+  out:
+    type: webhook
+    from: enrich
+    url: https://hook-user:hook-pass@hooks.example.com/in?api_key=hook-token
+"#;
+        let topology = PipelineTopology::load_from_string(yaml).unwrap();
+        let logged = format!("{:?}", topology.redacted_for_logging());
+
+        for secret in [
+            "handler-user",
+            "handler-pass",
+            "handler-token",
+            "hook-user",
+            "hook-pass",
+            "hook-token",
+        ] {
+            assert!(!logged.contains(secret), "{secret} leaked: {logged}");
+        }
+        for kept in ["handler.example.com/run", "hooks.example.com/in"] {
+            assert!(logged.contains(kept), "{kept} missing: {logged}");
         }
     }
 
