@@ -1062,7 +1062,7 @@ impl PipelineTopology {
             .build()
             .streamling_context("failed to build config")?
             .try_deserialize()
-            .streamling_with_context(|| format!("failed to deserialize config:\n{}", config_str))?;
+            .streamling_context("failed to deserialize config")?;
         config.validate_labels()?;
         info!("PipelineTopology: {:?}", config.redacted_for_logging());
         Ok(config)
@@ -1248,20 +1248,22 @@ impl PipelineTopology {
     }
 }
 
-// Plugin options are opaque to the host, so any string in them may be a credential.
+// Plugin options are opaque to the host, so any value in them may be a credential.
 fn redact_plugin_options(options: &mut Option<HashMap<String, serde_yaml::Value>>) {
     for value in options.iter_mut().flat_map(|o| o.values_mut()) {
-        redact_yaml_strings(value);
+        redact_yaml_scalars(value);
     }
 }
 
-fn redact_yaml_strings(value: &mut serde_yaml::Value) {
+fn redact_yaml_scalars(value: &mut serde_yaml::Value) {
     match value {
-        serde_yaml::Value::String(s) => *s = "[REDACTED]".to_string(),
-        serde_yaml::Value::Sequence(seq) => seq.iter_mut().for_each(redact_yaml_strings),
-        serde_yaml::Value::Mapping(map) => map.values_mut().for_each(redact_yaml_strings),
-        serde_yaml::Value::Tagged(tagged) => redact_yaml_strings(&mut tagged.value),
-        _ => {}
+        serde_yaml::Value::String(_) | serde_yaml::Value::Number(_) => {
+            *value = serde_yaml::Value::String("[REDACTED]".to_string());
+        }
+        serde_yaml::Value::Sequence(seq) => seq.iter_mut().for_each(redact_yaml_scalars),
+        serde_yaml::Value::Mapping(map) => map.values_mut().for_each(redact_yaml_scalars),
+        serde_yaml::Value::Tagged(tagged) => redact_yaml_scalars(&mut tagged.value),
+        serde_yaml::Value::Null | serde_yaml::Value::Bool(_) => {}
     }
 }
 
@@ -1675,6 +1677,53 @@ sinks:
         }
         for key in ["rpc_url", "start_block", "rpc_api_key", "connection_string"] {
             assert!(logged.contains(key), "option key {key} missing: {logged}");
+        }
+    }
+
+    #[test]
+    fn test_redacted_for_logging_hides_numeric_plugin_options() {
+        let yaml = r#"
+sources:
+  src:
+    type: test_source_plugin
+    options:
+      api_key: 987654321
+transforms: {}
+sinks:
+  out:
+    type: test_sink_plugin
+    from: src
+    options:
+      pins: [4242424242]
+"#;
+        let topology = PipelineTopology::load_from_string(yaml).unwrap();
+        let logged = format!("{:?}", topology.redacted_for_logging());
+
+        for secret in ["987654321", "4242424242"] {
+            assert!(!logged.contains(secret), "{secret} leaked: {logged}");
+        }
+    }
+
+    #[test]
+    fn test_deserialize_error_does_not_echo_the_config() {
+        let yaml = r#"
+sources:
+  src:
+    type: test_source_plugin
+    options:
+      rpc_url: https://user:src-secret@rpc.example.com
+sinks:
+  out:
+    type: test_sink_plugin
+    from: [not, a, string]
+    options:
+      connection_string: postgres://admin:sink-secret@db/data
+"#;
+        let error = PipelineTopology::load_from_string(yaml).unwrap_err();
+        let rendered = format!("{error:?} {error}");
+
+        for secret in ["src-secret", "sink-secret"] {
+            assert!(!rendered.contains(secret), "{secret} leaked: {rendered}");
         }
     }
 
