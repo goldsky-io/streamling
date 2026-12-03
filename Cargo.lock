@@ -6985,6 +6985,7 @@ dependencies = [
  "datafusion",
  "flate2",
  "futures",
+ "httpdate",
  "lz4_flex 0.11.6",
  "mockito",
  "object_store",

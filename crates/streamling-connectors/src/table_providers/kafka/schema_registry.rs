@@ -289,79 +289,33 @@ fn build_subject_versions_url(
 }
 
 /// Parse an RFC 9110 `Retry-After` header into a relative delay, supporting
-/// both delta-seconds (`Retry-After: 30`) and IMF-fixdate HTTP-dates
-/// (`Retry-After: Wed, 21 Oct 2015 07:28:00 GMT`).
+/// delta-seconds (`Retry-After: 30`) and all three RFC 9110 §5.6.7 HTTP-date
+/// formats (IMF-fixdate, RFC 850, and asctime) via `httpdate::parse_http_date`.
 fn parse_retry_after(headers: &HeaderMap, now: std::time::SystemTime) -> Option<Duration> {
     let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
     if let Ok(secs) = raw.parse::<u64>() {
         return Some(Duration::from_secs(secs));
     }
-    parse_imf_fixdate_delay(raw, now)
-}
-
-fn parse_imf_fixdate_delay(raw: &str, now: std::time::SystemTime) -> Option<Duration> {
-    // Format: "Day, DD Mon YYYY HH:MM:SS GMT"
-    let (_, rest) = raw.split_once(',')?;
-    let mut parts = rest.split_whitespace();
-    let day: u32 = parts.next()?.parse().ok()?;
-    let month: u32 = match parts.next()? {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let year: i64 = parts.next()?.parse().ok()?;
-    let time = parts.next()?;
-    if parts.next()? != "GMT" || parts.next().is_some() {
-        return None;
-    }
-    let mut hms = time.split(':');
-    let hour: u64 = hms.next()?.parse().ok()?;
-    let minute: u64 = hms.next()?.parse().ok()?;
-    let second: u64 = hms.next()?.parse().ok()?;
-    if hms.next().is_some()
-        || !(1..=31).contains(&day)
-        || hour >= 24
-        || minute >= 60
-        || second >= 60
-    {
-        return None;
-    }
-    // Days since 1970-01-01 (Howard Hinnant's civil-from-days inverse).
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = (y - era * 400) as u64;
-    let m_adj = if month > 2 { month - 3 } else { month + 9 } as u64;
-    let doy = (153 * m_adj + 2) / 5 + (day as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era.checked_mul(146_097)?.checked_add(doe as i64)? - 719_468;
-    let unix_secs = u64::try_from(days)
-        .ok()?
-        .checked_mul(86_400)?
-        .checked_add(hour * 3_600 + minute * 60 + second)?;
-    let target = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(unix_secs))?;
+    let target = httpdate::parse_http_date(raw).ok()?;
     Some(target.duration_since(now).unwrap_or(Duration::ZERO))
 }
 
+/// Upper clamp applied before converting a server-supplied `Retry-After` into a
+/// monotonic `Instant` so absurd values (e.g. `u64::MAX`) cannot overflow.
+const MAX_RETRY_AFTER_CLAMP: Duration = Duration::from_secs(86_400 * 365);
+
 struct PostAttemptError {
     err: StreamlingError,
-    retry_after: Option<Duration>,
+    /// Monotonic instant anchored when the response headers arrived, so time
+    /// spent reading the response body counts toward the server's cooldown.
+    retry_not_before: Option<tokio::time::Instant>,
 }
 
 impl From<StreamlingError> for PostAttemptError {
     fn from(err: StreamlingError) -> Self {
         Self {
             err,
-            retry_after: None,
+            retry_not_before: None,
         }
     }
 }
@@ -504,7 +458,7 @@ pub(crate) async fn post_avro_schema_with_retry_bounded(
             }
         };
 
-        let (err, retry_after) = match result {
+        let (err, retry_not_before) = match result {
             Ok(id) => {
                 if attempt > 1 {
                     tracing::warn!("{op_name} recovered after {attempt} attempts");
@@ -512,7 +466,10 @@ pub(crate) async fn post_avro_schema_with_retry_bounded(
                 return Ok(id);
             }
             Err(PostAttemptError { err, .. }) if !err.is_retriable() => return Err(err),
-            Err(PostAttemptError { err, retry_after }) => (err, retry_after),
+            Err(PostAttemptError {
+                err,
+                retry_not_before,
+            }) => (err, retry_not_before),
         };
 
         if *shutdown.borrow_and_update() {
@@ -522,7 +479,8 @@ pub(crate) async fn post_avro_schema_with_retry_bounded(
             return Err(err);
         }
 
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let now = tokio::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
         if attempt >= max_attempts || remaining.is_zero() {
             tracing::error!(
                 error.internal = err.is_internal(),
@@ -537,21 +495,23 @@ pub(crate) async fn post_avro_schema_with_retry_bounded(
             ));
         }
 
-        if let Some(ra) = retry_after
-            && ra >= remaining
+        // Convert the header-anchored not-before instant into the remaining
+        // server cooldown after subtracting body-read time.
+        let retry_after = retry_not_before.map(|nb| nb.saturating_duration_since(now));
+        if let Some(nb) = retry_not_before
+            && nb >= deadline
         {
+            let wait_secs = nb.saturating_duration_since(now).as_secs();
             tracing::error!(
                 error.internal = err.is_internal(),
                 error.retriable = err.is_retriable(),
-                "{op_name} Retry-After ({}s) exceeds remaining startup retry budget ({}s) after {attempt} attempt(s); giving up:\n{err:?}",
-                ra.as_secs(),
+                "{op_name} Retry-After ({wait_secs}s remaining) exceeds remaining startup retry budget ({}s) after {attempt} attempt(s); giving up:\n{err:?}",
                 remaining.as_secs()
             );
             return Err(StreamlingError::with_cause(
                 format!(
                     "failed to register Avro schema for subject '{subject}' after {attempt} attempt(s) \
-                     (Retry-After {}s exceeds remaining retry budget)",
-                    ra.as_secs()
+                     (Retry-After {wait_secs}s exceeds remaining retry budget)"
                 ),
                 err,
             ));
@@ -684,11 +644,12 @@ async fn post_avro_schema_once(
             | StatusCode::SERVICE_UNAVAILABLE
             | StatusCode::GATEWAY_TIMEOUT
     );
-    let retry_after = if matches!(
+    let retry_not_before = if matches!(
         status,
         StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
     ) {
         parse_retry_after(resp.headers(), std::time::SystemTime::now())
+            .map(|delay| tokio::time::Instant::now() + delay.min(MAX_RETRY_AFTER_CLAMP))
     } else {
         None
     };
@@ -702,7 +663,7 @@ async fn post_avro_schema_once(
             err: StreamlingError::retriable(format!(
                 "Schema Registry returned HTTP {status} registering subject '{subject}': {detail}"
             )),
-            retry_after,
+            retry_not_before,
         })
     } else if status == StatusCode::CONFLICT {
         Err(streamling_user_err!(
@@ -2354,10 +2315,25 @@ mod tests {
                 Some(Duration::from_secs(30))
             );
 
-            // 1_700_000_000 = Tue, 14 Nov 2023 22:13:20 GMT; +45s = 22:14:05 GMT.
+            // IMF-fixdate: 1_700_000_000 = Tue, 14 Nov 2023 22:13:20 GMT; +45s = 22:14:05 GMT.
             headers.insert(
                 RETRY_AFTER,
                 "Tue, 14 Nov 2023 22:14:05 GMT".parse().unwrap(),
+            );
+            assert_eq!(
+                parse_retry_after(&headers, now),
+                Some(Duration::from_secs(45))
+            );
+
+            // Obsolete RFC 9110 §5.6.7 HTTP-date forms: asctime and RFC 850.
+            headers.insert(RETRY_AFTER, "Tue Nov 14 22:14:05 2023".parse().unwrap());
+            assert_eq!(
+                parse_retry_after(&headers, now),
+                Some(Duration::from_secs(45))
+            );
+            headers.insert(
+                RETRY_AFTER,
+                "Tuesday, 14-Nov-23 22:14:05 GMT".parse().unwrap(),
             );
             assert_eq!(
                 parse_retry_after(&headers, now),
@@ -2371,9 +2347,77 @@ mod tests {
             );
             assert_eq!(parse_retry_after(&headers, now), Some(Duration::ZERO));
 
-            // Invalid header value is ignored gracefully.
+            // Invalid calendar date (Feb 31) and garbage are rejected.
+            headers.insert(
+                RETRY_AFTER,
+                "Wed, 31 Feb 2024 22:14:05 GMT".parse().unwrap(),
+            );
+            assert_eq!(parse_retry_after(&headers, now), None);
+
             headers.insert(RETRY_AFTER, "not-a-date".parse().unwrap());
             assert_eq!(parse_retry_after(&headers, now), None);
+        }
+
+        #[tokio::test]
+        async fn post_avro_schema_counts_body_read_time_toward_retry_after_cooldown() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            #[allow(clippy::disallowed_methods)]
+            let server_task = tokio::spawn(async move {
+                // Attempt 1: send 429 + Retry-After: 1 headers immediately, then
+                // delay the body by 600ms.
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = s1.read(&mut buf).await;
+                let headers = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 4\r\nConnection: close\r\n\r\n";
+                let _ = s1.write_all(headers.as_bytes()).await;
+                let _ = s1.flush().await;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                let _ = s1.write_all(b"slow").await;
+                let _ = s1.shutdown().await;
+
+                // Attempt 2: succeed immediately.
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let _ = s2.read(&mut buf).await;
+                let body = r#"{"id":654}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {SCHEMA_REGISTRY_CONTENT_TYPE}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s2.write_all(resp.as_bytes()).await;
+                let _ = s2.shutdown().await;
+            });
+
+            let cfg = test_kafka_config(Some(format!("http://{addr}")), None);
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+
+            // Budget is 1300ms: if Retry-After (1000ms) were restarted after the
+            // 600ms body read, 1000ms > 700ms remaining would abort instead of
+            // retrying at ~1000ms. Anchoring at header arrival leaves ~400ms of
+            // sleep (< 700ms remaining), so attempt 2 runs and succeeds!
+            let start = Instant::now();
+            let id = post_avro_schema_with_retry_bounded(
+                &cfg,
+                "delayed-body-429-value",
+                r#"{"type":"string"}"#,
+                rx,
+                3,
+                Duration::from_millis(1300),
+            )
+            .await
+            .expect("header-anchored Retry-After must fit within budget after slow body read");
+
+            let elapsed = start.elapsed();
+            server_task.await.unwrap();
+            assert_eq!(id, 654);
+            assert!(
+                elapsed >= Duration::from_millis(900) && elapsed < Duration::from_millis(1500),
+                "expected total elapsed ~1s (not 1.6s from restarting cooldown after body), got {elapsed:?}"
+            );
         }
     }
 }

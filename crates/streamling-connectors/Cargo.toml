@@ -55,6 +55,7 @@ dashmap.workspace = true
 uuid.workspace = true
 regex.workspace = true
 percent-encoding.workspace = true
+httpdate.workspace = true
 reqwest.workspace = true
 reqwest-retry.workspace = true
 reqwest-middleware.workspace = true
