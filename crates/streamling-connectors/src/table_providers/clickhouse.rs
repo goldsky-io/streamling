@@ -80,7 +80,10 @@ static CLICKHOUSE_ERROR_RE: Lazy<Regex> =
 
 mod query_builder;
 mod range_controller;
-use query_builder::{ClickHousePaginationConfig, ClickHouseQueryBuilder};
+use query_builder::{
+    ClickHousePaginationConfig, ClickHouseQueryBuilder, prefix_like_columns,
+    text_index_only_columns,
+};
 use range_controller::RangeController;
 
 fn scalar_to_i128(value: &ScalarValue) -> Option<i128> {
@@ -372,19 +375,6 @@ fn matching_close_paren(engine_full: &str, open: usize) -> Option<usize> {
         }
     }
     None
-}
-
-/// The column a `system.data_skipping_indices.expr` names, if it is a bare
-/// (optionally quoted) column rather than an expression.
-fn index_expr_column(expr: &str) -> Option<String> {
-    let expr = expr.trim();
-    for q in ['`', '"'] {
-        if let Some(name) = expr.strip_prefix(q).and_then(|e| e.strip_suffix(q)) {
-            return Some(name.to_string());
-        }
-    }
-    (!expr.is_empty() && expr.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
-        .then(|| expr.to_string())
 }
 
 #[derive(Clone, Debug)]
@@ -757,20 +747,25 @@ impl ClickHouseTableProvider {
             Some(pagination_config),
         );
         query_builder.set_is_deleted_column(inferred_is_deleted_column.clone());
-        if filter.is_some() {
-            match client.fetch_text_indexed_columns(&database_name, table_name) {
-                Ok(columns) => {
-                    if query_builder.rewrite_prefix_likes(&columns) {
-                        info!(
-                            "[{}] prefix LIKE on text-indexed column(s) {:?} pushed down as substring equality",
-                            reference_name, columns
-                        );
+        if let Some(filter) = &filter {
+            let candidates = prefix_like_columns(filter);
+            if !candidates.is_empty() {
+                match client.fetch_table_definition(&database_name, table_name) {
+                    Ok((create_query, keys)) => {
+                        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+                        let columns = text_index_only_columns(&create_query, &keys, &candidates);
+                        if query_builder.rewrite_prefix_likes(&columns) {
+                            info!(
+                                "[{}] prefix LIKE on column(s) {:?} with only a splitByNonAlpha text index pushed down as substring equality",
+                                reference_name, columns
+                            );
+                        }
                     }
+                    Err(e) => warn!(
+                        "[{}] could not read the table definition ({}); filter pushed down as written",
+                        reference_name, e
+                    ),
                 }
-                Err(e) => warn!(
-                    "[{}] could not list text-indexed columns ({}); filter pushed down as written",
-                    reference_name, e
-                ),
             }
         }
         let state_store = Arc::new(ClickHouseSourceStateStore {
@@ -2890,32 +2885,41 @@ impl ClickHouseClient {
         Ok(scalar.to_string())
     }
 
-    /// Columns of the table that carry a `text` skipping index on the bare
-    /// column (not on an expression of it).
-    pub fn fetch_text_indexed_columns(
+    /// `create_table_query` and the partition, sorting and primary key
+    /// expressions of one table. Best effort, so the wait is capped.
+    pub fn fetch_table_definition(
         &self,
         database_name: &str,
         table_name: &str,
-    ) -> streamling_core::error::Result<Vec<String>> {
+    ) -> streamling_core::error::Result<(String, Vec<String>)> {
+        const TIMEOUT: Duration = Duration::from_secs(10);
         let query = format!(
-            "SELECT expr FROM system.data_skipping_indices WHERE database = '{}' AND table = '{}' \
-             AND type = 'text' FORMAT TabSeparated",
+            "SELECT create_table_query, partition_key, sorting_key, primary_key FROM system.tables \
+             WHERE database = '{}' AND name = '{}' FORMAT Arrow",
             database_name, table_name
         );
-        let bytes = block_on(async {
-            let response_result = self.send_query(reqwest::Method::GET, query.as_str()).await;
-            self.process_http_response(response_result, query.as_str(), "text indexes")
-                .await
+        let response_bytes = block_on(async {
+            tokio::time::timeout(TIMEOUT, async {
+                let response_result = self.send_query(reqwest::Method::GET, query.as_str()).await;
+                self.process_http_response(response_result, query.as_str(), "table definition")
+                    .await
+            })
+            .await
+            .map_err(|_| streamling_err!("table definition query timed out after {:?}", TIMEOUT))?
         })?;
-        let body = String::from_utf8_lossy(&bytes);
-        if CLICKHOUSE_ERROR_RE.is_match(&body) {
-            return Err(streamling_err!(
-                "ClickHouse returned an error body while listing text indexes of '{}': {}",
-                table_name,
-                body.lines().next().unwrap_or_default()
-            ));
-        }
-        Ok(body.lines().filter_map(index_expr_column).collect())
+        let mut reader = self.create_arrow_reader(response_bytes, &query)?;
+        let batch = reader
+            .next()
+            .ok_or_else(|| streamling_err!("no rows returned for table definition query"))??;
+        let mut values = (0..4)
+            .map(|i| {
+                ScalarValue::try_from_array(batch.column(i), 0)
+                    .map(|v| v.to_string())
+                    .streamling_context("failed to extract table definition from query result")
+            })
+            .collect::<streamling_core::error::Result<Vec<String>>>()?;
+        let create_query = values.remove(0);
+        Ok((create_query, values))
     }
 
     pub async fn fetch_max_sorting_key(
@@ -4238,14 +4242,6 @@ mod tests {
             .expect("plain variant should parse");
         assert_eq!(d.version_column.as_deref(), Some("insert_time"));
         assert_eq!(d.is_deleted_column, None);
-    }
-
-    #[test]
-    fn index_expr_column_accepts_only_bare_columns() {
-        assert_eq!(index_expr_column("topics").as_deref(), Some("topics"));
-        assert_eq!(index_expr_column("`my col`").as_deref(), Some("my col"));
-        assert_eq!(index_expr_column("lower(topics)"), None);
-        assert_eq!(index_expr_column("a || b"), None);
     }
 
     #[test]

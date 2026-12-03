@@ -224,25 +224,174 @@ impl ClickHouseQueryBuilder {
 }
 
 /// Rewrite every `<column> LIKE '<prefix>%'` whose column is in `columns` to
-/// the equivalent `(substring(<column>, 1, <prefix bytes>) = '<prefix>')`.
+/// the equivalent `(substring(<column>, 1, <prefix length>) = '<prefix>')`.
 ///
-/// Callers pass only the columns that carry a `text` skipping index. For a
-/// pure-prefix LIKE, ClickHouse's analysis of that index can run for minutes
-/// before any data is read, and the index ignores `substring`. Any other column
-/// keeps its LIKE, which unlike `substring` still prunes by primary key and
-/// ngram/token indexes.
+/// Callers pass only [`text_index_only_columns`]: for those, ClickHouse's
+/// analysis of a `splitByNonAlpha` text index on a pure-prefix LIKE can run
+/// for minutes before any data is read, while the index cannot use the prefix
+/// (one incomplete token) and no other index or key can either.
 ///
-/// Only a bare column operand and a literal with no wildcard but the trailing
-/// `%` and no escapes is rewritten; anything else is left untouched.
+/// Only a bare column operand and an all-alphanumeric ASCII prefix followed by
+/// the single trailing `%` is rewritten; anything else is left untouched.
 fn rewrite_prefix_likes<'a>(filter: &'a str, columns: &[String]) -> Cow<'a, str> {
-    if columns.is_empty() {
-        return Cow::Borrowed(filter);
-    }
-    let Some(tokens) = lex(filter) else {
-        return Cow::Borrowed(filter);
-    };
     let mut out = String::new();
     let mut copied_to = 0;
+    for m in prefix_likes(filter) {
+        if !columns.iter().any(|c| c == m.column) {
+            continue;
+        }
+        out.push_str(&filter[copied_to..m.start]);
+        out.push_str(&format!(
+            "(substring({}, 1, {}) = '{}')",
+            m.operand,
+            m.prefix.len(),
+            m.prefix
+        ));
+        copied_to = m.end;
+    }
+    if copied_to == 0 {
+        return Cow::Borrowed(filter);
+    }
+    out.push_str(&filter[copied_to..]);
+    Cow::Owned(out)
+}
+
+/// Columns that [`rewrite_prefix_likes`] could rewrite in `filter`.
+pub(super) fn prefix_like_columns(filter: &str) -> Vec<&str> {
+    prefix_likes(filter).into_iter().map(|m| m.column).collect()
+}
+
+/// Columns of `candidates` whose prefix LIKE only a `splitByNonAlpha` text
+/// index could see: at least one such index on the bare column, no other kind
+/// of skipping index on it, and the column appears in no key expression and no
+/// projection. `create_query` is `system.tables.create_table_query`; `keys` are
+/// its partition, sorting and primary key expressions. Anything that does not
+/// lex or parse yields no columns.
+pub(super) fn text_index_only_columns(
+    create_query: &str,
+    keys: &[&str],
+    candidates: &[&str],
+) -> Vec<String> {
+    let mut excluded: Vec<&str> = Vec::new();
+    for key in keys {
+        let Some(tokens) = lex(key) else {
+            return Vec::new();
+        };
+        excluded.extend(
+            tokens
+                .iter()
+                .filter(|t| t.is_ident())
+                .map(|t| t.ident_name(key)),
+        );
+    }
+    let Some(tokens) = lex(create_query) else {
+        return Vec::new();
+    };
+    // column -> whether every skipping index on the bare column is a
+    // splitByNonAlpha text index
+    let mut indexed: Vec<(&str, bool)> = Vec::new();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        let declaration_start =
+            depth == 1 && i > 0 && (tokens[i - 1].is_punct(b'(') || tokens[i - 1].is_punct(b','));
+        if declaration_start
+            && (tok.is_word(create_query, "INDEX") || tok.is_word(create_query, "PROJECTION"))
+        {
+            let Some(end) = declaration_end(&tokens, i) else {
+                return Vec::new();
+            };
+            let decl = &tokens[i + 1..end];
+            if tok.is_word(create_query, "PROJECTION") {
+                excluded.extend(
+                    decl.iter()
+                        .filter(|t| t.is_ident())
+                        .map(|t| t.ident_name(create_query)),
+                );
+            } else {
+                let Some(ty) = decl.iter().position(|t| t.is_word(create_query, "TYPE")) else {
+                    return Vec::new();
+                };
+                // decl = <name> <expr...> TYPE <type...>
+                if let [expr] = &decl[1.min(ty)..ty]
+                    && expr.is_ident()
+                {
+                    let column = expr.ident_name(create_query);
+                    let ok = is_split_by_non_alpha_text(create_query, &decl[ty + 1..]);
+                    match indexed.iter_mut().find(|(c, _)| *c == column) {
+                        Some((_, all_ok)) => *all_ok &= ok,
+                        None => indexed.push((column, ok)),
+                    }
+                }
+            }
+            i = end;
+            continue;
+        }
+        if tok.is_punct(b'(') {
+            depth += 1;
+        } else if tok.is_punct(b')') {
+            depth = depth.saturating_sub(1);
+        }
+        i += 1;
+    }
+    candidates
+        .iter()
+        .filter(|c| indexed.contains(&(**c, true)) && !excluded.contains(*c))
+        .map(|c| c.to_string())
+        .collect()
+}
+
+/// Index of the `,` or `)` that ends the declaration starting at `tokens[start]`.
+fn declaration_end(tokens: &[Token], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (j, t) in tokens.iter().enumerate().skip(start) {
+        if t.is_punct(b'(') {
+            depth += 1;
+        } else if t.is_punct(b')') {
+            if depth == 0 {
+                return Some(j);
+            }
+            depth -= 1;
+        } else if t.is_punct(b',') && depth == 0 {
+            return Some(j);
+        }
+    }
+    None
+}
+
+/// Whether `ty` (the tokens after `TYPE`) is `text(... tokenizer = splitByNonAlpha ...)`.
+fn is_split_by_non_alpha_text(src: &str, ty: &[Token]) -> bool {
+    ty.first().is_some_and(|t| t.is_word(src, "text"))
+        && ty.windows(3).any(|w| {
+            w[0].is_word(src, "tokenizer")
+                && w[1].is_punct(b'=')
+                && match w[2].kind {
+                    TokenKind::Str => {
+                        src[w[2].start + 1..w[2].end - 1].eq_ignore_ascii_case("splitByNonAlpha")
+                    }
+                    _ => w[2].is_word(src, "splitByNonAlpha"),
+                }
+        })
+}
+
+/// A `<column> LIKE '<prefix>%'` that [`rewrite_prefix_likes`] may rewrite.
+struct PrefixLike<'a> {
+    /// Byte range of the whole match, from the column to the literal.
+    start: usize,
+    end: usize,
+    /// The column as written, e.g. `t.topics`.
+    operand: &'a str,
+    /// Its last identifier, unquoted.
+    column: &'a str,
+    prefix: &'a str,
+}
+
+fn prefix_likes(filter: &str) -> Vec<PrefixLike<'_>> {
+    let Some(tokens) = lex(filter) else {
+        return Vec::new();
+    };
+    let mut matches = Vec::new();
     for (k, tok) in tokens.iter().enumerate() {
         if !tok.is_word(filter, "LIKE") {
             continue;
@@ -259,12 +408,6 @@ fn rewrite_prefix_likes<'a>(filter: &'a str, columns: &[String]) -> Cow<'a, str>
         let Some(first) = column_start(filter, &tokens, k) else {
             continue;
         };
-        if !columns
-            .iter()
-            .any(|c| c == tokens[k - 1].ident_name(filter))
-        {
-            continue;
-        }
         if first > 0 {
             let before = &tokens[first - 1];
             if !(before.is_punct(b'(')
@@ -276,20 +419,15 @@ fn rewrite_prefix_likes<'a>(filter: &'a str, columns: &[String]) -> Cow<'a, str>
             }
         }
         let start = tokens[first].start;
-        out.push_str(&filter[copied_to..start]);
-        out.push_str(&format!(
-            "(substring({}, 1, {}) = '{}')",
-            &filter[start..tokens[k - 1].end],
-            prefix.len(),
-            prefix
-        ));
-        copied_to = tokens[k + 1].end;
+        matches.push(PrefixLike {
+            start,
+            end: tokens[k + 1].end,
+            operand: &filter[start..tokens[k - 1].end],
+            column: tokens[k - 1].ident_name(filter),
+            prefix,
+        });
     }
-    if copied_to == 0 {
-        return Cow::Borrowed(filter);
-    }
-    out.push_str(&filter[copied_to..]);
-    Cow::Owned(out)
+    matches
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -319,6 +457,10 @@ impl Token {
 
     fn is_logical(&self, src: &str) -> bool {
         self.is_word(src, "AND") || self.is_word(src, "OR")
+    }
+
+    fn is_ident(&self) -> bool {
+        matches!(self.kind, TokenKind::Word | TokenKind::QuotedIdent)
     }
 
     /// The identifier this token names, without its quotes.
@@ -354,22 +496,30 @@ fn column_start(src: &str, tokens: &[Token], like: usize) -> Option<usize> {
     Some(first)
 }
 
-/// The `<prefix>` of a `'<prefix>%'` literal, if that is all the literal holds.
+/// The `<prefix>` of a `'<prefix>%'` literal whose prefix is one run of ASCII
+/// letters and digits, i.e. a single incomplete `splitByNonAlpha` token.
 fn pure_prefix<'a>(src: &'a str, tok: &Token) -> Option<&'a str> {
     if tok.kind != TokenKind::Str {
         return None;
     }
     let prefix = src[tok.start + 1..tok.end - 1].strip_suffix('%')?;
-    (!prefix.is_empty() && !prefix.contains(['%', '_', '\\', '\''])).then_some(prefix)
+    (!prefix.is_empty() && prefix.bytes().all(|c| c.is_ascii_alphanumeric())).then_some(prefix)
 }
 
 /// ClickHouse-flavoured lexer: just enough to tell code from string literals,
 /// heredocs, quoted identifiers and comments. `None` on an unterminated quote,
-/// heredoc or comment.
+/// heredoc or comment, and on anything it does not classify (non-ASCII outside
+/// a quote, such as Unicode quotes, or a `#` that is not a comment).
 fn lex(src: &str) -> Option<Vec<Token>> {
     let b = src.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0;
+    let line_end = |i: usize| {
+        b[i..]
+            .iter()
+            .position(|&x| x == b'\n')
+            .map_or(b.len(), |p| i + p)
+    };
     while i < b.len() {
         let c = b[i];
         let start = i;
@@ -379,23 +529,40 @@ fn lex(src: &str) -> Option<Vec<Token>> {
                 continue;
             }
             b'-' if b.get(i + 1) == Some(&b'-') => {
-                i = b[i..]
-                    .iter()
-                    .position(|&x| x == b'\n')
-                    .map_or(b.len(), |p| i + p);
+                i = line_end(i);
                 continue;
             }
-            b'#' => {
-                i = b[i..]
-                    .iter()
-                    .position(|&x| x == b'\n')
-                    .map_or(b.len(), |p| i + p);
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                i = line_end(i);
                 continue;
             }
+            b'#' if matches!(b.get(i + 1), Some(b' ' | b'!')) => {
+                i = line_end(i);
+                continue;
+            }
+            b'#' => return None,
             b'/' if b.get(i + 1) == Some(&b'*') => {
-                i += 2 + src[i + 2..].find("*/")? + 2;
+                // Block comments nest.
+                let mut nesting = 0usize;
+                loop {
+                    match (b.get(i)?, b.get(i + 1)) {
+                        (b'/', Some(b'*')) => {
+                            nesting += 1;
+                            i += 2;
+                        }
+                        (b'*', Some(b'/')) => {
+                            nesting -= 1;
+                            i += 2;
+                            if nesting == 0 {
+                                break;
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
                 continue;
             }
+            _ if !c.is_ascii() => return None,
             b'\'' | b'"' | b'`' => {
                 i += 1;
                 loop {
@@ -443,7 +610,7 @@ fn lex(src: &str) -> Option<Vec<Token>> {
 }
 
 fn is_word_byte(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || !c.is_ascii()
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
 }
 
 fn word_end(b: &[u8], mut i: usize) -> usize {
@@ -959,11 +1126,22 @@ mod tests {
                 "`my col` LIKE 'ab%' AND x = 1",
                 "(substring(`my col`, 1, 2) = 'ab') AND x = 1",
             ),
-            // substring() counts bytes, so the length is the UTF-8 byte length.
-            ("name LIKE 'hé%'", "(substring(name, 1, 3) = 'hé')"),
             (
                 "if(a LIKE 'x%', 1, 0) = 1",
                 "if((substring(a, 1, 1) = 'x'), 1, 0) = 1",
+            ),
+            // a comment inside the match goes with it; one before it stays
+            (
+                "topics // AND topics\nLIKE 'abc%' AND block_number > 0",
+                "(substring(topics, 1, 3) = 'abc') AND block_number > 0",
+            ),
+            (
+                "/* a /* b */ topics LIKE 'x%' */ topics LIKE 'abc%'",
+                "/* a /* b */ topics LIKE 'x%' */ (substring(topics, 1, 3) = 'abc')",
+            ),
+            (
+                "x = 1 # topics LIKE 'a%'\nAND topics LIKE 'abc%'",
+                "x = 1 # topics LIKE 'a%'\nAND (substring(topics, 1, 3) = 'abc')",
             ),
         ] {
             assert_eq!(
@@ -988,12 +1166,14 @@ mod tests {
     fn non_prefix_or_ambiguous_likes_are_left_untouched() {
         let columns = cols(&["topics"]);
         for filter in [
-            // not a pure prefix
+            // not a single alphanumeric prefix
             format!("topics LIKE '{T0},%,%'"),
             "topics LIKE '0x_bc%'".to_string(),
             "topics LIKE '%'".to_string(),
             "topics LIKE '0xa\\%%'".to_string(),
             "topics LIKE '0xa'".to_string(),
+            "topics LIKE 'timeout error%'".to_string(),
+            "topics LIKE 'hé%'".to_string(),
             "topics LIKE '0xa%' ESCAPE '!'".to_string(),
             "topics LIKE $$0xa%$$".to_string(),
             // other operators
@@ -1008,11 +1188,70 @@ mod tests {
             "note = $$topics LIKE '0xa%'$$ AND x = 1".to_string(),
             "note = $t$topics LIKE '0xa%'$t$ AND x = 1".to_string(),
             "x = 1 -- topics LIKE '0xa%'".to_string(),
-            // unterminated literal or heredoc
+            "x = 1 // topics LIKE '0xa%'".to_string(),
+            "x = 1 /* /* */ topics LIKE '0xa%' */".to_string(),
+            // syntax the lexer does not classify, such as Unicode quotes
+            "note = ‘(topics LIKE '0xa%')’".to_string(),
+            "x = 1 #topics LIKE '0xa%'".to_string(),
+            // unterminated literal, heredoc or comment
             "topics LIKE '0xa%".to_string(),
             "note = $$x AND topics LIKE '0xa%'".to_string(),
+            "/* /* */ topics LIKE '0xa%'".to_string(),
         ] {
             assert_eq!(rewrite_prefix_likes(&filter, &columns), filter.as_str());
+            assert!(prefix_like_columns(&filter).is_empty(), "filter: {filter}");
+        }
+    }
+
+    const RAW_LOGS: &str = "CREATE TABLE community.raw_logs (`block_number` UInt64, \
+        `address` String, `topics` String, \
+        INDEX topics_text_idx topics TYPE text(tokenizer = 'splitByNonAlpha') GRANULARITY 100000000) \
+        ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}') \
+        ORDER BY (block_number, address) SETTINGS index_granularity = 8192";
+    const RAW_LOGS_KEYS: [&str; 3] = ["", "block_number, address", "block_number, address"];
+
+    fn text_only(create_query: &str, keys: &[&str]) -> Vec<String> {
+        text_index_only_columns(create_query, keys, &["topics", "address"])
+    }
+
+    #[test]
+    fn text_index_only_columns_picks_a_column_with_only_a_split_by_non_alpha_text_index() {
+        assert_eq!(text_only(RAW_LOGS, &RAW_LOGS_KEYS), ["topics"]);
+        // unquoted tokenizer, and indexes on expressions of the column do not count
+        let other_syntax = RAW_LOGS
+            .replace("'splitByNonAlpha'", "splitByNonAlpha")
+            .replace(
+                ") ENGINE",
+                ", INDEX l lower(topics) TYPE ngrambf_v1(3, 256, 2, 0) GRANULARITY 1, \
+                 INDEX a address TYPE text(tokenizer = splitByString([', ', ')'])) GRANULARITY 1) ENGINE",
+            );
+        assert_eq!(text_only(&other_syntax, &RAW_LOGS_KEYS), ["topics"]);
+    }
+
+    #[test]
+    fn text_index_only_columns_skips_a_column_something_else_can_prune_on() {
+        let with_index = |index: &str| RAW_LOGS.replace(") ENGINE", &format!(", {index}) ENGINE"));
+        for create_query in [
+            with_index("INDEX ng topics TYPE ngrambf_v1(3, 256, 2, 0) GRANULARITY 1"),
+            with_index("INDEX t2 `topics` TYPE text(tokenizer = ngrams(3)) GRANULARITY 1"),
+            with_index("INDEX mm topics TYPE minmax GRANULARITY 1"),
+            with_index("PROJECTION by_topics (SELECT * ORDER BY topics)"),
+            RAW_LOGS.replace("splitByNonAlpha", "ngrams"),
+            RAW_LOGS.replace("tokenizer = 'splitByNonAlpha'", ""),
+            // does not parse
+            RAW_LOGS.replace(" TYPE text", " text"),
+            RAW_LOGS.replace("{replica}'", "{replica}"),
+        ] {
+            assert!(
+                text_only(&create_query, &RAW_LOGS_KEYS).is_empty(),
+                "{create_query}"
+            );
+        }
+        for keys in [
+            ["topics", "block_number", "block_number"],
+            ["", "block_number, substring(topics, 1, 10)", "block_number"],
+        ] {
+            assert!(text_only(RAW_LOGS, &keys).is_empty(), "{keys:?}");
         }
     }
 
