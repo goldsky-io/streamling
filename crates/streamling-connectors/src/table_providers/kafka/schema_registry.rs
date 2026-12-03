@@ -6,7 +6,7 @@ use dashmap::DashMap;
 use futures::future::try_join_all;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::StatusCode;
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, RETRY_AFTER};
 use schema_registry_converter::async_impl::schema_registry::{
     SrSettings, get_all_versions, perform_sr_call,
 };
@@ -266,18 +266,19 @@ fn build_subject_versions_url(
     base_url: &str,
     subject: &str,
 ) -> streamling_core::error::Result<String> {
+    // Never interpolate the raw `base_url` in error messages: reqwest accepts
+    // Basic Auth credentials in URL userinfo (`https://user:pass@host`), so
+    // printing the raw value on a typo would leak credentials into logs.
     let mut parsed = reqwest::Url::parse(base_url)
-        .map_err(|e| streamling_user_err!("invalid schema_registry_url '{}': {}", base_url, e))?;
+        .map_err(|e| streamling_user_err!("invalid schema_registry_url: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err(streamling_user_err!(
-            "invalid schema_registry_url '{}': expected an http(s) URL with a host",
-            base_url
+            "invalid schema_registry_url: expected an http(s) URL with a host"
         ));
     }
     if parsed.cannot_be_a_base() {
         return Err(streamling_user_err!(
-            "invalid schema_registry_url '{}': URL cannot be used as a base path",
-            base_url
+            "invalid schema_registry_url: URL cannot be used as a base path"
         ));
     }
     parsed.set_query(None);
@@ -285,6 +286,84 @@ fn build_subject_versions_url(
     let base = parsed.as_str().trim_end_matches('/');
     let encoded_subject = utf8_percent_encode(subject, SUBJECT_SEGMENT_ENCODE_SET);
     Ok(format!("{base}/subjects/{encoded_subject}/versions"))
+}
+
+/// Parse an RFC 9110 `Retry-After` header into a relative delay, supporting
+/// both delta-seconds (`Retry-After: 30`) and IMF-fixdate HTTP-dates
+/// (`Retry-After: Wed, 21 Oct 2015 07:28:00 GMT`).
+fn parse_retry_after(headers: &HeaderMap, now: std::time::SystemTime) -> Option<Duration> {
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    parse_imf_fixdate_delay(raw, now)
+}
+
+fn parse_imf_fixdate_delay(raw: &str, now: std::time::SystemTime) -> Option<Duration> {
+    // Format: "Day, DD Mon YYYY HH:MM:SS GMT"
+    let (_, rest) = raw.split_once(',')?;
+    let mut parts = rest.split_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month: u32 = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    if parts.next()? != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    let mut hms = time.split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let minute: u64 = hms.next()?.parse().ok()?;
+    let second: u64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some()
+        || !(1..=31).contains(&day)
+        || hour >= 24
+        || minute >= 60
+        || second >= 60
+    {
+        return None;
+    }
+    // Days since 1970-01-01 (Howard Hinnant's civil-from-days inverse).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m_adj = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * m_adj + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era.checked_mul(146_097)?.checked_add(doe as i64)? - 719_468;
+    let unix_secs = u64::try_from(days)
+        .ok()?
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?;
+    let target = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(unix_secs))?;
+    Some(target.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+struct PostAttemptError {
+    err: StreamlingError,
+    retry_after: Option<Duration>,
+}
+
+impl From<StreamlingError> for PostAttemptError {
+    fn from(err: StreamlingError) -> Self {
+        Self {
+            err,
+            retry_after: None,
+        }
+    }
 }
 
 fn format_registry_error_body(body: &str) -> String {
@@ -425,15 +504,15 @@ pub(crate) async fn post_avro_schema_with_retry_bounded(
             }
         };
 
-        let err = match result {
+        let (err, retry_after) = match result {
             Ok(id) => {
                 if attempt > 1 {
                     tracing::warn!("{op_name} recovered after {attempt} attempts");
                 }
                 return Ok(id);
             }
-            Err(err) if !err.is_retriable() => return Err(err),
-            Err(err) => err,
+            Err(PostAttemptError { err, .. }) if !err.is_retriable() => return Err(err),
+            Err(PostAttemptError { err, retry_after }) => (err, retry_after),
         };
 
         if *shutdown.borrow_and_update() {
@@ -458,6 +537,26 @@ pub(crate) async fn post_avro_schema_with_retry_bounded(
             ));
         }
 
+        if let Some(ra) = retry_after
+            && ra >= remaining
+        {
+            tracing::error!(
+                error.internal = err.is_internal(),
+                error.retriable = err.is_retriable(),
+                "{op_name} Retry-After ({}s) exceeds remaining startup retry budget ({}s) after {attempt} attempt(s); giving up:\n{err:?}",
+                ra.as_secs(),
+                remaining.as_secs()
+            );
+            return Err(StreamlingError::with_cause(
+                format!(
+                    "failed to register Avro schema for subject '{subject}' after {attempt} attempt(s) \
+                     (Retry-After {}s exceeds remaining retry budget)",
+                    ra.as_secs()
+                ),
+                err,
+            ));
+        }
+
         if attempt > 5 {
             tracing::error!(
                 error.internal = err.is_internal(),
@@ -475,8 +574,11 @@ pub(crate) async fn post_avro_schema_with_retry_bounded(
         last_err = Some(err);
 
         let jitter = Duration::from_millis((attempt as u64 % 100) * 7);
-        let sleep_dur = (backoff + jitter)
-            .min(SCHEMA_REGISTRY_POST_MAX_BACKOFF)
+        let default_sleep = (backoff + jitter).min(SCHEMA_REGISTRY_POST_MAX_BACKOFF);
+        // Honor server-requested `Retry-After` cooldowns (e.g. HTTP 429) while
+        // staying bounded by the remaining startup budget and shutdown signal.
+        let sleep_dur = retry_after
+            .map_or(default_sleep, |ra| ra.max(default_sleep))
             .min(remaining);
 
         tokio::select! {
@@ -520,7 +622,7 @@ async fn post_avro_schema_once(
     password: Option<&str>,
     subject: &str,
     payload: &str,
-) -> streamling_core::error::Result<u32> {
+) -> std::result::Result<u32, PostAttemptError> {
     let mut req = client
         .post(url)
         .header(CONTENT_TYPE, SCHEMA_REGISTRY_CONTENT_TYPE)
@@ -534,6 +636,9 @@ async fn post_avro_schema_once(
     }
 
     let resp = req.send().await.map_err(|e| {
+        // Strip the URL from reqwest errors so embedded userinfo credentials
+        // in `schema_registry_url` never leak into logs or diagnostics.
+        let e = e.without_url();
         if e.is_builder() {
             streamling_user_err!("invalid Schema Registry request for subject '{subject}': {e}")
         } else {
@@ -555,7 +660,7 @@ async fn post_avro_schema_once(
                 format!(
                     "failed reading Schema Registry response body (HTTP {status}) for subject '{subject}'"
                 ),
-                e,
+                e.without_url(),
             )
         })?;
         return match serde_json::from_str::<PostSchemaResponse>(&body) {
@@ -565,7 +670,8 @@ async fn post_avro_schema_once(
                 status,
                 subject,
                 format_registry_error_body(&body)
-            )),
+            )
+            .into()),
         };
     }
 
@@ -578,32 +684,46 @@ async fn post_avro_schema_once(
             | StatusCode::SERVICE_UNAVAILABLE
             | StatusCode::GATEWAY_TIMEOUT
     );
+    let retry_after = if matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        parse_retry_after(resp.headers(), std::time::SystemTime::now())
+    } else {
+        None
+    };
     let detail = match resp.text().await {
         Ok(body) => format_registry_error_body(&body),
-        Err(e) => format!("<failed to read response body: {e}>"),
+        Err(e) => format!("<failed to read response body: {}>", e.without_url()),
     };
 
     if retriable {
-        Err(StreamlingError::retriable(format!(
-            "Schema Registry returned HTTP {status} registering subject '{subject}': {detail}"
-        )))
+        Err(PostAttemptError {
+            err: StreamlingError::retriable(format!(
+                "Schema Registry returned HTTP {status} registering subject '{subject}': {detail}"
+            )),
+            retry_after,
+        })
     } else if status == StatusCode::CONFLICT {
         Err(streamling_user_err!(
             "failed to register schema with Schema Registry (subject: '{subject}', HTTP {status}: {detail}). \
              A schema already registered for this subject must be compatible with the one this sink writes \
              under the subject's compatibility level"
-        ))
+        )
+        .into())
     } else if matches!(
         status,
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY
     ) {
         Err(streamling_user_err!(
             "failed to register schema with Schema Registry (subject: '{subject}', HTTP {status}: {detail})"
-        ))
+        )
+        .into())
     } else {
         Err(streamling_err!(
             "failed to register schema with Schema Registry (subject: '{subject}', HTTP {status}: {detail})"
-        ))
+        )
+        .into())
     }
 }
 
@@ -2049,6 +2169,211 @@ mod tests {
                 msg.contains("50002"),
                 "expected prior 50002 cause preserved on retry cancellation: {msg}"
             );
+        }
+
+        #[tokio::test]
+        async fn post_avro_schema_redacts_credentials_from_rejected_url_errors() {
+            // Rejected URLs carrying userinfo credentials must never print the
+            // raw URL or credentials in validation errors.
+            for bad_url in [
+                "ftp://sr_user:super_secret_pw@registry.local:8081",
+                "http://sr_user:super_secret_pw@",
+                "http://sr_user:super_secret_pw@bad host:8081",
+            ] {
+                let cfg = test_kafka_config(Some(bad_url.to_string()), None);
+                let (_tx, rx) = tokio::sync::watch::channel(false);
+                let err = post_avro_schema_with_retry_cancellable(
+                    &cfg,
+                    "secret-url-value",
+                    r#"{"type":"string"}"#,
+                    rx,
+                )
+                .await
+                .expect_err("malformed URL with credentials must fail");
+
+                assert!(!err.is_internal());
+                assert!(!err.is_retriable());
+                let msg = format!("{err:#}");
+                assert!(
+                    !msg.contains("sr_user") && !msg.contains("super_secret_pw"),
+                    "rejected URL error must not leak credentials: {msg}"
+                );
+            }
+
+            // Transport failures on an unreachable host with embedded userinfo
+            // must also strip the URL before surfacing the error.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            let cfg =
+                test_kafka_config(Some(format!("http://sr_user:super_secret_pw@{addr}")), None);
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            let err = post_avro_schema_with_retry_bounded(
+                &cfg,
+                "secret-transport-value",
+                r#"{"type":"string"}"#,
+                rx,
+                1,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("unreachable host must fail");
+            let msg = format!("{err:#}");
+            assert!(
+                !msg.contains("sr_user") && !msg.contains("super_secret_pw"),
+                "transport error must not leak embedded URL credentials: {msg}"
+            );
+        }
+
+        #[tokio::test]
+        async fn post_avro_schema_honors_retry_after_on_http_429() {
+            let mut server = Server::new_async().await;
+            let throttled = server
+                .mock("POST", "/subjects/retry-after-429-value/versions")
+                .with_status(429)
+                .with_header("retry-after", "1")
+                .with_body("rate limited")
+                .expect(1)
+                .create_async()
+                .await;
+            let ok = server
+                .mock("POST", "/subjects/retry-after-429-value/versions")
+                .with_status(200)
+                .with_body(r#"{"id":321}"#)
+                .expect(1)
+                .create_async()
+                .await;
+
+            let cfg = test_kafka_config(Some(server.url()), None);
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+
+            let start = Instant::now();
+            let id = post_avro_schema_with_retry_cancellable(
+                &cfg,
+                "retry-after-429-value",
+                r#"{"type":"string"}"#,
+                rx,
+            )
+            .await
+            .expect("429 with Retry-After should retry after cooldown and succeed");
+
+            let elapsed = start.elapsed();
+            assert_eq!(id, 321);
+            assert!(
+                elapsed >= Duration::from_millis(900),
+                "expected Retry-After cooldown (~1s, longer than ~107ms default backoff), got {elapsed:?}"
+            );
+            throttled.assert_async().await;
+            ok.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn post_avro_schema_cancels_retry_after_sleep_on_shutdown() {
+            let mut server = Server::new_async().await;
+            let throttled = server
+                .mock("POST", "/subjects/retry-after-cancel-value/versions")
+                .with_status(429)
+                .with_header("retry-after", "30")
+                .with_body("rate limited")
+                .expect(1)
+                .create_async()
+                .await;
+
+            let cfg = test_kafka_config(Some(server.url()), None);
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+            #[allow(clippy::disallowed_methods)]
+            let trigger = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let _ = shutdown_tx.send(true);
+            });
+
+            let err = tokio::time::timeout(
+                Duration::from_secs(3),
+                post_avro_schema_with_retry_cancellable(
+                    &cfg,
+                    "retry-after-cancel-value",
+                    r#"{"type":"string"}"#,
+                    shutdown_rx,
+                ),
+            )
+            .await
+            .expect("shutdown must cancel a long Retry-After sleep promptly")
+            .expect_err("cancelled retry must return an error");
+
+            trigger.await.unwrap();
+            assert!(format!("{err:#}").contains("429"));
+            throttled.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn post_avro_schema_gives_up_promptly_when_retry_after_exceeds_budget() {
+            let mut server = Server::new_async().await;
+            let throttled = server
+                .mock("POST", "/subjects/retry-after-budget-value/versions")
+                .with_status(429)
+                .with_header("retry-after", "30")
+                .with_body("rate limited")
+                .expect(1)
+                .create_async()
+                .await;
+
+            let cfg = test_kafka_config(Some(server.url()), None);
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+
+            let start = Instant::now();
+            let err = post_avro_schema_with_retry_bounded(
+                &cfg,
+                "retry-after-budget-value",
+                r#"{"type":"string"}"#,
+                rx,
+                5,
+                Duration::from_millis(500),
+            )
+            .await
+            .expect_err("Retry-After exceeding remaining budget must fail promptly");
+
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "should not wait out budget when Retry-After already exceeds it, took {:?}",
+                start.elapsed()
+            );
+            assert!(!err.is_retriable());
+            let msg = format!("{err:#}");
+            assert!(msg.contains("429") && msg.contains("Retry-After"));
+            throttled.assert_async().await;
+        }
+
+        #[test]
+        fn parse_retry_after_supports_delta_seconds_and_http_date() {
+            let now = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            let mut headers = HeaderMap::new();
+            headers.insert(RETRY_AFTER, "30".parse().unwrap());
+            assert_eq!(
+                parse_retry_after(&headers, now),
+                Some(Duration::from_secs(30))
+            );
+
+            // 1_700_000_000 = Tue, 14 Nov 2023 22:13:20 GMT; +45s = 22:14:05 GMT.
+            headers.insert(
+                RETRY_AFTER,
+                "Tue, 14 Nov 2023 22:14:05 GMT".parse().unwrap(),
+            );
+            assert_eq!(
+                parse_retry_after(&headers, now),
+                Some(Duration::from_secs(45))
+            );
+
+            // Past HTTP-date clamps to zero.
+            headers.insert(
+                RETRY_AFTER,
+                "Tue, 14 Nov 2023 22:13:00 GMT".parse().unwrap(),
+            );
+            assert_eq!(parse_retry_after(&headers, now), Some(Duration::ZERO));
+
+            // Invalid header value is ignored gracefully.
+            headers.insert(RETRY_AFTER, "not-a-date".parse().unwrap());
+            assert_eq!(parse_retry_after(&headers, now), None);
         }
     }
 }
