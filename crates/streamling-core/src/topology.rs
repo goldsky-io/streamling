@@ -1260,10 +1260,11 @@ fn redact_plugin_options(options: &mut Option<HashMap<String, serde_yaml::Value>
     }
 }
 
-/// Keeps the scheme and the host only. A URL carries credentials in its
-/// userinfo, query and fragment, and a webhook URL often carries one in its
-/// path. A value with no host is masked whole.
-fn redact_url(url: &str) -> String {
+/// A URL as it may appear in logs and plan displays: the scheme and the host
+/// only. A URL carries credentials in its userinfo, query and fragment, and a
+/// webhook URL often carries one in its path. A value with no host is masked
+/// whole.
+pub fn redact_url(url: &str) -> String {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return "[REDACTED]".to_string();
     };
@@ -1289,7 +1290,30 @@ fn located_error(error: &serde_path_to_error::Error<serde_yaml::Error>) -> Strin
 /// in `build`, and a top-level type mismatch in `try_deserialize`, above the
 /// nodes that `located_error` covers. The raw error is not kept as a cause.
 fn masked_config_error(error: config::ConfigError) -> crate::error::StreamlingError {
-    crate::streamling_err!("{}", mask_unexpected_value(&error.to_string()))
+    let message = match &error {
+        config::ConfigError::FileParse { cause, .. } => {
+            match cause.downcast_ref::<Box<config::ConfigError>>() {
+                // A non-mapping root, rejected after parsing.
+                Some(root) => mask_unexpected_value(&root.to_string()),
+                None => yaml_parse_error(&cause.to_string()),
+            }
+        }
+        _ => mask_unexpected_value(&error.to_string()),
+    };
+    crate::streamling_err!("{message}")
+}
+
+/// A YAML parser failure from the `config` loader, keeping only its location.
+/// The parser quotes input in its message, such as a duplicated key, and an
+/// option key may itself be a credential.
+fn yaml_parse_error(message: &str) -> String {
+    static LOCATION: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r" at byte \d+ (line \d+ column \d+)$").expect("valid location regex")
+    });
+    match LOCATION.captures(message) {
+        Some(location) => format!("invalid YAML at {}", &location[1]),
+        None => "invalid YAML".to_string(),
+    }
 }
 
 /// Masks the value in a serde type mismatch or unknown enum variant. Any value
@@ -1982,6 +2006,33 @@ sinks:
         assert!(
             rendered.contains("expected a map"),
             "cause lost: {rendered}"
+        );
+    }
+
+    #[test]
+    fn test_build_error_does_not_echo_a_duplicated_option_key() {
+        let yaml = r#"
+sources: {}
+transforms: {}
+sinks:
+  out:
+    type: test_sink_plugin
+    from: src
+    options:
+      tenants:
+        sk-live-dup-secret: a
+        sk-live-dup-secret: b
+"#;
+        let error = PipelineTopology::load_from_string(yaml).unwrap_err();
+        let rendered = format!("{error:?} {error}");
+
+        assert!(
+            !rendered.contains("sk-live-dup-secret"),
+            "leaked: {rendered}"
+        );
+        assert!(
+            rendered.contains("invalid YAML at line"),
+            "location lost: {rendered}"
         );
     }
 

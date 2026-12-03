@@ -16,6 +16,7 @@ use std::fmt;
 use std::fmt::Debug;
 use std::sync::Arc;
 use streamling_core::operators::parallel_sink::ParallelSinkExec;
+use streamling_core::topology::redact_url;
 
 use std::time::Instant;
 use streamling_config::ExternalHttpHandlerConfig;
@@ -215,7 +216,9 @@ impl DataSink for HttpSink {
 
 impl Debug for HttpSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HttpSink").field("url", &self.url).finish()
+        f.debug_struct("HttpSink")
+            .field("url", &redact_url(&self.url))
+            .finish()
     }
 }
 
@@ -225,8 +228,7 @@ impl DisplayAs for HttpSink {
             DisplayFormatType::Default
             | DisplayFormatType::Verbose
             | DisplayFormatType::TreeRender => {
-                let url = self.url.clone();
-                write!(f, "HttpSink (url={url})")
+                write!(f, "HttpSink (url={})", redact_url(&self.url))
             }
         }
     }

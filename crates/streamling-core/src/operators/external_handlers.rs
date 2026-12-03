@@ -87,7 +87,11 @@ impl UserDefinedLogicalNodeCore for ExternalHandlerNode {
     }
 
     fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "ExternalHandler: url={}", self.config.url)
+        write!(
+            f,
+            "ExternalHandler: url={}",
+            crate::topology::redact_url(&self.config.url)
+        )
     }
 
     fn with_exprs_and_inputs(
@@ -185,7 +189,7 @@ impl DisplayAs for ExternalHandlerExec {
                 write!(
                     f,
                     "ExternalHandlerExec: url={}, partitions={}",
-                    self.config.url,
+                    crate::topology::redact_url(&self.config.url),
                     self.properties().output_partitioning().partition_count()
                 )
             }

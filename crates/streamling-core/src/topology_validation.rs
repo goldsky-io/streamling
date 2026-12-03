@@ -22,8 +22,14 @@ fn strip_sql_quotes(name: &str) -> &str {
 ///
 /// Returns an error listing any orphan nodes (sources or transforms with no consumers).
 pub fn validate_no_orphan_nodes(config: &str) -> crate::error::Result<()> {
+    // serde_yaml quotes input, such as a duplicated key, so only the location is kept.
     let value: serde_yaml::Value =
-        serde_yaml::from_str(config).map_err(|e| streamling_user_err!("invalid YAML: {}", e))?;
+        serde_yaml::from_str(config).map_err(|e| match e.location() {
+            Some(at) => {
+                streamling_user_err!("invalid YAML at line {} column {}", at.line(), at.column())
+            }
+            None => streamling_user_err!("invalid YAML"),
+        })?;
 
     let root = if let Some(def) = value.get("definition") {
         if def.is_mapping() { def } else { &value }
@@ -213,6 +219,26 @@ sinks:
         let err = result.unwrap_err();
         assert!(err.to_string().contains("instructions"));
         assert!(err.to_string().contains("no consumers"));
+    }
+
+    #[test]
+    fn duplicate_key_error_does_not_echo_the_key() {
+        let config = r#"
+sources: {}
+transforms: {}
+sinks:
+  out:
+    type: test_sink_plugin
+    from: src
+    options:
+      tenants:
+        sk-live-dup-secret: a
+        sk-live-dup-secret: b
+"#;
+        let err = validate_no_orphan_nodes(config).unwrap_err().to_string();
+
+        assert!(!err.contains("sk-live-dup-secret"), "leaked: {err}");
+        assert!(err.contains("invalid YAML at line"), "location lost: {err}");
     }
 
     #[test]

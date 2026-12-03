@@ -4512,7 +4512,8 @@ mod tests {
             node: Arc::new(ExternalHandlerNode::new(
                 handler_input,
                 ExternalHandlerConfig {
-                    url: "http://localhost/enrich".to_string(),
+                    url: "http://localhost/enrich/plan-path-secret?token=plan-query-secret"
+                        .to_string(),
                     headers: None,
                     one_row_per_request: None,
                     payload_version: None,
@@ -4534,12 +4535,18 @@ mod tests {
         let rendered = displayable(physical_plan.as_ref()).indent(true).to_string();
 
         for expected in [
-            "ExternalHandlerExec: url=http://localhost/enrich, partitions=4",
+            "ExternalHandlerExec: url=http://localhost/[REDACTED], partitions=4",
             "StreamingRepartitionExec: partitions=4, keys=[id@0]",
         ] {
             assert!(
                 rendered.contains(expected),
                 "expected {expected:?} in plan:\n{rendered}"
+            );
+        }
+        for secret in ["plan-path-secret", "plan-query-secret"] {
+            assert!(
+                !rendered.contains(secret),
+                "{secret} leaked in plan:\n{rendered}"
             );
         }
     }
