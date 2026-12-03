@@ -418,6 +418,13 @@ impl ExternalHandlerClient {
         }
     }
 
+    /// Send `decimal_arb` values in compact form (the webhook sink's
+    /// `compact_decimals` option).
+    pub fn with_compact_decimals(mut self, compact: bool) -> Self {
+        self.from_json_converter = FromArrowToJsonConverter::new().with_compact_decimals(compact);
+        self
+    }
+
     pub fn new(
         schema: SchemaRef,
         url: String,

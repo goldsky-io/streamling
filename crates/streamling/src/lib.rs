@@ -2394,6 +2394,7 @@ impl Streamling {
                         one_row_per_request,
                         payload_version,
                         skip_on_error,
+                        webhook.compact_decimals,
                         source_schema.clone(),
                         app_config.num_records_before_stop,
                         from.clone(),
@@ -2809,6 +2810,17 @@ impl Streamling {
                         _ => streamling_common::types::decimal_arb_capability::ConnectorKind::KafkaJson,
                     };
                     validate_sink_decimal_arb(&source_schema, kafka_kind, None, &reference_name)?;
+                    if kafka_sink.compact_decimals
+                        && matches!(
+                            kafka_kind,
+                            streamling_common::types::decimal_arb_capability::ConnectorKind::KafkaAvro { .. }
+                        )
+                    {
+                        streamling_user_bail!(
+                            "sink '{}': compact_decimals applies to data_format json only; an Avro decimal keeps the scale declared in its schema",
+                            reference_name
+                        );
+                    }
 
                     let kafka_sink_provider = Arc::new(KafkaSinkTableProvider::new(
                         metric_key(&application_id, reference_name.as_str()),
@@ -2824,6 +2836,7 @@ impl Streamling {
                         kafka_sink.message_max_bytes,
                         kafka_sink.compression,
                         kafka_sink.deduplicate,
+                        kafka_sink.compact_decimals,
                         sink_telemetry.clone(),
                     ));
                     session_manager
