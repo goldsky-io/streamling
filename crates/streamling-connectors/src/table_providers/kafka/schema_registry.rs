@@ -228,6 +228,12 @@ const SCHEMA_REGISTRY_POST_MAX_ATTEMPTS: u32 = 8;
 const SCHEMA_REGISTRY_POST_RETRY_BUDGET: Duration = Duration::from_secs(60);
 const SCHEMA_REGISTRY_POST_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const SCHEMA_REGISTRY_POST_MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Cap on bytes buffered from a 2xx `POST /subjects/{subject}/versions`
+/// response (`{"id": 12345}` is ~16 bytes; 16 KiB gives ample headroom while
+/// preventing unbounded allocation on a misbehaving proxy/registry).
+const MAX_SUCCESS_BODY_BYTES: usize = 16 * 1024;
+/// Cap on bytes buffered from an error response body for diagnostics.
+const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
 const MAX_ERROR_BODY_CHARS: usize = 512;
 
 /// RFC 3986 unreserved characters (`ALPHA / DIGIT / "-" / "." / "_" / "~"`) stay
@@ -320,23 +326,56 @@ impl From<StreamlingError> for PostAttemptError {
     }
 }
 
-fn format_registry_error_body(body: &str) -> String {
+/// Read up to `max_bytes` from `resp` via streaming chunks so a huge proxy or
+/// registry response cannot allocate unbounded memory. Returns `(text, truncated)`.
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> std::result::Result<(String, bool), reqwest::Error> {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    while let Some(chunk) = resp.chunk().await? {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if chunk.len() > remaining {
+            buf.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((String::from_utf8_lossy(&buf).into_owned(), truncated))
+}
+
+fn truncate_for_display(text: &str, already_truncated: bool) -> String {
+    if text.chars().count() > MAX_ERROR_BODY_CHARS {
+        let prefix: String = text.chars().take(MAX_ERROR_BODY_CHARS).collect();
+        format!("{prefix}... (truncated)")
+    } else if already_truncated {
+        format!("{text}... (truncated)")
+    } else {
+        text.to_string()
+    }
+}
+
+fn format_registry_error_body(body: &str, body_truncated: bool) -> String {
     if let Ok(parsed) = serde_json::from_str::<SchemaRegistryErrorBody>(body) {
         match (parsed.error_code, parsed.message) {
-            (Some(code), Some(msg)) => return format!("error_code={code}, message={msg}"),
+            (Some(code), Some(msg)) => {
+                return format!(
+                    "error_code={code}, message={}",
+                    truncate_for_display(msg.trim(), false)
+                );
+            }
             (Some(code), None) => return format!("error_code={code}"),
-            (None, Some(msg)) => return msg,
+            (None, Some(msg)) => return truncate_for_display(msg.trim(), false),
             (None, None) => {}
         }
     }
     let trimmed = body.trim();
     if trimmed.is_empty() {
         "<empty response body>".to_string()
-    } else if trimmed.chars().count() > MAX_ERROR_BODY_CHARS {
-        let prefix: String = trimmed.chars().take(MAX_ERROR_BODY_CHARS).collect();
-        format!("{prefix}... (truncated)")
     } else {
-        trimmed.to_string()
+        truncate_for_display(trimmed, body_truncated)
     }
 }
 
@@ -615,21 +654,33 @@ async fn post_avro_schema_once(
     let status = resp.status();
 
     if status.is_success() {
-        let body = resp.text().await.map_err(|e| {
-            StreamlingError::retriable_with_cause(
-                format!(
-                    "failed reading Schema Registry response body (HTTP {status}) for subject '{subject}'"
-                ),
-                e.without_url(),
+        let (body, truncated) = read_bounded_body(resp, MAX_SUCCESS_BODY_BYTES)
+            .await
+            .map_err(|e| {
+                StreamlingError::retriable_with_cause(
+                    format!(
+                        "failed reading Schema Registry response body (HTTP {status}) for subject '{subject}'"
+                    ),
+                    e.without_url(),
+                )
+            })?;
+        if truncated {
+            return Err(streamling_err!(
+                "Schema Registry returned oversized HTTP {} response body (>{} bytes) for subject '{}': {}",
+                status,
+                MAX_SUCCESS_BODY_BYTES,
+                subject,
+                format_registry_error_body(&body, true)
             )
-        })?;
+            .into());
+        }
         return match serde_json::from_str::<PostSchemaResponse>(&body) {
             Ok(PostSchemaResponse { id: Some(id) }) => Ok(id),
             _ => Err(streamling_err!(
                 "Schema Registry returned HTTP {} for subject '{}' without a schema id: {}",
                 status,
                 subject,
-                format_registry_error_body(&body)
+                format_registry_error_body(&body, false)
             )
             .into()),
         };
@@ -653,8 +704,8 @@ async fn post_avro_schema_once(
     } else {
         None
     };
-    let detail = match resp.text().await {
-        Ok(body) => format_registry_error_body(&body),
+    let detail = match read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await {
+        Ok((body, truncated)) => format_registry_error_body(&body, truncated),
         Err(e) => format!("<failed to read response body: {}>", e.without_url()),
     };
 
@@ -1791,14 +1842,87 @@ mod tests {
 
         #[test]
         fn format_registry_error_body_handles_empty_and_truncates_long_bodies() {
-            assert_eq!(format_registry_error_body("   "), "<empty response body>");
+            assert_eq!(
+                format_registry_error_body("   ", false),
+                "<empty response body>"
+            );
             let long = "x".repeat(MAX_ERROR_BODY_CHARS + 50);
-            let formatted = format_registry_error_body(&long);
+            let formatted = format_registry_error_body(&long, false);
             assert!(formatted.ends_with("... (truncated)"));
             assert_eq!(
                 formatted.len(),
                 MAX_ERROR_BODY_CHARS + "... (truncated)".len()
             );
+
+            // Structured JSON `message` values must obey the same display cap.
+            let long_structured =
+                serde_json::json!({ "error_code": 40901, "message": long }).to_string();
+            let formatted_structured = format_registry_error_body(&long_structured, false);
+            assert!(formatted_structured.starts_with("error_code=40901, message="));
+            assert!(formatted_structured.ends_with("... (truncated)"));
+            assert_eq!(
+                formatted_structured.len(),
+                "error_code=40901, message=".len() + MAX_ERROR_BODY_CHARS + "... (truncated)".len()
+            );
+        }
+
+        #[tokio::test]
+        async fn post_avro_schema_bounds_oversized_error_and_success_bodies() {
+            let mut server = Server::new_async().await;
+            let huge_error = "E".repeat(MAX_ERROR_BODY_BYTES * 4);
+            let err_mock = server
+                .mock("POST", "/subjects/huge-err-value/versions")
+                .with_status(409)
+                .with_body(huge_error)
+                .expect(1)
+                .create_async()
+                .await;
+
+            let cfg = test_kafka_config(Some(server.url()), None);
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            let err = post_avro_schema_with_retry_cancellable(
+                &cfg,
+                "huge-err-value",
+                r#"{"type":"string"}"#,
+                rx,
+            )
+            .await
+            .expect_err("409 with oversized body must fail immediately");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("409") && msg.contains("... (truncated)"));
+            assert!(
+                msg.len() < MAX_ERROR_BODY_BYTES,
+                "formatted error must stay bounded, got {} bytes",
+                msg.len()
+            );
+            err_mock.assert_async().await;
+
+            let huge_success = format!(
+                r#"{{"id":1,"padding":"{}"}}"#,
+                "S".repeat(MAX_SUCCESS_BODY_BYTES * 2)
+            );
+            let ok_mock = server
+                .mock("POST", "/subjects/huge-ok-value/versions")
+                .with_status(200)
+                .with_body(huge_success)
+                .expect(1)
+                .create_async()
+                .await;
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            let err = post_avro_schema_with_retry_cancellable(
+                &cfg,
+                "huge-ok-value",
+                r#"{"type":"string"}"#,
+                rx,
+            )
+            .await
+            .expect_err("oversized 200 body must be rejected without unbounded buffering");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("oversized HTTP 200"),
+                "expected oversized response diagnostic, got: {msg}"
+            );
+            ok_mock.assert_async().await;
         }
 
         #[tokio::test]

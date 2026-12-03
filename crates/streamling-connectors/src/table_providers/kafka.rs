@@ -3532,10 +3532,13 @@ impl KafkaSink {
                     self.topic, existing_id
                 );
             }
-            Err(e) => {
+            Err(_) => {
+                // Do not log the underlying `schema_registry_converter` error:
+                // it formats `reqwest::Error` with the raw request URL, which
+                // may contain credentials in userinfo or query parameters.
                 debug!(
-                    "Could not fetch existing Avro schema for topic '{}' (will register): {:#}",
-                    self.topic, e
+                    "Existing Avro schema lookup did not succeed for topic '{}'; proceeding to register",
+                    self.topic
                 );
             }
         }
@@ -3560,17 +3563,19 @@ impl KafkaSink {
     }
 
     /// Wait for startup initialization (`ensure_topic_and_schema_exist`) while
-    /// still observing terminal upstream errors on `data`.
+    /// observing terminal upstream errors on `data` before the first `Ok` batch.
     ///
     /// `ParallelSinkExec` prefetches `data` on a sibling task and forwards
     /// upstream source/transform errors through the input stream rather than to
-    /// the app separately. Polling `data` concurrently during startup ensures a
-    /// prefetched upstream failure surfaces immediately (triggering pipeline
-    /// drain) even while Schema Registry registration is retrying a transient
-    /// outage.
+    /// the app separately. Polling `data` concurrently here forwards an
+    /// upstream error promptly when it arrives before any `Ok` batch.
     ///
-    /// Buffers at most one `Ok(batch)` so backpressure into upstream stays
-    /// intact; if `data` ends cleanly (`None`), startup still completes and
+    /// Buffers at most one `Ok(batch)` (including an empty/checkpoint-only
+    /// batch) so backpressure into upstream stays intact; once that batch is
+    /// buffered, this method stops polling `data` until startup initialization
+    /// finishes (bounded by the registration retry limit), so any error queued
+    /// behind that batch waits for initialization or is surfaced after it. If
+    /// `data` ends cleanly (`None`), startup still completes and
     /// `input_exhausted` prevents polling `data` again afterward.
     async fn init_while_observing_input(
         &self,
@@ -5256,5 +5261,99 @@ mod kafka_sink_single_flight_tests {
         let buffered = buffered.expect("first batch arriving during retry must be buffered");
         assert_eq!(buffered.num_rows(), 1);
         assert!(!exhausted);
+    }
+
+    #[tokio::test]
+    async fn kafka_sink_init_does_not_log_or_return_credentials_on_failed_lookup() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        struct CapturingSubscriber {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+
+        struct StringVisitor(String);
+        impl Visit for StringVisitor {
+            fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+                self.0.push_str(&format!("{}={:?} ", field.name(), value));
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.0.push_str(&format!("{}={} ", field.name(), value));
+            }
+        }
+
+        impl Subscriber for CapturingSubscriber {
+            fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _span: &Id, _values: &Record<'_>) {}
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut visitor = StringVisitor(String::new());
+                event.record(&mut visitor);
+                self.events.lock().unwrap().push(visitor.0);
+            }
+            fn enter(&self, _span: &Id) {}
+            fn exit(&self, _span: &Id) {}
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        #[allow(clippy::disallowed_methods)]
+        let server_task = tokio::spawn(async move {
+            // Connection 1 (startup GET via schema_registry_converter): close
+            // immediately without responding so GET fails with a reqwest
+            // transport error whose Display string carries the full URL.
+            if let Ok((s1, _)) = listener.accept().await {
+                drop(s1);
+            }
+            // Connection 2 (POST registration): fail fast with 401.
+            if let Ok((mut s2, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s2.read(&mut buf).await;
+                let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunauthorized";
+                let _ = s2.write_all(resp.as_bytes()).await;
+                let _ = s2.shutdown().await;
+            }
+        });
+
+        let secret_url = format!("http://sr_user:secret_pw@{addr}/?api_key=secret_token");
+        let sink = mk_avro_sink(secret_url, "ethereum.prism.raw_blocks.redact_lookup");
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CapturingSubscriber {
+            events: Arc::clone(&events),
+        };
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let err = sink
+            .ensure_avro_schema_exists()
+            .await
+            .expect_err("401 registration after failed lookup must error");
+
+        server_task.await.unwrap();
+
+        let err_msg = format!("{err:#}");
+        for secret in ["sr_user", "secret_pw", "secret_token"] {
+            assert!(
+                !err_msg.contains(secret),
+                "sink init error leaked '{secret}': {err_msg}"
+            );
+        }
+        let logged = events.lock().unwrap().join("\n");
+        for secret in ["sr_user", "secret_pw", "secret_token"] {
+            assert!(
+                !logged.contains(secret),
+                "sink init logs leaked '{secret}': {logged}"
+            );
+        }
     }
 }
