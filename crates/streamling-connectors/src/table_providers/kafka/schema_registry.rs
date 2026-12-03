@@ -212,16 +212,21 @@ where
 }
 
 const SCHEMA_REGISTRY_CONTENT_TYPE: &str = "application/vnd.schemaregistry.v1+json";
-/// Kept below `DEFAULT_SHUTDOWN_BUDGET_SECS` (25s) so even a first-attempt-always
-/// request during SIGTERM drain cannot outlive the shutdown watchdog.
-const SCHEMA_REGISTRY_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Matches `schema_registry_converter`'s 30s request timeout on `main` so slow
+/// registries answering in 15–30s still succeed during normal startup.
+const SCHEMA_REGISTRY_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum time an in-flight attempt 1 is allowed to keep running once SIGTERM
+/// arrives, kept below `DEFAULT_SHUTDOWN_BUDGET_SECS` (25s) so a hung registry
+/// cannot outlive the shutdown watchdog while a healthy registration still
+/// finishes cleanly.
+const SCHEMA_REGISTRY_SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 const SCHEMA_REGISTRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound on attempts for startup Avro schema registration so a wrong
 /// `schema_registry_url`, broken TLS, or permanent HTTP 500 fails startup
 /// instead of stalling the sink indefinitely while the pipeline looks running.
-/// With 100ms doubling backoff, 8 attempts span ~13s of backoff (plus request
-/// time), enough to ride out Confluent `50002` register timeouts and transient
-/// 503/429 blips without hanging forever.
+/// With 100ms doubling backoff (+ up to 50% jitter), 8 attempts span ~13–19s of
+/// backoff (plus request time), enough to ride out Confluent `50002` register
+/// timeouts and transient 503/429 blips without hanging forever.
 const SCHEMA_REGISTRY_POST_MAX_ATTEMPTS: u32 = 8;
 /// Wall-clock ceiling for startup schema registration across all attempts and
 /// backoff sleeps so slow connect/read timeouts cannot compound unboundedly.
@@ -229,11 +234,16 @@ const SCHEMA_REGISTRY_POST_RETRY_BUDGET: Duration = Duration::from_secs(60);
 const SCHEMA_REGISTRY_POST_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const SCHEMA_REGISTRY_POST_MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Cap on bytes buffered from a 2xx `POST /subjects/{subject}/versions`
-/// response (`{"id": 12345}` is ~16 bytes; 16 KiB gives ample headroom while
-/// preventing unbounded allocation on a misbehaving proxy/registry).
-const MAX_SUCCESS_BODY_BYTES: usize = 16 * 1024;
+/// response. Newer Confluent `RegisterSchemaResponse` payloads can echo the
+/// full registered schema string alongside `id`, so keep this well above any
+/// real schema while still guarding against unbounded allocation.
+const MAX_SUCCESS_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Cap on bytes buffered from an error response body for diagnostics.
 const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+/// Separate short deadline for reading optional error-body diagnostics once
+/// the HTTP status has already determined the retry/fail-fast outcome, so a
+/// stalled error body cannot hold startup for the full 30s request timeout.
+const ERROR_BODY_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_ERROR_BODY_CHARS: usize = 512;
 
 /// RFC 3986 unreserved characters (`ALPHA / DIGIT / "-" / "." / "_" / "~"`) stay
@@ -423,6 +433,18 @@ async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
+/// Non-deterministic per-attempt jitter in `[0, max_jitter)` using OS-seeded
+/// `RandomState` so concurrent pods retrying a registry blip spread out instead
+/// of retrying in lockstep.
+fn random_jitter(max_jitter: Duration) -> Duration {
+    use std::hash::{BuildHasher, RandomState};
+    let max_ms = u64::try_from(max_jitter.as_millis()).unwrap_or(u64::MAX);
+    if max_ms == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_millis(RandomState::new().hash_one(0u8) % max_ms)
+}
+
 /// [`post_avro_schema_with_retry`] with explicit shutdown watch, attempt cap,
 /// and wall-clock retry budget.
 pub(crate) async fn post_avro_schema_with_retry_bounded(
@@ -465,11 +487,21 @@ pub(crate) async fn post_avro_schema_with_retry_bounded(
 
         let result = if attempt == 1 {
             // First-attempt-always drain rule (matching `streamling-retry`):
-            // let the initial registration complete even if SIGTERM arrives
-            // during startup, bounded by `SCHEMA_REGISTRY_HTTP_TIMEOUT`
-            // (15s < 25s drain budget), so a normal rolling deploy drains
-            // cleanly instead of exiting nonzero.
-            req_fut.await
+            // during normal startup allow the full 30s HTTP timeout (parity
+            // with `main`); if SIGTERM arrives (or was already active), grant
+            // up to `SCHEMA_REGISTRY_SHUTDOWN_GRACE` (15s < 25s drain budget)
+            // so healthy registrations finish cleanly without letting a hung
+            // registry outlive the shutdown watchdog.
+            let mut in_flight_shutdown = shutdown.clone();
+            tokio::select! {
+                res = req_fut => res,
+                _ = async {
+                    wait_for_shutdown(&mut in_flight_shutdown).await;
+                    tokio::time::sleep(SCHEMA_REGISTRY_SHUTDOWN_GRACE).await;
+                } => return Err(streamling_err!(
+                    "cancelled Schema Registry registration for subject '{subject}' after shutdown grace period"
+                )),
+            }
         } else {
             // On retries, honor shutdown and the startup retry deadline
             // immediately instead of burning up to 15s against a sick registry.
@@ -572,7 +604,7 @@ pub(crate) async fn post_avro_schema_with_retry_bounded(
 
         last_err = Some(err);
 
-        let jitter = Duration::from_millis((attempt as u64 % 100) * 7);
+        let jitter = random_jitter(backoff / 2);
         let default_sleep = (backoff + jitter).min(SCHEMA_REGISTRY_POST_MAX_BACKOFF);
         // Honor server-requested `Retry-After` cooldowns (e.g. HTTP 429) while
         // staying bounded by the remaining startup budget and shutdown signal.
@@ -704,9 +736,15 @@ async fn post_avro_schema_once(
     } else {
         None
     };
-    let detail = match read_bounded_body(resp, MAX_ERROR_BODY_BYTES).await {
-        Ok((body, truncated)) => format_registry_error_body(&body, truncated),
-        Err(e) => format!("<failed to read response body: {}>", e.without_url()),
+    let detail = match tokio::time::timeout(
+        ERROR_BODY_READ_TIMEOUT,
+        read_bounded_body(resp, MAX_ERROR_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(Ok((body, truncated))) => format_registry_error_body(&body, truncated),
+        Ok(Err(e)) => format!("<failed to read response body: {}>", e.without_url()),
+        Err(_) => "<timed out reading response body>".to_string(),
     };
 
     if retriable {
@@ -1897,9 +1935,33 @@ mod tests {
             );
             err_mock.assert_async().await;
 
+            // Wide schema-echoing 2xx response (e.g. 64 KiB, well above 16 KiB
+            // and larger than any test Avro schema) must succeed.
+            let wide_success = format!(r#"{{"id":4321,"schema":"{}"}}"#, "S".repeat(64 * 1024));
+            let wide_ok_mock = server
+                .mock("POST", "/subjects/wide-ok-value/versions")
+                .with_status(200)
+                .with_body(wide_success)
+                .expect(1)
+                .create_async()
+                .await;
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            let id = post_avro_schema_with_retry_cancellable(
+                &cfg,
+                "wide-ok-value",
+                r#"{"type":"string"}"#,
+                rx,
+            )
+            .await
+            .expect("wide 200 response echoing schema alongside id must succeed");
+            assert_eq!(id, 4321);
+            wide_ok_mock.assert_async().await;
+
+            // Only truly pathological multi-MiB responses (> MAX_SUCCESS_BODY_BYTES)
+            // are rejected to guard allocation.
             let huge_success = format!(
                 r#"{{"id":1,"padding":"{}"}}"#,
-                "S".repeat(MAX_SUCCESS_BODY_BYTES * 2)
+                "S".repeat(MAX_SUCCESS_BODY_BYTES + 1024)
             );
             let ok_mock = server
                 .mock("POST", "/subjects/huge-ok-value/versions")
@@ -1923,6 +1985,59 @@ mod tests {
                 "expected oversized response diagnostic, got: {msg}"
             );
             ok_mock.assert_async().await;
+        }
+
+        #[tokio::test]
+        async fn post_avro_schema_does_not_stall_on_open_error_body() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            #[allow(clippy::disallowed_methods)]
+            let server_task = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                // Send 409 headers with Content-Length > 0 and hold the socket
+                // open indefinitely without writing the body.
+                let headers = "HTTP/1.1 409 Conflict\r\nContent-Length: 200\r\n\r\n";
+                let _ = stream.write_all(headers.as_bytes()).await;
+                let _ = stream.flush().await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                drop(stream);
+            });
+
+            let cfg = test_kafka_config(Some(format!("http://{addr}")), None);
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+
+            // Must fall back to status-only diagnostics at ERROR_BODY_READ_TIMEOUT
+            // (2s) rather than waiting for the 30s HTTP request timeout.
+            let err = tokio::time::timeout(
+                Duration::from_secs(8),
+                post_avro_schema_with_retry_cancellable(
+                    &cfg,
+                    "stalled-error-body-value",
+                    r#"{"type":"string"}"#,
+                    rx,
+                ),
+            )
+            .await
+            .expect(
+                "stalled error body must time out at diagnostic deadline, not 30s request timeout",
+            )
+            .expect_err("409 with stalled body must fail immediately without retry");
+
+            server_task.abort();
+            assert!(!err.is_internal());
+            assert!(!err.is_retriable());
+            let msg = format!("{err:#}");
+            assert!(msg.contains("409"), "expected HTTP 409 in error: {msg}");
+            assert!(
+                msg.contains("timed out reading response body"),
+                "expected diagnostic timeout fallback in error: {msg}"
+            );
         }
 
         #[tokio::test]
@@ -2493,14 +2608,14 @@ mod tests {
             #[allow(clippy::disallowed_methods)]
             let server_task = tokio::spawn(async move {
                 // Attempt 1: send 429 + Retry-After: 1 headers immediately, then
-                // delay the body by 600ms.
+                // delay the body by 700ms.
                 let (mut s1, _) = listener.accept().await.unwrap();
                 let mut buf = [0u8; 1024];
                 let _ = s1.read(&mut buf).await;
                 let headers = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 4\r\nConnection: close\r\n\r\n";
                 let _ = s1.write_all(headers.as_bytes()).await;
                 let _ = s1.flush().await;
-                tokio::time::sleep(Duration::from_millis(600)).await;
+                tokio::time::sleep(Duration::from_millis(700)).await;
                 let _ = s1.write_all(b"slow").await;
                 let _ = s1.shutdown().await;
 
@@ -2519,10 +2634,11 @@ mod tests {
             let cfg = test_kafka_config(Some(format!("http://{addr}")), None);
             let (_tx, rx) = tokio::sync::watch::channel(false);
 
-            // Budget is 1300ms: if Retry-After (1000ms) were restarted after the
-            // 600ms body read, 1000ms > 700ms remaining would abort instead of
-            // retrying at ~1000ms. Anchoring at header arrival leaves ~400ms of
-            // sleep (< 700ms remaining), so attempt 2 runs and succeeds!
+            // Budget is 1500ms: if Retry-After (1000ms) were restarted after the
+            // 700ms body read, 1000ms > 800ms remaining would abort instead of
+            // retrying at ~1000ms. Anchoring at header arrival leaves ~300ms of
+            // sleep (< 800ms remaining, with generous scheduling margin), so
+            // attempt 2 runs and succeeds.
             let start = Instant::now();
             let id = post_avro_schema_with_retry_bounded(
                 &cfg,
@@ -2530,7 +2646,7 @@ mod tests {
                 r#"{"type":"string"}"#,
                 rx,
                 3,
-                Duration::from_millis(1300),
+                Duration::from_millis(1500),
             )
             .await
             .expect("header-anchored Retry-After must fit within budget after slow body read");
@@ -2539,8 +2655,8 @@ mod tests {
             server_task.await.unwrap();
             assert_eq!(id, 654);
             assert!(
-                elapsed >= Duration::from_millis(900) && elapsed < Duration::from_millis(1500),
-                "expected total elapsed ~1s (not 1.6s from restarting cooldown after body), got {elapsed:?}"
+                elapsed >= Duration::from_millis(900),
+                "expected Retry-After cooldown (~1s), got {elapsed:?}"
             );
         }
     }
