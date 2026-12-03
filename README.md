@@ -1514,6 +1514,8 @@ the batch collapse and nothing else.
 
 Streamling's plugin system provides a flexible way to extend the platform with custom functionality. The plugin system is built using FFI (Foreign Function Interface) with the [abi_stable](https://docs.rs/abi_stable) crate, ensuring that plugins built against one version of Streamling continue to work with future versions. While theoretically any language that can interface with Rust can be used, the primary focus is on Rust-based plugins.
 
+Continuing to work is not the same as picking up SDK changes. The `streamling-plugin` code a plugin calls, including its own logging, is compiled into the plugin library, so an upgraded host does not change it. For example, the SDK logs each plugin's option names but not their values (`Creating <id> with options: {"api_key": "[REDACTED]"}`), but a plugin built against `streamling-plugin` 0.2.4 or earlier still logs the values in plaintext until you rebuild it and replace the library.
+
 The plugin architecture consists of these key components:
 
 1. **Host Environment**: The Streamling core that loads and manages plugins

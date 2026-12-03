@@ -1060,11 +1060,10 @@ impl PipelineTopology {
         let config: PipelineTopology = Config::builder()
             .add_source(config::File::from_str(config_str, config::FileFormat::Yaml))
             .build()
+            .map_err(masked_config_error)
             .streamling_context("failed to build config")?
             .try_deserialize()
-            // A type mismatch at the top level, above the nodes that
-            // `located_error` covers, shows its value the same way.
-            .map_err(|e| crate::streamling_err!("{}", mask_unexpected_value(&e.to_string())))
+            .map_err(masked_config_error)
             .streamling_context("failed to deserialize config")?;
         config.validate_labels()?;
         info!("PipelineTopology: {:?}", config.redacted_for_logging());
@@ -1286,14 +1285,34 @@ fn located_error(error: &serde_path_to_error::Error<serde_yaml::Error>) -> Strin
     }
 }
 
-/// Masks the value in a serde type mismatch. Any value in a topology may be a
-/// credential, and serde echoes the one it could not use.
+/// A `config` error with the value it quotes masked. A scalar YAML root fails
+/// in `build`, and a top-level type mismatch in `try_deserialize`, above the
+/// nodes that `located_error` covers. The raw error is not kept as a cause.
+fn masked_config_error(error: config::ConfigError) -> crate::error::StreamlingError {
+    crate::streamling_err!("{}", mask_unexpected_value(&error.to_string()))
+}
+
+/// Masks the value in a serde type mismatch or unknown enum variant. Any value
+/// in a topology may be a credential, and serde echoes the one it could not use.
 ///
 /// Depends on serde's message contract for `de::Error::invalid_type` and
 /// `invalid_value`: `invalid type: <unexpected>, expected <what>`, where
 /// `<unexpected>` is a kind word followed by the value in quotes or backticks
-/// (`string "x"`, ``integer `1` ``) or a bare kind (`sequence`).
+/// (`string "x"`, ``integer `1` ``) or a bare kind (`sequence`); and for
+/// `unknown_variant`: ``unknown variant `<value>`, expected <variants>`` or
+/// ``unknown variant `<value>`, there are no variants``.
 fn mask_unexpected_value(message: &str) -> String {
+    const UNKNOWN_VARIANT: &str = "unknown variant ";
+    if let Some(start) = message
+        .find(UNKNOWN_VARIANT)
+        .map(|at| at + UNKNOWN_VARIANT.len())
+        && let Some(end) = message[start..]
+            .rfind(", expected ")
+            .or_else(|| message[start..].rfind(", there are no variants"))
+            .map(|at| at + start)
+    {
+        return format!("{}[REDACTED]{}", &message[..start], &message[end..]);
+    }
     for marker in ["invalid type: ", "invalid value: "] {
         let Some(start) = message.find(marker).map(|at| at + marker.len()) else {
             continue;
@@ -1845,6 +1864,52 @@ sinks:
 
         assert!(!rendered.contains("plugin-secret"), "leaked: {rendered}");
         assert!(rendered.contains("parallelism"), "field lost: {rendered}");
+    }
+
+    #[test]
+    fn test_deserialize_error_masks_an_unknown_enum_value() {
+        let yaml = r#"
+sources: {}
+transforms: {}
+sinks:
+  out:
+    type: test_sink_plugin
+    from: src
+    telemetry:
+      event_time:
+        column: ts
+        unit: sk-live-variant-secret
+"#;
+        let error = PipelineTopology::load_from_string(yaml).unwrap_err();
+        let rendered = format!("{error:?} {error}");
+
+        assert!(
+            !rendered.contains("sk-live-variant-secret"),
+            "leaked: {rendered}"
+        );
+        assert!(
+            rendered.contains("telemetry.event_time.unit"),
+            "field lost: {rendered}"
+        );
+        assert!(
+            rendered.contains("expected one of `seconds`, `milliseconds`, `microseconds`"),
+            "variants lost: {rendered}"
+        );
+    }
+
+    #[test]
+    fn test_build_error_does_not_echo_a_scalar_root() {
+        let error = PipelineTopology::load_from_string("sk-live-root-secret").unwrap_err();
+        let rendered = format!("{error:?} {error}");
+
+        assert!(
+            !rendered.contains("sk-live-root-secret"),
+            "leaked: {rendered}"
+        );
+        assert!(
+            rendered.contains("expected a map"),
+            "cause lost: {rendered}"
+        );
     }
 
     #[test]
