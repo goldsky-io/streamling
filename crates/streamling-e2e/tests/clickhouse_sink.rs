@@ -12,6 +12,7 @@
 //! | `test_is_deleted_injection`    | Verifies is_deleted column is injected for CDC       |
 //! | `test_deduplication`           | Primary key based deduplication (ReplacingMergeTree) |
 //! | `test_sink_batch_size_from_env_drives_flush` | STREAMLING__CLICKHOUSE_SINK__BATCH_SIZE reaches the rebatcher |
+//! | `test_sink_byte_limit_drives_flush` | Wide rows flush on materialized bytes when `batch_size` is never reached |
 
 use clickhouse::Row;
 use serde::{Deserialize, Serialize};
@@ -237,6 +238,92 @@ sinks:
         count, total_records as u64,
         "all rows must be written, which is only possible if the env-configured \
          batch_size (10) drove the flush -- the 1h interval cannot have"
+    );
+}
+
+/// Rows ~240 KB wide: 300 of them pass the accumulator's 64 MiB byte limit
+/// long before `batch_size` (100000) or the 1h interval. Only the byte limit
+/// can flush them, so a regression hangs at the record limit instead of
+/// writing the rows.
+#[tokio::test]
+async fn test_sink_byte_limit_drives_flush() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+
+    let clickhouse = ctx
+        .clickhouse
+        .as_ref()
+        .expect("ClickHouse should be enabled");
+
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+
+    let records: Vec<TestRecord> = (1..=300)
+        .map(|i| TestRecord {
+            id: i,
+            value: format!("value_{:03}", i),
+            timestamp: 1000 + i,
+        })
+        .collect();
+
+    ctx.kafka
+        .produce_avro_records(&records)
+        .await
+        .expect("Failed to produce records");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms:
+  wide:
+    type: sql
+    primary_key: id
+    sql: SELECT id, repeat(value, 25000) AS value, timestamp FROM kafka_source
+
+sinks:
+  ch_sink:
+    type: clickhouse
+    from: wide
+    table: byte_limit_test
+    primary_key: id
+    batch_size: 100000
+    batch_flush_interval: 1h
+"#,
+        topic = ctx.kafka_topic,
+    );
+
+    // Fewer than one byte-limited flush (~280 rows), so the limit must fire.
+    let record_limit = 250;
+    let mut opts = PipelineOpts::new().record_limit(record_limit);
+    for (k, v) in clickhouse_env(&ctx) {
+        opts = opts.env(&k, &v);
+    }
+
+    let status = ctx
+        .run_pipeline_with_opts(&pipeline, opts)
+        .await
+        .expect("Streamling execution failed");
+
+    assert!(status.success(), "Streamling should exit successfully");
+
+    let count = clickhouse
+        .count("SELECT COUNT(*) FROM byte_limit_test")
+        .await
+        .expect("Failed to query count");
+    assert!(
+        count >= record_limit,
+        "only the 64 MiB byte limit can flush before the 1h interval; wrote {count} rows"
     );
 }
 
