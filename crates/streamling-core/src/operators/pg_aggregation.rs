@@ -584,6 +584,7 @@ EXECUTE FUNCTION {function_name}();"#,
             Some(&self.source_table_pk),
             true,
             true, // checkpoint_truncation (enabled for landing table)
+            false, // compact_decimals
         )
         .await?;
 

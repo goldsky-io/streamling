@@ -2553,6 +2553,7 @@ impl Streamling {
                         false, // append_only_mode (normal Postgres sink)
                         false, // checkpoint_truncation (disabled for normal sink)
                         postgres.deduplicate,
+                        postgres.compact_decimals,
                         reference_name.clone(),
                         postgres.parallelism,
                         sink_telemetry.clone(),
@@ -2688,6 +2689,7 @@ impl Streamling {
                         true, // append_only_mode (aggregation sink)
                         true, // checkpoint_truncation (enabled for aggregation sink)
                         postgres.deduplicate,
+                        false, // compact_decimals (no such option on the aggregation sink)
                         reference_name.clone(),
                         postgres.parallelism,
                         sink_telemetry.clone(),

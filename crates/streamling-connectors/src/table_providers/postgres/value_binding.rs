@@ -12,7 +12,7 @@ fn should_bind_as_string(data_type: &DataType) -> bool {
     // Create a temporary field to query the type mapping
     // Note: This won't have metadata for U256/I256, but those are transformed to Utf8 anyway
     let field = arrow_schema::Field::new("temp", data_type.clone(), false);
-    get_postgres_type_info(&field).string_cast_sql.is_some()
+    get_postgres_type_info(&field, false).string_cast_sql.is_some()
 }
 
 /// Helper module for binding Arrow array values to PostgreSQL queries with proper types

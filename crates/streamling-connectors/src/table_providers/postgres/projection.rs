@@ -15,10 +15,12 @@ use streamling_core::types::decimal_arb_legacy::legacy_wide_int_kind;
 
 /// Build projection expressions to convert decimal_arb and nested types to
 /// Utf8 for PostgreSQL insertion. (The U256/I256 paths are retired.)
+/// `compact_decimals` renders decimal_arb without fractional trailing zeros.
 pub fn build_projection_for_postgres(
     state: &dyn Session,
     input: Arc<dyn ExecutionPlan>,
     input_schema: &SchemaRef,
+    compact_decimals: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let df_schema = input_schema.clone().to_dfschema()?;
     let mut projection_exprs: Vec<(Arc<dyn datafusion::physical_expr::PhysicalExpr>, String)> =
@@ -60,7 +62,11 @@ pub fn build_projection_for_postgres(
             datafusion::logical_expr::Expr::ScalarFunction(
                 datafusion::logical_expr::expr::ScalarFunction {
                     func: Arc::new(datafusion::logical_expr::ScalarUDF::from(
-                        DecimalArbToStringFunc::new(),
+                        if compact_decimals {
+                            DecimalArbToStringFunc::compact()
+                        } else {
+                            DecimalArbToStringFunc::new()
+                        },
                     )),
                     args: vec![decimal],
                 },
