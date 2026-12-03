@@ -555,7 +555,8 @@ pub struct ClickHouseSourceConfig {
     #[serde(alias = "block_range")]
     pub sort_key_range: Option<i64>,
     /// Comma-separated skipping index names that ClickHouse ignores for a
-    /// source whose filter has a single-token prefix `LIKE '<prefix>%'`.
+    /// source whose filter has a single-token prefix `LIKE '<prefix>%'` and no
+    /// text-search function call (`hasPhrase`, `hasAnyTokens`, ...).
     /// Analysing a `splitByNonAlpha` text index for such a LIKE can take
     /// minutes before any data is read. Unset by default; needs ClickHouse with
     /// the `ignore_data_skipping_indices` setting. Override with

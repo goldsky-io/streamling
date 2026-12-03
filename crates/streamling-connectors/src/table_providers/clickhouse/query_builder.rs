@@ -210,23 +210,40 @@ impl ClickHouseQueryBuilder {
     }
 }
 
-/// Whether `filter` has a `LIKE '<prefix>%'` whose prefix is one run of ASCII
-/// letters and digits, i.e. a single incomplete `splitByNonAlpha` token.
+/// Whether the source may ask ClickHouse to ignore skipping indexes for
+/// `filter`: it has a `LIKE '<prefix>%'` whose whole pattern is one run of
+/// ASCII letters and digits followed by `%` (a single incomplete
+/// `splitByNonAlpha` token), and it calls no text-search function.
 ///
 /// Analysing a `splitByNonAlpha` text index for such a LIKE can take minutes
-/// before ClickHouse reads any data, so the source skips the indexes named in
-/// `prefix_like_ignored_indexes` for these filters.
-pub(super) fn has_prefix_like(filter: &str) -> bool {
+/// before ClickHouse reads any data. Text-search functions (`hasPhrase`,
+/// `hasAnyTokens`, ...) apply an index's preprocessor only on the index path,
+/// so ignoring the index could change which rows they match.
+pub(super) fn index_bypass_eligible(filter: &str) -> bool {
     let Some(tokens) = lex(filter) else {
         return false;
     };
-    tokens.windows(2).any(|w| {
-        w[0].is_word(filter, "LIKE")
-            && w[1].kind == TokenKind::Str
-            && filter[w[1].start + 1..w[1].end - 1]
-                .strip_suffix('%')
-                .is_some_and(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_alphanumeric()))
-    })
+    let calls_text_search = tokens.windows(2).any(|w| {
+        w[0].kind == TokenKind::Word && w[1].is_punct(b'(') && {
+            let name = filter[w[0].start..w[0].end].to_ascii_lowercase();
+            name.contains("token") || name.contains("phrase") || name.starts_with("search")
+        }
+    });
+    !calls_text_search
+        && tokens.windows(2).enumerate().any(|(k, w)| {
+            w[0].is_word(filter, "LIKE")
+                && w[1].kind == TokenKind::Str
+                && filter[w[1].start + 1..w[1].end - 1]
+                    .strip_suffix('%')
+                    .is_some_and(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_alphanumeric()))
+                // Anything binding tighter than LIKE (`||`, `::`, ...) would extend the pattern.
+                && tokens.get(k + 2).is_none_or(|t| {
+                    t.is_punct(b')')
+                        || t.is_punct(b',')
+                        || t.is_word(filter, "AND")
+                        || t.is_word(filter, "OR")
+                })
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -235,7 +252,7 @@ enum TokenKind {
     QuotedIdent,
     Str,
     Heredoc,
-    Punct,
+    Punct(u8),
 }
 
 #[derive(Debug)]
@@ -248,6 +265,10 @@ struct Token {
 impl Token {
     fn is_word(&self, src: &str, word: &str) -> bool {
         self.kind == TokenKind::Word && src[self.start..self.end].eq_ignore_ascii_case(word)
+    }
+
+    fn is_punct(&self, c: u8) -> bool {
+        self.kind == TokenKind::Punct(c)
     }
 }
 
@@ -342,7 +363,7 @@ fn lex(src: &str) -> Option<Vec<Token>> {
             }
             _ => {
                 i += 1;
-                TokenKind::Punct
+                TokenKind::Punct(c)
             }
         };
         tokens.push(Token {
@@ -836,26 +857,29 @@ mod tests {
     const T0: &str = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
     #[test]
-    fn single_token_prefix_likes_are_detected() {
+    fn single_token_prefix_likes_are_eligible() {
         for filter in [
             format!(
                 "block_number >= 10156394 AND block_number <= 10176394 \
                  AND address = '0x9216f67a276b4bf1d883c4ec24095c2bc53c2ef4' AND topics LIKE '{T0}%'"
             ),
             "(topics like '0xa%' OR x = 1)".to_string(),
+            "f(topics LIKE '0xa%', 1)".to_string(),
             "NOT t.`topics` LIKE 'abc%'".to_string(),
             "lower(topics) LIKE 'abc%'".to_string(),
             "topics // AND x\nLIKE 'abc%'".to_string(),
             "/* a /* b */ x LIKE 'y' */ topics LIKE 'abc%'".to_string(),
             "x = 1 # topics LIKE 'a b%'\nAND topics LIKE 'abc%'".to_string(),
             "note = $$x$$ AND topics LIKE 'abc%'".to_string(),
+            // a column named like a text-search function is not a call
+            "tokens = 1 AND topics LIKE 'abc%'".to_string(),
         ] {
-            assert!(has_prefix_like(&filter), "filter: {filter}");
+            assert!(index_bypass_eligible(&filter), "filter: {filter}");
         }
     }
 
     #[test]
-    fn other_likes_and_likes_outside_code_are_not_detected() {
+    fn other_filters_are_not_eligible() {
         for filter in [
             // not a single alphanumeric prefix
             format!("topics LIKE '{T0},%,%'"),
@@ -868,6 +892,18 @@ mod tests {
             "topics LIKE $$0xa%$$".to_string(),
             "topics ILIKE '0xa%'".to_string(),
             "block_number > 10".to_string(),
+            // the literal is only part of the pattern
+            "topics LIKE 'abc%' || 'xyz'".to_string(),
+            "topics LIKE 'abc%'::String".to_string(),
+            "topics LIKE 'abc%' ESCAPE '!'".to_string(),
+            "topics LIKE 'abc%' = 1".to_string(),
+            // text-search functions whose result depends on the index
+            "topics LIKE 'ABC%' AND hasPhrase(topics, 'abc def')".to_string(),
+            "topics LIKE 'abc%' AND hasAnyTokens (topics, ['abc'])".to_string(),
+            "topics LIKE 'abc%' OR hasAllTokens(topics, 'abc')".to_string(),
+            "topics LIKE 'abc%' AND hasToken(topics, 'abc')".to_string(),
+            "topics LIKE 'abc%' AND matchPhrase(topics, 'abc')".to_string(),
+            "topics LIKE 'abc%' AND searchAny(topics, ['abc'])".to_string(),
             // LIKE inside a literal, heredoc or comment is not code
             "note = 'topics LIKE ''0xa%''' AND x = 1".to_string(),
             "note = $$topics LIKE '0xa%'$$ AND x = 1".to_string(),
@@ -883,9 +919,10 @@ mod tests {
             "note = $$x AND topics LIKE '0xa%'".to_string(),
             "/* /* */ topics LIKE '0xa%'".to_string(),
         ] {
-            assert!(!has_prefix_like(&filter), "filter: {filter}");
+            assert!(!index_bypass_eligible(&filter), "filter: {filter}");
         }
     }
+
     #[test]
     fn test_format_scalar_utf8_view_is_quoted() {
         assert_eq!(

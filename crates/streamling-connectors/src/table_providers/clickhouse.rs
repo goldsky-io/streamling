@@ -80,7 +80,7 @@ static CLICKHOUSE_ERROR_RE: Lazy<Regex> =
 
 mod query_builder;
 mod range_controller;
-use query_builder::{ClickHousePaginationConfig, ClickHouseQueryBuilder, has_prefix_like};
+use query_builder::{ClickHousePaginationConfig, ClickHouseQueryBuilder, index_bypass_eligible};
 use range_controller::RangeController;
 
 fn scalar_to_i128(value: &ScalarValue) -> Option<i128> {
@@ -374,6 +374,15 @@ fn matching_close_paren(engine_full: &str, open: usize) -> Option<usize> {
     None
 }
 
+/// The `ignore_data_skipping_indices` value for a source: the configured
+/// `prefix_like_ignored_indexes`, only when `filter` is eligible for it.
+fn ignored_indexes_for(configured: Option<&str>, filter: Option<&str>) -> Option<String> {
+    configured
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && filter.is_some_and(index_bypass_eligible))
+        .map(str::to_string)
+}
+
 #[derive(Clone, Debug)]
 pub struct ClickHouseTableProvider {
     reference_name: String,
@@ -600,12 +609,10 @@ impl ClickHouseTableProvider {
         let database_name = config.connection.database.clone();
         let page_size = config.page_size.unwrap_or(Self::DEFAULT_PAGE_SIZE);
         let sort_key_range_config = config.sort_key_range;
-        let ignored_indexes = config
-            .prefix_like_ignored_indexes
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty() && filter.as_deref().is_some_and(has_prefix_like))
-            .map(str::to_string);
+        let ignored_indexes = ignored_indexes_for(
+            config.prefix_like_ignored_indexes.as_deref(),
+            filter.as_deref(),
+        );
         let client =
             ClickHouseClient::new(config.connection.clone()).with_ignored_indexes(ignored_indexes);
 
@@ -6160,6 +6167,153 @@ mod tests {
             persisted.range_start()
         );
         coordinator.stop().await;
+    }
+
+    /// Runs a source with filter `topics LIKE 'abc%'` against a mock ClickHouse
+    /// whose every query returns the single key `5`, and returns each query
+    /// with its `ignore_data_skipping_indices` setting.
+    async fn source_queries_with(ignored_indexes: Option<&str>) -> Vec<(String, Option<String>)> {
+        use datafusion::execution::context::SessionContext;
+        use streamling_core::checkpoints::checkpoint_management::CheckpointCoordinator;
+        use streamling_state::StateOperatorBackendFactory;
+        use streamling_state::in_memory::InMemoryStateOperatorBackendFactory;
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/")
+            .match_query(mockito::Matcher::Any)
+            .match_request({
+                let seen = seen.clone();
+                move |request| {
+                    let url = reqwest::Url::parse(&format!("http://h{}", request.path_and_query()))
+                        .expect("request url");
+                    let param = |name: &str| {
+                        url.query_pairs()
+                            .find(|(k, _)| k == name)
+                            .map(|(_, v)| v.into_owned())
+                    };
+                    seen.lock().unwrap().push((
+                        param("query").unwrap_or_default(),
+                        param("ignore_data_skipping_indices"),
+                    ));
+                    true
+                }
+            })
+            .with_status(200)
+            .with_body(create_test_arrow_ipc_bytes(&[5]))
+            .create_async()
+            .await;
+
+        let mut coordinator = CheckpointCoordinator::with_timeout(300);
+        coordinator.start(3600, vec!["ignored_indexes_sink".to_string()]);
+        let provider = ClickHouseTableProvider {
+            reference_name: "ignored_indexes_source".to_string(),
+            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            client: create_test_client(&server.url())
+                .with_ignored_indexes(ignored_indexes.map(str::to_string)),
+            source_params: Some(SourceParams {
+                query_builder: ClickHouseQueryBuilder::of(
+                    "test_table".to_string(),
+                    vec!["id".to_string()],
+                    Some("topics LIKE 'abc%'".to_string()),
+                    Some(ClickHousePaginationConfig {
+                        sorting_keys: vec!["id".to_string()],
+                        page_size: 1000,
+                    }),
+                ),
+                sorting_keys: vec!["id".to_string()],
+                initial_split_args: vec![],
+                state_store: Arc::new(ClickHouseSourceStateStore {
+                    reference_name: "ignored_indexes_source".to_string(),
+                    state_backend: InMemoryStateOperatorBackendFactory::new()
+                        .expect("in-memory state backend factory")
+                        .create::<ClickHouseSourceSplit>("ignored_indexes_ns"),
+                }),
+                datafusion_buffer_size: 16,
+                record_batch_size: 1000,
+                // unset, so the scan runs the up-front count probe
+                sort_key_range: None,
+                table_name: "test_table".to_string(),
+                has_persisted_split: false,
+                dedup_version_column: None,
+                project_out_version_index: None,
+            }),
+            sink_params: None,
+            metric_metadata_id: "ignored_indexes_metric".to_string(),
+            scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
+            checkpoint_control: None,
+        }
+        .with_checkpoint_control(coordinator.control());
+        let plan = provider
+            .scan(&SessionContext::new().state(), None, &[], None)
+            .await
+            .expect("scan should succeed");
+        let mut stream = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute should succeed");
+        // The scan stalls on the terminal epoch's ack once every query has run.
+        while let Ok(Some(batch)) =
+            tokio::time::timeout(Duration::from_millis(500), stream.next()).await
+        {
+            batch.expect("batch");
+        }
+        drop(stream);
+        coordinator.stop().await;
+        std::mem::take(&mut *seen.lock().unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn configured_ignored_indexes_reach_the_count_and_page_queries() {
+        let queries = source_queries_with(Some("topics_text_idx")).await;
+        assert!(
+            queries
+                .iter()
+                .any(|(q, _)| q.starts_with("SELECT count() FROM test_table WHERE")),
+            "no count probe: {queries:?}"
+        );
+        assert!(
+            queries
+                .iter()
+                .any(|(q, _)| q.starts_with("WITH t AS") && q.contains("LIKE 'abc%'")),
+            "no page query: {queries:?}"
+        );
+        assert!(
+            queries
+                .iter()
+                .all(|(_, ignored)| ignored.as_deref() == Some("topics_text_idx")),
+            "{queries:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn queries_carry_no_ignored_indexes_by_default() {
+        let queries = source_queries_with(None).await;
+        assert!(queries.iter().any(|(q, _)| q.starts_with("WITH t AS")));
+        assert!(
+            queries.iter().all(|(_, ignored)| ignored.is_none()),
+            "{queries:?}"
+        );
+    }
+
+    #[test]
+    fn ignored_indexes_apply_only_to_eligible_filters() {
+        let eligible = Some("block_number > 1 AND topics LIKE '0xab%'");
+        assert_eq!(
+            ignored_indexes_for(Some(" topics_text_idx "), eligible).as_deref(),
+            Some("topics_text_idx")
+        );
+        assert_eq!(ignored_indexes_for(None, eligible), None);
+        assert_eq!(ignored_indexes_for(Some(" "), eligible), None);
+        for filter in [
+            None,
+            Some("block_number > 1"),
+            Some("topics LIKE '0xab%' AND hasPhrase(topics, 'ab cd')"),
+        ] {
+            assert_eq!(ignored_indexes_for(Some("topics_text_idx"), filter), None);
+        }
     }
 
     #[tokio::test]
