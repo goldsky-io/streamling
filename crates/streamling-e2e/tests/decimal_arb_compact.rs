@@ -162,9 +162,10 @@ async fn webhook_compact_decimals_sends_shortest_form_as_string() {
         .await
         .unwrap();
     assert!(status.success(), "webhook pipeline should succeed");
+    // Rows are batched, so all cases may arrive in one request.
     assert!(
         webhook
-            .wait_for_requests(CASES.len(), std::time::Duration::from_secs(10))
+            .wait_for_requests(1, std::time::Duration::from_secs(10))
             .await
     );
 
