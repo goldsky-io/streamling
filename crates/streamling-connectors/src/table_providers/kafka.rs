@@ -27,13 +27,13 @@ use async_trait::async_trait;
 use datafusion::arrow::array::{RecordBatch, StringArray};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
-use datafusion::common::{DFSchema, not_impl_err};
+use datafusion::common::not_impl_err;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::Result;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Expr;
+use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_expr::expressions::col as physical_col;
-use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
@@ -61,7 +61,6 @@ use streamling_state::StateOperatorBackend;
 
 use apache_avro::types::Value::Union;
 use datafusion::arrow::error::ArrowError;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::datasource::sink::DataSink;
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::physical_plan::metrics::MetricsSet;
@@ -98,6 +97,7 @@ use streamling_core::operators::wrapping::WrappingDataSink;
 use streamling_core::telemetry::arrow_bytes::batch_data_bytes;
 use streamling_core::telemetry::provider::get_reference_name_from_metric_key;
 use streamling_core::telemetry::recorder::{MetricsRecorder, SnapshotGauge, get_metrics_recorder};
+use streamling_core::telemetry::task_wait::TaskWaitMeter;
 use streamling_core::topology::Telemetry;
 use tokio::sync::watch;
 use tokio::time::{Duration, Instant, sleep, sleep_until};
@@ -1642,7 +1642,8 @@ async fn owned_partition_lags(
         }) {
             Ok((_, high_watermark)) => high_watermark,
             Err(e) => {
-                error!(
+                // Only this partition's lag metric is lost; the pipeline runs on.
+                warn!(
                     "Failed to fetch watermarks for topic: {}, partition {}: {:?}; lag metric will not be reported",
                     topic, partition, e
                 );
@@ -1711,13 +1712,16 @@ impl ExecutionPlan for KafkaSourceExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let mut builder = RecordBatchReceiverStreamBuilder::new(
             self.full_schema_projected.clone(),
             self.internal_buffer_size as usize,
         );
         let tx = builder.tx();
+        // The consume loop runs in a spawned task: waiting on the broker is
+        // `starved`, decoding is `busy`.
+        let task_wait = TaskWaitMeter::claim(&context);
 
         let state_backend = self.state_backend.clone();
 
@@ -1905,7 +1909,10 @@ impl ExecutionPlan for KafkaSourceExec {
             // Unfortunately, the high-level StreamConsumer doesn't expose this method
             // So, instead, we trigger it indirectly by calling "next" on the stream
             // We'll seek to the correct position afterward based on state backend or config
-            if let Err(e) = Self::wait_for_initial_assignment_or_message(&consumer, &topic).await {
+            if let Err(e) = task_wait
+                .wait_input(Self::wait_for_initial_assignment_or_message(&consumer, &topic))
+                .await
+            {
                 // A shutdown requested while this instance was still starting
                 // (e.g. the record-limit stop path firing off a sibling
                 // instance's records) is a graceful stop, not a pipeline
@@ -1927,7 +1934,8 @@ impl ExecutionPlan for KafkaSourceExec {
             }
 
             // A blocking call to wait for the assignment to finish
-            let kafka_topic_partition_list = Self::wait_for_assignment(&consumer).await?;
+            let kafka_topic_partition_list =
+                task_wait.wait_input(Self::wait_for_assignment(&consumer)).await?;
             let kafka_topic_partition_list_to_seek = Self::find_offsets_in_state_backend(
                 state_backend.clone(),
                 reference_name.clone(),
@@ -2091,7 +2099,7 @@ impl ExecutionPlan for KafkaSourceExec {
                             }
                         },
                         // Await the next record
-                        messge = consumer.recv() => {
+                        messge = task_wait.wait_input(consumer.recv()) => {
                             match messge {
                                 Ok(message) => {
                                     if should_enrich_op_column {
@@ -2232,7 +2240,7 @@ impl ExecutionPlan for KafkaSourceExec {
                     }
                 }
 
-                match tx.send(Ok(record_batch)).await {
+                match task_wait.send(tx.send(Ok(record_batch))).await {
                     Ok(_) => {}
                     Err(e) => {
                         // this could simply mean shutdown
@@ -2294,7 +2302,7 @@ impl ExecutionPlan for KafkaSourceExec {
                     full_schema.clone(),
                 );
                 if let Some(batch) = flush_batch
-                    && tx.send(Ok(batch)).await.is_err()
+                    && task_wait.send(tx.send(Ok(batch))).await.is_err()
                 {
                     warn!(
                         "Kafka source '{}': receiver dropped before final checkpoint flush",
@@ -2317,9 +2325,13 @@ impl ExecutionPlan for KafkaSourceExec {
                 // "committed in" is the broker commit + state-backend
                 // persistence that follows.
                 let wait_started = std::time::Instant::now();
-                if tokio::time::timeout(finalize_timeout, control.await_terminal_finalized())
-                    .await
-                    .is_ok()
+                // A wait on the sinks is neither input, work, nor a send.
+                if tokio::time::timeout(
+                    finalize_timeout,
+                    task_wait.untimed(control.await_terminal_finalized()),
+                )
+                .await
+                .is_ok()
                 {
                     let waited = wait_started.elapsed();
                     let commit_started = std::time::Instant::now();
@@ -2563,7 +2575,7 @@ impl KafkaSourceTableProvider {
         debug!("Full schema: {:?}", full_schema);
 
         if let Some(ref filter_expr) = filter {
-            Self::validate_filter_against_schema(filter_expr, &full_schema, &session_manager)?;
+            session_manager.plan_source_filter(filter_expr, &full_schema)?;
         }
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -2792,12 +2804,12 @@ impl KafkaSourceTableProvider {
 
         if let Some(filter_expr) = &filter {
             let unprojected_schema = kafka_source_exec.schema();
-            let filter_predicate = Self::prepare_filter_expression(
-                filter_expr,
-                &unprojected_schema,
-                &self.session_manager,
-            )
-            .streamling_with_context(|| format!("invalid filter for source '{reference_name}'"))?;
+            let filter_predicate = self
+                .session_manager
+                .plan_source_filter(filter_expr, &unprojected_schema)
+                .streamling_with_context(|| {
+                    format!("invalid filter for source '{reference_name}'")
+                })?;
             // Use StreamingFilterExec to preserve batch metadata (including checkpoint markers)
             let original_filter = FilterExec::try_new(filter_predicate, kafka_source_exec)?;
             let filtered: Arc<dyn ExecutionPlan> =
@@ -2827,50 +2839,6 @@ impl KafkaSourceTableProvider {
         } else {
             Ok(kafka_source_exec)
         }
-    }
-
-    fn validate_filter_against_schema(
-        filter_expr: &str,
-        schema: &SchemaRef,
-        session_manager: &SessionManager,
-    ) -> Result<()> {
-        let session_state = session_manager.session_state();
-        let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
-
-        let logical_expr = session_state.create_logical_expr(filter_expr, &df_schema)?;
-        Self::validate_filter_columns(&logical_expr, schema)
-    }
-
-    fn prepare_filter_expression(
-        filter_expr: &str,
-        schema: &SchemaRef,
-        session_manager: &SessionManager,
-    ) -> Result<Arc<dyn PhysicalExpr>> {
-        let session_state = session_manager.session_state();
-        let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
-
-        let logical_expr = session_state.create_logical_expr(filter_expr, &df_schema)?;
-        Self::validate_filter_columns(&logical_expr, schema)?;
-
-        session_state.create_physical_expr(logical_expr, &df_schema)
-    }
-
-    fn validate_filter_columns(expr: &Expr, schema: &SchemaRef) -> Result<()> {
-        expr.apply(|e| {
-            if let Expr::Column(col) = e {
-                let field_exists = schema.fields().iter().any(|f| f.name() == &col.name);
-
-                if !field_exists {
-                    streamling_user_bail!(
-                        "column '{}' in the source filter does not exist in the source schema",
-                        col.name
-                    );
-                }
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-
-        Ok(())
     }
 
     /// Extracts primary key information from the doc string (typically populated by the data producers).
@@ -4510,185 +4478,6 @@ mod tests {
         // A rebalance replaces an instance's assignment, it never accumulates.
         assignments.set(0, [1].into());
         assert_eq!(assignments.owned(), [1, 2].into());
-    }
-
-    mod filter_validation {
-        use super::*;
-        use arrow_schema::{DataType, Field, Schema};
-        use streamling_core::dynamic_table::DynamicTableRegistry;
-        use streamling_core::session::SessionManager;
-
-        fn test_session_manager() -> SessionManager {
-            SessionManager::new(100, 10, DynamicTableRegistry::new(), 1)
-                .expect("test session manager initialisation failed")
-        }
-
-        fn test_schema() -> SchemaRef {
-            Arc::new(Schema::new(vec![
-                Field::new("id", DataType::Int64, false),
-                Field::new("block", DataType::Int64, false),
-                Field::new("data", DataType::Utf8, true),
-            ]))
-        }
-
-        #[tokio::test]
-        async fn valid_numeric_filter() {
-            let schema = test_schema();
-            let session_manager = test_session_manager();
-            let result = KafkaSourceTableProvider::validate_filter_against_schema(
-                "block > 60",
-                &schema,
-                &session_manager,
-            );
-            assert!(
-                result.is_ok(),
-                "Expected valid filter to pass: {:?}",
-                result
-            );
-        }
-
-        #[tokio::test]
-        async fn valid_string_filter() {
-            let schema = test_schema();
-            let session_manager = test_session_manager();
-            let result = KafkaSourceTableProvider::validate_filter_against_schema(
-                "data = 'target'",
-                &schema,
-                &session_manager,
-            );
-            assert!(
-                result.is_ok(),
-                "Expected valid filter to pass: {:?}",
-                result
-            );
-        }
-
-        #[tokio::test]
-        async fn valid_compound_filter() {
-            let schema = test_schema();
-            let session_manager = test_session_manager();
-            let result = KafkaSourceTableProvider::validate_filter_against_schema(
-                "block > 10 AND id < 100",
-                &schema,
-                &session_manager,
-            );
-            assert!(
-                result.is_ok(),
-                "Expected valid filter to pass: {:?}",
-                result
-            );
-        }
-
-        #[tokio::test]
-        async fn nonexistent_column_fails() {
-            let schema = test_schema();
-            let session_manager = test_session_manager();
-            let result = KafkaSourceTableProvider::validate_filter_against_schema(
-                "nonexistent > 5",
-                &schema,
-                &session_manager,
-            );
-            assert!(result.is_err(), "Expected error for nonexistent column");
-            let err_msg = result.unwrap_err().to_string();
-            assert!(
-                err_msg.contains("nonexistent"),
-                "Error should mention the bad column name, got: {}",
-                err_msg
-            );
-        }
-
-        #[tokio::test]
-        async fn syntax_error_fails() {
-            let schema = test_schema();
-            let session_manager = test_session_manager();
-            let result = KafkaSourceTableProvider::validate_filter_against_schema(
-                "block >>>",
-                &schema,
-                &session_manager,
-            );
-            assert!(result.is_err(), "Expected error for syntax error");
-        }
-
-        #[tokio::test]
-        async fn bigint_column_filter_casts_integer_literals() {
-            use arrow::array::{Array, BooleanArray, Int64Array, RecordBatch};
-            use streamling_core::types::decimal_arb::{DecimalArbArrayBuilder, DecimalArbType};
-
-            let value_field =
-                DecimalArbType::field("value", 78, 0, false).expect("decimal_arb field");
-            let schema: SchemaRef = Arc::new(Schema::new(vec![
-                Field::new("status", DataType::Int64, false),
-                value_field,
-            ]));
-
-            let (values, _, _) = {
-                let mut b =
-                    DecimalArbArrayBuilder::with_capacity(3, "value", 78, 0).expect("builder");
-                for v in ["0", "7", "0"] {
-                    b.append_str(v).expect("append");
-                }
-                b.finish().into_inner()
-            };
-            let batch = RecordBatch::try_new(
-                schema.clone(),
-                vec![Arc::new(Int64Array::from(vec![1, 1, 0])), Arc::new(values)],
-            )
-            .expect("batch");
-
-            let predicate = KafkaSourceTableProvider::prepare_filter_expression(
-                "value > 0 AND status = 1",
-                &schema,
-                &test_session_manager(),
-            )
-            .expect("literal compared to a decimal_arb column should be auto-cast");
-            let result = predicate
-                .evaluate(&batch)
-                .unwrap()
-                .into_array(batch.num_rows())
-                .unwrap();
-            let result = result.as_any().downcast_ref::<BooleanArray>().unwrap();
-            assert_eq!(result, &BooleanArray::from(vec![false, true, false]));
-        }
-
-        #[tokio::test]
-        async fn validate_filter_columns_with_existing_columns() {
-            let schema = test_schema();
-            let session_manager = test_session_manager();
-            let session_state = session_manager.session_state();
-            let df_schema = DFSchema::try_from(schema.as_ref().clone()).unwrap();
-            let expr = session_state
-                .create_logical_expr("block > 60", &df_schema)
-                .unwrap();
-            let result = KafkaSourceTableProvider::validate_filter_columns(&expr, &schema);
-            assert!(result.is_ok());
-        }
-
-        #[tokio::test]
-        async fn validate_filter_columns_with_missing_column() {
-            let full_schema = Arc::new(Schema::new(vec![
-                Field::new("id", DataType::Int64, false),
-                Field::new("block", DataType::Int64, false),
-                Field::new("data", DataType::Utf8, true),
-                Field::new("extra", DataType::Int64, true),
-            ]));
-            let session_manager = test_session_manager();
-            let session_state = session_manager.session_state();
-            let df_schema = DFSchema::try_from(full_schema.as_ref().clone()).unwrap();
-            let expr = session_state
-                .create_logical_expr("extra > 5", &df_schema)
-                .unwrap();
-
-            let restricted_schema = test_schema();
-            let result =
-                KafkaSourceTableProvider::validate_filter_columns(&expr, &restricted_schema);
-            assert!(result.is_err());
-            let err_msg = result.unwrap_err().to_string();
-            assert!(
-                err_msg.contains("extra"),
-                "Error should mention 'extra', got: {}",
-                err_msg
-            );
-        }
     }
 }
 

@@ -29,6 +29,7 @@ use streamling_core::error::{Result, ResultExt};
 use streamling_core::node_context::{NodeContext, TopologyNodeType, init_node_registry};
 use streamling_core::operators::broadcast::{MultiSinkEntry, MultiSinkLogicalNode};
 use streamling_core::operators::checkpointable::CheckpointableNode;
+use streamling_core::operators::egress_guard::EgressGuard;
 use streamling_core::operators::external_handlers::{ExternalHandlerConfig, ExternalHandlerNode};
 use streamling_core::operators::wasm_runner::WasmRunnerNode;
 use streamling_core::session::{SessionManager, SubqueryHandling};
@@ -601,6 +602,7 @@ async fn build_source_providers(
                         hybrid.bounded_sources,
                         hybrid.unbounded_source,
                         hybrid.offset_table,
+                        hybrid.primary_key,
                         &app_config,
                         state_backend_factory.as_ref(),
                         session_manager,
@@ -1209,7 +1211,8 @@ impl Streamling {
         // physical planning; their execution futures are collected after it.
         let mut partitioned_plugins: Vec<Arc<PartitionedPlugin>> = Vec::new();
 
-        let mut checkpoint_coordinator = CheckpointCoordinator::new();
+        let mut checkpoint_coordinator =
+            CheckpointCoordinator::with_timeout(app_config.checkpoint_timeout_sec);
         // Control handle shared with bounded sources (to begin the terminal
         // checkpoint) and sink futures (to signal completion). Valid before the
         // coordinator is started since it shares the coordinator's state.
@@ -1396,7 +1399,8 @@ impl Streamling {
                             .with_scope(
                                 shutdown_controller
                                     .scope(format!("clickhouse-source:{reference_name}")),
-                            ),
+                            )
+                            .with_checkpoint_control(checkpoint_control.clone()),
                     );
                     let extracted_pk = clickhouse_source_provider.get_extracted_primary_key();
 
@@ -1627,17 +1631,23 @@ impl Streamling {
                             )
                         }
                     };
-                    let plugin_source_provider: Arc<PluginSourceProvider> =
-                        Arc::new(PluginSourceProvider::new(
-                            output_schema,
-                            instances,
-                            app_config.internal_buffer_size,
-                            metric_key(&application_id, reference_name.as_str()),
-                            shutdown_controller.scope_at(
-                                format!("plugin-forwarders:{reference_name}"),
-                                streamling_core::shutdown::DrainStage::PostPlugin,
-                            ),
-                        ));
+                    let plugin_source_provider = PluginSourceProvider::new(
+                        output_schema,
+                        instances,
+                        app_config.internal_buffer_size,
+                        metric_key(&application_id, reference_name.as_str()),
+                        shutdown_controller.scope_at(
+                            format!("plugin-forwarders:{reference_name}"),
+                            streamling_core::shutdown::DrainStage::PostPlugin,
+                        ),
+                    );
+                    // Same terminal checkpointing as the Kafka source: under
+                    // the drain policy a SIGTERM checkpoints the shutdown point.
+                    let plugin_source_provider = Arc::new(if drain_on_shutdown {
+                        plugin_source_provider.with_checkpoint_control(checkpoint_control.clone())
+                    } else {
+                        plugin_source_provider
+                    });
 
                     let provider_with_telemetry = Arc::new(WrappingSourceTableProvider::new(
                         plugin_source_provider,
@@ -1957,6 +1967,7 @@ impl Streamling {
                         schema_override: schema_override.clone(),
                         buffer_size: config.buffer_size,
                         metric_metadata_id: metric_key(&application_id, reference_name.as_str()),
+                        egress_guard: EgressGuard::from_config(&config),
                     };
 
                     // Resolved before the node is built because the exchange
@@ -3054,7 +3065,7 @@ impl Streamling {
         // propagate as typed, contextualized errors via `?` — inside a
         // closure they could only unwrap, panicking the run loop on a
         // sink/source schema mismatch instead of failing it.
-        for (_, (source_plan, mut sinks)) in sources_to_sinks {
+        for (producer_name, (source_plan, mut sinks)) in sources_to_sinks.into_iter() {
             let future_name = sinks
                 .iter()
                 .map(|e| e.name.as_str())
@@ -3081,10 +3092,18 @@ impl Streamling {
                         rebatch_config: e.rebatch_config,
                     })
                     .collect();
+                // The map key is the producer's `from` reference name; its
+                // metric_key is the BroadcastStream's upstream_metadata_id so
+                // per-sink blocked-send is attributed to the producer node.
+                let upstream_metadata_id: Option<Arc<str>> = Some(Arc::from(metric_key(
+                    &application_id,
+                    producer_name.as_str(),
+                )));
                 LogicalPlan::Extension(Extension {
                     node: Arc::new(MultiSinkLogicalNode::new(
                         partitioned_plan,
                         entries,
+                        upstream_metadata_id,
                         shutdown_controller.scope(format!("multi-sink:{future_name}")),
                     )),
                 })
@@ -4502,6 +4521,7 @@ mod tests {
                     schema_override: None,
                     buffer_size: 1,
                     metric_metadata_id: "app::enrich".to_string(),
+                    egress_guard: None,
                 },
             )),
         });

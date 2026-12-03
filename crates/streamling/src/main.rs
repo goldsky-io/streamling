@@ -127,7 +127,7 @@ async fn run_pipeline(
 
     let pipeline_definition_location =
         pipeline_file.unwrap_or_else(|| app_config.pipeline_definition_location.clone());
-    let plugin_preprocessors = build_plugin_preprocessors(&app_config);
+    let plugin_preprocessors = build_plugin_preprocessors(&app_config)?;
     let preprocessor = TopologyPreprocessor::new(plugin_preprocessors);
     let config_string = read_to_string(&pipeline_definition_location)
         .streamling_context("failed to read pipeline definition")?;

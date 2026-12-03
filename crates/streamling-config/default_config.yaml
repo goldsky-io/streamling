@@ -12,6 +12,8 @@ record_batch_size: "1000"
 # the number of in-flight record batches in internal channels
 internal_buffer_size: "10"
 checkpoint_interval_sec: "5"
+# an epoch whose acks miss this deadline stops blocking new epochs; late acks still finalize it
+checkpoint_timeout_sec: "300"
 # if false (default), primary keys are NOT enforced and warnings are logged instead of errors
 # if true, missing primary keys will cause pipeline startup to fail
 # enforce_primary_keys: false
