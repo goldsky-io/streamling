@@ -42,6 +42,7 @@ use std::fmt;
 use std::fmt::Debug;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 use tracing::debug;
 
 /// Leaf `ExecutionPlan` that yields a pre-existing `SendableRecordBatchStream`.
@@ -540,16 +541,18 @@ impl ExecutionPlan for MultiSinkExec {
             register_sink_streams(sink_name, input_partitions);
         }
 
-        // Handles for the per-(sink, partition) writer tasks. The output stream
-        // below only ends after every one of these is joined: the tasks keep
-        // flushing their rebatched tails after the broadcast input ends, and
-        // completing the plan while they are still writing lets the pipeline
-        // start teardown (or exit) mid-flush — dropping the tail of every sink
-        // that didn't win the race (observed as ClickHouse receiving 0 rows in
-        // the multi-sink e2e test once shutdown began cancelling in-flight
-        // writes).
-        let mut sink_handles: Vec<tokio::task::JoinHandle<Result<()>>> =
-            Vec::with_capacity(total_sinks * input_partitions);
+        // Per-(sink, partition) writer tasks tracked in a JoinSet so we can:
+        // 1. Fail fast if any writer errors or panics while the upstream stream
+        //    is still open (unbounded streaming pipelines would otherwise keep
+        //    pulling `out` forever while checkpoints hang on the dead sink).
+        // 2. Drain every remaining writer once upstream ends (bounded runs and
+        //    graceful shutdown drains), so sibling sinks finish flushing their
+        //    rebatched tails before the plan completes.
+        let mut sink_tasks: JoinSet<(usize, Result<()>)> = JoinSet::new();
+        let mut task_meta: std::collections::HashMap<tokio::task::Id, (usize, String)> =
+            std::collections::HashMap::with_capacity(total_sinks * input_partitions);
+        let mut broadcast_streams: Vec<Arc<BroadcastStream>> = Vec::with_capacity(input_partitions);
+        let input_boundedness = self.input.boundedness();
 
         let mut output_consumers = Vec::with_capacity(input_partitions);
         for input_partition in 0..input_partitions {
@@ -588,10 +591,12 @@ impl ExecutionPlan for MultiSinkExec {
                 let stagger_index = input_partition * total_sinks + i;
                 let stagger_total = total_sinks * input_partitions;
 
-                // Sanctioned: structured concurrency — every handle lands in
-                // `sink_handles` and is joined before this method returns.
+                // Sanctioned: structured concurrency — every task lives in
+                // `sink_tasks`, is polled while the stream is active, and is
+                // joined on EOF or aborted on mid-stream error / stream drop.
+                let sink_name_for_meta = sink_name.clone();
                 #[allow(clippy::disallowed_methods)]
-                let handle = tokio::spawn(async move {
+                let abort_handle = sink_tasks.spawn(async move {
                     let data_sink_exec = sink
                         .downcast_ref::<ParallelSinkExec>()
                         .expect("MultiSinkExec: sink must be a ParallelSinkExec");
@@ -664,7 +669,7 @@ impl ExecutionPlan for MultiSinkExec {
                         }
                     }
 
-                    match write_result {
+                    let outcome = match write_result {
                         Ok(_) => {
                             debug!(
                                 "MultiSinkExec [{}]: Sink completed partition {}",
@@ -673,24 +678,23 @@ impl ExecutionPlan for MultiSinkExec {
                             Ok(())
                         }
                         Err(e) => {
-                            // Surface the failure as a plan error via the joined
-                            // handle below — previously this panicked inside a
-                            // detached task whose JoinHandle nobody awaited, so a
-                            // failed sink silently dropped out of the fan-out
-                            // while the pipeline kept running.
                             tracing::warn!(
                                 "MultiSinkExec [{}]: Sink write_all failed: {}",
                                 sink_name,
                                 e
                             );
-                            Err(datafusion::error::DataFusionError::Execution(format!(
-                                "MultiSinkExec [{}]: Sink write_all failed: {}",
-                                sink_name, e
-                            )))
+                            // Wrap via `Context` (not `Execution(String)`) so
+                            // `StreamlingError` flags (`internal`, `retriable`)
+                            // and backtraces survive the fan-out boundary.
+                            Err(datafusion::error::DataFusionError::Context(
+                                format!("MultiSinkExec [{sink_name}]: Sink write_all failed"),
+                                Box::new(e),
+                            ))
                         }
-                    }
+                    };
+                    (input_partition, outcome)
                 });
-                sink_handles.push(handle);
+                task_meta.insert(abort_handle.id(), (input_partition, sink_name_for_meta));
             }
 
             // The passthrough output is not a sink; opt out of blocked-send
@@ -699,40 +703,85 @@ impl ExecutionPlan for MultiSinkExec {
 
             // Start broadcasting after all consumers (sinks + output) are registered
             broadcast_stream.start(data, &self.scope);
+            broadcast_streams.push(broadcast_stream);
         }
 
-        // Gate the plan's completion on every sink writer finishing: forward
-        // the output consumers, then join the writer tasks and surface any
-        // failure as a stream error. `collect()` on this plan therefore
-        // resolves only once all sinks have durably drained — which is what
-        // the run loop's teardown ordering (and the shutdown drain guarantee)
-        // relies on. Note this means the plan's wall-clock now includes sink
-        // write latency (and any residual retry backoff), by design.
-        // ASSUMPTION: downstream drains this stream to completion before
-        // dropping it (DataFusion's collect() does). Dropping it early skips
-        // the handle-join below and aborts in-flight sink writers mid-flush.
+        // Race the passthrough output against sink writer completion:
+        // - While upstream is still producing, any sink failure or panic aborts
+        //   sibling writers FIRST and poisons every broadcast channel (`abort`)
+        //   so no sibling can observe a clean EOF and emit a bogus checkpoint
+        //   ack, then surfaces the error immediately instead of stranding an
+        //   unbounded pipeline with a dead sink.
+        // - Once upstream reaches EOF (all partitions, or the failing partition
+        //   on a bounded input) or shutdown is active, join every remaining
+        //   writer before yielding any failure so sibling sinks can finish
+        //   flushing their rebatched tails without losing data.
         let schema = self.schema();
+        let shutdown = crate::shutdown::subscribe();
         let output = async_stream::stream! {
             let mut out = futures::stream::select_all(output_consumers);
-            while let Some(item) = futures::StreamExt::next(&mut out).await {
-                yield item;
-            }
-            // Join ALL writers before yielding any failure: consumers like
-            // `collect()` stop pulling on the first error and drop this
-            // stream, and dropping it before the remaining handles are joined
-            // would abort the sibling writers mid-flush — the exact tail loss
-            // this gating exists to prevent. So: drain everyone first, then
-            // report the first failure.
             let mut first_error: Option<datafusion::error::DataFusionError> = None;
-            for handle in sink_handles {
-                let failure = match handle.await {
-                    Ok(Ok(())) => None,
-                    Ok(Err(e)) => Some(e),
-                    Err(join_err) => Some(datafusion::error::DataFusionError::Execution(
-                        format!("MultiSinkExec: sink writer task panicked: {}", join_err),
-                    )),
-                };
-                if let Some(e) = failure {
+
+            loop {
+                tokio::select! {
+                    item = futures::StreamExt::next(&mut out) => {
+                        match item {
+                            Some(Ok(batch)) => yield Ok(batch),
+                            Some(Err(e)) => {
+                                sink_tasks.abort_all();
+                                for bs in &broadcast_streams {
+                                    bs.abort();
+                                }
+                                yield Err(e);
+                                return;
+                            }
+                            None => break,
+                        }
+                    }
+                    joined = sink_tasks.join_next(), if !sink_tasks.is_empty() => {
+                        if let Some(res) = joined
+                            && let Some((failed_partition, e)) = extract_sink_error(res, &task_meta)
+                        {
+                            let all_eof = broadcast_streams.iter().all(|bs| bs.is_eof());
+                            let partition_at_eof = failed_partition
+                                .and_then(|p| broadcast_streams.get(p))
+                                .is_some_and(|bs| bs.is_eof());
+                            let shutting_down = *shutdown.borrow();
+                            let drain_siblings = shutting_down
+                                || all_eof
+                                || (partition_at_eof
+                                    && matches!(input_boundedness, Boundedness::Bounded));
+
+                            if drain_siblings {
+                                tracing::warn!(
+                                    "MultiSinkExec: sink writer failed during drain: {}",
+                                    e
+                                );
+                                if first_error.is_none() {
+                                    first_error = Some(e);
+                                }
+                            } else {
+                                tracing::warn!(
+                                    "MultiSinkExec: sink writer failed while stream active; failing fast: {}",
+                                    e
+                                );
+                                // Abort sibling writers BEFORE poisoning broadcasts
+                                // so a sibling racing on another worker thread can
+                                // never see clean `None` and emit a bogus ack.
+                                sink_tasks.abort_all();
+                                for bs in &broadcast_streams {
+                                    bs.abort();
+                                }
+                                yield Err(e);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
+            while let Some(res) = sink_tasks.join_next().await {
+                if let Some((_, e)) = extract_sink_error(res, &task_meta) {
                     tracing::warn!("MultiSinkExec: sink writer failed: {}", e);
                     if first_error.is_none() {
                         first_error = Some(e);
@@ -749,6 +798,30 @@ impl ExecutionPlan for MultiSinkExec {
 
     fn partition_statistics(&self, _partition: Option<usize>) -> Result<Arc<Statistics>> {
         Ok(Arc::new(Statistics::new_unknown(&self.schema())))
+    }
+}
+
+fn extract_sink_error(
+    joined: std::result::Result<(usize, Result<()>), tokio::task::JoinError>,
+    task_meta: &std::collections::HashMap<tokio::task::Id, (usize, String)>,
+) -> Option<(Option<usize>, datafusion::error::DataFusionError)> {
+    match joined {
+        Ok((_, Ok(()))) => None,
+        Ok((partition, Err(e))) => Some((Some(partition), e)),
+        Err(join_err) => {
+            let meta = task_meta.get(&join_err.id());
+            let partition = meta.map(|(p, _)| *p);
+            let msg = match meta {
+                Some((p, sink_name)) => format!(
+                    "MultiSinkExec [{sink_name}]: sink writer task panicked on partition {p}: {join_err}"
+                ),
+                None => format!("MultiSinkExec: sink writer task panicked: {join_err}"),
+            };
+            Some((
+                partition,
+                datafusion::error::DataFusionError::Execution(msg),
+            ))
+        }
     }
 }
 
@@ -933,24 +1006,14 @@ mod tests {
         let mut stream = exec.execute(0, ctx.task_ctx()).unwrap();
         while (futures::StreamExt::next(&mut stream).await).is_some() {}
 
-        // The output stream ends when the broadcasts drain, which can happen a
-        // beat before the sink tasks record their last rows.
-        for collector in &collectors {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-            while collector
-                .finished_streams
-                .load(std::sync::atomic::Ordering::SeqCst)
-                < 2
-            {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "sink did not finish both partition streams"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        }
-
         for (index, collector) in collectors.iter().enumerate() {
+            assert_eq!(
+                collector
+                    .finished_streams
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "sink {index} must have finished both partition streams before output ended"
+            );
             assert_eq!(
                 collector.sorted_ids(),
                 vec![1, 2, 3, 4, 5],
@@ -1086,6 +1149,450 @@ mod tests {
         assert!(
             children[0].downcast_ref::<ProjectionExec>().is_some(),
             "nodes inside the shared input must keep their original type"
+        );
+    }
+
+    #[derive(Debug)]
+    struct FailingSink {
+        schema: SchemaRef,
+        /// Optional gate to wait on before returning the error (used to test
+        /// post-EOF tail-flush failures vs immediate mid-stream failures).
+        fail_after_eof: bool,
+        panic_instead: bool,
+        message: &'static str,
+    }
+
+    #[async_trait]
+    impl datafusion::datasource::sink::DataSink for FailingSink {
+        fn schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+
+        async fn write_all(
+            &self,
+            mut data: SendableRecordBatchStream,
+            _context: &Arc<TaskContext>,
+        ) -> Result<u64> {
+            if self.fail_after_eof {
+                while (futures::StreamExt::next(&mut data).await).is_some() {}
+            }
+            if self.panic_instead {
+                panic!("{}", self.message);
+            }
+            Err(datafusion::error::DataFusionError::Execution(
+                self.message.to_string(),
+            ))
+        }
+    }
+
+    impl DisplayAs for FailingSink {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "FailingSink")
+        }
+    }
+
+    /// Sink that delays briefly after EOF before recording its rows, simulating
+    /// a sibling sink flushing its rebatched tail during shutdown drain.
+    #[derive(Debug)]
+    struct DelayedTailFlushSink {
+        schema: SchemaRef,
+        delay: std::time::Duration,
+        flushed_rows: std::sync::atomic::AtomicU64,
+    }
+
+    #[async_trait]
+    impl datafusion::datasource::sink::DataSink for DelayedTailFlushSink {
+        fn schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+
+        async fn write_all(
+            &self,
+            mut data: SendableRecordBatchStream,
+            _context: &Arc<TaskContext>,
+        ) -> Result<u64> {
+            let mut count = 0u64;
+            while let Some(batch) = futures::StreamExt::next(&mut data).await.transpose()? {
+                count += batch.num_rows() as u64;
+            }
+            tokio::time::sleep(self.delay).await;
+            self.flushed_rows
+                .fetch_add(count, std::sync::atomic::Ordering::SeqCst);
+            Ok(count)
+        }
+    }
+
+    impl DisplayAs for DelayedTailFlushSink {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "DelayedTailFlushSink")
+        }
+    }
+
+    /// Unbounded single-partition input stream that yields one batch and then
+    /// stays open indefinitely (like a live streaming source idle at chain tip).
+    fn unbounded_one_batch_input(schema: SchemaRef) -> Arc<dyn ExecutionPlan> {
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1, 2]))])
+                .unwrap();
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            schema.clone(),
+            async_stream::stream! {
+                yield Ok(batch);
+                std::future::pending::<()>().await;
+            },
+        ));
+        Arc::new(StreamSourcePlan::new(schema, stream))
+    }
+
+    /// Regression test: on an unbounded streaming pipeline, if one sink fails
+    /// mid-stream while a sibling sink keeps running, `MultiSinkExec` must fail
+    /// fast instead of staying alive forever with checkpoints timing out.
+    #[tokio::test]
+    async fn unbounded_stream_fails_fast_when_a_sink_errors() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let input = unbounded_one_batch_input(schema.clone());
+        let healthy = Arc::new(CollectingSink::new(schema.clone()));
+        let failing = Arc::new(FailingSink {
+            schema: schema.clone(),
+            fail_after_eof: false,
+            panic_instead: false,
+            message: "schema registry 50002 timeout",
+        });
+
+        let sinks: Vec<Arc<dyn ExecutionPlan>> = vec![
+            Arc::new(ParallelSinkExec::new(
+                Arc::clone(&input),
+                healthy,
+                "healthy_sink".to_string(),
+            )),
+            Arc::new(ParallelSinkExec::new(
+                Arc::clone(&input),
+                failing,
+                "failing_sink".to_string(),
+            )),
+        ];
+        let exec = MultiSinkExec::new(
+            input,
+            sinks,
+            vec![false, false],
+            vec!["healthy_sink".to_string(), "failing_sink".to_string()],
+            vec![RebatchConfig::default(), RebatchConfig::default()],
+            10,
+            None,
+            crate::shutdown::ComponentScope::detached("test"),
+        );
+
+        let ctx = SessionContext::new();
+        let mut stream = exec.execute(0, ctx.task_ctx()).unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(item) = futures::StreamExt::next(&mut stream).await {
+                item?;
+            }
+            Ok::<(), datafusion::error::DataFusionError>(())
+        })
+        .await
+        .expect("MultiSinkExec must fail fast on an unbounded stream, not hang");
+
+        let err = result.expect_err("expected failing sink error to surface");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("failing_sink") && msg.contains("schema registry 50002 timeout"),
+            "expected sink error detail, got: {msg}"
+        );
+    }
+
+    /// A panicked sink task on an unbounded stream must also fail fast rather
+    /// than silently dropping out of the fan-out.
+    #[tokio::test]
+    async fn unbounded_stream_fails_fast_when_a_sink_panics() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let input = unbounded_one_batch_input(schema.clone());
+        let healthy = Arc::new(CollectingSink::new(schema.clone()));
+        let panicking = Arc::new(FailingSink {
+            schema: schema.clone(),
+            fail_after_eof: false,
+            panic_instead: true,
+            message: "boom in sink writer",
+        });
+
+        let sinks: Vec<Arc<dyn ExecutionPlan>> = vec![
+            Arc::new(ParallelSinkExec::new(
+                Arc::clone(&input),
+                healthy,
+                "healthy_sink_panic".to_string(),
+            )),
+            Arc::new(ParallelSinkExec::new(
+                Arc::clone(&input),
+                panicking,
+                "panicking_sink".to_string(),
+            )),
+        ];
+        let exec = MultiSinkExec::new(
+            input,
+            sinks,
+            vec![false, false],
+            vec![
+                "healthy_sink_panic".to_string(),
+                "panicking_sink".to_string(),
+            ],
+            vec![RebatchConfig::default(), RebatchConfig::default()],
+            10,
+            None,
+            crate::shutdown::ComponentScope::detached("test"),
+        );
+
+        let ctx = SessionContext::new();
+        let mut stream = exec.execute(0, ctx.task_ctx()).unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(item) = futures::StreamExt::next(&mut stream).await {
+                item?;
+            }
+            Ok::<(), datafusion::error::DataFusionError>(())
+        })
+        .await
+        .expect("MultiSinkExec must fail fast when a sink task panics");
+
+        let err = result.expect_err("expected sink panic error to surface");
+        assert!(
+            err.to_string().contains("panicked"),
+            "expected panic error, got: {err}"
+        );
+    }
+
+    /// When upstream has already ended (bounded run / shutdown drain) and one
+    /// sink errors during tail flush, sibling sinks must still finish flushing
+    /// their tails before the error is yielded.
+    #[tokio::test]
+    async fn bounded_drain_joins_sibling_tail_flush_before_yielding_error() {
+        let (input, schema) = two_partition_input();
+        let slow_healthy = Arc::new(DelayedTailFlushSink {
+            schema: schema.clone(),
+            delay: std::time::Duration::from_millis(80),
+            flushed_rows: std::sync::atomic::AtomicU64::new(0),
+        });
+        let tail_failing = Arc::new(FailingSink {
+            schema: schema.clone(),
+            fail_after_eof: true,
+            panic_instead: false,
+            message: "tail flush failed",
+        });
+
+        let sinks: Vec<Arc<dyn ExecutionPlan>> = vec![
+            Arc::new(ParallelSinkExec::new(
+                Arc::clone(&input),
+                slow_healthy.clone(),
+                "slow_healthy_tail".to_string(),
+            )),
+            Arc::new(ParallelSinkExec::new(
+                Arc::clone(&input),
+                tail_failing,
+                "tail_failing_sink".to_string(),
+            )),
+        ];
+        let exec = MultiSinkExec::new(
+            input,
+            sinks,
+            vec![false, false],
+            vec![
+                "slow_healthy_tail".to_string(),
+                "tail_failing_sink".to_string(),
+            ],
+            vec![RebatchConfig::default(), RebatchConfig::default()],
+            10,
+            None,
+            crate::shutdown::ComponentScope::detached("test"),
+        );
+
+        let ctx = SessionContext::new();
+        let mut stream = exec.execute(0, ctx.task_ctx()).unwrap();
+        let mut got_err = None;
+        while let Some(item) = futures::StreamExt::next(&mut stream).await {
+            if let Err(e) = item {
+                got_err = Some(e);
+                break;
+            }
+        }
+
+        let err = got_err.expect("expected tail flush error to surface");
+        assert!(
+            err.to_string().contains("tail flush failed"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            slow_healthy
+                .flushed_rows
+                .load(std::sync::atomic::Ordering::SeqCst),
+            5,
+            "sibling sink must finish flushing all 5 rows before error is yielded"
+        );
+    }
+
+    /// Bounded post-EOF sink panic must still allow sibling sinks to finish
+    /// flushing their tails AND identify the panicking sink and partition.
+    #[tokio::test]
+    async fn bounded_drain_panic_joins_sibling_tail_flush_and_names_sink() {
+        let (input, schema) = two_partition_input();
+        let slow_healthy = Arc::new(DelayedTailFlushSink {
+            schema: schema.clone(),
+            delay: std::time::Duration::from_millis(80),
+            flushed_rows: std::sync::atomic::AtomicU64::new(0),
+        });
+        let tail_panicking = Arc::new(FailingSink {
+            schema: schema.clone(),
+            fail_after_eof: true,
+            panic_instead: true,
+            message: "tail panic boom",
+        });
+
+        let sinks: Vec<Arc<dyn ExecutionPlan>> = vec![
+            Arc::new(ParallelSinkExec::new(
+                Arc::clone(&input),
+                slow_healthy.clone(),
+                "slow_healthy_tail_panic".to_string(),
+            )),
+            Arc::new(ParallelSinkExec::new(
+                Arc::clone(&input),
+                tail_panicking,
+                "tail_panicking_sink".to_string(),
+            )),
+        ];
+        let exec = MultiSinkExec::new(
+            input,
+            sinks,
+            vec![false, false],
+            vec![
+                "slow_healthy_tail_panic".to_string(),
+                "tail_panicking_sink".to_string(),
+            ],
+            vec![RebatchConfig::default(), RebatchConfig::default()],
+            10,
+            None,
+            crate::shutdown::ComponentScope::detached("test"),
+        );
+
+        let ctx = SessionContext::new();
+        let mut stream = exec.execute(0, ctx.task_ctx()).unwrap();
+        let mut got_err = None;
+        while let Some(item) = futures::StreamExt::next(&mut stream).await {
+            if let Err(e) = item {
+                got_err = Some(e);
+                break;
+            }
+        }
+
+        let err = got_err.expect("expected tail panic error to surface");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("tail_panicking_sink") && msg.contains("panicked"),
+            "expected sink name and panic detail, got: {msg}"
+        );
+        assert_eq!(
+            slow_healthy
+                .flushed_rows
+                .load(std::sync::atomic::Ordering::SeqCst),
+            5,
+            "sibling sink must finish flushing all 5 rows even when peer panics after EOF"
+        );
+    }
+
+    /// `StreamlingError` user-error flags must survive `MultiSinkExec` so user
+    /// misconfigurations (e.g. missing `schema_registry_url` or HTTP 409) are
+    /// not flattened into internal engine errors.
+    #[tokio::test]
+    async fn multi_sink_preserves_streamling_user_error_classification() {
+        #[derive(Debug)]
+        struct UserErrorSink {
+            schema: SchemaRef,
+        }
+
+        #[async_trait]
+        impl datafusion::datasource::sink::DataSink for UserErrorSink {
+            fn schema(&self) -> &SchemaRef {
+                &self.schema
+            }
+
+            async fn write_all(
+                &self,
+                _data: SendableRecordBatchStream,
+                _context: &Arc<TaskContext>,
+            ) -> Result<u64> {
+                Err(crate::streamling_user_err!("bad user schema config").into())
+            }
+        }
+
+        impl DisplayAs for UserErrorSink {
+            fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+                write!(f, "UserErrorSink")
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let input = unbounded_one_batch_input(schema.clone());
+        let healthy = Arc::new(CollectingSink::new(schema.clone()));
+        let user_err = Arc::new(UserErrorSink {
+            schema: schema.clone(),
+        });
+
+        let sinks: Vec<Arc<dyn ExecutionPlan>> = vec![
+            Arc::new(ParallelSinkExec::new(
+                Arc::clone(&input),
+                healthy,
+                "healthy_user_err".to_string(),
+            )),
+            Arc::new(ParallelSinkExec::new(
+                Arc::clone(&input),
+                user_err,
+                "user_err_sink".to_string(),
+            )),
+        ];
+        let exec = MultiSinkExec::new(
+            input,
+            sinks,
+            vec![false, false],
+            vec!["healthy_user_err".to_string(), "user_err_sink".to_string()],
+            vec![RebatchConfig::default(), RebatchConfig::default()],
+            10,
+            None,
+            crate::shutdown::ComponentScope::detached("test"),
+        );
+
+        let ctx = SessionContext::new();
+        let mut stream = exec.execute(0, ctx.task_ctx()).unwrap();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(item) = futures::StreamExt::next(&mut stream).await {
+                item?;
+            }
+            Ok::<(), datafusion::error::DataFusionError>(())
+        })
+        .await
+        .expect("should fail fast")
+        .expect_err("should surface user error");
+
+        let se: crate::error::StreamlingError = err.into();
+        assert!(
+            !se.is_internal(),
+            "user error flag must survive MultiSinkExec, got: {se:#}"
+        );
+        assert!(format!("{se:#}").contains("bad user schema config"));
+    }
+
+    /// `BroadcastStream::abort` must poison every consumer so it ends in `Err`
+    /// rather than clean `None` — preventing aborted sibling sinks from flushing
+    /// a truncated stream and acking checkpoints.
+    #[tokio::test]
+    async fn broadcast_abort_poisons_consumers_so_they_never_see_clean_eof() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let bs = BroadcastStream::new(schema, 4);
+        let mut consumer = bs.add_consumer("sibling_sink".to_string());
+
+        bs.abort();
+
+        let item = futures::StreamExt::next(&mut consumer)
+            .await
+            .expect("aborted consumer must yield an error before terminating");
+        assert!(
+            item.is_err(),
+            "aborted consumer must yield Err, never clean EOF"
         );
     }
 }
