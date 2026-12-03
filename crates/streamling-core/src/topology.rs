@@ -442,12 +442,12 @@ macro_rules! define_typed_enum {
                                 if let serde_yaml::Value::Mapping(ref mut map) = value {
                                     map.remove(&serde_yaml::Value::String("type".to_string()));
                                 }
-                                serde_yaml::from_value::<$struct>(value)
+                                serde_path_to_error::deserialize::<_, $struct>(value)
                                     .map($enum_name::$variant)
                                     .map_err(|e| {
                                         de::Error::custom(format!(
                                             "Failed to deserialize '{}' {}: {}",
-                                            stringify!($variant), category, e
+                                            stringify!($variant), category, located_error(&e)
                                         ))
                                     })
                             }
@@ -459,12 +459,12 @@ macro_rules! define_typed_enum {
                             if let serde_yaml::Value::Mapping(ref mut map) = value {
                                 merge_plugin_options(map, [<Plugin $enum_name>]::TYPED_FIELDS);
                             }
-                            serde_yaml::from_value::<[<Plugin $enum_name>]>(value)
+                            serde_path_to_error::deserialize::<_, [<Plugin $enum_name>]>(value)
                                 .map($enum_name::plugin)
                                 .map_err(|e| {
                                     de::Error::custom(format!(
                                         "Failed to deserialize plugin {}: {}",
-                                        category, e
+                                        category, located_error(&e)
                                     ))
                                 })
                         }
@@ -1062,9 +1062,9 @@ impl PipelineTopology {
             .build()
             .streamling_context("failed to build config")?
             .try_deserialize()
-            // serde quotes a wrong-typed string value in its message, and any
-            // string in the topology may be a credential.
-            .map_err(|e| crate::streamling_err!("{}", redact_quoted_strings(&e.to_string())))
+            // A type mismatch at the top level, above the nodes that
+            // `located_error` covers, shows its value the same way.
+            .map_err(|e| crate::streamling_err!("{}", mask_unexpected_value(&e.to_string())))
             .streamling_context("failed to deserialize config")?;
         config.validate_labels()?;
         info!("PipelineTopology: {:?}", config.redacted_for_logging());
@@ -1223,7 +1223,7 @@ impl PipelineTopology {
         for (_name, transform) in redacted.transforms.iter_mut() {
             match transform {
                 Transform::handler(handler) => {
-                    handler.url = redact_url_credentials(&handler.url);
+                    handler.url = redact_url(&handler.url);
                     if let Some(h) = handler.headers.as_mut() {
                         for (_k, v) in h.iter_mut() {
                             *v = "[REDACTED]".to_string();
@@ -1238,7 +1238,7 @@ impl PipelineTopology {
         for (_name, sink) in redacted.sinks.iter_mut() {
             match sink {
                 Sink::webhook(webhook) => {
-                    webhook.url = redact_url_credentials(&webhook.url);
+                    webhook.url = redact_url(&webhook.url);
                     if let Some(h) = webhook.headers.as_mut() {
                         for (_k, v) in h.iter_mut() {
                             *v = "[REDACTED]".to_string();
@@ -1261,50 +1261,60 @@ fn redact_plugin_options(options: &mut Option<HashMap<String, serde_yaml::Value>
     }
 }
 
-/// Masks the userinfo and the query string, the two places a URL carries
-/// credentials. A value that does not parse as a URL is masked whole.
-fn redact_url_credentials(url: &str) -> String {
-    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+/// Keeps the scheme and the host only. A URL carries credentials in its
+/// userinfo, query and fragment, and a webhook URL often carries one in its
+/// path. A value with no host is masked whole.
+fn redact_url(url: &str) -> String {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
         return "[REDACTED]".to_string();
     };
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        // Both setters fail only for URLs that cannot carry userinfo, which
-        // then have none to mask.
-        let _ = parsed.set_username("REDACTED");
-        let _ = parsed.set_password(None);
-    }
-    if parsed.query().is_some() {
-        parsed.set_query(Some("REDACTED"));
-    }
-    parsed.to_string()
+    let Some(host) = parsed.host_str() else {
+        return "[REDACTED]".to_string();
+    };
+    let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    format!("{}://{host}{port}/[REDACTED]", parsed.scheme())
 }
 
-/// Replaces the content of every double-quoted span, which is how serde
-/// renders a string value (`invalid type: string "..."`). Field and variant
-/// names are backtick-quoted and stay readable.
-fn redact_quoted_strings(message: &str) -> String {
-    let mut redacted = String::with_capacity(message.len());
-    let mut chars = message.chars();
-    while let Some(c) = chars.next() {
-        redacted.push(c);
-        if c != '"' {
-            continue;
-        }
-        redacted.push_str("[REDACTED]");
-        // Skip to the closing quote; an unterminated span is masked to the end.
-        let mut escaped = false;
-        for c in chars.by_ref() {
-            match c {
-                '"' if !escaped => {
-                    redacted.push('"');
-                    break;
-                }
-                '\\' if !escaped => escaped = true,
-                _ => escaped = false,
-            }
-        }
+/// A node's deserialize error as `<field path>: <cause>`, with the offending
+/// value masked. The path is what locates the mistake once the value is gone.
+fn located_error(error: &serde_path_to_error::Error<serde_yaml::Error>) -> String {
+    let cause = mask_unexpected_value(&error.inner().to_string());
+    match error.path().to_string().as_str() {
+        // serde_path_to_error's rendering of "at the node itself".
+        "." => cause,
+        path => format!("{path}: {cause}"),
     }
-    redacted
+}
+
+/// Masks the value in a serde type mismatch. Any value in a topology may be a
+/// credential, and serde echoes the one it could not use.
+///
+/// Depends on serde's message contract for `de::Error::invalid_type` and
+/// `invalid_value`: `invalid type: <unexpected>, expected <what>`, where
+/// `<unexpected>` is a kind word followed by the value in quotes or backticks
+/// (`string "x"`, ``integer `1` ``) or a bare kind (`sequence`).
+fn mask_unexpected_value(message: &str) -> String {
+    for marker in ["invalid type: ", "invalid value: "] {
+        let Some(start) = message.find(marker).map(|at| at + marker.len()) else {
+            continue;
+        };
+        let Some(end) = message[start..].rfind(", expected ").map(|at| at + start) else {
+            continue;
+        };
+        let unexpected = &message[start..end];
+        let kind = unexpected
+            .split(['`', '"'])
+            .next()
+            .unwrap_or_default()
+            .trim_end();
+        let masked = if kind.len() == unexpected.len() {
+            kind.to_string()
+        } else {
+            format!("{kind} [REDACTED]")
+        };
+        return format!("{}{masked}{}", &message[..start], &message[end..]);
+    }
+    message.to_string()
 }
 
 #[cfg(test)]
@@ -1784,10 +1794,57 @@ sinks:
 
         assert!(!rendered.contains("sk-live-123"), "leaked: {rendered}");
         assert!(rendered.contains("webhook"), "node kind lost: {rendered}");
+        assert!(rendered.contains("headers"), "field lost: {rendered}");
         assert!(
             rendered.contains("expected a map"),
             "cause lost: {rendered}"
         );
+    }
+
+    #[test]
+    fn test_deserialize_error_does_not_show_a_wrong_typed_number() {
+        let yaml = r#"
+sources: {}
+transforms: {}
+sinks:
+  out:
+    type: webhook
+    from: src
+    url: https://example.com/hook
+    headers:
+      X-Api-Key: 123456789
+"#;
+        let error = PipelineTopology::load_from_string(yaml).unwrap_err();
+        let rendered = format!("{error:?} {error}");
+
+        assert!(!rendered.contains("123456789"), "leaked: {rendered}");
+        // The config crate lowercases keys before the node is deserialized.
+        assert!(
+            rendered.contains("headers.x-api-key"),
+            "field lost: {rendered}"
+        );
+        assert!(
+            rendered.contains("expected a string"),
+            "cause lost: {rendered}"
+        );
+    }
+
+    #[test]
+    fn test_deserialize_error_names_the_field_of_a_plugin_node() {
+        let yaml = r#"
+sources: {}
+transforms: {}
+sinks:
+  out:
+    type: test_sink_plugin
+    from: src
+    parallelism: "plugin-secret"
+"#;
+        let error = PipelineTopology::load_from_string(yaml).unwrap_err();
+        let rendered = format!("{error:?} {error}");
+
+        assert!(!rendered.contains("plugin-secret"), "leaked: {rendered}");
+        assert!(rendered.contains("parallelism"), "field lost: {rendered}");
     }
 
     #[test]
@@ -1819,12 +1876,12 @@ transforms:
     type: handler
     primary_key: id
     from: src
-    url: https://handler-user:handler-pass@handler.example.com/run?token=handler-token
+    url: https://handler-user:handler-pass@handler.example.com/run/handler-path-token?token=handler-token#handler-fragment
 sinks:
   out:
     type: webhook
     from: enrich
-    url: https://hook-user:hook-pass@hooks.example.com/in?api_key=hook-token
+    url: hook-user:hook-pass@hooks.example.com/in
 "#;
         let topology = PipelineTopology::load_from_string(yaml).unwrap();
         let logged = format!("{:?}", topology.redacted_for_logging());
@@ -1833,15 +1890,17 @@ sinks:
             "handler-user",
             "handler-pass",
             "handler-token",
+            "handler-path-token",
+            "handler-fragment",
             "hook-user",
             "hook-pass",
-            "hook-token",
         ] {
             assert!(!logged.contains(secret), "{secret} leaked: {logged}");
         }
-        for kept in ["handler.example.com/run", "hooks.example.com/in"] {
-            assert!(logged.contains(kept), "{kept} missing: {logged}");
-        }
+        assert!(
+            logged.contains("https://handler.example.com"),
+            "host missing: {logged}"
+        );
     }
 
     // PluginSource has NO typed batch fields, so `batch_size` /

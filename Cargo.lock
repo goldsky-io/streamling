@@ -7048,6 +7048,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
+ "serde_path_to_error",
  "serde_yaml",
  "serial_test",
  "sqlx",

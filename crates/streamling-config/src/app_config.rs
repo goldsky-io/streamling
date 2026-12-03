@@ -1505,8 +1505,6 @@ mod tests {
         assert_eq!(config.clickhouse_sink.batch_flush_interval, "500ms");
     }
 
-    /// Preprocessor options are documented as settable per preprocessor id via
-    /// env vars; the id and key segments must arrive lowercased and intact.
     #[test]
     fn plugin_config_debug_shows_option_names_but_not_values() {
         let config = PluginConfig {
@@ -1534,6 +1532,8 @@ mod tests {
         }
     }
 
+    /// Preprocessor options are documented as settable per preprocessor id via
+    /// env vars; the id and key segments must arrive lowercased and intact.
     #[test]
     fn preprocessor_options_are_env_overridable() {
         let _guard = env_guard();
