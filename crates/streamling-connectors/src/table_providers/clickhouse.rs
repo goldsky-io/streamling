@@ -425,6 +425,7 @@ struct SinkParams {
     deduplicate: bool,
     version_column_name: Option<String>,
     schema_override: Option<std::collections::HashMap<String, String>>,
+    compact_decimals: bool,
     telemetry: Option<Telemetry>,
 }
 
@@ -510,6 +511,7 @@ fn build_decimal_arb_projection_for_clickhouse(
     input: Arc<dyn ExecutionPlan>,
     input_schema: &SchemaRef,
     directives: Option<&[streamling_config::ColumnDirective]>,
+    compact_decimals: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::common::{Column, ToDFSchema};
     use datafusion::logical_expr::{Expr, ScalarUDF, expr::ScalarFunction, lit};
@@ -545,8 +547,13 @@ fn build_decimal_arb_projection_for_clickhouse(
             }
             Some(ClickHouseDecimalArbConversion::CanonicalString) => {
                 needs_projection = true;
+                let func = if compact_decimals {
+                    DecimalArbToStringFunc::compact()
+                } else {
+                    DecimalArbToStringFunc::new()
+                };
                 Expr::ScalarFunction(ScalarFunction {
-                    func: Arc::new(ScalarUDF::from(DecimalArbToStringFunc::new())),
+                    func: Arc::new(ScalarUDF::from(func)),
                     args: vec![col_expr],
                 })
                 .alias(name)
@@ -901,6 +908,7 @@ impl ClickHouseTableProvider {
         schema_override: Option<std::collections::HashMap<String, String>>,
         compression_override: Option<ClickHouseCompression>,
         compression_level_override: Option<GzipCompressionLevel>,
+        compact_decimals: bool,
         reference_name: String,
         telemetry: Option<Telemetry>,
     ) -> Result<Self, DataFusionError> {
@@ -929,6 +937,7 @@ impl ClickHouseTableProvider {
             deduplicate: deduplicate.unwrap_or(true),
             version_column_name,
             schema_override,
+            compact_decimals,
             telemetry,
         };
         Ok(ClickHouseTableProvider {
@@ -1117,15 +1126,24 @@ impl TableProvider for ClickHouseTableProvider {
         // decimal_arb column is the operator pinning its native type: read it
         // as the hint it is, so the conversion routes the column to the
         // native-byte path instead of rejecting it.
-        let input_schema = Arc::new(ClickHouseClient::apply_native_int_overrides(
+        let input_schema = ClickHouseClient::apply_native_int_overrides(
             projection_exec.schema().as_ref(),
             sink_params.schema_override.as_ref(),
-        ));
+        );
+        let input_schema = Arc::new(if sink_params.compact_decimals {
+            ClickHouseClient::cap_wide_decimal_arb(
+                &input_schema,
+                self.client.creds.columns.as_deref(),
+            )?
+        } else {
+            input_schema
+        });
         let projection_exec = build_decimal_arb_projection_for_clickhouse(
             state,
             projection_exec,
             &input_schema,
             self.client.creds.columns.as_deref(),
+            sink_params.compact_decimals,
         )?;
 
         let input_schema = projection_exec.schema();
@@ -2992,6 +3010,52 @@ impl ClickHouseClient {
             })
             .collect();
         arrow::datatypes::Schema::new_with_metadata(fields, schema.metadata().clone())
+    }
+
+    /// The `compact_decimals` sink option: re-declare each top-level
+    /// `decimal_arb(p > 76, s ≤ 76)` column as `decimal_arb(76, s)`, so it
+    /// lands in a native `Decimal(76, s)` column (what Mirror creates)
+    /// instead of failing the 76-digit cap. Values keep their scale; one with
+    /// more than `76 - s` integer digits fails the `Decimal256` conversion
+    /// with a named error. A column with a `coerce_to` directive or a
+    /// native-int hint keeps its own route.
+    pub fn cap_wide_decimal_arb(
+        schema: &arrow::datatypes::Schema,
+        directives: Option<&[streamling_config::ColumnDirective]>,
+    ) -> Result<arrow::datatypes::Schema, DataFusionError> {
+        use streamling_core::types::decimal_arb::DecimalArbType;
+        use streamling_core::types::decimal_arb_capability::MAX_CLICKHOUSE_DECIMAL_PRECISION;
+        let fields = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let Some((precision, scale)) = DecimalArbType::precision_scale_from_field(field)
+                else {
+                    return Ok(Arc::clone(field));
+                };
+                let keeps_own_route = precision <= MAX_CLICKHOUSE_DECIMAL_PRECISION
+                    || scale > MAX_CLICKHOUSE_DECIMAL_PRECISION
+                    || DecimalArbType::native_int_kind_from_field(field).is_some()
+                    || streamling_config::ColumnDirective::find(directives, field.name())
+                        .is_some_and(|d| d.coerces_to_string());
+                if keeps_own_route {
+                    return Ok(Arc::clone(field));
+                }
+                let capped = DecimalArbType::field(
+                    field.name(),
+                    MAX_CLICKHOUSE_DECIMAL_PRECISION,
+                    scale,
+                    field.is_nullable(),
+                )?;
+                let mut metadata = field.metadata().clone();
+                metadata.extend(capped.metadata().clone());
+                Ok(Arc::new(capped.with_metadata(metadata)))
+            })
+            .collect::<Result<Vec<arrow::datatypes::FieldRef>, DataFusionError>>()?;
+        Ok(arrow::datatypes::Schema::new_with_metadata(
+            fields,
+            schema.metadata().clone(),
+        ))
     }
 
     /// Normalize schema for ClickHouse Arrow IPC: convert view types to standard types
@@ -8170,6 +8234,7 @@ mod pr37_adversarial_connector_tests {
             input.clone(),
             &schema,
             None,
+            false,
         ) {
             Ok(projected) => projected,
             Err(_) => return,
@@ -8265,5 +8330,132 @@ mod pr37_adversarial_connector_tests {
                 assert!(decoded.is_null(1));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod compact_decimals_tests {
+    use super::*;
+    use arrow::array::{Array, Decimal256Array, LargeBinaryArray};
+    use arrow::datatypes::{DataType, Schema};
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::physical_plan::collect;
+    use datafusion::prelude::SessionContext;
+    use std::str::FromStr;
+    use streamling_config::{CoercionTarget, ColumnDirective};
+    use streamling_core::types::decimal_arb::{DecimalArbType, DecimalArbValue, NativeIntKind};
+    use streamling_core::types::decimal_arb_capability::{
+        ConnectorKind, validate_pipeline_decimal_arb,
+    };
+
+    fn amount_batch(values: &[&str]) -> (SchemaRef, RecordBatch) {
+        let schema = Arc::new(Schema::new(vec![
+            DecimalArbType::field("amount", 100, 18, true).unwrap(),
+        ]));
+        let bytes: Vec<Vec<u8>> = values
+            .iter()
+            .map(|v| {
+                DecimalArbValue::from_str(v)
+                    .unwrap()
+                    .to_canonical_bytes_at_scale(18)
+            })
+            .collect();
+        let array = LargeBinaryArray::from(bytes.iter().map(|b| b.as_slice()).collect::<Vec<_>>());
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array)]).unwrap();
+        (schema, batch)
+    }
+
+    async fn write_form(values: &[&str]) -> Result<RecordBatch> {
+        let (schema, batch) = amount_batch(values);
+        let capped = Arc::new(ClickHouseClient::cap_wide_decimal_arb(&schema, None)?);
+        let input: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None)?;
+        let context = SessionContext::new();
+        let projected = build_decimal_arb_projection_for_clickhouse(
+            &context.state(),
+            input,
+            &capped,
+            None,
+            true,
+        )?;
+        Ok(collect(projected, context.task_ctx()).await?.remove(0))
+    }
+
+    #[test]
+    fn caps_wide_decimal_arb_and_keeps_other_routes() {
+        let hinted = DecimalArbType::with_native_int_kind(
+            DecimalArbType::field("wide_int", 100, 0, false).unwrap(),
+            NativeIntKind::I256,
+        )
+        .unwrap();
+        let schema = Schema::new(vec![
+            DecimalArbType::field("amount", 100, 18, true).unwrap(),
+            DecimalArbType::field("narrow", 30, 2, false).unwrap(),
+            DecimalArbType::field("coerced", 100, 18, false).unwrap(),
+            DecimalArbType::field("tiny", 100, 80, false).unwrap(),
+            hinted,
+        ]);
+        let directives = [ColumnDirective {
+            name: "coerced".into(),
+            coerce_to: Some(CoercionTarget::String),
+        }];
+        let capped = ClickHouseClient::cap_wide_decimal_arb(&schema, Some(&directives)).unwrap();
+        let declared = |name: &str| {
+            DecimalArbType::precision_scale_from_field(capped.field_with_name(name).unwrap())
+                .unwrap()
+        };
+        assert_eq!(declared("amount"), (76, 18));
+        assert!(capped.field_with_name("amount").unwrap().is_nullable());
+        assert_eq!(declared("narrow"), (30, 2));
+        assert_eq!(declared("coerced"), (100, 18));
+        assert_eq!(
+            declared("tiny"),
+            (100, 80),
+            "scale above 76 still fails validation"
+        );
+        assert_eq!(declared("wide_int"), (100, 0));
+        assert!(
+            validate_pipeline_decimal_arb(
+                &Arc::new(Schema::new(vec![
+                    capped.field_with_name("amount").unwrap().clone()
+                ])),
+                ConnectorKind::ClickHouse,
+                &[],
+            )
+            .is_ok(),
+            "the capped column passes the ClickHouse rule without a directive"
+        );
+    }
+
+    #[tokio::test]
+    async fn capped_column_writes_decimal_76_with_values_unchanged() {
+        let out = write_form(&["5", "1.5", "0.123456789012345678"])
+            .await
+            .unwrap();
+        assert_eq!(
+            out.schema().field(0).data_type(),
+            &DataType::Decimal256(76, 18)
+        );
+        let col = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal256Array>()
+            .unwrap();
+        let rendered: Vec<String> = (0..col.len()).map(|i| col.value_as_string(i)).collect();
+        assert_eq!(
+            rendered,
+            [
+                "5.000000000000000000",
+                "1.500000000000000000",
+                "0.123456789012345678"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn value_above_58_integer_digits_fails_instead_of_truncating() {
+        let too_wide = format!("1{}", "0".repeat(58));
+        let err = write_form(&[too_wide.as_str()]).await.unwrap_err();
+        assert!(err.to_string().contains(&too_wide[..10]), "{err}");
     }
 }

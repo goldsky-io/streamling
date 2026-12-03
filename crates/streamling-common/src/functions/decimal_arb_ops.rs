@@ -3467,7 +3467,13 @@ mod tests {
 
     #[test]
     fn compact_variant_drops_fractional_trailing_zeros() {
-        let values = [Some("5"), Some("1000"), Some("1.5"), None, Some("0.123456789012345678")];
+        let values = [
+            Some("5"),
+            Some("1000"),
+            Some("1.5"),
+            None,
+            Some("0.123456789012345678"),
+        ];
         let arr = build_array(100, 18, &values);
         let field = DecimalArbType::field("amount", 100, 18, true).unwrap();
         let render = |func: DecimalArbToStringFunc| {
@@ -3488,7 +3494,10 @@ mod tests {
                 .map(|i| (!s.is_null(i)).then(|| s.value(i).to_string()))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(DecimalArbToStringFunc::compact().name(), "decimal_arb_to_compact_string");
+        assert_eq!(
+            DecimalArbToStringFunc::compact().name(),
+            "decimal_arb_to_compact_string"
+        );
         assert_eq!(
             render(DecimalArbToStringFunc::compact()),
             vec![

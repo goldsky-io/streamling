@@ -64,7 +64,10 @@ mod tests {
         assert_eq!(info.string_cast_sql, Some("numeric".to_string()));
         // Only decimal_arb changes; a native decimal keeps its declared type.
         let dec128 = Field::new("d", DataType::Decimal128(10, 2), false);
-        assert_eq!(get_postgres_type_info(&dec128, true).column_type, "NUMERIC(10, 2)");
+        assert_eq!(
+            get_postgres_type_info(&dec128, true).column_type,
+            "NUMERIC(10, 2)"
+        );
     }
 
     #[test]

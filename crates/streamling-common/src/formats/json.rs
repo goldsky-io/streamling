@@ -70,7 +70,8 @@ impl FromArrowToJsonConverter {
             let mut new_fields: Vec<Field> = Vec::with_capacity(batch.num_columns());
             let mut new_columns: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());
             for (idx, field) in batch.schema().fields().iter().enumerate() {
-                let (nf, na) = decimal_arb_leaves_to_text(field, batch.column(idx), self.compact_decimals)?;
+                let (nf, na) =
+                    decimal_arb_leaves_to_text(field, batch.column(idx), self.compact_decimals)?;
                 new_fields.push(nf);
                 new_columns.push(na);
             }
@@ -703,7 +704,10 @@ mod tests {
         };
         let compact = render(FromArrowToJsonConverter::new().with_compact_decimals(true));
         for (row, v) in compact.iter().zip(values) {
-            assert_eq!(row, &format!(r#"{{"amount":"{v}","nested":{{"v":"{v}"}}}}"#));
+            assert_eq!(
+                row,
+                &format!(r#"{{"amount":"{v}","nested":{{"v":"{v}"}}}}"#)
+            );
         }
         assert_eq!(
             render(FromArrowToJsonConverter::new())[0],

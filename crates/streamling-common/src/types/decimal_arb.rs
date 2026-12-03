@@ -1273,7 +1273,8 @@ mod tests {
     /// A value read back from a scale-18 column, as a sink sees it.
     fn at_scale_18(s: &str) -> DecimalArbValue {
         let v = DecimalArbValue::from_str(s).unwrap();
-        DecimalArbValue::from_canonical_bytes_at_scale(&v.to_canonical_bytes_at_scale(18), 18).unwrap()
+        DecimalArbValue::from_canonical_bytes_at_scale(&v.to_canonical_bytes_at_scale(18), 18)
+            .unwrap()
     }
 
     #[test]
@@ -1285,12 +1286,24 @@ mod tests {
             ("-1.5", "-1.500000000000000000", "-1.5"),
             ("0", "0", "0"),
             ("-0", "0", "0"),
-            ("0.123456789012345678", "0.123456789012345678", "0.123456789012345678"),
-            ("100000000000000000000000000000000000000000000000000000000000000000000000000000", "100000000000000000000000000000000000000000000000000000000000000000000000000000.000000000000000000", "100000000000000000000000000000000000000000000000000000000000000000000000000000"),
+            (
+                "0.123456789012345678",
+                "0.123456789012345678",
+                "0.123456789012345678",
+            ),
+            (
+                "100000000000000000000000000000000000000000000000000000000000000000000000000000",
+                "100000000000000000000000000000000000000000000000000000000000000000000000000000.000000000000000000",
+                "100000000000000000000000000000000000000000000000000000000000000000000000000000",
+            ),
         ];
         for (input, canonical, compact) in cases {
             let v = at_scale_18(input);
-            assert_eq!(v.to_canonical_string(), canonical, "canonical form of {input}");
+            assert_eq!(
+                v.to_canonical_string(),
+                canonical,
+                "canonical form of {input}"
+            );
             assert_eq!(v.to_compact_string(), compact, "compact form of {input}");
         }
     }
