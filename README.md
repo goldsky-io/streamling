@@ -1518,7 +1518,7 @@ graph-node number as `decimal(100, 18)`, so it is meant for pipelines migrated f
 |---|---|---|
 | `postgres` | `NUMERIC(p, s)`, `5.000000000000000000` | `NUMERIC` (new tables), `5`, `1.5` |
 | `webhook`, `kafka` json | `"5.000000000000000000"` | `"5"`, `"1.5"` (still JSON strings) |
-| `clickhouse` | p > 76 rejected without `coerce_to: string` | p > 76 → `Decimal(76, s)`; a value that does not fit fails the batch |
+| `clickhouse` | p > 76 rejected without `coerce_to: string` | p > 76 → `Decimal(76, s)`; a value that does not fit fails the batch. `coerce_to: string` columns get `"5"`, `"1.5"` |
 
 A `kafka` sink with `data_format: avro` rejects the option: an Avro decimal keeps the scale its schema declares.
 

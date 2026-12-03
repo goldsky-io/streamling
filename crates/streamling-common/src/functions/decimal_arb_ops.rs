@@ -798,7 +798,8 @@ impl ScalarUDFImpl for DecimalArbToStringFunc {
             .downcast_ref::<LargeBinaryArray>()
             .ok_or_else(|| {
                 streamling_user_err!(
-                    "decimal_arb_to_string expects LargeBinary input (got {:?})",
+                    "{} expects LargeBinary input (got {:?})",
+                    self.name(),
                     array.data_type()
                 )
             })?;
