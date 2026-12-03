@@ -16,6 +16,7 @@ use crate::{streamling_err, streamling_user_bail, streamling_user_err};
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct JsonStringFunc {
     signature: Signature,
+    compact_decimals: bool,
 }
 
 impl Default for JsonStringFunc {
@@ -28,13 +29,26 @@ impl JsonStringFunc {
     pub fn new() -> Self {
         Self {
             signature: Signature::new(TypeSignature::Any(1), Volatility::Immutable),
+            compact_decimals: false,
+        }
+    }
+
+    /// Renders nested `decimal_arb` leaves without fractional trailing zeros.
+    pub fn compact() -> Self {
+        Self {
+            compact_decimals: true,
+            ..Self::new()
         }
     }
 }
 
 impl ScalarUDFImpl for JsonStringFunc {
     fn name(&self) -> &str {
-        "json_string"
+        if self.compact_decimals {
+            "json_string_compact_decimals"
+        } else {
+            "json_string"
+        }
     }
 
     fn signature(&self) -> &Signature {
@@ -93,7 +107,8 @@ impl ScalarUDFImpl for JsonStringFunc {
             .unwrap_or_default();
         let field = Field::new("v", array.data_type().clone(), true).with_metadata(metadata);
         let schema = Arc::new(Schema::new(vec![field]));
-        let converter = FromArrowToJsonConverter::new();
+        let converter =
+            FromArrowToJsonConverter::new().with_compact_decimals(self.compact_decimals);
 
         let batch = RecordBatch::try_new(schema.clone(), vec![array.clone()])?;
         let rows = converter.convert_from_batch(&batch)?; // one JSON object per row
@@ -221,5 +236,37 @@ mod tests {
         // Order of fields is deterministic as constructed
         assert_eq!(s.value(0), "{\"a\":1,\"b\":\"foo\"}");
         assert_eq!(s.value(1), "{\"a\":2,\"b\":\"bar\"}");
+    }
+
+    #[test]
+    fn compact_variant_drops_fractional_trailing_zeros_in_nested_decimal_arb() {
+        use crate::types::decimal_arb::{DecimalArbArrayBuilder, DecimalArbType};
+        let amount = DecimalArbType::field("amount", 100, 18, true).unwrap();
+        let mut builder = DecimalArbArrayBuilder::with_capacity(2, "amount", 100, 18).unwrap();
+        builder.append_str("5").unwrap();
+        builder.append_str("-1.5").unwrap();
+        let amounts: ArrayRef = Arc::new(builder.finish().into_inner().0);
+        let structs: ArrayRef =
+            Arc::new(StructArray::try_new(vec![amount].into(), vec![amounts], None).unwrap());
+        let render = |func: JsonStringFunc| {
+            let out = func
+                .invoke_with_args(make_args_from_array(structs.clone(), "v"))
+                .unwrap();
+            let ColumnarValue::Array(out) = out else {
+                panic!("expected array")
+            };
+            let out = out.as_any().downcast_ref::<StringArray>().unwrap().clone();
+            (0..out.len())
+                .map(|i| out.value(i).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            render(JsonStringFunc::compact()),
+            [r#"{"amount":"5"}"#, r#"{"amount":"-1.5"}"#]
+        );
+        assert_eq!(
+            render(JsonStringFunc::new())[0],
+            r#"{"amount":"5.000000000000000000"}"#
+        );
     }
 }

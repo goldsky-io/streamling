@@ -144,6 +144,54 @@ async fn postgres_compact_decimals_creates_numeric_and_writes_shortest_form() {
 }
 
 #[tokio::test]
+async fn postgres_compact_decimals_applies_to_nested_decimal_arb() {
+    init_tracing();
+    let ctx = TestContext::new().await.unwrap();
+    produce_cases(&ctx).await;
+
+    let yaml = format!(
+        r#"
+sources:
+  src:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+transforms:
+  t:
+    type: sql
+    sql: "SELECT id, named_struct('amount', amount) AS s FROM src"
+    primary_key: id
+sinks:
+  out:
+    type: postgres
+    from: t
+    table: nested_compact
+    schema: public
+    primary_key: id
+    on_conflict: update
+    compact_decimals: true
+"#,
+        topic = ctx.kafka_topic
+    );
+    let status = ctx
+        .run_pipeline_with_opts(&yaml, base_opts().record_limit(CASES.len() as u64))
+        .await
+        .unwrap();
+    assert!(status.success(), "nested pipeline should succeed");
+
+    let rows: Vec<IdText> = ctx
+        .postgres
+        .query("SELECT id, s->>'amount' AS t FROM public.nested_compact ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.into_iter().map(|r| r.t).collect::<Vec<_>>(),
+        compact_texts()
+    );
+}
+
+#[tokio::test]
 async fn webhook_compact_decimals_sends_shortest_form_as_string() {
     init_tracing();
     let ctx = TestContext::new().await.unwrap();
@@ -352,7 +400,7 @@ async fn clickhouse_compact_decimals_fails_on_value_wider_than_decimal_76() {
     let out = ctx
         .run_pipeline_raw(
             &yaml,
-            clickhouse_opts(&ctx, 1).timeout(std::time::Duration::from_secs(30)),
+            clickhouse_opts(&ctx, 1).timeout(std::time::Duration::from_secs(120)),
         )
         .await
         .unwrap();

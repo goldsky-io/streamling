@@ -77,7 +77,11 @@ pub fn build_projection_for_postgres(
             datafusion::logical_expr::Expr::ScalarFunction(
                 datafusion::logical_expr::expr::ScalarFunction {
                     func: Arc::new(datafusion::logical_expr::ScalarUDF::from(
-                        JsonStringFunc::new(),
+                        if compact_decimals {
+                            JsonStringFunc::compact()
+                        } else {
+                            JsonStringFunc::new()
+                        },
                     )),
                     args: vec![datafusion::logical_expr::Expr::Column(
                         datafusion::common::Column::from_name(f.name()),
