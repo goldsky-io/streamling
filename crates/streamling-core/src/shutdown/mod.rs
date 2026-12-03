@@ -49,6 +49,13 @@ pub fn set_hard_exit_deadline(at: std::time::Instant) {
     let _ = HARD_EXIT_AT.set(at);
 }
 
+/// Returns the process hard-exit watchdog deadline if it has been armed
+/// (SIGTERM or component failure), or `None` when shutdown was requested
+/// without arming the watchdog (e.g. clean bounded-source completion).
+pub fn hard_exit_deadline() -> Option<std::time::Instant> {
+    HARD_EXIT_AT.get().copied()
+}
+
 /// How long until the process is force-exited: the full budget until the
 /// watchdog is armed, then the time actually left, saturating at zero.
 ///
