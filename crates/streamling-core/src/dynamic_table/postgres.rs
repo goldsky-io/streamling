@@ -19,8 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use streamling_config::app_config::PostgresDynamicTableBackendConfig;
 use streamling_retry::{
-    CancelReason, CancelSignal, RetryOutcome, WatchSignal, retry_retriable_until_cancelled,
-    retry_until_cancelled,
+    CancelReason, RetryOutcome, WatchSignal, retry_retriable_until_cancelled, retry_until_cancelled,
 };
 use tokio::sync::{OnceCell, RwLock};
 use tracing::{debug, error, info, trace, warn};
@@ -44,50 +43,22 @@ const STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// connection teardowns on healthy slow queries.
 const CLIENT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(STATEMENT_TIMEOUT.as_secs() * 2);
 
-/// How long one dynamic-table call keeps retrying after its first failed
-/// attempt before it gives up with a retriable error. Giving up fails the
-/// pipeline, so a lasting outage shows as pod restarts instead of a pipeline
-/// that reports Running while its SQL transform is blocked and no data moves.
+/// How long one dynamic-table call keeps retrying a failing Postgres before it
+/// gives up with a retriable error. Giving up fails the pipeline, so a lasting
+/// outage shows as pod restarts instead of a pipeline that reports Running
+/// while its SQL transform is blocked and no data moves. Checked between
+/// attempts only: work that succeeds is never cut short, however long it takes.
 const RETRY_BUDGET: Duration = Duration::from_secs(5 * 60);
 
-/// Retry signal for one call: stops on shutdown or at `deadline`.
-fn retry_signal(
-    shutdown: &tokio::sync::watch::Receiver<bool>,
-    deadline: tokio::time::Instant,
-) -> WatchSignal {
-    WatchSignal::new(shutdown.clone()).with_deadline(deadline)
-}
-
-fn budget_exhausted(operation_name: &str, budget: Duration) -> DynamicTableBackendError {
-    DynamicTableBackendError::Connection(format!(
-        "{operation_name} still failing after retrying for {budget:?}"
-    ))
-}
-
-/// Run `fut` until `deadline`, then give up with a retriable `Connection`
-/// error. The retry signal only stops between attempts, so this is what keeps
-/// an attempt still in flight at the deadline from overrunning the budget.
-async fn within_deadline<T>(
-    deadline: tokio::time::Instant,
-    budget: Duration,
-    operation_name: &str,
-    fut: impl Future<Output = Result<T, DynamicTableBackendError>>,
-) -> Result<T, DynamicTableBackendError> {
-    // Dropping an in-flight attempt skips the detach-on-timeout path, which is
-    // harmless here: the error fails the pipeline and the process exits.
-    tokio::time::timeout_at(deadline, fut)
-        .await
-        .unwrap_or_else(|_| Err(budget_exhausted(operation_name, budget)))
+/// Retry signal for one call: stops on shutdown or once `budget` has elapsed.
+fn retry_signal(shutdown: &tokio::sync::watch::Receiver<bool>, budget: Duration) -> WatchSignal {
+    WatchSignal::new(shutdown.clone()).with_deadline(tokio::time::Instant::now() + budget)
 }
 
 /// Retry `operation` with backoff until it succeeds, shutdown is requested, or
 /// `budget` runs out. Running out is a retriable `Connection` error.
-///
-/// The budget starts at the first failure: the first attempt is bounded only by
-/// its per-step timeouts, so healthy long work (a cold cache load paging through
-/// millions of keys) is never charged to it.
 async fn retry_within_budget<Op, Fut, T>(
-    mut operation: Op,
+    operation: Op,
     operation_name: &str,
     budget: Duration,
 ) -> Result<T, DynamicTableBackendError>
@@ -95,31 +66,18 @@ where
     Op: FnMut() -> Fut,
     Fut: Future<Output = StreamlingResult<T>>,
 {
-    let first_error = match operation().await {
-        Ok(value) => return Ok(value),
-        Err(e) => e,
-    };
-    let deadline = tokio::time::Instant::now() + budget;
-    let signal = retry_signal(&crate::shutdown::subscribe(), deadline);
-    let cancelled =
-        || DynamicTableBackendError::Query(format!("{operation_name} cancelled by shutdown"));
-    if signal.is_cancelled() {
-        return Err(cancelled());
-    }
-    warn!(
-        error.retriable = first_error.is_retriable(),
-        "{operation_name} failed; retrying for up to {budget:?}:\n{first_error:?}"
-    );
-    within_deadline(deadline, budget, operation_name, async {
-        match retry_until_cancelled(operation, operation_name, &signal).await {
-            RetryOutcome::Completed(value) => Ok(value),
-            RetryOutcome::Cancelled(CancelReason::ShutdownRequested) => Err(cancelled()),
-            RetryOutcome::Cancelled(CancelReason::BudgetExhausted) => {
-                Err(budget_exhausted(operation_name, budget))
-            }
+    let signal = retry_signal(&crate::shutdown::subscribe(), budget);
+    match retry_until_cancelled(operation, operation_name, &signal).await {
+        RetryOutcome::Completed(value) => Ok(value),
+        RetryOutcome::Cancelled(CancelReason::ShutdownRequested) => Err(
+            DynamicTableBackendError::Query(format!("{operation_name} cancelled by shutdown")),
+        ),
+        RetryOutcome::Cancelled(CancelReason::BudgetExhausted) => {
+            Err(DynamicTableBackendError::Connection(format!(
+                "{operation_name} still failing after retrying for {budget:?}"
+            )))
         }
-    })
-    .await
+    }
 }
 
 /// PostgreSQL error codes that indicate a transient infrastructure failure
@@ -1121,35 +1079,28 @@ impl PostgresDynamicTableBackend {
         &self,
         shutdown: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<Arc<PgPool>, DynamicTableBackendError> {
-        if let Some(pool) = self.pool.get() {
-            return Ok(pool.clone());
-        }
         debug!(
             "Initializing PostgreSQL connection pool for dynamic table: {}",
             self.full_table_name
         );
-        let operation_name = format!("DynamicTable init pool ({})", self.full_table_name);
-        // Started before waiting on the cell, so a caller queued behind another
-        // caller's failing init is bounded by its own budget too.
-        let deadline = tokio::time::Instant::now() + self.retry_budget;
-        let init = self.pool.get_or_try_init(|| async {
-            retry_retriable_until_cancelled(
-                || async { self.try_init_pool().await.map_err(StreamlingError::from) },
-                &operation_name,
-                &retry_signal(shutdown, deadline),
-            )
-            .await
-            .map_err(|e| {
-                e.inner()
-                    .downcast_ref::<DynamicTableBackendError>()
-                    .cloned()
-                    .unwrap_or_else(|| DynamicTableBackendError::Initialization(e.to_string()))
+        self.pool
+            .get_or_try_init(|| async {
+                let operation_name = format!("DynamicTable init pool ({})", self.full_table_name);
+                retry_retriable_until_cancelled(
+                    || async { self.try_init_pool().await.map_err(StreamlingError::from) },
+                    &operation_name,
+                    &retry_signal(shutdown, self.retry_budget),
+                )
+                .await
+                .map_err(|e| {
+                    e.inner()
+                        .downcast_ref::<DynamicTableBackendError>()
+                        .cloned()
+                        .unwrap_or_else(|| DynamicTableBackendError::Initialization(e.to_string()))
+                })
             })
-        });
-        within_deadline(deadline, self.retry_budget, &operation_name, async {
-            init.await.cloned()
-        })
-        .await
+            .await
+            .cloned()
     }
 
     /// One attempt of lazy pool init: connect, ensure the table (and index)
@@ -1858,97 +1809,6 @@ mod tests {
         assert!(
             matches!(append, Err(DynamicTableBackendError::Connection(_))),
             "got {append:?}"
-        );
-    }
-
-    /// A first attempt that keeps succeeding slowly is healthy work and is not
-    /// charged to the budget, however long it takes.
-    #[tokio::test(start_paused = true)]
-    async fn retry_budget_does_not_count_a_slow_successful_first_attempt() {
-        let budget = Duration::from_secs(1);
-        let result = retry_within_budget(
-            || async {
-                tokio::time::sleep(budget * 10).await;
-                Ok(7)
-            },
-            "slow_success",
-            budget,
-        )
-        .await;
-        assert!(matches!(result, Ok(7)), "got {result:?}");
-    }
-
-    /// Once an attempt has failed, the budget is a wall-clock ceiling: a retry
-    /// still in flight when it runs out is cut short instead of waiting on its
-    /// own (longer) step timeouts.
-    #[tokio::test(start_paused = true)]
-    async fn retry_budget_cuts_short_a_retry_in_flight() {
-        let budget = Duration::from_secs(1);
-        let attempts = std::sync::atomic::AtomicUsize::new(0);
-        let started = tokio::time::Instant::now();
-        let result: Result<(), _> = retry_within_budget(
-            || async {
-                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                    return Err(StreamlingError::retriable("connection lost"));
-                }
-                std::future::pending().await
-            },
-            "hung_retry",
-            budget,
-        )
-        .await;
-        assert!(
-            matches!(result, Err(DynamicTableBackendError::Connection(_))),
-            "got {result:?}"
-        );
-        assert_eq!(started.elapsed(), budget);
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    }
-
-    /// Callers sharing a cold pool: one queued behind another caller's failing
-    /// init must give up within its own budget, while that init is still running.
-    #[tokio::test]
-    async fn queued_pool_init_caller_fails_within_its_own_budget() {
-        let (addr, connections) = crate::utils::pg::spawn_silent_postgres().await;
-        let mut config = postgres_config(false);
-        config.host = addr.ip().to_string();
-        config.port = addr.port();
-        let factory = PostgresDynamicTableBackendFactory::new(config).expect("factory");
-        let make =
-            |name: &str| factory.create_backend(name.to_string(), None, None, None, 1000, 0, None);
-        let owner = make("silent_shared")
-            .await
-            .expect("backend")
-            .with_retry_budget(Duration::from_secs(30));
-        let queued = make("silent_shared")
-            .await
-            .expect("backend")
-            .with_retry_budget(Duration::from_millis(300));
-
-        let owner_init = owner.get_pool();
-        tokio::pin!(owner_init);
-        // Drive the owner until it holds the initializer (its connect is open
-        // and stalled on the silent server's session setup).
-        tokio::select! {
-            result = &mut owner_init => panic!("owner init must stall, got {result:?}"),
-            _ = async {
-                while connections.load(Ordering::SeqCst) == 0 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            } => {}
-        }
-
-        let result = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::select! {
-                result = queued.get_pool() => result,
-                result = &mut owner_init => panic!("owner init must still be running, got {result:?}"),
-            }
-        })
-        .await
-        .expect("queued caller must give up within its own budget");
-        assert!(
-            matches!(result, Err(DynamicTableBackendError::Connection(_))),
-            "got {result:?}"
         );
     }
 
