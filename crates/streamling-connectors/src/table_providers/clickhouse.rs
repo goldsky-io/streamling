@@ -516,7 +516,8 @@ fn build_decimal_arb_projection_for_clickhouse(
     use datafusion::common::{Column, ToDFSchema};
     use datafusion::logical_expr::{Expr, ScalarUDF, expr::ScalarFunction, lit};
     use streamling_core::functions::decimal_arb_ops::{
-        DecimalArbToDecimal128Func, DecimalArbToDecimal256Func, DecimalArbToStringFunc,
+        DecimalArbToCompactStringFunc, DecimalArbToDecimal128Func, DecimalArbToDecimal256Func,
+        DecimalArbToStringFunc,
     };
 
     let df_schema = input_schema.clone().to_dfschema()?;
@@ -548,12 +549,12 @@ fn build_decimal_arb_projection_for_clickhouse(
             Some(ClickHouseDecimalArbConversion::CanonicalString) => {
                 needs_projection = true;
                 let func = if compact_decimals {
-                    DecimalArbToStringFunc::compact()
+                    ScalarUDF::from(DecimalArbToCompactStringFunc::new())
                 } else {
-                    DecimalArbToStringFunc::new()
+                    ScalarUDF::from(DecimalArbToStringFunc::new())
                 };
                 Expr::ScalarFunction(ScalarFunction {
-                    func: Arc::new(ScalarUDF::from(func)),
+                    func: Arc::new(func),
                     args: vec![col_expr],
                 })
                 .alias(name)
