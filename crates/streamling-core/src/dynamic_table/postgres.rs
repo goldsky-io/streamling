@@ -47,9 +47,10 @@ const CLIENT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(STATEMENT_TIMEOUT
 /// How long one dynamic-table call keeps retrying a failing Postgres before it
 /// gives up with a retriable error. Giving up fails the pipeline, so a lasting
 /// outage shows as pod restarts instead of a pipeline that reports Running
-/// while its SQL transform is blocked and no data moves. Checked between
-/// attempts only, and counted from the first failed attempt: work that
-/// succeeds is never cut short or charged, however long it takes.
+/// while its SQL transform is blocked and no data moves. A retry window, not a
+/// call timeout: counted from the first failed attempt and checked only after
+/// each failed attempt. An attempt is never bounded as a whole, only per round
+/// trip by the client timeout, so the last one can run past the window.
 const RETRY_BUDGET: Duration = Duration::from_secs(5 * 60);
 
 /// Retry signal for one call: stops on shutdown or once `budget` has elapsed
