@@ -23,7 +23,6 @@ use datafusion::logical_expr::{
     Expr, LogicalPlan, UserDefinedLogicalNode, UserDefinedLogicalNodeCore,
 };
 use datafusion::physical_expr::{Distribution, EquivalenceProperties, Partitioning};
-use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -333,6 +332,39 @@ fn graft_broadcast_into_sink_chain(
     Ok(chain)
 }
 
+/// Checks at plan time what the fan-out relies on at execute time, so a bad
+/// sink plan fails planning with the sink's name instead of failing in every
+/// writer task: the plan is a `ParallelSinkExec`, and the broadcast can be
+/// grafted into its transform chain.
+fn validate_sink_plan(
+    sink_name: &str,
+    sink_plan: &Arc<dyn ExecutionPlan>,
+    shared_input: &Arc<dyn ExecutionPlan>,
+) -> Result<()> {
+    let Some(sink_exec) = sink_plan.downcast_ref::<ParallelSinkExec>() else {
+        return internal_err!(
+            "sink '{sink_name}' must plan to a ParallelSinkExec, got {}",
+            sink_plan.name()
+        );
+    };
+    if Arc::ptr_eq(sink_exec.input(), shared_input) {
+        return Ok(());
+    }
+    let schema = shared_input.schema();
+    let stand_in = Arc::new(StreamSourcePlan::new(
+        Arc::clone(&schema),
+        Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::empty(),
+        )),
+    ));
+    graft_broadcast_into_sink_chain(Arc::clone(sink_exec.input()), shared_input, stand_in)
+        .map(|_| ())
+        .map_err(|e| {
+            DataFusionError::Context(format!("sink '{sink_name}' transform chain"), Box::new(e))
+        })
+}
+
 pub struct MultiSinkExtensionPlanner {}
 
 #[async_trait]
@@ -349,13 +381,16 @@ impl ExtensionPlanner for MultiSinkExtensionPlanner {
             if let Some(multi_sink_node) = node.as_any().downcast_ref::<MultiSinkLogicalNode>() {
                 let input_physical = planner
                     .create_physical_plan(&multi_sink_node.input, session_state)
-                    .await
-                    .unwrap();
+                    .await?;
 
                 let catalog = session_state
                     .catalog_list()
                     .catalog(DEFAULT_CATALOG_NAME)
-                    .unwrap();
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(format!(
+                            "catalog '{DEFAULT_CATALOG_NAME}' is not registered"
+                        ))
+                    })?;
 
                 let mut sinks: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
                 let mut sink_names: Vec<String> = Vec::new();
@@ -363,8 +398,18 @@ impl ExtensionPlanner for MultiSinkExtensionPlanner {
                 for entry in &multi_sink_node.sinks {
                     let (schema_name, table_name) =
                         SessionManager::extract_schema_and_table_names(entry.name.as_str());
-                    let schema = catalog.schema(schema_name).unwrap();
-                    let table = schema.table(table_name).await?.unwrap();
+                    let schema = catalog.schema(schema_name).ok_or_else(|| {
+                        DataFusionError::Plan(format!(
+                            "sink '{}': schema '{schema_name}' is not registered",
+                            entry.name
+                        ))
+                    })?;
+                    let table = schema.table(table_name).await?.ok_or_else(|| {
+                        DataFusionError::Plan(format!(
+                            "sink '{}': table '{table_name}' is not registered",
+                            entry.name
+                        ))
+                    })?;
 
                     let sink_plan = table
                         .insert_into(session_state, input_physical.clone(), InsertOp::Append)
@@ -372,23 +417,7 @@ impl ExtensionPlanner for MultiSinkExtensionPlanner {
                     // Checkpoint markers must survive the sink's transform
                     // chain; the physical optimizer can't reach it here.
                     let sink_plan = rewrite_sink_transform_chain(sink_plan, &input_physical)?;
-                    // Fail planning, not every writer task, on a chain the
-                    // broadcast can't be grafted into.
-                    if let Some(sink_exec) = sink_plan.downcast_ref::<ParallelSinkExec>()
-                        && !Arc::ptr_eq(sink_exec.input(), &input_physical)
-                    {
-                        graft_broadcast_into_sink_chain(
-                            Arc::clone(sink_exec.input()),
-                            &input_physical,
-                            Arc::new(EmptyExec::new(input_physical.schema())),
-                        )
-                        .map_err(|e| {
-                            DataFusionError::Context(
-                                format!("sink '{}' transform chain", entry.name),
-                                Box::new(e),
-                            )
-                        })?;
-                    }
+                    validate_sink_plan(&entry.name, &sink_plan, &input_physical)?;
 
                     sinks.push(sink_plan);
                     sink_names.push(entry.name.clone());
@@ -704,13 +733,14 @@ impl ExecutionPlan for MultiSinkExec {
                     };
 
                     let last_marker = LastMarker::default();
-                    let write_result = match input_stream {
-                        Ok(input_stream) => {
+                    let (stage, write_result) = match input_stream {
+                        Ok(input_stream) => (
+                            "write_all",
                             data_sink
                                 .write_all(last_marker.track(input_stream), &task_context)
-                                .await
-                        }
-                        Err(e) => Err(e),
+                                .await,
+                        ),
+                        Err(e) => ("transform chain", Err(e)),
                     };
 
                     // Only a successful write releases this stream's share of the
@@ -743,15 +773,16 @@ impl ExecutionPlan for MultiSinkExec {
                         }
                         Err(e) => {
                             tracing::warn!(
-                                "MultiSinkExec [{}]: Sink write_all failed: {}",
+                                "MultiSinkExec [{}]: Sink {} failed: {}",
                                 sink_name,
+                                stage,
                                 e
                             );
                             // Wrap via `Context` (not `Execution(String)`) so
                             // `StreamlingError` flags (`internal`, `retriable`)
                             // and backtraces survive the fan-out boundary.
                             Err(datafusion::error::DataFusionError::Context(
-                                format!("MultiSinkExec [{sink_name}]: Sink write_all failed"),
+                                format!("MultiSinkExec [{sink_name}]: Sink {stage} failed"),
                                 Box::new(e),
                             ))
                         }
@@ -1272,7 +1303,60 @@ mod tests {
         let error = error.expect("the fan-out must surface the graft failure");
         assert!(error.contains("ungraftable_sink"), "{error}");
         assert!(error.contains("exactly once, found 0"), "{error}");
+        assert!(error.contains("Sink transform chain failed"), "{error}");
         assert!(!error.contains("panicked"), "{error}");
+    }
+
+    #[test]
+    fn validate_sink_plan_accepts_graftable_chains() {
+        let shared = scan_plan();
+        let schema = shared.schema();
+        let sink = |input| -> Arc<dyn ExecutionPlan> {
+            Arc::new(ParallelSinkExec::new(
+                input,
+                Arc::new(CollectingSink::new(schema.clone())),
+                "valid_sink".to_string(),
+            ))
+        };
+        let chain = rewrite_sink_transform_chain(
+            identity_projection(identity_projection(shared.clone())),
+            &shared,
+        )
+        .unwrap();
+
+        validate_sink_plan("valid_sink", &sink(shared.clone()), &shared).unwrap();
+        validate_sink_plan("valid_sink", &sink(chain), &shared).unwrap();
+    }
+
+    #[test]
+    fn validate_sink_plan_names_the_sink_with_an_ungraftable_chain() {
+        let shared = scan_plan();
+        let sink: Arc<dyn ExecutionPlan> = Arc::new(ParallelSinkExec::new(
+            identity_projection(scan_plan()),
+            Arc::new(CollectingSink::new(shared.schema())),
+            "ungraftable_sink".to_string(),
+        ));
+
+        let err = validate_sink_plan("ungraftable_sink", &sink, &shared).unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("sink 'ungraftable_sink' transform chain"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn validate_sink_plan_rejects_a_plan_that_is_not_a_parallel_sink() {
+        let shared = scan_plan();
+
+        let err = validate_sink_plan("bare_sink", &shared, &shared).unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("sink 'bare_sink' must plan to a ParallelSinkExec"),
+            "{err}"
+        );
     }
 
     #[test]
