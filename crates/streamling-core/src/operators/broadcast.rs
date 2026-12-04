@@ -15,6 +15,7 @@ use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchemaRef, Statistics, internal_err};
+use datafusion::error::DataFusionError;
 use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
 use datafusion::logical_expr::dml::InsertOp;
@@ -22,6 +23,7 @@ use datafusion::logical_expr::{
     Expr, LogicalPlan, UserDefinedLogicalNode, UserDefinedLogicalNodeCore,
 };
 use datafusion::physical_expr::{Distribution, EquivalenceProperties, Partitioning};
+use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -294,6 +296,10 @@ fn rewrite_sink_transform_chain(
 /// a `_gs_op` → `is_deleted` projection under a decimal conversion), and each
 /// node's expressions are bound to the schema of the node below it, so the
 /// broadcast has to replace the chain's leaf, not the top node's children.
+///
+/// The fan-out executes the grafted chain at partition 0 only, so a chain that
+/// fans the single broadcast stream out to several partitions is rejected
+/// rather than silently losing every partition but the first.
 fn graft_broadcast_into_sink_chain(
     chain: Arc<dyn ExecutionPlan>,
     shared_input: &Arc<dyn ExecutionPlan>,
@@ -316,6 +322,12 @@ fn graft_broadcast_into_sink_chain(
     if grafted != 1 {
         return internal_err!(
             "sink transform chain must contain the shared fan-out input exactly once, found {grafted}"
+        );
+    }
+    let partitions = chain.output_partitioning().partition_count();
+    if partitions != 1 {
+        return internal_err!(
+            "sink transform chain must keep the broadcast stream single-partition, found {partitions} partitions"
         );
     }
     Ok(chain)
@@ -360,6 +372,23 @@ impl ExtensionPlanner for MultiSinkExtensionPlanner {
                     // Checkpoint markers must survive the sink's transform
                     // chain; the physical optimizer can't reach it here.
                     let sink_plan = rewrite_sink_transform_chain(sink_plan, &input_physical)?;
+                    // Fail planning, not every writer task, on a chain the
+                    // broadcast can't be grafted into.
+                    if let Some(sink_exec) = sink_plan.downcast_ref::<ParallelSinkExec>()
+                        && !Arc::ptr_eq(sink_exec.input(), &input_physical)
+                    {
+                        graft_broadcast_into_sink_chain(
+                            Arc::clone(sink_exec.input()),
+                            &input_physical,
+                            Arc::new(EmptyExec::new(input_physical.schema())),
+                        )
+                        .map_err(|e| {
+                            DataFusionError::Context(
+                                format!("sink '{}' transform chain", entry.name),
+                                Box::new(e),
+                            )
+                        })?;
+                    }
 
                     sinks.push(sink_plan);
                     sink_names.push(entry.name.clone());
@@ -524,7 +553,12 @@ impl ExecutionPlan for MultiSinkExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let input = children[0].clone();
+        let [input] = <[_; 1]>::try_from(children).map_err(|children| {
+            DataFusionError::Internal(format!(
+                "MultiSinkExec takes exactly 1 child, got {}",
+                children.len()
+            ))
+        })?;
         Ok(Arc::new(MultiSinkExec {
             cache: Arc::new(Self::compute_properties(input.schema())),
             input,
@@ -653,7 +687,7 @@ impl ExecutionPlan for MultiSinkExec {
 
                     let sink_input = data_sink_exec.input();
                     let input_stream = if Arc::ptr_eq(sink_input, &planned_input) {
-                        sink_input_stream
+                        Ok(sink_input_stream)
                     } else {
                         // Pipe broadcast data through the sink's transformation plan
                         // (e.g. a ProjectionExec for column mapping). The stream
@@ -661,21 +695,23 @@ impl ExecutionPlan for MultiSinkExec {
                         // broadcast partition — so it is executed at partition 0.
                         let stream_source =
                             Arc::new(StreamSourcePlan::new(broadcast_schema, sink_input_stream));
-                        let modified_input = graft_broadcast_into_sink_chain(
+                        graft_broadcast_into_sink_chain(
                             Arc::clone(sink_input),
                             &planned_input,
                             stream_source,
                         )
-                        .expect("Failed to graft broadcast stream into sink transform chain");
-                        modified_input
-                            .execute(0, Arc::clone(&task_context))
-                            .expect("Failed to execute sink input plan over broadcast data")
+                        .and_then(|chain| chain.execute(0, Arc::clone(&task_context)))
                     };
 
                     let last_marker = LastMarker::default();
-                    let write_result = data_sink
-                        .write_all(last_marker.track(input_stream), &task_context)
-                        .await;
+                    let write_result = match input_stream {
+                        Ok(input_stream) => {
+                            data_sink
+                                .write_all(last_marker.track(input_stream), &task_context)
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    };
 
                     // Only a successful write releases this stream's share of the
                     // ack gate. A failed stream stays required: an epoch it
@@ -1176,6 +1212,77 @@ mod tests {
             children[0].downcast_ref::<ProjectionExec>().is_some(),
             "nodes inside the shared input must keep their original type"
         );
+    }
+
+    #[test]
+    fn graft_rejects_chain_without_the_shared_input() {
+        let shared = scan_plan();
+        let chain = identity_projection(scan_plan());
+
+        let err = graft_broadcast_into_sink_chain(chain, &shared, scan_plan()).unwrap_err();
+
+        assert!(err.to_string().contains("exactly once, found 0"), "{err}");
+    }
+
+    /// Only partition 0 of the grafted chain is executed, so a chain that
+    /// repartitions the broadcast stream would drop rows.
+    #[test]
+    fn graft_rejects_chain_that_repartitions_the_broadcast() {
+        use datafusion::physical_plan::repartition::RepartitionExec;
+
+        let shared = scan_plan();
+        let chain: Arc<dyn ExecutionPlan> = Arc::new(
+            RepartitionExec::try_new(shared.clone(), Partitioning::RoundRobinBatch(4)).unwrap(),
+        );
+
+        let err = graft_broadcast_into_sink_chain(chain, &shared, scan_plan()).unwrap_err();
+
+        assert!(err.to_string().contains("found 4 partitions"), "{err}");
+    }
+
+    /// A chain the broadcast can't be grafted into fails as an error naming
+    /// the sink, not as a panic in the writer task.
+    #[tokio::test]
+    async fn ungraftable_sink_chain_fails_as_a_named_sink_error() {
+        let (input, schema) = two_partition_input();
+        let collector = Arc::new(CollectingSink::new(schema));
+        let exec = MultiSinkExec::new(
+            input,
+            vec![Arc::new(ParallelSinkExec::new(
+                identity_projection(scan_plan()),
+                collector,
+                "ungraftable_sink".to_string(),
+            ))],
+            vec!["ungraftable_sink".to_string()],
+            vec![RebatchConfig::default()],
+            10,
+            None,
+            crate::shutdown::ComponentScope::detached("test"),
+        );
+
+        let ctx = datafusion::prelude::SessionContext::new();
+        let mut stream = exec.execute(0, ctx.task_ctx()).unwrap();
+        let mut error = None;
+        while let Some(batch) = futures::StreamExt::next(&mut stream).await {
+            if let Err(e) = batch {
+                error = Some(e.to_string());
+            }
+        }
+
+        let error = error.expect("the fan-out must surface the graft failure");
+        assert!(error.contains("ungraftable_sink"), "{error}");
+        assert!(error.contains("exactly once, found 0"), "{error}");
+        assert!(!error.contains("panicked"), "{error}");
+    }
+
+    #[test]
+    fn with_new_children_rejects_wrong_child_count() {
+        let (input, schema) = two_partition_input();
+        let (exec, _) = multi_sink_over(input, schema, &["child_count_sink"]);
+
+        let err = Arc::new(exec).with_new_children(vec![]).unwrap_err();
+
+        assert!(err.to_string().contains("exactly 1 child, got 0"), "{err}");
     }
 
     /// A sink whose `insert_into` stacks two schema-changing nodes (the
