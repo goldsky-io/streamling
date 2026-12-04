@@ -1525,6 +1525,10 @@ A `kafka` sink with `data_format: avro` rejects the option: an Avro decimal keep
 uint256-sized values (for example max approvals, 78 digits) exceed `Decimal(76, 18)`, so a `clickhouse` column that
 can hold them needs `coerce_to: string`, which writes compact text.
 
+Do not turn the option on for an existing `clickhouse` table whose key includes a `coerce_to: string` decimal column:
+new rows get key text `"5"` where old rows hold `"5.000000000000000000"`, so `ReplacingMergeTree` keeps both and
+deletes miss the old row.
+
 ## Plugin System
 
 ### Overview
