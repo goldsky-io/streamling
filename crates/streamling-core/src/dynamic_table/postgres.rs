@@ -44,7 +44,7 @@ const STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(STATEMENT_TIMEOUT.as_secs() * 2);
 
 /// How long one dynamic-table call keeps retrying a failing Postgres before it
-/// gives up with a retriable error and requests pipeline shutdown, so a lasting
+/// gives up with a retriable error. Giving up fails the pipeline, so a lasting
 /// outage shows as pod restarts instead of a pipeline that reports Running
 /// while its SQL transform is blocked and no data moves. Checked between
 /// attempts only: work that succeeds is never cut short, however long it takes.
@@ -56,13 +56,11 @@ fn retry_signal(shutdown: &tokio::sync::watch::Receiver<bool>, budget: Duration)
 }
 
 /// Retry `operation` with backoff until it succeeds, shutdown is requested, or
-/// `budget` runs out. Running out calls `on_exhausted` and is a retriable
-/// `Connection` error.
+/// `budget` runs out. Running out is a retriable `Connection` error.
 async fn retry_within_budget<Op, Fut, T>(
     operation: Op,
     operation_name: &str,
     budget: Duration,
-    on_exhausted: fn(),
 ) -> Result<T, DynamicTableBackendError>
 where
     Op: FnMut() -> Fut,
@@ -75,12 +73,9 @@ where
             DynamicTableBackendError::Query(format!("{operation_name} cancelled by shutdown")),
         ),
         RetryOutcome::Cancelled(CancelReason::BudgetExhausted) => {
-            let err = DynamicTableBackendError::Connection(format!(
+            Err(DynamicTableBackendError::Connection(format!(
                 "{operation_name} still failing after retrying for {budget:?}"
-            ));
-            error!("{err}; requesting pipeline shutdown");
-            on_exhausted();
-            Err(err)
+            )))
         }
     }
 }
@@ -457,10 +452,6 @@ pub struct PostgresDynamicTableBackend {
     client_statement_timeout: Duration,
     /// How long each call retries a failing database before giving up.
     retry_budget: Duration,
-    /// Called when a call gives up. Requests shutdown in production: the error
-    /// alone reaches the supervisor only through the sink, and a sink retrying
-    /// against the same outage never reads it.
-    on_retry_exhausted: fn(),
 }
 
 impl PostgresDynamicTableBackend {
@@ -501,7 +492,6 @@ impl PostgresDynamicTableBackend {
             last_freshness_check_ms: AtomicU64::new(0),
             client_statement_timeout: CLIENT_STATEMENT_TIMEOUT,
             retry_budget: RETRY_BUDGET,
-            on_retry_exhausted: crate::shutdown::request_shutdown,
         }
     }
 
@@ -511,12 +501,9 @@ impl PostgresDynamicTableBackend {
         self
     }
 
-    /// Also disables the shutdown request on exhaustion: the process-wide
-    /// shutdown would cancel every later test in this binary.
     #[cfg(test)]
     fn with_retry_budget(mut self, budget: Duration) -> Self {
         self.retry_budget = budget;
-        self.on_retry_exhausted = || {};
         self
     }
 
@@ -556,7 +543,6 @@ impl PostgresDynamicTableBackend {
             },
             &operation_name,
             self.retry_budget,
-            self.on_retry_exhausted,
         )
         .await
     }
@@ -680,7 +666,6 @@ impl PostgresDynamicTableBackend {
             },
             &operation_name,
             self.retry_budget,
-            self.on_retry_exhausted,
         )
         .await
     }
@@ -938,7 +923,6 @@ impl PostgresDynamicTableBackend {
             },
             &operation_name,
             self.retry_budget,
-            self.on_retry_exhausted,
         )
         .await
     }
@@ -1065,7 +1049,6 @@ impl PostgresDynamicTableBackend {
             },
             &operation_name,
             self.retry_budget,
-            self.on_retry_exhausted,
         )
         .await?;
 
@@ -1100,8 +1083,7 @@ impl PostgresDynamicTableBackend {
             "Initializing PostgreSQL connection pool for dynamic table: {}",
             self.full_table_name
         );
-        let result = self
-            .pool
+        self.pool
             .get_or_try_init(|| async {
                 let operation_name = format!("DynamicTable init pool ({})", self.full_table_name);
                 retry_retriable_until_cancelled(
@@ -1118,18 +1100,7 @@ impl PostgresDynamicTableBackend {
                 })
             })
             .await
-            .cloned();
-        // Retriable errors stop only on shutdown or an exhausted budget.
-        if let Err(err @ DynamicTableBackendError::Connection(_)) = &result
-            && !*shutdown.borrow()
-        {
-            error!(
-                "DynamicTable init pool ({}) gave up after {:?}: {err}; requesting pipeline shutdown",
-                self.full_table_name, self.retry_budget
-            );
-            (self.on_retry_exhausted)();
-        }
-        result
+            .cloned()
     }
 
     /// One attempt of lazy pool init: connect, ensure the table (and index)
@@ -1770,7 +1741,7 @@ mod tests {
         config.port = 1; // nothing listens here: every connect attempt fails
         let factory =
             PostgresDynamicTableBackendFactory::new(config).expect("factory should be valid");
-        let mut backend = factory
+        let backend = factory
             .create_backend(
                 "connect_retry_test".to_string(),
                 None,
@@ -1782,7 +1753,6 @@ mod tests {
             )
             .await
             .expect("backend construction is lazy and must not connect");
-        backend.on_retry_exhausted = count_connect_exhaustion;
 
         let started = tokio::time::Instant::now();
         let batch: ArrayRef = Arc::new(StringArray::from(vec![Some("v")]));
@@ -1801,21 +1771,6 @@ mod tests {
             matches!(result, Err(DynamicTableBackendError::Connection(_))),
             "exhausted budget must surface as a retriable Connection error, got {result:?}"
         );
-        assert_eq!(
-            CONNECT_EXHAUSTIONS.load(Ordering::SeqCst),
-            1,
-            "giving up on pool init must request shutdown"
-        );
-    }
-
-    static CONNECT_EXHAUSTIONS: AtomicU64 = AtomicU64::new(0);
-    fn count_connect_exhaustion() {
-        CONNECT_EXHAUSTIONS.fetch_add(1, Ordering::SeqCst);
-    }
-
-    static QUERY_EXHAUSTIONS: AtomicU64 = AtomicU64::new(0);
-    fn count_query_exhaustion() {
-        QUERY_EXHAUSTIONS.fetch_add(1, Ordering::SeqCst);
     }
 
     /// A query that keeps timing out against a server that silently stopped
@@ -1825,13 +1780,12 @@ mod tests {
     async fn silent_postgres_queries_fail_after_retry_budget() {
         let factory =
             PostgresDynamicTableBackendFactory::new(postgres_config(false)).expect("factory");
-        let mut backend = factory
+        let backend = factory
             .create_backend("silent_budget".to_string(), None, None, None, 1000, 0, None)
             .await
             .expect("backend")
             .with_client_statement_timeout(Duration::from_millis(150))
             .with_retry_budget(Duration::from_secs(1));
-        backend.on_retry_exhausted = count_query_exhaustion;
 
         let (pool, _connections) = silent_pool().await;
         let contains = tokio::time::timeout(
@@ -1855,11 +1809,6 @@ mod tests {
         assert!(
             matches!(append, Err(DynamicTableBackendError::Connection(_))),
             "got {append:?}"
-        );
-        assert_eq!(
-            QUERY_EXHAUSTIONS.load(Ordering::SeqCst),
-            2,
-            "each call that gives up must request shutdown"
         );
     }
 
