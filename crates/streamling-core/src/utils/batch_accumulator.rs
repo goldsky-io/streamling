@@ -68,12 +68,15 @@ fn add_row_bytes(array: &dyn Array, sizes: &mut [usize]) {
             }
         }
         data_type => {
-            // Boolean, Null and rarer layouts: spread the buffers evenly.
             let width = match data_type {
                 DataType::FixedSizeBinary(width) => *width as usize,
-                _ => data_type
-                    .primitive_width()
-                    .unwrap_or_else(|| (array.get_array_memory_size() / array.len().max(1)).max(1)),
+                DataType::Boolean => 1,
+                DataType::Null => 0,
+                // Rarer layouts (Union, RunEndEncoded, ListView): spread the slice's buffers evenly.
+                _ => data_type.primitive_width().unwrap_or_else(|| {
+                    (array.to_data().get_slice_memory_size().unwrap_or(0) / array.len().max(1))
+                        .max(1)
+                }),
             };
             sizes.iter_mut().for_each(|size| *size += width);
         }
@@ -500,7 +503,7 @@ impl AsyncBatchAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{ArrayRef, Int32Array, StringArray};
+    use datafusion::arrow::array::{ArrayRef, BooleanArray, Int32Array, StringArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use futures::stream;
     use std::sync::Arc;
@@ -1413,7 +1416,7 @@ mod tests {
 
     // ==================== byte limit tests ====================
 
-    /// Mirrors `edge.evm.logs` 1.0.0 at mainnet block 26528203 (BDA-3902):
+    /// Mirrors `edge.evm.logs` 1.0.0 at mainnet block 26528203:
     /// every log row of a transaction shares its 256,010-character calldata as
     /// one `Utf8View` value, so the block is a few MB as views and over a GB
     /// once a sink copies each row's value out.
@@ -1544,6 +1547,12 @@ mod tests {
 
         let views = shared_calldata_batch(3).slice(1, 2);
         assert_eq!(Pending::new(views).row_bytes, [256_010, 256_010]);
+
+        // A Boolean slice costs its own rows, not the buffer it was cut from.
+        let flags: ArrayRef = Arc::new(BooleanArray::from(vec![true; 100_000]));
+        let schema = Schema::new(vec![Field::new("flag", DataType::Boolean, false)]);
+        let flags = RecordBatch::try_new(Arc::new(schema), vec![flags]).unwrap();
+        assert_eq!(Pending::new(flags.slice(7, 3)).row_bytes, [1, 1, 1]);
     }
 
     #[test]
