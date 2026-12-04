@@ -1522,6 +1522,9 @@ graph-node number as `decimal(100, 18)`, so it is meant for pipelines migrated f
 
 A `kafka` sink with `data_format: avro` rejects the option: an Avro decimal keeps the scale its schema declares.
 
+uint256-sized values (for example max approvals, 78 digits) exceed `Decimal(76, 18)`, so a `clickhouse` column that
+can hold them needs `coerce_to: string`, which writes compact text.
+
 ## Plugin System
 
 ### Overview

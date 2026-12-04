@@ -429,6 +429,10 @@ struct SinkParams {
     telemetry: Option<Telemetry>,
 }
 
+/// Field metadata marking a column [`ClickHouseClient::cap_wide_decimal_arb`]
+/// re-declared as `decimal_arb(76, s)`, so its overflow error names the remedy.
+const COMPACT_DECIMALS_CAPPED_KEY: &str = "streamling.clickhouse.compact_decimals_capped";
+
 /// How a `decimal_arb` column must be converted before the ClickHouse sink
 /// serializes it, mirroring the DDL decision in
 /// [`ClickHouseClient::clickhouse_column_type`].
@@ -537,6 +541,13 @@ fn build_decimal_arb_projection_for_clickhouse(
                 // Decimal256 carries 38 < p ≤ 76.
                 let func = if precision <= 38 {
                     ScalarUDF::from(DecimalArbToDecimal128Func::new())
+                } else if f.metadata().contains_key(COMPACT_DECIMALS_CAPPED_KEY) {
+                    ScalarUDF::from(DecimalArbToDecimal256Func::with_overflow_hint(format!(
+                        "compact_decimals stores it as Decimal({precision}, {scale}), which holds \
+                         at most {} integer digits; set `coerce_to: string` on this column to \
+                         keep wider values",
+                        precision - scale,
+                    )))
                 } else {
                     ScalarUDF::from(DecimalArbToDecimal256Func::new())
                 };
@@ -3018,8 +3029,9 @@ impl ClickHouseClient {
     /// lands in a native `Decimal(76, s)` column (what Mirror creates)
     /// instead of failing the 76-digit cap. Values keep their scale; one with
     /// more than `76 - s` integer digits fails the `Decimal256` conversion
-    /// with a named error. A column with a `coerce_to` directive or a
-    /// native-int hint keeps its own route.
+    /// with an error naming the column and the `coerce_to: string` remedy. A
+    /// column with a `coerce_to` directive or a native-int hint keeps its own
+    /// route.
     pub fn cap_wide_decimal_arb(
         schema: &arrow::datatypes::Schema,
         directives: Option<&[streamling_config::ColumnDirective]>,
@@ -3050,6 +3062,7 @@ impl ClickHouseClient {
                 )?;
                 let mut metadata = field.metadata().clone();
                 metadata.extend(capped.metadata().clone());
+                metadata.insert(COMPACT_DECIMALS_CAPPED_KEY.to_string(), "true".to_string());
                 Ok(Arc::new(capped.with_metadata(metadata)))
             })
             .collect::<Result<Vec<arrow::datatypes::FieldRef>, DataFusionError>>()?;
@@ -8458,5 +8471,20 @@ mod compact_decimals_tests {
         let too_wide = format!("1{}", "0".repeat(58));
         let err = write_form(&[too_wide.as_str()]).await.unwrap_err();
         assert!(err.to_string().contains(&too_wide[..10]), "{err}");
+    }
+
+    #[tokio::test]
+    async fn capped_overflow_names_column_and_coerce_to_remedy() {
+        let too_wide = format!("1{}", "0".repeat(58));
+        let err = write_form(&[too_wide.as_str()]).await.unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("column 'amount'"), "{message}");
+        assert!(
+            message.contains(
+                "compact_decimals stores it as Decimal(76, 18), which holds at most 58 integer \
+                 digits; set `coerce_to: string` on this column to keep wider values"
+            ),
+            "{message}"
+        );
     }
 }

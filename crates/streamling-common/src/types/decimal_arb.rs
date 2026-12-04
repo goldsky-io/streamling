@@ -954,6 +954,18 @@ impl DecimalArbArray {
         target_scale: i8,
         column: &str,
     ) -> Result<Decimal256Array> {
+        self.to_decimal256_with_overflow_hint(target_precision, target_scale, column, None)
+    }
+
+    /// [`Self::to_decimal256`], appending `overflow_hint` to the error for a
+    /// value that does not fit the target.
+    pub fn to_decimal256_with_overflow_hint(
+        &self,
+        target_precision: u8,
+        target_scale: i8,
+        column: &str,
+        overflow_hint: Option<&str>,
+    ) -> Result<Decimal256Array> {
         if target_precision == 0 || target_precision > 76 {
             return Err(streamling_user_err!(
                 "Decimal256 precision must be in 1..=76 (got {}) for column '{}'",
@@ -981,19 +993,22 @@ impl DecimalArbArray {
                         .as_bigdecimal()
                         .with_scale_round(target_scale as i64, bigdecimal::RoundingMode::HalfEven);
                     let (bigint, _) = scaled.into_bigint_and_exponent();
+                    let hint = overflow_hint.map(|h| format!(": {h}")).unwrap_or_default();
                     let i256_val = bigint_to_arrow_i256(&bigint).ok_or_else(|| {
                         streamling_user_err!(
-                            "value '{}' overflows Decimal256 for column '{}'",
+                            "value '{}' overflows Decimal256 for column '{}'{}",
                             v,
                             column,
+                            hint,
                         )
                     })?;
                     if !arrow_i256_fits_precision(i256_val, target_precision) {
                         return Err(streamling_user_err!(
-                            "value '{}' exceeds declared precision {} for Decimal256 column '{}'",
+                            "value '{}' exceeds declared precision {} for Decimal256 column '{}'{}",
                             v,
                             target_precision,
                             column,
+                            hint,
                         ));
                     }
                     builder.append_value(i256_val);

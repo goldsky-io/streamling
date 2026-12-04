@@ -2898,6 +2898,9 @@ impl ScalarUDFImpl for DecimalArbToDecimal128Func {
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct DecimalArbToDecimal256Func {
     signature: Signature,
+    /// Set for a sink-side column conversion: appended to the error for a
+    /// value that does not fit, which then names the input column.
+    overflow_hint: Option<String>,
 }
 
 impl Default for DecimalArbToDecimal256Func {
@@ -2917,6 +2920,16 @@ impl DecimalArbToDecimal256Func {
                 ])],
                 Volatility::Immutable,
             ),
+            overflow_hint: None,
+        }
+    }
+
+    /// A conversion whose overflow error names the input column and ends with
+    /// `hint` (the remedy the caller knows, e.g. a sink option).
+    pub fn with_overflow_hint(hint: impl Into<String>) -> Self {
+        Self {
+            overflow_hint: Some(hint.into()),
+            ..Self::new()
         }
     }
 }
@@ -2961,12 +2974,20 @@ impl ScalarUDFImpl for DecimalArbToDecimal256Func {
                     self.name()
                 ))
             })?;
-        let column = args.return_field.name();
+        let column = match self.overflow_hint {
+            Some(_) => input_field.name(),
+            None => args.return_field.name(),
+        };
         let arb = crate::types::decimal_arb::DecimalArbArray::try_from_array_and_field(
             lba.clone(),
             input_field,
         )?;
-        let out = arb.to_decimal256(target_p, target_s, column)?;
+        let out = arb.to_decimal256_with_overflow_hint(
+            target_p,
+            target_s,
+            column,
+            self.overflow_hint.as_deref(),
+        )?;
         Ok(ColumnarValue::Array(Arc::new(out)))
     }
 }
