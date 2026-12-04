@@ -3,6 +3,7 @@ use crate::functions::StreamlingFunctions;
 use crate::operators::planner::StreamlingQueryPlanner;
 use crate::optimizer::StreamlingPhysicalOptimizerRules;
 use crate::types::bigint_sql_preprocessor::{preprocess_bigint_predicate, preprocess_bigint_sql};
+use crate::utils::batch_accumulator::DEFAULT_MAX_BATCH_BYTES;
 use crate::{streamling_err, streamling_user_err};
 use arrow::datatypes::SchemaRef;
 use datafusion::catalog::empty::EmptyTable;
@@ -14,7 +15,7 @@ use datafusion::datasource::provider_as_source;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionStateDefaults;
 use datafusion::execution::runtime_env::RuntimeEnv;
-use datafusion::execution::{FunctionRegistry, SessionState, SessionStateBuilder};
+use datafusion::execution::{FunctionRegistry, SessionState, SessionStateBuilder, TaskContext};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::lit;
 use datafusion::logical_expr::planner::ExprPlanner;
@@ -66,6 +67,7 @@ pub enum SubqueryHandling {
 extensions_options! {
     pub struct StreamlingConfig {
         pub internal_buffer_size: usize, default = 10
+        pub max_batch_bytes: usize, default = DEFAULT_MAX_BATCH_BYTES
     }
 }
 
@@ -73,6 +75,7 @@ impl StreamlingConfig {
     pub fn new(internal_buffer_size: usize) -> Self {
         Self {
             internal_buffer_size,
+            ..Self::default()
         }
     }
 }
@@ -104,7 +107,33 @@ pub fn get_streamling_config_from_session(session: &dyn Session) -> Result<&Stre
     get_streamling_config(session_state)
 }
 
+/// Byte limit for rebatched batches in this task's session.
+pub fn max_batch_bytes(context: &TaskContext) -> usize {
+    context
+        .session_config()
+        .options()
+        .extensions
+        .get::<StreamlingConfig>()
+        .map_or(DEFAULT_MAX_BATCH_BYTES, |config| config.max_batch_bytes)
+}
+
 impl SessionManager {
+    /// Sets the byte limit every rebatch in this session applies to a batch.
+    pub fn with_max_batch_bytes(self, max_batch_bytes: usize) -> Self {
+        if let Some(config) = self
+            .ctx
+            .state_ref()
+            .write()
+            .config_mut()
+            .options_mut()
+            .extensions
+            .get_mut::<StreamlingConfig>()
+        {
+            config.max_batch_bytes = max_batch_bytes;
+        }
+        self
+    }
+
     pub fn new(
         batch_size: u64,
         internal_buffer_size: u32,
@@ -972,6 +1001,15 @@ mod tests {
         .unwrap();
         let table = MemTable::try_new(schema, vec![vec![batch]]).unwrap();
         sm.register_table("t", Arc::new(table)).unwrap();
+    }
+
+    #[test]
+    fn max_batch_bytes_reaches_task_contexts() {
+        let sm = SessionManager::new(8192, 10, DynamicTableRegistry::new(), 1).unwrap();
+        assert_eq!(max_batch_bytes(&sm.ctx.task_ctx()), DEFAULT_MAX_BATCH_BYTES);
+
+        let sm = sm.with_max_batch_bytes(1024);
+        assert_eq!(max_batch_bytes(&sm.ctx.task_ctx()), 1024);
     }
 
     /// `CASE` over `decimal_arb` branches plans, executes, and selects the right

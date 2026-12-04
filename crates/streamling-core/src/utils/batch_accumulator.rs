@@ -3,86 +3,151 @@ use crate::checkpoints::checkpoint_management::{
     strip_checkpoint_messages,
 };
 use crate::utils::batch::enrich_batch_with_metadata;
-use datafusion::arrow::array::{Array, AsArray, RecordBatch, make_array};
+use datafusion::arrow::array::{Array, AsArray, OffsetSizeTrait, RecordBatch};
 use datafusion::arrow::compute::concat_batches;
-use datafusion::arrow::datatypes::{DataType, UnionMode};
+use datafusion::arrow::datatypes::DataType;
 use datafusion::error::DataFusionError;
 use futures::StreamExt;
 use futures::stream::Stream;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-/// Utf8/Binary/List columns store offsets as `i32`, so the data a single
-/// `concat_batches` call may combine is hard-capped at `i32::MAX` bytes (or
-/// child elements) per column; exceeding it fails with
-/// `ArrowError::OffsetOverflowError`. The accumulator flushes before any
-/// column crosses this, so `batch_size` is a row-count target that wide rows
-/// may cut short.
-const MAX_MERGED_COLUMN_BYTES: usize = i32::MAX as usize;
+/// Default for `max_batch_bytes`: the most bytes one emitted batch may take
+/// once a sink materializes it, i.e. copies every view and dictionary value out
+/// per row (the ClickHouse sink casts `Utf8View` to `LargeUtf8`). Rows sharing
+/// one value pay for it once each, so `batch_size` alone cannot bound sink
+/// memory. The config load keeps any override under `i32::MAX`, which keeps
+/// `concat_batches` clear of i32 offset overflow.
+pub const DEFAULT_MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
-/// The largest payload this array feeds into any single i32-offset buffer
-/// during `concat_batches`: value bytes for Utf8/Binary, child element counts
-/// for List/Map and dense unions. Fixed-width and i64-offset (Large*/View)
-/// offsets cannot themselves overflow, but their children are still
-/// concatenated, so every other type recurses into its children (scalar types
-/// have none and contribute nothing). Sliced children are counted at full
-/// length, which only over-estimates (flushing early is safe).
-fn max_i32_offset_payload_size(array: &dyn Array) -> usize {
+/// Adds each row's materialized size in bytes to `sizes`, one entry per row.
+fn add_row_bytes(array: &dyn Array, sizes: &mut [usize]) {
     match array.data_type() {
-        DataType::Utf8 => {
-            let array = array.as_string::<i32>();
-            let offsets = array.value_offsets();
-            (offsets[array.len()] - offsets[0]) as usize
-        }
-        DataType::Binary => {
-            let array = array.as_binary::<i32>();
-            let offsets = array.value_offsets();
-            (offsets[array.len()] - offsets[0]) as usize
+        DataType::Utf8View => add_view_lengths(array.as_string_view().views(), sizes),
+        DataType::BinaryView => add_view_lengths(array.as_binary_view().views(), sizes),
+        DataType::Utf8 => add_offset_lengths(array.as_string::<i32>().value_offsets(), sizes),
+        DataType::LargeUtf8 => add_offset_lengths(array.as_string::<i64>().value_offsets(), sizes),
+        DataType::Binary => add_offset_lengths(array.as_binary::<i32>().value_offsets(), sizes),
+        DataType::LargeBinary => {
+            add_offset_lengths(array.as_binary::<i64>().value_offsets(), sizes)
         }
         DataType::List(_) => {
-            let array = array.as_list::<i32>();
-            let offsets = array.value_offsets();
-            let child_elements = (offsets[array.len()] - offsets[0]) as usize;
-            child_elements.max(max_i32_offset_payload_size(array.values().as_ref()))
+            let list = array.as_list::<i32>();
+            add_child_ranges(list.value_offsets(), list.values().as_ref(), sizes);
+        }
+        DataType::LargeList(_) => {
+            let list = array.as_list::<i64>();
+            add_child_ranges(list.value_offsets(), list.values().as_ref(), sizes);
         }
         DataType::Map(_, _) => {
-            let array = array.as_map();
-            let offsets = array.value_offsets();
-            let child_elements = (offsets[array.len()] - offsets[0]) as usize;
-            child_elements.max(max_i32_offset_payload_size(array.entries()))
+            let map = array.as_map();
+            add_child_ranges(map.value_offsets(), map.entries(), sizes);
         }
-        // Dense union offsets index each child with i32, so a child's total
-        // length is itself a payload.
-        DataType::Union(fields, UnionMode::Dense) => {
-            let array = array.as_union();
-            fields
-                .iter()
-                .map(|(type_id, _)| {
-                    let child = array.child(type_id);
-                    child.len().max(max_i32_offset_payload_size(child.as_ref()))
-                })
-                .max()
-                .unwrap_or(0)
+        DataType::FixedSizeList(_, width) => {
+            let child = row_bytes(array.as_fixed_size_list().values().as_ref());
+            for (size, chunk) in sizes.iter_mut().zip(child.chunks((*width as usize).max(1))) {
+                *size += chunk.iter().sum::<usize>();
+            }
         }
-        _ => array
-            .to_data()
-            .child_data()
+        DataType::Struct(_) => {
+            for column in array.as_struct().columns() {
+                add_row_bytes(column.as_ref(), sizes);
+            }
+        }
+        DataType::Dictionary(key_type, _) => {
+            let dictionary = array.as_any_dictionary();
+            let key_width = key_type.primitive_width().unwrap_or(0);
+            let values = dictionary.values();
+            if values.is_empty() {
+                sizes.iter_mut().for_each(|size| *size += key_width);
+                return;
+            }
+            let value_bytes = row_bytes(values.as_ref());
+            for (size, key) in sizes.iter_mut().zip(dictionary.normalized_keys()) {
+                *size += key_width + value_bytes[key];
+            }
+        }
+        data_type => {
+            let width = match data_type {
+                DataType::FixedSizeBinary(width) => *width as usize,
+                DataType::Boolean => 1,
+                DataType::Null => 0,
+                // Rarer layouts (Union, RunEndEncoded, ListView): spread the slice's buffers evenly.
+                _ => data_type.primitive_width().unwrap_or_else(|| {
+                    (array.to_data().get_slice_memory_size().unwrap_or(0) / array.len().max(1))
+                        .max(1)
+                }),
+            };
+            sizes.iter_mut().for_each(|size| *size += width);
+        }
+    }
+}
+
+fn row_bytes(array: &dyn Array) -> Vec<usize> {
+    let mut sizes = vec![0; array.len()];
+    add_row_bytes(array, &mut sizes);
+    sizes
+}
+
+fn add_view_lengths(views: &[u128], sizes: &mut [usize]) {
+    for (size, view) in sizes.iter_mut().zip(views) {
+        // A view's low 32 bits are its value's length, inline or not.
+        *size += *view as u32 as usize;
+    }
+}
+
+fn add_offset_lengths<O: OffsetSizeTrait>(offsets: &[O], sizes: &mut [usize]) {
+    for (size, window) in sizes.iter_mut().zip(offsets.windows(2)) {
+        *size += window[1].as_usize() - window[0].as_usize();
+    }
+}
+
+fn add_child_ranges<O: OffsetSizeTrait>(offsets: &[O], values: &dyn Array, sizes: &mut [usize]) {
+    let start = offsets[0].as_usize();
+    let end = offsets[offsets.len() - 1].as_usize();
+    let child = row_bytes(values.slice(start, end - start).as_ref());
+    for (size, window) in sizes.iter_mut().zip(offsets.windows(2)) {
+        *size += child[window[0].as_usize() - start..window[1].as_usize() - start]
             .iter()
-            .map(|child| max_i32_offset_payload_size(make_array(child.clone()).as_ref()))
-            .max()
-            .unwrap_or(0),
+            .sum::<usize>();
+    }
+}
+
+/// A queued batch and each of its rows' materialized size in bytes.
+struct Pending {
+    batch: RecordBatch,
+    row_bytes: Vec<usize>,
+}
+
+impl Pending {
+    fn new(batch: RecordBatch) -> Self {
+        let mut row_bytes = vec![0; batch.num_rows()];
+        for column in batch.columns() {
+            add_row_bytes(column.as_ref(), &mut row_bytes);
+        }
+        Self { batch, row_bytes }
+    }
+
+    /// Splits off the rows from `at` on. Checkpoint messages stay with the
+    /// head, so each is acknowledged once.
+    fn split_off(&mut self, at: usize) -> Self {
+        let tail = self.batch.slice(at, self.batch.num_rows() - at);
+        let tail = Self {
+            batch: strip_checkpoint_messages(&tail),
+            row_bytes: self.row_bytes.split_off(at),
+        };
+        self.batch = self.batch.slice(0, at);
+        tail
     }
 }
 
 pub struct BatchAccumulator {
     batch_size: usize,
     batch_flush_interval: Option<Duration>,
-    max_column_bytes: usize,
-    accumulated_batches: VecDeque<RecordBatch>,
+    max_batch_bytes: usize,
+    accumulated_batches: VecDeque<Pending>,
     current_row_count: usize,
-    /// Per-column accumulated `max_i32_offset_payload_size`, aligned with the
-    /// schema's columns.
-    current_column_payload_sizes: Vec<usize>,
+    current_bytes: usize,
     last_flush_time: Instant,
 }
 
@@ -91,17 +156,16 @@ impl BatchAccumulator {
         Self {
             batch_size,
             batch_flush_interval,
-            max_column_bytes: MAX_MERGED_COLUMN_BYTES,
+            max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
             accumulated_batches: VecDeque::new(),
             current_row_count: 0,
-            current_column_payload_sizes: Vec::new(),
+            current_bytes: 0,
             last_flush_time: Instant::now(),
         }
     }
 
-    #[cfg(test)]
-    fn with_max_column_bytes(mut self, max_column_bytes: usize) -> Self {
-        self.max_column_bytes = max_column_bytes;
+    fn with_max_batch_bytes(mut self, max_batch_bytes: usize) -> Self {
+        self.max_batch_bytes = max_batch_bytes;
         self
     }
 
@@ -113,7 +177,7 @@ impl BatchAccumulator {
         if batch.num_rows() == 0 {
             // If empty batch has checkpoint metadata, add it to accumulated batches
             if has_checkpoint_data {
-                self.accumulated_batches.push_back(batch);
+                self.accumulated_batches.push_back(Pending::new(batch));
                 // Nothing precedes it, so releasing now cannot ack ahead of data.
                 if self.current_row_count == 0 {
                     return self.flush();
@@ -122,19 +186,10 @@ impl BatchAccumulator {
             return None;
         }
 
-        self.current_row_count += batch.num_rows();
-        if self.current_column_payload_sizes.len() < batch.num_columns() {
-            self.current_column_payload_sizes
-                .resize(batch.num_columns(), 0);
-        }
-        for (payload_size, column) in self
-            .current_column_payload_sizes
-            .iter_mut()
-            .zip(batch.columns())
-        {
-            *payload_size += max_i32_offset_payload_size(column.as_ref());
-        }
-        self.accumulated_batches.push_back(batch);
+        let pending = Pending::new(batch);
+        self.current_row_count += pending.row_bytes.len();
+        self.current_bytes += pending.row_bytes.iter().sum::<usize>();
+        self.accumulated_batches.push_back(pending);
 
         if self.should_flush_by_size() {
             self.flush()
@@ -144,11 +199,7 @@ impl BatchAccumulator {
     }
 
     pub fn should_flush_by_size(&self) -> bool {
-        self.current_row_count >= self.batch_size
-            || self
-                .current_column_payload_sizes
-                .iter()
-                .any(|&payload_size| payload_size > self.max_column_bytes)
+        self.current_row_count >= self.batch_size || self.current_bytes >= self.max_batch_bytes
     }
 
     pub fn should_flush_by_time(&self) -> bool {
@@ -166,10 +217,11 @@ impl BatchAccumulator {
         }
     }
 
-    /// Flushes up to `batch_size` rows — and at most `max_column_bytes` of
-    /// i32-offset payload per column — from the front of the queue. A single
-    /// call may leave data accumulated; call in a loop until `None` (queue
-    /// empty) to drain everything.
+    /// Flushes up to `batch_size` rows and `max_batch_bytes` materialized
+    /// bytes from the front of the queue, splitting the batch where a limit
+    /// falls. The first row always goes, so a row over `max_batch_bytes` goes
+    /// out alone. A single call may leave data accumulated; call in a loop
+    /// until `None` (queue empty) to drain everything.
     pub fn flush(&mut self) -> Option<VecDeque<RecordBatch>> {
         if self.accumulated_batches.is_empty() {
             return None;
@@ -177,80 +229,43 @@ impl BatchAccumulator {
 
         let mut batches_to_return = VecDeque::new();
         let mut rows_included = 0;
-        let mut payload_sizes_included = vec![0usize; self.current_column_payload_sizes.len()];
+        let mut bytes_included = 0;
 
-        while let Some(batch) = self.accumulated_batches.pop_front() {
-            let batch_rows = batch.num_rows();
-
-            let column_payload_sizes: Vec<usize> = batch
-                .columns()
-                .iter()
-                .map(|column| max_i32_offset_payload_size(column.as_ref()))
-                .collect();
-
-            // A batch is never split for the byte budget: a single valid batch
-            // cannot itself overflow i32 offsets, and merging one batch alone
-            // performs no concatenation.
-            let crosses_byte_budget = !batches_to_return.is_empty()
-                && payload_sizes_included
-                    .iter()
-                    .zip(&column_payload_sizes)
-                    .any(|(included, size)| included + size > self.max_column_bytes);
-            if crosses_byte_budget {
-                self.accumulated_batches.push_front(batch);
-                break;
-            }
-
-            if rows_included + batch_rows <= self.batch_size {
-                for (payload_size, size) in
-                    payload_sizes_included.iter_mut().zip(&column_payload_sizes)
-                {
-                    *payload_size += size;
-                }
-                batches_to_return.push_back(batch);
-                rows_included += batch_rows;
+        while let Some(mut pending) = self.accumulated_batches.pop_front() {
+            // With batch_size 0 nothing would ever be packed and flush() could
+            // return None while still holding data; the first batch has no
+            // row limit so every flush makes progress.
+            let row_budget = if self.batch_size == 0 && batches_to_return.is_empty() {
+                usize::MAX
             } else {
-                let rows_needed = self.batch_size - rows_included;
-                // With batch_size 0 nothing would ever be packed and flush()
-                // could return None while still holding data; emit the batch
-                // whole so every flush makes progress.
-                if rows_needed == 0 && batches_to_return.is_empty() {
-                    batches_to_return.push_back(batch);
+                self.batch_size.saturating_sub(rows_included)
+            };
+
+            let mut rows = 0;
+            for &row_bytes in pending.row_bytes.iter().take(row_budget) {
+                if rows_included + rows > 0 && bytes_included + row_bytes > self.max_batch_bytes {
                     break;
                 }
-                if rows_needed > 0 {
-                    batches_to_return.push_back(batch.slice(0, rows_needed));
-                }
+                bytes_included += row_bytes;
+                rows += 1;
+            }
+            rows_included += rows;
 
-                let remaining_rows = batch_rows - rows_needed;
-                if remaining_rows > 0 {
-                    if rows_needed > 0 {
-                        let remainder = batch.slice(rows_needed, remaining_rows);
-                        self.accumulated_batches
-                            .push_front(strip_checkpoint_messages(&remainder));
-                    } else {
-                        self.accumulated_batches.push_front(batch);
-                    }
+            if rows < pending.row_bytes.len() {
+                if rows > 0 {
+                    let remainder = pending.split_off(rows);
+                    batches_to_return.push_back(pending.batch);
+                    self.accumulated_batches.push_front(remainder);
+                } else {
+                    self.accumulated_batches.push_front(pending);
                 }
                 break;
             }
+            batches_to_return.push_back(pending.batch);
         }
 
-        // Sliced remainders make incremental bookkeeping error-prone; the
-        // queue is short, so recompute the counters from what stayed behind.
-        self.current_row_count = 0;
-        self.current_column_payload_sizes.fill(0);
-        for batch in &self.accumulated_batches {
-            self.current_row_count += batch.num_rows();
-            for (payload_size, column) in self
-                .current_column_payload_sizes
-                .iter_mut()
-                .zip(batch.columns())
-            {
-                *payload_size += max_i32_offset_payload_size(column.as_ref());
-            }
-        }
-
+        self.current_row_count -= rows_included;
+        self.current_bytes -= bytes_included;
         self.last_flush_time = Instant::now();
 
         if batches_to_return.is_empty() {
@@ -366,17 +381,18 @@ impl AsyncBatchAccumulator {
         self
     }
 
-    #[cfg(test)]
-    fn with_max_column_bytes(mut self, max_column_bytes: usize) -> Self {
-        self.accumulator = self.accumulator.with_max_column_bytes(max_column_bytes);
+    /// Bytes a flushed batch may hold once view and dictionary values are copied out.
+    pub fn with_max_batch_bytes(mut self, max_batch_bytes: usize) -> Self {
+        self.accumulator = self.accumulator.with_max_batch_bytes(max_batch_bytes);
         self
     }
 
     /// Transforms an input stream into a stream of merged, re-batched RecordBatches.
     ///
-    /// Each output batch contains up to `batch_size` rows (merged via `concat_batches`
-    /// when multiple small batches are accumulated). When `batch_flush_interval` is set,
-    /// partial batches are emitted after the interval. When it is `None`, only
+    /// Each output batch contains up to `batch_size` rows and `max_batch_bytes`
+    /// materialized bytes (merged via `concat_batches` when multiple small
+    /// batches are accumulated). When `batch_flush_interval` is set, partial
+    /// batches are emitted after the interval. When it is `None`, only
     /// size-based flushing is used.
     pub fn process_stream<S>(
         mut self,
@@ -486,7 +502,7 @@ impl AsyncBatchAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{ArrayRef, Int32Array, StringArray};
+    use datafusion::arrow::array::{ArrayRef, BooleanArray, Int32Array, StringArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use futures::stream;
     use std::sync::Arc;
@@ -866,16 +882,13 @@ mod tests {
         // Tests if, when a batch is split, the remaining data in the batch is not lost.
         let mut accumulator = BatchAccumulator::new(100, Some(Duration::from_secs(60)));
 
-        accumulator
-            .accumulated_batches
-            .push_back(create_test_batch(30)); // First batch
-        accumulator
-            .accumulated_batches
-            .push_back(create_test_batch(80)); // Large batch that will be split
-        accumulator
-            .accumulated_batches
-            .push_back(create_test_batch(25)); // This batch was lost in a previous bug
-        accumulator.current_row_count = 135; // Total rows
+        for rows in [30, 80, 25] {
+            // 80: large batch that will be split; 25: was lost in a previous bug.
+            let pending = Pending::new(create_test_batch(rows));
+            accumulator.current_row_count += rows;
+            accumulator.current_bytes += pending.row_bytes.iter().sum::<usize>();
+            accumulator.accumulated_batches.push_back(pending);
+        }
 
         let result = accumulator.flush();
         assert!(result.is_some());
@@ -1400,60 +1413,94 @@ mod tests {
         assert!(all_epochs.contains(&2), "Should contain epoch 2");
     }
 
-    // ==================== byte budget tests ====================
+    // ==================== byte limit tests ====================
 
-    /// Payload of the single Utf8 column in `create_test_batch(n)`:
-    /// "name_0".."name_{n-1}" concatenated.
-    fn name_column_payload_size(num_rows: usize) -> usize {
-        (0..num_rows).map(|i| format!("name_{}", i).len()).sum()
+    /// Mirrors `edge.evm.logs` 1.0.0 at mainnet block 26528203:
+    /// every log row of a transaction shares its 256,010-character calldata as
+    /// one `Utf8View` value, so the block is a few MB as views and over a GB
+    /// once a sink copies each row's value out.
+    fn shared_calldata_batch(rows: usize) -> RecordBatch {
+        use datafusion::arrow::array::{StringViewArray, UInt32Array};
+        use datafusion::arrow::compute::take;
+
+        let calldata = "a".repeat(256_010);
+        let one = StringViewArray::from(vec![calldata.as_str()]);
+        let input = take(&one, &UInt32Array::from(vec![0u32; rows]), None).unwrap();
+        let schema = Schema::new(vec![Field::new("input", DataType::Utf8View, false)]);
+        RecordBatch::try_new(Arc::new(schema), vec![input]).unwrap()
+    }
+
+    /// Bytes the batch takes once every `Utf8View` value is copied out, as the
+    /// ClickHouse sink's cast to `LargeUtf8` does.
+    fn materialized_view_bytes(batch: &RecordBatch) -> usize {
+        batch
+            .column(0)
+            .as_string_view()
+            .iter()
+            .map(|value| value.map_or(0, str::len))
+            .sum()
+    }
+
+    fn drain(accumulator: &mut BatchAccumulator, flushed: &mut Vec<RecordBatch>) {
+        while let Some(batches) = accumulator.flush() {
+            flushed.push(merge_batches(batches).unwrap().unwrap());
+        }
     }
 
     #[test]
-    fn test_byte_budget_triggers_flush_before_overflow() {
-        // Cap chosen so two 10-row batches (60 bytes of string payload each)
-        // exceed it but one does not.
-        let cap = 100;
-        let mut accumulator = BatchAccumulator::new(1_000_000, None).with_max_column_bytes(cap);
+    fn test_shared_view_rows_flush_within_materialized_byte_limit() {
+        let mut accumulator = BatchAccumulator::new(100_000, None);
+        let mut flushed = Vec::new();
+        for _ in 0..2 {
+            if let Some(batches) = accumulator.push(shared_calldata_batch(1000)) {
+                flushed.push(merge_batches(batches).unwrap().unwrap());
+            }
+            while accumulator.should_flush_by_size() {
+                let batches = accumulator
+                    .flush()
+                    .expect("size trigger implies queued rows");
+                flushed.push(merge_batches(batches).unwrap().unwrap());
+            }
+        }
+        drain(&mut accumulator, &mut flushed);
 
-        let batch_payload_size = name_column_payload_size(10);
-        assert!(batch_payload_size <= cap && 2 * batch_payload_size > cap);
-
-        assert!(accumulator.push(create_test_batch(10)).is_none());
-        let flushed = accumulator
-            .push(create_test_batch(10))
-            .expect("crossing the byte budget must trigger a flush");
-
-        // The flush must only contain what fits under the cap; the rest stays
-        // accumulated.
-        let flushed_rows: usize = flushed.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(flushed_rows, 10);
-        assert_eq!(accumulator.current_row_count(), 10);
-
-        let merged = merge_batches(flushed).unwrap().unwrap();
-        assert!(max_i32_offset_payload_size(merged.column(1).as_ref()) <= cap);
+        assert_eq!(
+            flushed.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            2000
+        );
+        for batch in &flushed {
+            let bytes = materialized_view_bytes(batch);
+            assert!(
+                bytes <= DEFAULT_MAX_BATCH_BYTES,
+                "a {}-row batch materializes {} MiB; limit {} MiB",
+                batch.num_rows(),
+                bytes >> 20,
+                DEFAULT_MAX_BATCH_BYTES >> 20
+            );
+        }
     }
 
     #[test]
-    fn test_byte_budget_single_batch_over_cap_still_flushes() {
-        // A single batch above the cap must pass through alone (merge of one
-        // batch never concatenates, so it cannot overflow).
-        let cap = 10;
-        let mut accumulator = BatchAccumulator::new(1_000_000, None).with_max_column_bytes(cap);
+    fn test_row_over_byte_limit_flushes_alone() {
+        let mut accumulator = BatchAccumulator::new(100_000, None).with_max_batch_bytes(100_000);
 
-        let flushed = accumulator
-            .push(create_test_batch(10))
-            .expect("over-cap batch must flush immediately");
-        assert_eq!(flushed.len(), 1);
-        assert_eq!(flushed[0].num_rows(), 10);
+        let first = accumulator
+            .push(shared_calldata_batch(3))
+            .expect("rows over the limit must flush on push");
+        let mut flushed = vec![merge_batches(first).unwrap().unwrap()];
+        drain(&mut accumulator, &mut flushed);
+
+        let rows: Vec<usize> = flushed.iter().map(RecordBatch::num_rows).collect();
+        assert_eq!(rows, [1, 1, 1]);
         assert!(accumulator.is_empty());
     }
 
     #[tokio::test]
-    async fn test_async_accumulator_byte_budget_bounds_merged_batches() {
-        let cap = 150;
-        let accumulator = AsyncBatchAccumulator::new(1_000_000, None).with_max_column_bytes(cap);
+    async fn test_async_accumulator_byte_limit_bounds_merged_batches() {
+        let limit = 3 * 256_010;
+        let accumulator = AsyncBatchAccumulator::new(1_000_000, None).with_max_batch_bytes(limit);
 
-        let input = stream::iter((0..20).map(|_| Ok(create_test_batch(10))));
+        let input = stream::iter((0..4).map(|_| Ok(shared_calldata_batch(5))));
 
         let output: Vec<RecordBatch> = accumulator
             .process_stream(Box::pin(input))
@@ -1464,14 +1511,9 @@ mod tests {
             .collect();
 
         let total_rows: usize = output.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 200, "no rows may be lost");
+        assert_eq!(total_rows, 20, "no rows may be lost");
         for batch in &output {
-            for column in batch.columns() {
-                assert!(
-                    max_i32_offset_payload_size(column.as_ref()) <= cap,
-                    "merged batch exceeds byte budget"
-                );
-            }
+            assert!(materialized_view_bytes(batch) <= limit);
         }
     }
 
@@ -1496,64 +1538,55 @@ mod tests {
     }
 
     #[test]
-    fn test_payload_utf8_and_slice() {
-        let batch = create_test_batch(10);
-        let column = batch.column(1);
-        assert_eq!(
-            max_i32_offset_payload_size(column.as_ref()),
-            name_column_payload_size(10)
-        );
+    fn test_row_bytes_of_sliced_flat_columns() {
+        // Int32 (4 bytes) + "name_{i}"; a slice counts only its own rows.
+        let batch = create_test_batch(10).slice(5, 5);
+        let expected: Vec<usize> = (5..10).map(|i| 4 + format!("name_{i}").len()).collect();
+        assert_eq!(Pending::new(batch).row_bytes, expected);
 
-        // A slice must report only its own window of the values buffer.
-        let sliced = batch.slice(5, 5);
-        let full = name_column_payload_size(10);
-        let sliced_payload_size = max_i32_offset_payload_size(sliced.column(1).as_ref());
-        assert!(sliced_payload_size < full);
+        let views = shared_calldata_batch(3).slice(1, 2);
+        assert_eq!(Pending::new(views).row_bytes, [256_010, 256_010]);
+
+        // A Boolean slice costs its own rows, not the buffer it was cut from.
+        let flags: ArrayRef = Arc::new(BooleanArray::from(vec![true; 100_000]));
+        let schema = Schema::new(vec![Field::new("flag", DataType::Boolean, false)]);
+        let flags = RecordBatch::try_new(Arc::new(schema), vec![flags]).unwrap();
+        assert_eq!(Pending::new(flags.slice(7, 3)).row_bytes, [1, 1, 1]);
     }
 
     #[test]
-    fn test_payload_fixed_width_is_zero() {
-        let batch = create_test_batch(10);
-        assert_eq!(max_i32_offset_payload_size(batch.column(0).as_ref()), 0);
-    }
+    fn test_row_bytes_of_nested_and_dictionary_columns() {
+        use datafusion::arrow::array::{
+            DictionaryArray, Int64Array, ListBuilder, StringViewBuilder, StructArray,
+        };
+        use datafusion::arrow::datatypes::{Fields, Int32Type};
 
-    #[test]
-    fn test_payload_list_counts_child_elements() {
-        use datafusion::arrow::array::{Int32Builder, ListBuilder};
-
-        let mut builder = ListBuilder::new(Int32Builder::new());
-        for _ in 0..4 {
-            builder.values().append_slice(&[1, 2, 3]);
-            builder.append(true);
-        }
-        let list = builder.finish();
-        // 12 child elements dominate the Int32 child (payload 0).
-        assert_eq!(max_i32_offset_payload_size(&list), 12);
-    }
-
-    #[test]
-    fn test_payload_large_list_recurses_into_child() {
-        use datafusion::arrow::array::{LargeListBuilder, StringBuilder};
-
-        let mut builder = LargeListBuilder::new(StringBuilder::new());
-        builder.values().append_value("abc");
-        builder.values().append_value("defg");
+        let mut builder = ListBuilder::new(StringViewBuilder::new());
+        builder.append_value([Some("ab")]);
+        builder.append_value([Some("cde"), Some("f")]);
         builder.append(true);
         let list = builder.finish();
-        // LargeList offsets are i64, but the Utf8 child still carries i32
-        // offsets that overflow on concatenation.
-        assert_eq!(max_i32_offset_payload_size(&list), 7);
-    }
+        assert_eq!(row_bytes(&list), [2, 4, 0]);
+        // The slice's child range starts past offset 0.
+        assert_eq!(row_bytes(&list.slice(1, 2)), [4, 0]);
 
-    #[test]
-    fn test_payload_struct_recurses() {
-        use datafusion::arrow::array::{StringArray, StructArray};
-        use datafusion::arrow::datatypes::Fields;
+        let fields = Fields::from(vec![
+            Field::new("s", DataType::Utf8, false),
+            Field::new("n", DataType::Int64, false),
+        ]);
+        let strukt = StructArray::new(
+            fields,
+            vec![
+                Arc::new(StringArray::from(vec!["abc", "defg"])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![1, 2])),
+            ],
+            None,
+        );
+        assert_eq!(row_bytes(&strukt), [11, 12]);
 
-        let strings: StringArray = vec!["abc", "defg"].into();
-        let fields = Fields::from(vec![Field::new("s", DataType::Utf8, false)]);
-        let strukt = StructArray::new(fields, vec![Arc::new(strings) as ArrayRef], None);
-        assert_eq!(max_i32_offset_payload_size(&strukt), 7);
+        // Each row pays for its dictionary value, shared or not.
+        let dictionary: DictionaryArray<Int32Type> = vec!["abc", "abc", "de"].into_iter().collect();
+        assert_eq!(row_bytes(&dictionary), [7, 7, 6]);
     }
 
     // ==================== merge_batches tests ====================
