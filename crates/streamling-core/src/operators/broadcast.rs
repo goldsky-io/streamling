@@ -1152,6 +1152,93 @@ mod tests {
         );
     }
 
+    /// A sink whose `insert_into` stacks two schema-changing nodes (the
+    /// ClickHouse sink: `_gs_op` → `is_deleted`, then a decimal conversion)
+    /// must get the broadcast stream at the bottom of its chain, not as the
+    /// top node's child.
+    #[tokio::test]
+    async fn fan_out_feeds_broadcast_into_bottom_of_multi_node_sink_chain() {
+        use arrow::array::StringArray;
+        use datafusion::physical_expr::PhysicalExpr;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("_gs_op", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec!["c", "u", "d"])),
+            ],
+        )
+        .unwrap();
+        let input: Arc<dyn ExecutionPlan> = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+            &[vec![batch]],
+            schema.clone(),
+            None,
+        )
+        .unwrap();
+
+        let column = |name: &str, index: usize| -> Arc<dyn PhysicalExpr> {
+            Arc::new(Column::new(name, index))
+        };
+        let replaces_op = Arc::new(
+            ProjectionExec::try_new(
+                vec![
+                    (column("id", 0), "id".to_string()),
+                    (column("_gs_op", 1), "is_deleted".to_string()),
+                ],
+                Arc::clone(&input),
+            )
+            .unwrap(),
+        );
+        let reads_is_deleted = Arc::new(
+            ProjectionExec::try_new(
+                vec![
+                    (column("id", 0), "id".to_string()),
+                    (column("is_deleted", 1), "is_deleted".to_string()),
+                ],
+                replaces_op,
+            )
+            .unwrap(),
+        );
+        let chain = rewrite_sink_transform_chain(reads_is_deleted, &input).unwrap();
+
+        let chained = Arc::new(CollectingSink::new(chain.schema()));
+        let plain = Arc::new(CollectingSink::new(schema.clone()));
+        let exec = MultiSinkExec::new(
+            Arc::clone(&input),
+            vec![
+                Arc::new(ParallelSinkExec::new(
+                    chain,
+                    chained.clone(),
+                    "chained_sink".to_string(),
+                )),
+                Arc::new(ParallelSinkExec::new(
+                    Arc::clone(&input),
+                    plain.clone(),
+                    "plain_sink".to_string(),
+                )),
+            ],
+            vec![true, false],
+            vec!["chained_sink".to_string(), "plain_sink".to_string()],
+            vec![RebatchConfig::default(), RebatchConfig::default()],
+            10,
+            None,
+            crate::shutdown::ComponentScope::detached("test"),
+        );
+
+        let ctx = datafusion::prelude::SessionContext::new();
+        let mut stream = exec.execute(0, ctx.task_ctx()).unwrap();
+        while let Some(batch) = futures::StreamExt::next(&mut stream).await {
+            batch.unwrap();
+        }
+
+        assert_eq!(chained.sorted_ids(), vec![1, 2, 3]);
+        assert_eq!(plain.sorted_ids(), vec![1, 2, 3]);
+    }
+
     #[derive(Debug)]
     struct FailingSink {
         schema: SchemaRef,
