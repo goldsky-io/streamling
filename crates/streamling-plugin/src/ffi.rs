@@ -23,13 +23,13 @@ use tracing::{debug, warn};
 #[derive(StableAbi, Clone)]
 pub struct PluginOptions(RHashMap<RString, RString>);
 
-// Option values are opaque and may be credentials, so only the keys are printed.
+// Option values are opaque and may be credentials, so only the names are printed.
 impl fmt::Debug for PluginOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut keys: Vec<&str> = self.0.keys().map(RString::as_str).collect();
-        keys.sort_unstable();
+        let mut names: Vec<&str> = self.0.keys().map(RString::as_str).collect();
+        names.sort_unstable();
         f.debug_map()
-            .entries(keys.into_iter().map(|key| (key, "[REDACTED]")))
+            .entries(names.into_iter().map(|name| (name, "[REDACTED]")))
             .finish()
     }
 }
@@ -578,7 +578,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plugin_options_debug_shows_keys_but_not_values() {
+    fn plugin_options_debug_shows_names_but_not_values() {
         let options = PluginOptions::new(HashMap::from([(
             "connection_string".to_string(),
             "postgres://admin:hunter2@db/data".to_string(),
@@ -588,7 +588,7 @@ mod tests {
 
         assert!(
             logged.contains("connection_string"),
-            "key missing: {logged}"
+            "name missing: {logged}"
         );
         assert!(!logged.contains("hunter2"), "value leaked: {logged}");
     }

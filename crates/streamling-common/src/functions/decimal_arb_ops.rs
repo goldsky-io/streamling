@@ -726,6 +726,70 @@ impl DecimalArbToStringFunc {
             ),
         }
     }
+
+    /// `return_field_from_args` shared with [`DecimalArbToCompactStringFunc`].
+    fn utf8_field(name: &str, args: ReturnFieldArgs) -> Result<FieldRef> {
+        // Preserve the input column's nullability: converting a non-null
+        // decimal_arb yields a non-null string, so a non-nullable source
+        // column stays non-nullable (sink schema fidelity).
+        let nullable = args.arg_fields.first().is_none_or(|f| f.is_nullable());
+        Ok(Arc::new(arrow_schema::Field::new(
+            name,
+            DataType::Utf8,
+            nullable,
+        )))
+    }
+
+    /// `invoke_with_args` shared with [`DecimalArbToCompactStringFunc`].
+    fn render_utf8(
+        name: &str,
+        args: ScalarFunctionArgs,
+        render: fn(&DecimalArbValue) -> String,
+    ) -> Result<ColumnarValue> {
+        if args.args.is_empty() {
+            streamling_user_bail!("{name} requires one argument");
+        }
+        let input_field = args
+            .arg_fields
+            .first()
+            .ok_or_else(|| streamling_user_err!("{name}: missing input field metadata"))?;
+        let (_, scale) = DecimalArbType::precision_scale_from_field(input_field.as_ref())
+            .ok_or_else(|| {
+                streamling_user_err!(
+                    "{name}: input column '{}' is not a streamling.decimal_arb field \
+                         (missing extension metadata or wrong storage type)",
+                    input_field.name(),
+                )
+            })?;
+
+        let array = match &args.args[0] {
+            ColumnarValue::Array(arr) => arr.clone(),
+            ColumnarValue::Scalar(scalar) => scalar.to_array()?,
+        };
+        let binary = array
+            .as_any()
+            .downcast_ref::<LargeBinaryArray>()
+            .ok_or_else(|| {
+                streamling_user_err!(
+                    "{name} expects LargeBinary input (got {:?})",
+                    array.data_type()
+                )
+            })?;
+
+        let mut builder = StringBuilder::with_capacity(binary.len(), binary.value_data().len());
+        for i in 0..binary.len() {
+            if binary.is_null(i) {
+                builder.append_null();
+                continue;
+            }
+            let bytes = binary.value(i);
+            let value = DecimalArbValue::from_canonical_bytes_at_scale(bytes, scale)
+                .map_err(|e| streamling_user_err!("{name}: failed at row {}: {}", i, e))?;
+            builder.append_value(render(&value));
+        }
+
+        Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+    }
 }
 
 impl ScalarUDFImpl for DecimalArbToStringFunc {
@@ -742,64 +806,57 @@ impl ScalarUDFImpl for DecimalArbToStringFunc {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        // Preserve the input column's nullability: converting a non-null
-        // decimal_arb yields a non-null string, so a non-nullable source
-        // column stays non-nullable (sink schema fidelity).
-        let nullable = args.arg_fields.first().is_none_or(|f| f.is_nullable());
-        Ok(Arc::new(arrow_schema::Field::new(
-            self.name(),
-            DataType::Utf8,
-            nullable,
-        )))
+        DecimalArbToStringFunc::utf8_field(self.name(), args)
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        if args.args.is_empty() {
-            streamling_user_bail!("decimal_arb_to_string requires one argument");
+        DecimalArbToStringFunc::render_utf8(self.name(), args, DecimalArbValue::to_canonical_string)
+    }
+}
+
+/// [`DecimalArbToStringFunc`] rendering [`DecimalArbValue::to_compact_string`]:
+/// the sink-internal projection for `compact_decimals`. Not a SQL function.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct DecimalArbToCompactStringFunc {
+    signature: Signature,
+}
+
+impl Default for DecimalArbToCompactStringFunc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DecimalArbToCompactStringFunc {
+    pub fn new() -> Self {
+        Self {
+            signature: Signature::one_of(
+                vec![TypeSignature::Exact(vec![DataType::LargeBinary])],
+                Volatility::Immutable,
+            ),
         }
-        let input_field = args.arg_fields.first().ok_or_else(|| {
-            streamling_user_err!("decimal_arb_to_string: missing input field metadata")
-        })?;
-        let (_, scale) =
-            DecimalArbType::precision_scale_from_field(input_field.as_ref()).ok_or_else(
-                || {
-                    streamling_user_err!(
-                        "decimal_arb_to_string: input column '{}' is not a streamling.decimal_arb field \
-                         (missing extension metadata or wrong storage type)",
-                        input_field.name(),
-                    )
-                },
-            )?;
+    }
+}
 
-        let array = match &args.args[0] {
-            ColumnarValue::Array(arr) => arr.clone(),
-            ColumnarValue::Scalar(scalar) => scalar.to_array()?,
-        };
-        let binary = array
-            .as_any()
-            .downcast_ref::<LargeBinaryArray>()
-            .ok_or_else(|| {
-                streamling_user_err!(
-                    "decimal_arb_to_string expects LargeBinary input (got {:?})",
-                    array.data_type()
-                )
-            })?;
+impl ScalarUDFImpl for DecimalArbToCompactStringFunc {
+    fn name(&self) -> &str {
+        "decimal_arb_to_compact_string"
+    }
 
-        let mut builder = StringBuilder::with_capacity(binary.len(), binary.value_data().len());
-        for i in 0..binary.len() {
-            if binary.is_null(i) {
-                builder.append_null();
-                continue;
-            }
-            let bytes = binary.value(i);
-            let value =
-                DecimalArbValue::from_canonical_bytes_at_scale(bytes, scale).map_err(|e| {
-                    streamling_user_err!("decimal_arb_to_string: failed at row {}: {}", i, e)
-                })?;
-            builder.append_value(value.to_canonical_string());
-        }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
 
-        Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        DecimalArbToStringFunc::utf8_field(self.name(), args)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        DecimalArbToStringFunc::render_utf8(self.name(), args, DecimalArbValue::to_compact_string)
     }
 }
 
@@ -2841,6 +2898,9 @@ impl ScalarUDFImpl for DecimalArbToDecimal128Func {
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct DecimalArbToDecimal256Func {
     signature: Signature,
+    /// Set for a sink-side column conversion: appended to the error for a
+    /// value that does not fit, which then names the input column.
+    overflow_hint: Option<String>,
 }
 
 impl Default for DecimalArbToDecimal256Func {
@@ -2860,6 +2920,16 @@ impl DecimalArbToDecimal256Func {
                 ])],
                 Volatility::Immutable,
             ),
+            overflow_hint: None,
+        }
+    }
+
+    /// A conversion whose overflow error names the input column and ends with
+    /// `hint` (the remedy the caller knows, e.g. a sink option).
+    pub fn with_overflow_hint(hint: impl Into<String>) -> Self {
+        Self {
+            overflow_hint: Some(hint.into()),
+            ..Self::new()
         }
     }
 }
@@ -2904,12 +2974,20 @@ impl ScalarUDFImpl for DecimalArbToDecimal256Func {
                     self.name()
                 ))
             })?;
-        let column = args.return_field.name();
+        let column = match self.overflow_hint {
+            Some(_) => input_field.name(),
+            None => args.return_field.name(),
+        };
         let arb = crate::types::decimal_arb::DecimalArbArray::try_from_array_and_field(
             lba.clone(),
             input_field,
         )?;
-        let out = arb.to_decimal256(target_p, target_s, column)?;
+        let out = arb.to_decimal256_with_overflow_hint(
+            target_p,
+            target_s,
+            column,
+            self.overflow_hint.as_deref(),
+        )?;
         Ok(ColumnarValue::Array(Arc::new(out)))
     }
 }
@@ -3441,6 +3519,52 @@ mod tests {
         assert!(s.is_null(1));
         assert_eq!(s.value(2), "-0.0001");
         assert_eq!(s.value(3), "0");
+    }
+
+    #[test]
+    fn compact_variant_drops_fractional_trailing_zeros() {
+        let values = [
+            Some("5"),
+            Some("1000"),
+            Some("1.5"),
+            None,
+            Some("0.123456789012345678"),
+        ];
+        let arr = build_array(100, 18, &values);
+        let field = DecimalArbType::field("amount", 100, 18, true).unwrap();
+        let render = |func: &dyn ScalarUDFImpl| {
+            let args = ScalarFunctionArgs {
+                args: vec![ColumnarValue::Array(Arc::new(arr.clone()))],
+                arg_fields: vec![Arc::new(field.clone())],
+                number_rows: values.len(),
+                return_field: Arc::new(Field::new("out", DataType::Utf8, true)),
+                config_options: ::std::sync::Arc::new(
+                    ::datafusion::config::ConfigOptions::default(),
+                ),
+            };
+            let ColumnarValue::Array(out) = func.invoke_with_args(args).unwrap() else {
+                panic!("expected array");
+            };
+            let s = out.as_any().downcast_ref::<StringArray>().unwrap().clone();
+            (0..s.len())
+                .map(|i| (!s.is_null(i)).then(|| s.value(i).to_string()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            render(&DecimalArbToCompactStringFunc::new()),
+            vec![
+                Some("5".into()),
+                Some("1000".into()),
+                Some("1.5".into()),
+                None,
+                Some("0.123456789012345678".into()),
+            ]
+        );
+        assert_eq!(
+            render(&DecimalArbToStringFunc::new())[0].as_deref(),
+            Some("5.000000000000000000"),
+            "the default form keeps the column scale"
+        );
     }
 
     #[test]

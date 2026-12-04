@@ -173,12 +173,21 @@ pub struct PostgresTypeInfo {
 
 /// Get PostgreSQL type information for an Arrow field
 /// This is the single source of truth for Arrow → PostgreSQL type mapping
-pub fn get_postgres_type_info(field: &Field) -> PostgresTypeInfo {
+///
+/// `compact_decimals` (the sink option) maps `decimal_arb` to unconstrained
+/// `NUMERIC`: a declared scale would pad every value back to it.
+pub fn get_postgres_type_info(field: &Field, compact_decimals: bool) -> PostgresTypeInfo {
     // decimal_arb fields with the
     // `streamling.decimal_arb` extension metadata route to
     // `NUMERIC(p, s)`. Pre-checked before the LargeBinary catch-all so
     // wide-integer columns don't fall through to BYTEA.
     if let Some((precision, scale)) = DecimalArbType::precision_scale_from_field(field) {
+        if compact_decimals {
+            return PostgresTypeInfo {
+                column_type: "NUMERIC".to_string(),
+                string_cast_sql: Some("numeric".to_string()),
+            };
+        }
         return PostgresTypeInfo {
             column_type: format!("NUMERIC({}, {})", precision, scale),
             string_cast_sql: Some(format!("numeric({},{})", precision, scale)),
@@ -310,7 +319,7 @@ pub fn get_postgres_type_info(field: &Field) -> PostgresTypeInfo {
 
 /// Convert Arrow Field to PostgreSQL type string
 pub fn arrow_field_to_postgres_type(field: &Field) -> String {
-    get_postgres_type_info(field).column_type
+    get_postgres_type_info(field, false).column_type
 }
 
 /// Parse the precision and scale out of a parameterised PostgreSQL `NUMERIC(p, s)`
@@ -489,6 +498,7 @@ pub async fn create_schema_and_table_if_needed(
     primary_key: Option<&String>,
     append_only_mode: bool,
     checkpoint_truncation: bool,
+    compact_decimals: bool,
 ) -> Result<()> {
     // Create schema if needed
     let schema_sql = format!(r#"CREATE SCHEMA IF NOT EXISTS "{}""#, schema);
@@ -519,7 +529,7 @@ pub async fn create_schema_and_table_if_needed(
                 continue;
             }
         }
-        let col_type = arrow_field_to_postgres_type(f);
+        let col_type = get_postgres_type_info(f, compact_decimals).column_type;
         cols.push(format!(r#""{}" {}"#, f.name(), col_type));
     }
 
@@ -882,7 +892,7 @@ mod tests {
                     ext.to_string(),
                 )]),
             );
-            let info = get_postgres_type_info(&field);
+            let info = get_postgres_type_info(&field, false);
             assert_eq!(info.column_type, "NUMERIC(78, 0)", "{ext}");
             assert_eq!(
                 info.string_cast_sql,
