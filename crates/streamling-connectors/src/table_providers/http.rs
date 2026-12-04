@@ -56,6 +56,7 @@ impl HttpSink {
         one_row_per_request: Option<bool>,
         payload_version: Option<u32>,
         skip_on_error: Option<bool>,
+        compact_decimals: bool,
         num_records_before_stop: Option<u64>,
         source_name: String,
         metric_metadata_id: String,
@@ -74,7 +75,8 @@ impl HttpSink {
             false,
             Some(metric_metadata_id.clone()),
             EgressGuard::from_config(&config),
-        )?;
+        )?
+        .with_compact_decimals(compact_decimals);
         Ok(Self {
             url,
             client,
@@ -239,6 +241,7 @@ pub struct HttpTableProvider {
     one_row_per_request: Option<bool>,
     payload_version: Option<u32>,
     skip_on_error: Option<bool>,
+    compact_decimals: bool,
     schema: SchemaRef,
     config: ExternalHttpHandlerConfig,
     num_records_before_stop: Option<u64>,
@@ -256,6 +259,7 @@ impl HttpTableProvider {
         one_row_per_request: Option<bool>,
         payload_version: Option<u32>,
         skip_on_error: Option<bool>,
+        compact_decimals: bool,
         schema: SchemaRef,
         num_records_before_stop: Option<u64>,
         source_name: String,
@@ -269,6 +273,7 @@ impl HttpTableProvider {
             one_row_per_request,
             payload_version,
             skip_on_error,
+            compact_decimals,
             schema,
             num_records_before_stop,
             source_name,
@@ -313,6 +318,7 @@ impl TableProvider for HttpTableProvider {
             self.one_row_per_request,
             self.payload_version,
             self.skip_on_error,
+            self.compact_decimals,
             self.num_records_before_stop,
             self.source_name.clone(),
             self.metric_metadata_id.clone(),

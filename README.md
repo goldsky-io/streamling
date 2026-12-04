@@ -1508,6 +1508,27 @@ The primary key still drives everything else it is used for — `ALTER TABLE ...
 ordering in ClickHouse, `ON CONFLICT` targeting in Postgres, message keying in Kafka. `deduplicate: false` turns off
 the batch collapse and nothing else.
 
+### Compact Decimals
+
+`compact_decimals: true` on a `postgres`, `webhook`, `kafka` (`data_format: json`) or `clickhouse` sink writes
+`decimal_arb` values without fractional trailing zeros, as Mirror sinks do. Subgraph CDC topics carry every
+graph-node number as `decimal(100, 18)`, so it is meant for pipelines migrated from Mirror. Default: `false`.
+
+| Sink | `false` (default) | `true` |
+|---|---|---|
+| `postgres` | `NUMERIC(p, s)`, `5.000000000000000000` | `NUMERIC` (new tables), `5`, `1.5` |
+| `webhook`, `kafka` json | `"5.000000000000000000"` | `"5"`, `"1.5"` (still JSON strings) |
+| `clickhouse` | p > 76 rejected without `coerce_to: string` | p > 76 → `Decimal(76, s)`; a value that does not fit fails the batch. `coerce_to: string` columns get `"5"`, `"1.5"` |
+
+A `kafka` sink with `data_format: avro` rejects the option: an Avro decimal keeps the scale its schema declares.
+
+uint256-sized values (for example max approvals, 78 digits) exceed `Decimal(76, 18)`, so a `clickhouse` column that
+can hold them needs `coerce_to: string`, which writes compact text.
+
+Do not turn the option on for an existing `clickhouse` table whose key includes a `coerce_to: string` decimal column:
+new rows get key text `"5"` where old rows hold `"5.000000000000000000"`, so `ReplacingMergeTree` keeps both and
+deletes miss the old row.
+
 ## Plugin System
 
 ### Overview

@@ -675,6 +675,11 @@ pub struct WebhookSink {
     pub one_row_per_request: Option<bool>,
     pub payload_version: Option<u32>,
     pub skip_on_error: Option<bool>,
+    /// Write decimal values in their shortest form: no fractional trailing
+    /// zeros (`5.000` → `5`, `1.500` → `1.5`). Matches Mirror sinks for
+    /// migrated pipelines. Defaults to false.
+    #[serde(default)]
+    pub compact_decimals: bool,
     pub primary_key: Option<String>,
     /// Number of concurrent write streams, keyed by `primary_key` so a key is
     /// never delivered by two streams at once — the payload carries a per-row
@@ -748,6 +753,11 @@ pub struct PostgresSink {
     #[serde(default = "default_on_conflict")]
     pub on_conflict: String,
     pub update_where: Option<std::collections::BTreeMap<String, String>>,
+    /// Write decimal values in their shortest form: no fractional trailing
+    /// zeros (`5.000` → `5`, `1.500` → `1.5`). Matches Mirror sinks for
+    /// migrated pipelines. Defaults to false.
+    #[serde(default)]
+    pub compact_decimals: bool,
     /// Number of concurrent write streams into the table, keyed by
     /// `primary_key` so a key is never written by two streams at once.
     /// Also sizes the connection pool. Defaults to 1.
@@ -838,6 +848,11 @@ pub struct KafkaSink {
     /// Set `gzip` or `none` for brokers that reject lz4.
     #[serde(default)]
     pub compression: KafkaCompression,
+    /// Write decimal values in their shortest form: no fractional trailing
+    /// zeros (`5.000` → `5`, `1.500` → `1.5`). Matches Mirror sinks for
+    /// migrated pipelines. Defaults to false.
+    #[serde(default)]
+    pub compact_decimals: bool,
     /// When true (default), each batch is collapsed to the latest row per
     /// `primary_key` before it is written.
     pub deduplicate: Option<bool>,
@@ -864,6 +879,11 @@ pub struct ClickhouseSink {
     /// When false, uses plain ReplacingMergeTree() with INSERT for upserts and
     /// ALTER TABLE DELETE for deletes.
     pub append_only_mode: Option<bool>,
+    /// Write decimal values in their shortest form: no fractional trailing
+    /// zeros (`5.000` → `5`, `1.500` → `1.5`). Matches Mirror sinks for
+    /// migrated pipelines. Defaults to false.
+    #[serde(default)]
+    pub compact_decimals: bool,
     /// When true (default), each batch is collapsed to the latest row per
     /// `primary_key` before it is written.
     pub deduplicate: Option<bool>,

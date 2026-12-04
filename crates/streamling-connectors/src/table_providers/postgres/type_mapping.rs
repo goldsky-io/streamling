@@ -10,8 +10,8 @@ pub use streamling_core::utils::pg::PostgresTypeInfo;
 /// other did not, so a `streamling.u256` column got `BYTEA` in CREATE TABLE
 /// and a `numeric(78,0)` cast on insert, failing every insert with 42804.
 /// One function now serves both paths so they cannot disagree again.
-pub fn get_postgres_type_info(field: &Field) -> PostgresTypeInfo {
-    streamling_core::utils::pg::get_postgres_type_info(field)
+pub fn get_postgres_type_info(field: &Field, compact_decimals: bool) -> PostgresTypeInfo {
+    streamling_core::utils::pg::get_postgres_type_info(field, compact_decimals)
 }
 
 #[cfg(test)]
@@ -24,7 +24,7 @@ mod tests {
     #[test]
     fn test_uint64_mapping() {
         let field = Field::new("block_slot", DataType::UInt64, false);
-        let info = get_postgres_type_info(&field);
+        let info = get_postgres_type_info(&field, false);
         assert_eq!(info.column_type, "NUMERIC(20,0)");
         assert_eq!(info.string_cast_sql, Some("numeric(20,0)".to_string()));
     }
@@ -32,7 +32,7 @@ mod tests {
     #[test]
     fn test_decimal128_mapping() {
         let field = Field::new("amount", DataType::Decimal128(10, 2), false);
-        let info = get_postgres_type_info(&field);
+        let info = get_postgres_type_info(&field, false);
         assert_eq!(info.column_type, "NUMERIC(10, 2)");
         assert_eq!(info.string_cast_sql, Some("numeric(10,2)".to_string()));
     }
@@ -40,7 +40,7 @@ mod tests {
     #[test]
     fn test_decimal256_mapping() {
         let field = Field::new("value", DataType::Decimal256(30, 6), false);
-        let info = get_postgres_type_info(&field);
+        let info = get_postgres_type_info(&field, false);
         assert_eq!(info.column_type, "NUMERIC(30, 6)");
         assert_eq!(info.string_cast_sql, Some("numeric(30,6)".to_string()));
     }
@@ -51,9 +51,23 @@ mod tests {
     #[test]
     fn test_decimal_arb_mapping_to_numeric() {
         let field = DecimalArbType::field("amount", 100, 18, false).unwrap();
-        let info = get_postgres_type_info(&field);
+        let info = get_postgres_type_info(&field, false);
         assert_eq!(info.column_type, "NUMERIC(100, 18)");
         assert_eq!(info.string_cast_sql, Some("numeric(100,18)".to_string()));
+    }
+
+    #[test]
+    fn compact_decimals_map_decimal_arb_to_unconstrained_numeric() {
+        let field = DecimalArbType::field("amount", 100, 18, false).unwrap();
+        let info = get_postgres_type_info(&field, true);
+        assert_eq!(info.column_type, "NUMERIC");
+        assert_eq!(info.string_cast_sql, Some("numeric".to_string()));
+        // Only decimal_arb changes; a native decimal keeps its declared type.
+        let dec128 = Field::new("d", DataType::Decimal128(10, 2), false);
+        assert_eq!(
+            get_postgres_type_info(&dec128, true).column_type,
+            "NUMERIC(10, 2)"
+        );
     }
 
     #[test]
@@ -66,7 +80,7 @@ mod tests {
                 "streamling.u256".to_string(),
             )]),
         );
-        let info = get_postgres_type_info(&field);
+        let info = get_postgres_type_info(&field, false);
         assert_eq!(info.column_type, "NUMERIC(78, 0)");
         assert_eq!(info.string_cast_sql, Some("numeric(78,0)".to_string()));
     }
@@ -75,7 +89,7 @@ mod tests {
     fn test_plain_large_binary_is_not_decimal_arb() {
         // Without the extension metadata, LargeBinary stays BYTEA.
         let field = Field::new("blob", DataType::LargeBinary, false);
-        let info = get_postgres_type_info(&field);
+        let info = get_postgres_type_info(&field, false);
         assert_eq!(info.column_type, "BYTEA");
         assert_eq!(info.string_cast_sql, None);
     }
@@ -83,7 +97,7 @@ mod tests {
     #[test]
     fn test_int64_mapping() {
         let field = Field::new("id", DataType::Int64, false);
-        let info = get_postgres_type_info(&field);
+        let info = get_postgres_type_info(&field, false);
         assert_eq!(info.column_type, "BIGINT");
         assert_eq!(info.string_cast_sql, None);
     }
@@ -92,7 +106,7 @@ mod tests {
     fn test_nested_types_mapping() {
         let empty_fields: Vec<Field> = vec![];
         let field = Field::new("struct", DataType::Struct(empty_fields.into()), false);
-        let info = get_postgres_type_info(&field);
+        let info = get_postgres_type_info(&field, false);
         assert_eq!(info.column_type, "JSONB");
         assert_eq!(info.string_cast_sql, Some("jsonb".to_string()));
     }
@@ -100,7 +114,7 @@ mod tests {
     #[test]
     fn test_date_mapping() {
         let field = Field::new("date", DataType::Date32, false);
-        let info = get_postgres_type_info(&field);
+        let info = get_postgres_type_info(&field, false);
         assert_eq!(info.column_type, "DATE");
         assert_eq!(info.string_cast_sql, Some("date".to_string()));
     }
@@ -112,7 +126,7 @@ mod tests {
             DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Second, None),
             false,
         );
-        let info = get_postgres_type_info(&field);
+        let info = get_postgres_type_info(&field, false);
         assert_eq!(info.column_type, "TIMESTAMP");
         assert_eq!(info.string_cast_sql, Some("timestamp".to_string()));
     }
@@ -120,7 +134,7 @@ mod tests {
     #[test]
     fn test_string_mapping() {
         let field = Field::new("text", DataType::Utf8, false);
-        let info = get_postgres_type_info(&field);
+        let info = get_postgres_type_info(&field, false);
         assert_eq!(info.column_type, "TEXT");
         assert_eq!(info.string_cast_sql, None);
     }
@@ -128,7 +142,7 @@ mod tests {
     #[test]
     fn test_utf8view_mapping() {
         let field = Field::new("text_view", DataType::Utf8View, false);
-        let info = get_postgres_type_info(&field);
+        let info = get_postgres_type_info(&field, false);
         assert_eq!(info.column_type, "TEXT");
         assert_eq!(info.string_cast_sql, None);
     }
@@ -136,7 +150,7 @@ mod tests {
     #[test]
     fn test_boolean_mapping() {
         let field = Field::new("flag", DataType::Boolean, false);
-        let info = get_postgres_type_info(&field);
+        let info = get_postgres_type_info(&field, false);
         assert_eq!(info.column_type, "BOOLEAN");
         assert_eq!(info.string_cast_sql, None);
     }
@@ -144,7 +158,7 @@ mod tests {
     #[test]
     fn test_float_mapping() {
         let field = Field::new("price", DataType::Float64, false);
-        let info = get_postgres_type_info(&field);
+        let info = get_postgres_type_info(&field, false);
         assert_eq!(info.column_type, "DOUBLE PRECISION");
         assert_eq!(info.string_cast_sql, None);
     }
@@ -152,7 +166,7 @@ mod tests {
     #[test]
     fn test_binary_mapping() {
         let field = Field::new("bin", DataType::Binary, false);
-        let info = get_postgres_type_info(&field);
+        let info = get_postgres_type_info(&field, false);
         assert_eq!(info.column_type, "BYTEA");
         assert_eq!(info.string_cast_sql, None);
     }
@@ -164,7 +178,7 @@ mod tests {
             DataType::Interval(datafusion::arrow::datatypes::IntervalUnit::DayTime),
             false,
         );
-        let info = get_postgres_type_info(&field);
+        let info = get_postgres_type_info(&field, false);
         assert_eq!(info.column_type, "TEXT");
         assert_eq!(info.string_cast_sql, None);
     }

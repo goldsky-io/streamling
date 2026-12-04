@@ -2394,6 +2394,7 @@ impl Streamling {
                         one_row_per_request,
                         payload_version,
                         skip_on_error,
+                        webhook.compact_decimals,
                         source_schema.clone(),
                         app_config.num_records_before_stop,
                         from.clone(),
@@ -2552,6 +2553,7 @@ impl Streamling {
                         false, // append_only_mode (normal Postgres sink)
                         false, // checkpoint_truncation (disabled for normal sink)
                         postgres.deduplicate,
+                        postgres.compact_decimals,
                         reference_name.clone(),
                         postgres.parallelism,
                         sink_telemetry.clone(),
@@ -2687,6 +2689,7 @@ impl Streamling {
                         true, // append_only_mode (aggregation sink)
                         true, // checkpoint_truncation (enabled for aggregation sink)
                         postgres.deduplicate,
+                        false, // compact_decimals (no such option on the aggregation sink)
                         reference_name.clone(),
                         postgres.parallelism,
                         sink_telemetry.clone(),
@@ -2809,6 +2812,17 @@ impl Streamling {
                         _ => streamling_common::types::decimal_arb_capability::ConnectorKind::KafkaJson,
                     };
                     validate_sink_decimal_arb(&source_schema, kafka_kind, None, &reference_name)?;
+                    if kafka_sink.compact_decimals
+                        && matches!(
+                            kafka_kind,
+                            streamling_common::types::decimal_arb_capability::ConnectorKind::KafkaAvro { .. }
+                        )
+                    {
+                        streamling_user_bail!(
+                            "sink '{}': compact_decimals applies to data_format json only; an Avro decimal keeps the scale declared in its schema",
+                            reference_name
+                        );
+                    }
 
                     let kafka_sink_provider = Arc::new(KafkaSinkTableProvider::new(
                         metric_key(&application_id, reference_name.as_str()),
@@ -2824,6 +2838,7 @@ impl Streamling {
                         kafka_sink.message_max_bytes,
                         kafka_sink.compression,
                         kafka_sink.deduplicate,
+                        kafka_sink.compact_decimals,
                         sink_telemetry.clone(),
                     ));
                     session_manager
@@ -2889,6 +2904,16 @@ impl Streamling {
                             &source_schema,
                             clickhouse_sink.schema_override.as_ref(),
                         );
+                    // `compact_decimals` re-declares wide decimal_arb columns
+                    // as Decimal(76, s); validate what the sink will write.
+                    let validated_schema = if clickhouse_sink.compact_decimals {
+                        streamling_connectors::table_providers::clickhouse::ClickHouseClient::cap_wide_decimal_arb(
+                            &validated_schema,
+                            app_config.clickhouse_sink.connection.columns.as_deref(),
+                        )?
+                    } else {
+                        validated_schema
+                    };
                     validate_sink_decimal_arb(
                         &validated_schema,
                         streamling_common::types::decimal_arb_capability::ConnectorKind::ClickHouse,
@@ -2910,6 +2935,7 @@ impl Streamling {
                         clickhouse_sink.schema_override.clone(),
                         clickhouse_sink.compression,
                         clickhouse_sink.compression_level,
+                        clickhouse_sink.compact_decimals,
                         reference_name.clone(),
                         sink_telemetry.clone(),
                     )?);

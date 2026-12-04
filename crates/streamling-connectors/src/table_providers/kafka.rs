@@ -2964,6 +2964,8 @@ pub struct KafkaSink {
     message_max_bytes: Option<u32>,
     /// Producer compression codec (maps to librdkafka's compression.type)
     compression: KafkaCompression,
+    /// JSON format only: write `decimal_arb` values in compact form.
+    compact_decimals: bool,
 }
 
 impl KafkaSink {
@@ -2980,6 +2982,7 @@ impl KafkaSink {
         batch_flush_interval_ms: Option<u64>,
         message_max_bytes: Option<u32>,
         compression: KafkaCompression,
+        compact_decimals: bool,
     ) -> Self {
         let subject_name_strategy = SubjectNameStrategy::TopicNameStrategy(topic.to_owned(), false);
         let topic_partitions = topic_partitions.unwrap_or(DEFAULT_NUM_PARTITIONS);
@@ -3000,6 +3003,7 @@ impl KafkaSink {
             batch_flush_interval_ms,
             message_max_bytes,
             compression,
+            compact_decimals,
         }
     }
 
@@ -3362,7 +3366,7 @@ impl KafkaSink {
     }
 
     fn create_json_converter(&self) -> FromArrowToJsonConverter {
-        FromArrowToJsonConverter::new()
+        FromArrowToJsonConverter::new().with_compact_decimals(self.compact_decimals)
     }
 
     async fn ensure_topic_and_schema_exist(&self) -> streamling_core::error::Result<()> {
@@ -3703,6 +3707,7 @@ pub struct KafkaSinkTableProvider {
     /// Producer compression codec (maps to librdkafka's compression.type)
     compression: KafkaCompression,
     deduplicate: bool,
+    compact_decimals: bool,
     telemetry: Option<Telemetry>,
 }
 
@@ -3722,6 +3727,7 @@ impl KafkaSinkTableProvider {
         message_max_bytes: Option<u32>,
         compression: KafkaCompression,
         deduplicate: Option<bool>,
+        compact_decimals: bool,
         telemetry: Option<Telemetry>,
     ) -> Self {
         Self {
@@ -3738,6 +3744,7 @@ impl KafkaSinkTableProvider {
             message_max_bytes,
             compression,
             deduplicate: deduplicate.unwrap_or(true),
+            compact_decimals,
             telemetry,
         }
     }
@@ -3782,6 +3789,7 @@ impl TableProvider for KafkaSinkTableProvider {
             self.batch_flush_interval_ms,
             self.message_max_bytes,
             self.compression,
+            self.compact_decimals,
         ));
         let metric_metadata_id = self.metric_metadata_id.clone();
         let wrapper_data_sink = Arc::new(WrappingDataSink::new(
