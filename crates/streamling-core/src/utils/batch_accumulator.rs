@@ -12,13 +12,13 @@ use futures::stream::Stream;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-/// Most bytes one emitted batch may take once a sink materializes it, i.e.
-/// copies every view and dictionary value out per row (the ClickHouse sink
-/// casts `Utf8View` to `LargeUtf8`). Rows sharing one value pay for it once
-/// each, so `batch_size` alone cannot bound sink memory. Staying far below
-/// `i32::MAX` also keeps `concat_batches` clear of i32 offset overflow.
-const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
-const _: () = assert!(MAX_BATCH_BYTES < i32::MAX as usize);
+/// Default for `max_batch_bytes`: the most bytes one emitted batch may take
+/// once a sink materializes it, i.e. copies every view and dictionary value out
+/// per row (the ClickHouse sink casts `Utf8View` to `LargeUtf8`). Rows sharing
+/// one value pay for it once each, so `batch_size` alone cannot bound sink
+/// memory. The config load keeps any override under `i32::MAX`, which keeps
+/// `concat_batches` clear of i32 offset overflow.
+pub const DEFAULT_MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// Adds each row's materialized size in bytes to `sizes`, one entry per row.
 fn add_row_bytes(array: &dyn Array, sizes: &mut [usize]) {
@@ -156,7 +156,7 @@ impl BatchAccumulator {
         Self {
             batch_size,
             batch_flush_interval,
-            max_batch_bytes: MAX_BATCH_BYTES,
+            max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
             accumulated_batches: VecDeque::new(),
             current_row_count: 0,
             current_bytes: 0,
@@ -164,7 +164,6 @@ impl BatchAccumulator {
         }
     }
 
-    #[cfg(test)]
     fn with_max_batch_bytes(mut self, max_batch_bytes: usize) -> Self {
         self.max_batch_bytes = max_batch_bytes;
         self
@@ -382,15 +381,15 @@ impl AsyncBatchAccumulator {
         self
     }
 
-    #[cfg(test)]
-    fn with_max_batch_bytes(mut self, max_batch_bytes: usize) -> Self {
+    /// Bytes a flushed batch may hold once view and dictionary values are copied out.
+    pub fn with_max_batch_bytes(mut self, max_batch_bytes: usize) -> Self {
         self.accumulator = self.accumulator.with_max_batch_bytes(max_batch_bytes);
         self
     }
 
     /// Transforms an input stream into a stream of merged, re-batched RecordBatches.
     ///
-    /// Each output batch contains up to `batch_size` rows and `MAX_BATCH_BYTES`
+    /// Each output batch contains up to `batch_size` rows and `max_batch_bytes`
     /// materialized bytes (merged via `concat_batches` when multiple small
     /// batches are accumulated). When `batch_flush_interval` is set, partial
     /// batches are emitted after the interval. When it is `None`, only
@@ -1472,11 +1471,11 @@ mod tests {
         for batch in &flushed {
             let bytes = materialized_view_bytes(batch);
             assert!(
-                bytes <= MAX_BATCH_BYTES,
+                bytes <= DEFAULT_MAX_BATCH_BYTES,
                 "a {}-row batch materializes {} MiB; limit {} MiB",
                 batch.num_rows(),
                 bytes >> 20,
-                MAX_BATCH_BYTES >> 20
+                DEFAULT_MAX_BATCH_BYTES >> 20
             );
         }
     }

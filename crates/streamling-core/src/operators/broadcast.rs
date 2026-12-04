@@ -705,6 +705,7 @@ impl ExecutionPlan for MultiSinkExec {
                                 .unwrap_or(usize::MAX),
                             rebatch_config.batch_flush_interval,
                         )
+                        .with_max_batch_bytes(crate::session::max_batch_bytes(&task_context))
                         .with_name(sink_name.clone())
                         .with_flush_stagger(stagger_index, stagger_total);
                         let rebatched = accumulator.process_stream(broadcast_consumer);
