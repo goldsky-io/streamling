@@ -262,9 +262,8 @@ impl UserDefinedLogicalNodeCore for MultiSinkLogicalNode {
 ///
 /// Traversal stops at `shared_input`: that subtree belongs to the main plan
 /// tree (optimized separately) and is replaced by the broadcast stream at
-/// execute time anyway. Not descending into it also keeps the
-/// `Arc::ptr_eq(dse.input(), &input_physical)` transform detection intact for
-/// sinks whose `insert_into` adds no nodes.
+/// execute time anyway. Not descending into it also keeps the `Arc` of the
+/// shared input in place, which `graft_broadcast_into_sink_chain` relies on.
 fn rewrite_sink_transform_chain(
     plan: Arc<dyn ExecutionPlan>,
     shared_input: &Arc<dyn ExecutionPlan>,
@@ -288,6 +287,38 @@ fn rewrite_sink_transform_chain(
         Ok(Transformed::no(node))
     })
     .data()
+}
+
+/// Replaces the shared fan-out input inside a sink's transform chain with
+/// `broadcast`. The chain can hold several nodes (the ClickHouse sink stacks
+/// a `_gs_op` → `is_deleted` projection under a decimal conversion), and each
+/// node's expressions are bound to the schema of the node below it, so the
+/// broadcast has to replace the chain's leaf, not the top node's children.
+fn graft_broadcast_into_sink_chain(
+    chain: Arc<dyn ExecutionPlan>,
+    shared_input: &Arc<dyn ExecutionPlan>,
+    broadcast: Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let mut grafted = 0;
+    let chain = chain
+        .transform_down(|node| {
+            if Arc::ptr_eq(&node, shared_input) {
+                grafted += 1;
+                return Ok(Transformed::new(
+                    Arc::clone(&broadcast),
+                    true,
+                    TreeNodeRecursion::Jump,
+                ));
+            }
+            Ok(Transformed::no(node))
+        })
+        .data()?;
+    if grafted != 1 {
+        return internal_err!(
+            "sink transform chain must contain the shared fan-out input exactly once, found {grafted}"
+        );
+    }
+    Ok(chain)
 }
 
 pub struct MultiSinkExtensionPlanner {}
@@ -315,7 +346,6 @@ impl ExtensionPlanner for MultiSinkExtensionPlanner {
                     .unwrap();
 
                 let mut sinks: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
-                let mut sink_has_transforms: Vec<bool> = Vec::new();
                 let mut sink_names: Vec<String> = Vec::new();
                 let mut sink_rebatch_configs: Vec<RebatchConfig> = Vec::new();
                 for entry in &multi_sink_node.sinks {
@@ -331,11 +361,6 @@ impl ExtensionPlanner for MultiSinkExtensionPlanner {
                     // chain; the physical optimizer can't reach it here.
                     let sink_plan = rewrite_sink_transform_chain(sink_plan, &input_physical)?;
 
-                    let has_transforms = sink_plan
-                        .downcast_ref::<ParallelSinkExec>()
-                        .map(|sink_exec| !Arc::ptr_eq(sink_exec.input(), &input_physical))
-                        .unwrap_or(false);
-                    sink_has_transforms.push(has_transforms);
                     sinks.push(sink_plan);
                     sink_names.push(entry.name.clone());
                     sink_rebatch_configs.push(entry.rebatch_config.clone());
@@ -347,7 +372,6 @@ impl ExtensionPlanner for MultiSinkExtensionPlanner {
                 let exec = Arc::new(MultiSinkExec::new(
                     input_physical,
                     sinks,
-                    sink_has_transforms,
                     sink_names,
                     sink_rebatch_configs,
                     internal_buffer_size,
@@ -365,10 +389,10 @@ impl ExtensionPlanner for MultiSinkExtensionPlanner {
 pub(crate) struct MultiSinkExec {
     input: Arc<dyn ExecutionPlan>,
     sinks: Vec<Arc<dyn ExecutionPlan>>,
-    /// Pre-computed at plan time via `Arc::ptr_eq` — before the physical
-    /// optimizer runs — because `with_new_children` later replaces `self.input`
-    /// while sinks keep stale references, making a runtime ptr_eq unreliable.
-    sink_has_transforms: Vec<bool>,
+    /// `input` as the sinks were planned over. The physical optimizer later
+    /// replaces `input` via `with_new_children`, but the sinks' transform
+    /// chains keep pointing at this `Arc`: it is what the broadcast replaces.
+    planned_input: Arc<dyn ExecutionPlan>,
     sink_names: Vec<String>,
     /// Per-sink rebatching applied at `execute` time between the broadcast
     /// consumer and the sink's write path. Parallel to `sink_names`.
@@ -389,7 +413,6 @@ impl MultiSinkExec {
     pub(crate) fn new(
         input: Arc<dyn ExecutionPlan>,
         sinks: Vec<Arc<dyn ExecutionPlan>>,
-        sink_has_transforms: Vec<bool>,
         sink_names: Vec<String>,
         sink_rebatch_configs: Vec<RebatchConfig>,
         internal_buffer_size: usize,
@@ -398,9 +421,9 @@ impl MultiSinkExec {
     ) -> Self {
         let cache = Self::compute_properties(input.schema());
         Self {
+            planned_input: Arc::clone(&input),
             input,
             sinks,
-            sink_has_transforms,
             sink_names,
             sink_rebatch_configs,
             cache: Arc::new(cache),
@@ -501,16 +524,18 @@ impl ExecutionPlan for MultiSinkExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(MultiSinkExec::new(
-            children[0].clone(),
-            self.sinks.clone(),
-            self.sink_has_transforms.clone(),
-            self.sink_names.clone(),
-            self.sink_rebatch_configs.clone(),
-            self.internal_buffer_size,
-            self.upstream_metadata_id.clone(),
-            self.scope.clone(),
-        )))
+        let input = children[0].clone();
+        Ok(Arc::new(MultiSinkExec {
+            cache: Arc::new(Self::compute_properties(input.schema())),
+            input,
+            planned_input: Arc::clone(&self.planned_input),
+            sinks: self.sinks.clone(),
+            sink_names: self.sink_names.clone(),
+            sink_rebatch_configs: self.sink_rebatch_configs.clone(),
+            internal_buffer_size: self.internal_buffer_size,
+            upstream_metadata_id: self.upstream_metadata_id.clone(),
+            scope: self.scope.clone(),
+        }))
     }
 
     fn execute(
@@ -574,7 +599,7 @@ impl ExecutionPlan for MultiSinkExec {
 
             for (i, sink) in self.sinks.iter().enumerate() {
                 let sink = sink.clone();
-                let has_transforms = self.sink_has_transforms[i];
+                let planned_input = Arc::clone(&self.planned_input);
                 let sink_name = self.sink_names.get(i).cloned().unwrap_or_default();
                 let rebatch_config = self.sink_rebatch_configs[i].clone();
                 // Attribute this consumer's blocked-send time to the sink it feeds
@@ -626,19 +651,22 @@ impl ExecutionPlan for MultiSinkExec {
                         ))
                     };
 
-                    let input_stream = if !has_transforms {
+                    let sink_input = data_sink_exec.input();
+                    let input_stream = if Arc::ptr_eq(sink_input, &planned_input) {
                         sink_input_stream
                     } else {
                         // Pipe broadcast data through the sink's transformation plan
                         // (e.g. a ProjectionExec for column mapping). The stream
                         // source is single-partition — this chain handles one
                         // broadcast partition — so it is executed at partition 0.
-                        let sink_input = data_sink_exec.input();
                         let stream_source =
                             Arc::new(StreamSourcePlan::new(broadcast_schema, sink_input_stream));
-                        let modified_input = Arc::clone(sink_input)
-                            .with_new_children(vec![stream_source])
-                            .expect("Failed to replace sink input children with broadcast stream");
+                        let modified_input = graft_broadcast_into_sink_chain(
+                            Arc::clone(sink_input),
+                            &planned_input,
+                            stream_source,
+                        )
+                        .expect("Failed to graft broadcast stream into sink transform chain");
                         modified_input
                             .execute(0, Arc::clone(&task_context))
                             .expect("Failed to execute sink input plan over broadcast data")
@@ -952,7 +980,6 @@ mod tests {
         let exec = MultiSinkExec::new(
             input,
             sinks,
-            names.iter().map(|_| false).collect(),
             names.iter().map(|n| n.to_string()).collect(),
             names.iter().map(|_| RebatchConfig::default()).collect(),
             10,
@@ -1046,7 +1073,6 @@ mod tests {
         let exec = MultiSinkExec::new(
             input,
             vec![sink_plan],
-            vec![false],
             vec!["fanout_per_partition_sink".to_string()],
             vec![RebatchConfig::default()],
             10,
@@ -1173,12 +1199,15 @@ mod tests {
             ],
         )
         .unwrap();
-        let input: Arc<dyn ExecutionPlan> = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
-            &[vec![batch]],
-            schema.clone(),
-            None,
-        )
-        .unwrap();
+        let source = || -> Arc<dyn ExecutionPlan> {
+            datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+                &[vec![batch.clone()]],
+                schema.clone(),
+                None,
+            )
+            .unwrap()
+        };
+        let input = source();
 
         let column = |name: &str, index: usize| -> Arc<dyn PhysicalExpr> {
             Arc::new(Column::new(name, index))
@@ -1221,13 +1250,16 @@ mod tests {
                     "plain_sink".to_string(),
                 )),
             ],
-            vec![true, false],
             vec!["chained_sink".to_string(), "plain_sink".to_string()],
             vec![RebatchConfig::default(), RebatchConfig::default()],
             10,
             None,
             crate::shutdown::ComponentScope::detached("test"),
         );
+
+        // The physical optimizer rebuilds the fan-out over a new input `Arc`;
+        // the sink chains still point at the planned one.
+        let exec = Arc::new(exec).with_new_children(vec![source()]).unwrap();
 
         let ctx = datafusion::prelude::SessionContext::new();
         let mut stream = exec.execute(0, ctx.task_ctx()).unwrap();
@@ -1361,7 +1393,6 @@ mod tests {
         let exec = MultiSinkExec::new(
             input,
             sinks,
-            vec![false, false],
             vec!["healthy_sink".to_string(), "failing_sink".to_string()],
             vec![RebatchConfig::default(), RebatchConfig::default()],
             10,
@@ -1417,7 +1448,6 @@ mod tests {
         let exec = MultiSinkExec::new(
             input,
             sinks,
-            vec![false, false],
             vec![
                 "healthy_sink_panic".to_string(),
                 "panicking_sink".to_string(),
@@ -1479,7 +1509,6 @@ mod tests {
         let exec = MultiSinkExec::new(
             input,
             sinks,
-            vec![false, false],
             vec![
                 "slow_healthy_tail".to_string(),
                 "tail_failing_sink".to_string(),
@@ -1546,7 +1575,6 @@ mod tests {
         let exec = MultiSinkExec::new(
             input,
             sinks,
-            vec![false, false],
             vec![
                 "slow_healthy_tail_panic".to_string(),
                 "tail_panicking_sink".to_string(),
@@ -1635,7 +1663,6 @@ mod tests {
         let exec = MultiSinkExec::new(
             input,
             sinks,
-            vec![false, false],
             vec!["healthy_user_err".to_string(), "user_err_sink".to_string()],
             vec![RebatchConfig::default(), RebatchConfig::default()],
             10,

@@ -746,7 +746,6 @@ mod attribution_tests {
             vec![],
             vec![],
             vec![],
-            vec![],
             1,
             Some(Arc::from("app::kafka_source")),
             crate::shutdown::ComponentScope::detached("test"),
@@ -767,7 +766,6 @@ mod attribution_tests {
         // Sinks are not traversed by the rule (children() == [input]); empty is fine.
         let multi: Arc<dyn ExecutionPlan> = Arc::new(MultiSinkExec::new(
             producer,
-            vec![],
             vec![],
             vec![],
             vec![],
