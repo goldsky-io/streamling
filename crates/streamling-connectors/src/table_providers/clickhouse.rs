@@ -8350,7 +8350,7 @@ mod pr37_adversarial_connector_tests {
 #[cfg(test)]
 mod compact_decimals_tests {
     use super::*;
-    use arrow::array::{Array, Decimal256Array, LargeBinaryArray};
+    use arrow::array::{Array, Decimal256Array, LargeBinaryArray, StringArray};
     use arrow::datatypes::{DataType, Schema};
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::physical_plan::collect;
@@ -8380,8 +8380,15 @@ mod compact_decimals_tests {
     }
 
     async fn write_form(values: &[&str]) -> Result<RecordBatch> {
+        write_form_with(values, None).await
+    }
+
+    async fn write_form_with(
+        values: &[&str],
+        directives: Option<&[ColumnDirective]>,
+    ) -> Result<RecordBatch> {
         let (schema, batch) = amount_batch(values);
-        let capped = Arc::new(ClickHouseClient::cap_wide_decimal_arb(&schema, None)?);
+        let capped = Arc::new(ClickHouseClient::cap_wide_decimal_arb(&schema, directives)?);
         let input: Arc<dyn ExecutionPlan> =
             MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None)?;
         let context = SessionContext::new();
@@ -8389,7 +8396,7 @@ mod compact_decimals_tests {
             &context.state(),
             input,
             &capped,
-            None,
+            directives,
             true,
         )?;
         Ok(collect(projected, context.task_ctx()).await?.remove(0))
@@ -8471,6 +8478,26 @@ mod compact_decimals_tests {
         let too_wide = format!("1{}", "0".repeat(58));
         let err = write_form(&[too_wide.as_str()]).await.unwrap_err();
         assert!(err.to_string().contains(&too_wide[..10]), "{err}");
+    }
+
+    #[tokio::test]
+    async fn coerce_to_string_writes_compact_text_for_any_width() {
+        let wide = format!("1{}.5", "0".repeat(58));
+        let directives = [ColumnDirective {
+            name: "amount".into(),
+            coerce_to: Some(CoercionTarget::String),
+        }];
+        let out = write_form_with(&["5", "1.5", wide.as_str()], Some(&directives))
+            .await
+            .unwrap();
+        assert_eq!(out.schema().field(0).data_type(), &DataType::Utf8);
+        let col = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let rendered: Vec<&str> = (0..col.len()).map(|i| col.value(i)).collect();
+        assert_eq!(rendered, ["5", "1.5", wide.as_str()]);
     }
 
     #[tokio::test]
