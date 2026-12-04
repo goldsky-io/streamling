@@ -19,7 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use streamling_config::app_config::PostgresDynamicTableBackendConfig;
 use streamling_retry::{
-    CancelReason, RetryOutcome, WatchSignal, retry_retriable_until_cancelled, retry_until_cancelled,
+    CancelReason, CancelSignal, RetryOutcome, SignalFuture, WatchSignal,
+    retry_retriable_until_cancelled, retry_until_cancelled,
 };
 use tokio::sync::{OnceCell, RwLock};
 use tracing::{debug, error, info, trace, warn};
@@ -47,12 +48,40 @@ const CLIENT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(STATEMENT_TIMEOUT
 /// gives up with a retriable error. Giving up fails the pipeline, so a lasting
 /// outage shows as pod restarts instead of a pipeline that reports Running
 /// while its SQL transform is blocked and no data moves. Checked between
-/// attempts only: work that succeeds is never cut short, however long it takes.
+/// attempts only, and counted from the first failed attempt: work that
+/// succeeds is never cut short or charged, however long it takes.
 const RETRY_BUDGET: Duration = Duration::from_secs(5 * 60);
 
-/// Retry signal for one call: stops on shutdown or once `budget` has elapsed.
-fn retry_signal(shutdown: &tokio::sync::watch::Receiver<bool>, budget: Duration) -> WatchSignal {
-    WatchSignal::new(shutdown.clone()).with_deadline(tokio::time::Instant::now() + budget)
+/// Retry signal for one call: stops on shutdown or once `budget` has elapsed
+/// since the first failed attempt.
+struct RetrySignal {
+    shutdown: WatchSignal,
+    budget: Duration,
+    first_failure: std::sync::LazyLock<tokio::time::Instant>,
+}
+
+fn retry_signal(shutdown: &tokio::sync::watch::Receiver<bool>, budget: Duration) -> RetrySignal {
+    RetrySignal {
+        shutdown: WatchSignal::new(shutdown.clone()),
+        budget,
+        first_failure: std::sync::LazyLock::new(tokio::time::Instant::now),
+    }
+}
+
+impl CancelSignal for RetrySignal {
+    fn is_cancelled(&self) -> bool {
+        self.shutdown.is_cancelled()
+    }
+
+    fn cancelled(&self) -> SignalFuture<'_> {
+        self.shutdown.cancelled()
+    }
+
+    // The retry loops ask for the budget only after a failed attempt, so the
+    // first call marks the first failure.
+    fn remaining_budget(&self) -> Option<Duration> {
+        Some(self.budget.saturating_sub(self.first_failure.elapsed()))
+    }
 }
 
 /// Retry `operation` with backoff until it succeeds, shutdown is requested, or
@@ -1093,10 +1122,21 @@ impl PostgresDynamicTableBackend {
                 )
                 .await
                 .map_err(|e| {
-                    e.inner()
+                    let err = e
+                        .inner()
                         .downcast_ref::<DynamicTableBackendError>()
                         .cloned()
-                        .unwrap_or_else(|| DynamicTableBackendError::Initialization(e.to_string()))
+                        .unwrap_or_else(|| DynamicTableBackendError::Initialization(e.to_string()));
+                    // A retriable error stops only on shutdown or an exhausted budget.
+                    match err {
+                        DynamicTableBackendError::Connection(detail) if !*shutdown.borrow() => {
+                            DynamicTableBackendError::Connection(format!(
+                                "{operation_name} still failing after retrying for {:?}: {detail}",
+                                self.retry_budget
+                            ))
+                        }
+                        err => err,
+                    }
                 })
             })
             .await
@@ -1768,9 +1808,33 @@ mod tests {
             started.elapsed()
         );
         assert!(
-            matches!(result, Err(DynamicTableBackendError::Connection(_))),
-            "exhausted budget must surface as a retriable Connection error, got {result:?}"
+            matches!(&result, Err(DynamicTableBackendError::Connection(detail))
+                if detail.contains("still failing after retrying for")),
+            "exhausted budget must surface as a retriable Connection error naming the budget, \
+             got {result:?}"
         );
+    }
+
+    /// The budget runs from the first failure: a failure after more than a
+    /// budget's worth of healthy work (a long cold cache scan) still gets retried.
+    #[tokio::test(start_paused = true)]
+    async fn late_first_failure_still_gets_the_full_retry_budget() {
+        let budget = Duration::from_secs(1);
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let result = retry_within_budget(
+            || async {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(budget * 10).await;
+                    return Err(StreamlingError::retriable("connection reset"));
+                }
+                Ok(7)
+            },
+            "late_failure",
+            budget,
+        )
+        .await;
+        assert!(matches!(result, Ok(7)), "got {result:?}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
     /// A query that keeps timing out against a server that silently stopped
