@@ -554,6 +554,16 @@ pub struct ClickHouseSourceConfig {
     /// are raised to 100. Only applies when the first sorting key is a numeric type.
     #[serde(alias = "block_range")]
     pub sort_key_range: Option<i64>,
+    /// Comma-separated skipping index names that ClickHouse ignores for a
+    /// source whose filter has a single-token prefix `LIKE '<prefix>%'` and no
+    /// text-search function call (`hasPhrase`, `hasAnyTokens`, ...).
+    /// Analysing a `splitByNonAlpha` text index for such a LIKE can take
+    /// minutes before any data is read. Unset by default. Needs ClickHouse with
+    /// the `ignore_data_skipping_indices` setting, and a source user allowed to
+    /// change it: not `readonly = 1`, unless its profile marks the setting
+    /// `CHANGEABLE_IN_READONLY`. Otherwise every query of the source fails.
+    /// Override with `STREAMLING__CLICKHOUSE_SOURCE__PREFIX_LIKE_IGNORED_INDEXES`.
+    pub prefix_like_ignored_indexes: Option<String>,
 }
 
 /// Global defaults for every ClickHouse sink in the pipeline. Connection fields
