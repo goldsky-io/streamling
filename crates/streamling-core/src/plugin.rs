@@ -142,7 +142,11 @@ pub fn terminate_all_plugins_nonblocking() {
     }
     let ids: Vec<(String, PluginChannels)> = reg.drain().collect();
     drop(reg);
-    for (plugin_id, channels) in ids {
+    signal_terminate_nonblocking(ids);
+}
+
+fn signal_terminate_nonblocking(plugins: Vec<(String, PluginChannels)>) {
+    for (plugin_id, channels) in plugins {
         if let Err(e) = channels
             .input
             .sender
@@ -1243,18 +1247,17 @@ mod tests {
             .sender
             .try_send(NonExhaustive::new(PluginMsg::Init))
             .expect("fills the single-slot input channel");
-        register_plugin_instance("nonblocking-terminate-test", channels);
 
+        // Not through `terminate_all_plugins_nonblocking`: draining the
+        // process-wide registry takes the instances of tests running in
+        // parallel, which then never receive their own Terminate.
         let start = std::time::Instant::now();
-        terminate_all_plugins_nonblocking();
+        signal_terminate_nonblocking(vec![("nonblocking-terminate-test".to_string(), channels)]);
         assert!(
             start.elapsed() < Duration::from_secs(1),
             "must not block on a full channel, took {:?}",
             start.elapsed()
         );
-
-        // The registry was drained even though the send could not go through.
-        assert!(PLUGIN_INSTANCE_REGISTRY.read().unwrap().is_empty());
     }
 
     use crate::error::StreamlingError;
