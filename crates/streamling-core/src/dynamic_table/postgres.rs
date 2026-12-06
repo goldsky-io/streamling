@@ -1291,17 +1291,17 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Remove duplicate values from `(index, value)` pairs, keeping only the first
-/// occurrence of each value. This shrinks the SQL parameter list and may reduce
-/// batch count in `contains()` without changing results, because
-/// `build_contains_result` looks up every original row value in the returned
-/// set — not in `value_indices`.
 /// Postgres TEXT cannot store U+0000: binding such a value fails with 22021 on
 /// every retry, so it can never be in the table and can never be written.
 fn storable_in_postgres(value: &str) -> bool {
     !value.contains('\0')
 }
 
+/// Remove duplicate values from `(index, value)` pairs, keeping only the first
+/// occurrence of each value. This shrinks the SQL parameter list and may reduce
+/// batch count in `contains()` without changing results, because
+/// `build_contains_result` looks up every original row value in the returned
+/// set — not in `value_indices`.
 fn deduplicate_value_indices(value_indices: Vec<(usize, String)>) -> Vec<(usize, String)> {
     let mut seen: HashSet<String> = HashSet::new();
     value_indices
