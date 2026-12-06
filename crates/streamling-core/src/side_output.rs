@@ -22,6 +22,11 @@ pub trait SourceSideOutput: Send + Sync + Debug {
     /// it yields it.
     async fn process(&self, batch: &RecordBatch) -> Result<HashMap<String, String>>;
 
+    /// Finish this partition's writes before its stream reports a clean end.
+    async fn finish_partition(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Ignored on a transform, which has no filter of its own.
     fn placement(&self) -> SideOutputPlacement {
         SideOutputPlacement::BeforeSourceFilter

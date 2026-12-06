@@ -39,6 +39,7 @@
 //! the store starts empty after a restart.
 
 mod journal;
+pub mod recovery;
 
 use super::backend::{
     LookupRows, Mark, NamespaceSpec, NamespaceStats, ScanCursor, StoredState, TableBackend,
@@ -547,6 +548,7 @@ impl Namespace {
 }
 
 struct Store {
+    recovery: Option<recovery::DirtyKeys>,
     next_version: Version,
     floor: Mark,
     meta: HashMap<String, Vec<u8>>,
@@ -577,6 +579,7 @@ impl InMemoryBackend {
             max_dead_ratio,
             store: Arc::new(RwLock::new(Store {
                 next_version: 0,
+                recovery: None,
                 floor: Mark::default(),
                 meta: HashMap::new(),
                 namespaces: HashMap::new(),
@@ -624,11 +627,19 @@ impl TableBackend for InMemoryBackend {
         }
         let namespace = Namespace::try_new(&self.table, spec)?;
         store.namespaces.insert(spec.name.clone(), namespace);
+        if let Some(recovery) = &mut store.recovery {
+            recovery.reset();
+        }
         Ok(())
     }
 
     async fn drop_namespace(&self, name: &str) -> Result<()> {
-        self.store.write().namespaces.remove(name);
+        let mut store = self.store.write();
+        if store.namespaces.remove(name).is_some()
+            && let Some(recovery) = &mut store.recovery
+        {
+            recovery.reset();
+        }
         Ok(())
     }
 
@@ -1051,6 +1062,9 @@ impl TableTransaction for InMemoryTransaction {
             if let Some(namespace) = self.store.namespaces.get_mut(&name) {
                 namespace.clean(max_dead_ratio, undo.written_rows)?;
             }
+            if let Some(recovery) = &mut self.store.recovery {
+                recovery.record(name, undo.index.into_keys());
+            }
         }
         Ok(())
     }
@@ -1178,6 +1192,49 @@ mod tests {
             .iter()
             .map(|name| name.map(str::to_string))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn checkpoint_delta_tracks_only_committed_keys_and_resets_on_ddl() {
+        let backend = InMemoryBackend::with_recovery(TABLE, MAX_DEAD_RATIO).unwrap();
+        let spec = NamespaceSpec {
+            name: NAMESPACE.into(),
+            schema: schema(),
+            key: vec!["id".into()],
+            versioned: true,
+            range_column: None,
+        };
+        backend.create_namespace(&spec).await.unwrap();
+        write(&backend, &[(1, "base"), (3, "removed")], &[]).await;
+        let base = backend.freeze(false).unwrap();
+        assert!(base.is_base());
+        {
+            let mut tx = backend.begin().await.unwrap();
+            tx.write(NAMESPACE, &rows(&[(2, "abort", None)]), &keys(&[1]))
+                .await
+                .unwrap();
+        }
+        write(&backend, &[(1, "first")], &[3]).await;
+        write(&backend, &[(1, "last")], &[]).await;
+        let delta = backend.freeze(false).unwrap();
+        assert_eq!(delta.changed_rows(), 2);
+        let restored = InMemoryBackend::recover(TABLE, MAX_DEAD_RATIO, &[base, delta])
+            .await
+            .unwrap();
+        assert_eq!(
+            names(&restored, &[1, 2, 3], None).await,
+            [Some("last".into()), None, None]
+        );
+        assert_eq!(restored.freeze(false).unwrap().changed_rows(), 0);
+        backend.drop_namespace(NAMESPACE).await.unwrap();
+        backend.create_namespace(&spec).await.unwrap();
+        let fresh = backend.freeze(false).unwrap();
+        assert!(fresh.is_base());
+        assert_eq!(fresh.changed_rows(), 0);
+        let restored = InMemoryBackend::recover(TABLE, MAX_DEAD_RATIO, &[fresh])
+            .await
+            .unwrap();
+        assert_eq!(names(&restored, &[1, 2, 3], None).await, [None, None, None]);
     }
 
     fn some(values: &[&str]) -> Vec<Option<String>> {

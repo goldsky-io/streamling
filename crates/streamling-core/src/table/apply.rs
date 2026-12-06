@@ -476,6 +476,16 @@ impl TableStore {
             .collect())
     }
 
+    /// A bounded partition can end between markers. Make its tail durable
+    /// before EOF reaches the checkpoint acknowledgement gate.
+    pub(super) async fn checkpoint_latest(&self) -> Result<()> {
+        let state = self.state.lock().await;
+        retry(&self.name, "checkpoint", || {
+            self.backend.checkpoint(state.last_mark)
+        })
+        .await
+    }
+
     async fn finalize(&self, horizon: Mark) -> Result<()> {
         let trim = self.journal_trim == JournalTrim::OnFinalize;
         retry(&self.name, "finalize", || {

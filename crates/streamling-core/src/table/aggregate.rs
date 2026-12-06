@@ -738,6 +738,7 @@ impl std::fmt::Debug for TableAggregate {
 
 #[cfg(test)]
 mod tests {
+    mod recovery_trial;
     use super::*;
     use crate::checkpoints::checkpoint_management::CheckpointEpoch;
     use crate::data::COLUMN_NAME_OP;

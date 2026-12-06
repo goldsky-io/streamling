@@ -892,6 +892,12 @@ impl ExecutionPlan for SideOutputExec {
                     }
                 }
             }
+            for side_output in &side_outputs {
+                if let Err(err) = side_output.finish_partition().await {
+                    yield Err(err.context(format!("finishing side output for '{reference_name}'")));
+                    return;
+                }
+            }
         };
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),

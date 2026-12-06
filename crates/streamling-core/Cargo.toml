@@ -21,7 +21,7 @@ streamling-flink-compat = { workspace = true }
 # Core DataFusion ecosystem
 datafusion.workspace = true
 arrow.workspace = true
-arrow-schema.workspace = true
+arrow-schema = { workspace = true, features = ["serde"] }
 
 # Async runtime
 tokio.workspace = true

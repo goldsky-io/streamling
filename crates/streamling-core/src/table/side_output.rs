@@ -138,6 +138,10 @@ impl SourceSideOutput for TableSideOutput {
         Ok(mark_stamps(marks))
     }
 
+    async fn finish_partition(&self) -> Result<()> {
+        Ok(self.store.checkpoint_latest().await?)
+    }
+
     /// Readers of the source only see the rows its filter keeps.
     fn placement(&self) -> SideOutputPlacement {
         SideOutputPlacement::AfterSourceFilter
