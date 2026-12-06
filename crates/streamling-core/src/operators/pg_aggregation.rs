@@ -583,7 +583,8 @@ EXECUTE FUNCTION {function_name}();"#,
             self.input_schema.inner(),
             Some(&self.source_table_pk),
             true,
-            true, // checkpoint_truncation (enabled for landing table)
+            true,  // checkpoint_truncation (enabled for landing table)
+            false, // compact_decimals
         )
         .await?;
 

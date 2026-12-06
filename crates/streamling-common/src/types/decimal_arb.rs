@@ -525,6 +525,13 @@ impl DecimalArbValue {
         self.0.to_plain_string()
     }
 
+    /// Shortest non-exponent decimal string: fractional trailing zeros and a
+    /// bare point are dropped (`5.000` → `"5"`, `1.500` → `"1.5"`), integer
+    /// zeros stay (`1000`). The `compact_decimals` sink output form.
+    pub fn to_compact_string(&self) -> String {
+        self.0.normalized().to_plain_string()
+    }
+
     /// Internal: bring the wrapped value into canonical form. We only
     /// canonicalize the zero / negative-zero case here; numerical equality
     /// of `1.0` vs `1.000` is handled by `BigDecimal`'s natural numeric
@@ -947,6 +954,18 @@ impl DecimalArbArray {
         target_scale: i8,
         column: &str,
     ) -> Result<Decimal256Array> {
+        self.to_decimal256_with_overflow_hint(target_precision, target_scale, column, None)
+    }
+
+    /// [`Self::to_decimal256`], appending `overflow_hint` to the error for a
+    /// value that does not fit the target.
+    pub fn to_decimal256_with_overflow_hint(
+        &self,
+        target_precision: u8,
+        target_scale: i8,
+        column: &str,
+        overflow_hint: Option<&str>,
+    ) -> Result<Decimal256Array> {
         if target_precision == 0 || target_precision > 76 {
             return Err(streamling_user_err!(
                 "Decimal256 precision must be in 1..=76 (got {}) for column '{}'",
@@ -974,19 +993,22 @@ impl DecimalArbArray {
                         .as_bigdecimal()
                         .with_scale_round(target_scale as i64, bigdecimal::RoundingMode::HalfEven);
                     let (bigint, _) = scaled.into_bigint_and_exponent();
+                    let hint = overflow_hint.map(|h| format!(": {h}")).unwrap_or_default();
                     let i256_val = bigint_to_arrow_i256(&bigint).ok_or_else(|| {
                         streamling_user_err!(
-                            "value '{}' overflows Decimal256 for column '{}'",
+                            "value '{}' overflows Decimal256 for column '{}'{}",
                             v,
                             column,
+                            hint,
                         )
                     })?;
                     if !arrow_i256_fits_precision(i256_val, target_precision) {
                         return Err(streamling_user_err!(
-                            "value '{}' exceeds declared precision {} for Decimal256 column '{}'",
+                            "value '{}' exceeds declared precision {} for Decimal256 column '{}'{}",
                             v,
                             target_precision,
                             column,
+                            hint,
                         ));
                     }
                     builder.append_value(i256_val);
@@ -999,11 +1021,21 @@ impl DecimalArbArray {
     /// Render every non-null value as its canonical decimal string. NULLs
     /// preserved.
     pub fn to_string_array(&self) -> Result<StringArray> {
+        self.render_strings(DecimalArbValue::to_canonical_string)
+    }
+
+    /// Render every non-null value as its compact decimal string
+    /// ([`DecimalArbValue::to_compact_string`]). NULLs preserved.
+    pub fn to_compact_string_array(&self) -> Result<StringArray> {
+        self.render_strings(DecimalArbValue::to_compact_string)
+    }
+
+    fn render_strings(&self, render: fn(&DecimalArbValue) -> String) -> Result<StringArray> {
         let mut builder = StringBuilder::with_capacity(self.len(), self.len() * 32);
         for i in 0..self.len() {
             match self.value(i)? {
                 None => builder.append_null(),
-                Some(v) => builder.append_value(v.to_canonical_string()),
+                Some(v) => builder.append_value(render(&v)),
             }
         }
         Ok(builder.finish())
@@ -1251,6 +1283,44 @@ mod tests {
         let b = DecimalArbValue::from_str("1.000").unwrap();
         assert_eq!(a, b, "trailing fractional zeros must canonicalize");
         assert_eq!(hash(&a), hash(&b));
+    }
+
+    /// A value read back from a scale-18 column, as a sink sees it.
+    fn at_scale_18(s: &str) -> DecimalArbValue {
+        let v = DecimalArbValue::from_str(s).unwrap();
+        DecimalArbValue::from_canonical_bytes_at_scale(&v.to_canonical_bytes_at_scale(18), 18)
+            .unwrap()
+    }
+
+    #[test]
+    fn compact_string_drops_only_fractional_trailing_zeros() {
+        let cases = [
+            ("5", "5.000000000000000000", "5"),
+            ("1000", "1000.000000000000000000", "1000"),
+            ("1.5", "1.500000000000000000", "1.5"),
+            ("-1.5", "-1.500000000000000000", "-1.5"),
+            ("0", "0", "0"),
+            ("-0", "0", "0"),
+            (
+                "0.123456789012345678",
+                "0.123456789012345678",
+                "0.123456789012345678",
+            ),
+            (
+                "100000000000000000000000000000000000000000000000000000000000000000000000000000",
+                "100000000000000000000000000000000000000000000000000000000000000000000000000000.000000000000000000",
+                "100000000000000000000000000000000000000000000000000000000000000000000000000000",
+            ),
+        ];
+        for (input, canonical, compact) in cases {
+            let v = at_scale_18(input);
+            assert_eq!(
+                v.to_canonical_string(),
+                canonical,
+                "canonical form of {input}"
+            );
+            assert_eq!(v.to_compact_string(), compact, "compact form of {input}");
+        }
     }
 
     #[test]

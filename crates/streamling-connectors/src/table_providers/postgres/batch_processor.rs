@@ -66,6 +66,9 @@ pub struct BatchProcessorContext {
     pub update_where: Option<BTreeMap<String, String>>,
     pub append_only_mode: bool,
     pub checkpoint_truncation: bool,
+    /// The sink's `compact_decimals` option: `decimal_arb` casts to
+    /// unconstrained `numeric`.
+    pub compact_decimals: bool,
     pub current_checkpoint_epoch: Arc<Mutex<u64>>,
     /// Client-side bound for a single statement execution; see
     /// `PostgresSinkConfig::client_statement_timeout`.
@@ -131,13 +134,10 @@ async fn process_checkpoint_messages_with_truncation(
                     &context.metric_metadata_id,
                 );
             }
-            CheckpointMessage::Finalizer(epoch) => {
-                // Handle truncation for finalized epochs
-                // NOTE: this is currently a BLOCKING operation. We can consider making it run concurrently
-                if context.checkpoint_truncation && epoch.0 > 0 {
-                    let truncate_epoch = epoch.0 - 1; // Truncate N-1 when Finalizer(N) received
-                    handle_checkpoint_truncation(context, truncate_epoch).await;
-                }
+            // NOTE: truncation is currently a BLOCKING operation. We can consider making it run concurrently
+            CheckpointMessage::Finalizer(epoch) if context.checkpoint_truncation && epoch.0 > 0 => {
+                let truncate_epoch = epoch.0 - 1; // Truncate N-1 when Finalizer(N) received
+                handle_checkpoint_truncation(context, truncate_epoch).await;
             }
             _ => {}
         }
@@ -165,6 +165,7 @@ async fn execute_insert_slice(
         context.update_where.as_ref(),
         &context.table,
         epoch_for_rows,
+        context.compact_decimals,
     );
 
     let columns: Vec<_> = (0..slice.num_columns())
@@ -204,6 +205,7 @@ async fn execute_delete_slice(
     let cast_map = PostgresQueryBuilder::build_cast_map(
         &context.original_schema,
         &context.primary_key_columns,
+        context.compact_decimals,
     );
     let query = PostgresQueryBuilder::build_delete_query(
         &context.schema_name,
@@ -336,9 +338,11 @@ pub async fn process_batch(context: &BatchProcessorContext, batch: RecordBatch) 
     )
     .await;
 
-    context
-        .metrics_recorder
-        .record_output_rows_count(batch.num_rows() as u64, &context.metric_metadata_id);
+    context.metrics_recorder.record_sink_write(
+        &batch,
+        batch.num_rows() as u64,
+        &context.metric_metadata_id,
+    );
     context
         .metrics_recorder
         .record_elapsed_compute(start_at.elapsed(), &context.metric_metadata_id);
@@ -417,6 +421,7 @@ mod tests {
             update_where: None,
             append_only_mode: false,
             checkpoint_truncation: false,
+            compact_decimals: false,
             current_checkpoint_epoch: Arc::new(Mutex::new(0)),
             client_statement_timeout: Some(Duration::from_secs(120)),
         };
@@ -458,6 +463,7 @@ mod tests {
             update_where: None,
             append_only_mode: false,
             checkpoint_truncation: false,
+            compact_decimals: false,
             current_checkpoint_epoch: Arc::new(Mutex::new(0)),
             client_statement_timeout: Some(Duration::from_secs(120)),
         };

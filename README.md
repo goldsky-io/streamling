@@ -551,6 +551,12 @@ following key features:
     parameter).
   - Integrates with Streamling's checkpointing system.
 
+- **Destination Guard** (applies to the HTTP handler transform and the Webhook sink):
+  - Off by default. With `external_http_handler.block_private_destinations: true`, requests to loopback, private,
+    link-local, shared, multicast, or reserved addresses are refused, whether the URL names an IP directly, a host that
+    resolves to one, or a redirect target. A refusal fails the node instead of being retried.
+  - `external_http_handler.allowed_private_hosts` (list or comma-separated string) exempts exact host names.
+
 Sample configuration:
 
 ```yaml
@@ -1502,6 +1508,27 @@ The primary key still drives everything else it is used for — `ALTER TABLE ...
 ordering in ClickHouse, `ON CONFLICT` targeting in Postgres, message keying in Kafka. `deduplicate: false` turns off
 the batch collapse and nothing else.
 
+### Compact Decimals
+
+`compact_decimals: true` on a `postgres`, `webhook`, `kafka` (`data_format: json`) or `clickhouse` sink writes
+`decimal_arb` values without fractional trailing zeros, as Mirror sinks do. Subgraph CDC topics carry every
+graph-node number as `decimal(100, 18)`, so it is meant for pipelines migrated from Mirror. Default: `false`.
+
+| Sink | `false` (default) | `true` |
+|---|---|---|
+| `postgres` | `NUMERIC(p, s)`, `5.000000000000000000` | `NUMERIC` (new tables), `5`, `1.5` |
+| `webhook`, `kafka` json | `"5.000000000000000000"` | `"5"`, `"1.5"` (still JSON strings) |
+| `clickhouse` | p > 76 rejected without `coerce_to: string` | p > 76 → `Decimal(76, s)`; a value that does not fit fails the batch. `coerce_to: string` columns get `"5"`, `"1.5"` |
+
+A `kafka` sink with `data_format: avro` rejects the option: an Avro decimal keeps the scale its schema declares.
+
+uint256-sized values (for example max approvals, 78 digits) exceed `Decimal(76, 18)`, so a `clickhouse` column that
+can hold them needs `coerce_to: string`, which writes compact text.
+
+Do not turn the option on for an existing `clickhouse` table whose key includes a `coerce_to: string` decimal column:
+new rows get key text `"5"` where old rows hold `"5.000000000000000000"`, so `ReplacingMergeTree` keeps both and
+deletes miss the old row.
+
 ## Plugin System
 
 ### Overview
@@ -1814,6 +1841,17 @@ plugin:
     my_preprocessor:
       key: value
 ```
+
+Each preprocessor's options are passed to the plugin. The host also reads one key
+from them:
+
+- `topology_response_timeout_secs`: how long the host waits for the plugin's
+  topology response, as a positive integer of seconds. Default: `120`. Any other
+  value fails startup with a configuration error.
+
+Set an option through the environment with
+`STREAMLING__PLUGIN__PREPROCESSOR_OPTIONS__<PREPROCESSOR_ID>__<KEY>`, for example
+`STREAMLING__PLUGIN__PREPROCESSOR_OPTIONS__SUBGRAPH_ENTITY_PREPROCESSOR__TOPOLOGY_RESPONSE_TIMEOUT_SECS=600`.
 
 Preprocessors run in the configured order. An id that is not registered by the
 loaded plugin bundle is skipped with a warning. This allows shared configuration
@@ -2431,6 +2469,30 @@ Streamling exports two variants of the `output_rows` metric with different tempo
 - **`output_rows_total`** (Cumulative): Reports the cumulative total of rows since process start. Use this for rate calculations in Prometheus/Grafana with functions like `rate()` and `increase()`.
 
 - **`output_rows_delta`** (Delta): Reports incremental rows since the last export interval. Use this for billing and aggregation use cases in time-series databases like ClickHouse, where you can simply `SUM()` the values without worrying about resets or lag compensation.
+
+`input_rows` has the same pair: **`input_rows_total`** (Cumulative) and **`input_rows_delta`** (Delta). Both count the rows entering a node:
+
+- Source: the rows the source pulls in, before its `filter:`. A ClickHouse source pushes its filter into the query, so it counts only the rows ClickHouse returns, before the source deduplicates them by version. A Parquet file source skips the row groups that a pushed-down filter rules out, so it does not count their rows. A hybrid source counts the rows of its bounded and unbounded phases on the hybrid node itself.
+- Transform: the `output_rows` of its upstream nodes, which is what it receives.
+- Sink: the rows it receives, before primary-key deduplication.
+
+A source's `output_rows` counts the rows it emits after its `filter:`, so `input_rows` minus `output_rows` is what the filter dropped.
+
+Filter on `topology_node_type` when you sum them, because a row counts once on every node it enters.
+
+Byte metrics (Delta):
+
+- **`input_bytes_delta`** on sources: the bytes the source reads, whatever columns the pipeline selects and whatever its `filter:`:
+  - Kafka: the payload bytes of each consumed message.
+  - ClickHouse: the HTTP response body of each emitted page; a page re-read after an overflow counts once.
+  - File: each file's full size when the source opens it, even when Parquet row-group pruning or a record limit reads less of it. A file re-read after a stop or restart counts again, as its rows do.
+  - Plugin: the Arrow size of the plugin's batches (see below), because a plugin exposes no wire bytes.
+  - Hybrid: its Kafka and ClickHouse phases report on the hybrid node itself.
+- **`output_bytes_delta`** on sinks: the Arrow size of the rows each sink wrote, after primary-key deduplication.
+
+A sink counts `output_rows` and `output_bytes_delta` only after the destination confirms the write: a committed ClickHouse or Postgres write, an HTTP delivery, a Kafka broker ack (`acks=all`), or a plugin's successful `process_batch`. When only part of a batch lands (skipped HTTP deliveries, failed Kafka messages), the sink counts the delivered rows and the same share of the batch's bytes.
+
+An Arrow size is the size the rows would have if copied into fresh Arrow arrays of the same types. A slice counts only its own rows at every nesting level. Dictionary and run-end encoded columns count their decoded values.
 
 ### Adding Telemetry to Custom Operators
 

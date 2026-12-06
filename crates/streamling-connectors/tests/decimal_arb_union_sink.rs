@@ -62,6 +62,7 @@ async fn union_case(b_scale: u32) -> datafusion::common::Result<()> {
         None,
         None,
         None,
+        false,
         "decimal_arb_union".into(),
         None,
     )

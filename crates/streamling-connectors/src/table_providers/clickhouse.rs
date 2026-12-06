@@ -32,8 +32,9 @@ use futures::executor::block_on;
 use reqwest;
 use streamling_core::checkpoints::channels::{subscribe_with_id, unsubscribe};
 use streamling_core::checkpoints::checkpoint_management::{
-    CHECKPOINT_COORDINATOR_CHANNEL, CheckpointMessage, enrich_batch_metadata_with_checkpoints,
-    extract_checkpoint_messages, now_ms, process_checkpoint_acks,
+    CHECKPOINT_COORDINATOR_CHANNEL, CheckpointControl, CheckpointMessage,
+    enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages, now_ms,
+    process_checkpoint_acks,
 };
 use streamling_core::utils::batch::enrich_batch_with_metadata;
 
@@ -62,8 +63,10 @@ use streamling_core::node_context::get_node_context;
 use streamling_core::operators::parallel_sink::ParallelSinkExec;
 use streamling_core::operators::wrapping::WrappingDataSink;
 use streamling_core::retry::{RetryOutcome, retry_forever_with_backoff_until_cancelled};
+use streamling_core::telemetry::arrow_bytes::batch_data_bytes;
 use streamling_core::telemetry::provider::get_reference_name_from_metric_key;
 use streamling_core::telemetry::recorder::get_metrics_recorder;
+use streamling_core::telemetry::task_wait::{TaskWaitHandle, TaskWaitMeter};
 use streamling_core::topology::Telemetry;
 use streamling_state::{StateBackendError, StateKey, StateOperatorBackend};
 use tokio::sync::watch;
@@ -197,6 +200,35 @@ pub(crate) fn build_checkpoint_flush_batch(
         .expect("Failed to enrich final flush batch with checkpoint metadata");
     buffer.clear();
     Some(enriched)
+}
+
+/// The split as of each Marker's batch, keyed by epoch. The live cursor runs
+/// ahead of the sinks by every row still queued downstream, so a Finalizer must
+/// persist the cursor its epoch covers, not the current one.
+///
+/// Extracted from `execute`'s closures so the marker-time snapshot semantics
+/// are unit-testable without a ClickHouse connection.
+#[derive(Default)]
+pub(crate) struct MarkerSplits(std::collections::BTreeMap<u64, ClickHouseSourceSplit>);
+
+impl MarkerSplits {
+    /// Snapshot `split` under every Marker in `buffer` (the messages about to
+    /// ride one batch).
+    pub(crate) fn record(&mut self, buffer: &[CheckpointMessage], split: &ClickHouseSourceSplit) {
+        for message in buffer {
+            if let CheckpointMessage::Marker { epoch, .. } = message {
+                self.0.insert(epoch.0, split.clone());
+            }
+        }
+    }
+
+    /// Commits are cumulative, so older snapshots are dropped, and an epoch
+    /// without a snapshot (its Marker never rode a batch here) yields `None`.
+    pub(crate) fn take_for_finalizer(&mut self, epoch: u64) -> Option<ClickHouseSourceSplit> {
+        let snapshot = self.0.remove(&epoch);
+        self.0.retain(|e, _| *e > epoch);
+        snapshot
+    }
 }
 
 /// Drop the column at `drop_idx` and re-tag the batch with `target_schema`.
@@ -354,6 +386,9 @@ pub struct ClickHouseTableProvider {
     /// spawns through it so the teardown drain ladder tracks it. `None` in
     /// tests (direct construction).
     scope: Arc<streamling_core::shutdown::ComponentScope>,
+    /// Closes a standalone source with a terminal checkpoint. Left unset inside
+    /// the hybrid source, which emits its own.
+    checkpoint_control: Option<CheckpointControl>,
 }
 
 #[derive(Clone, Debug)]
@@ -390,8 +425,13 @@ struct SinkParams {
     deduplicate: bool,
     version_column_name: Option<String>,
     schema_override: Option<std::collections::HashMap<String, String>>,
+    compact_decimals: bool,
     telemetry: Option<Telemetry>,
 }
+
+/// Field metadata marking a column [`ClickHouseClient::cap_wide_decimal_arb`]
+/// re-declared as `decimal_arb(76, s)`, so its overflow error names the remedy.
+const COMPACT_DECIMALS_CAPPED_KEY: &str = "streamling.clickhouse.compact_decimals_capped";
 
 /// How a `decimal_arb` column must be converted before the ClickHouse sink
 /// serializes it, mirroring the DDL decision in
@@ -475,11 +515,13 @@ fn build_decimal_arb_projection_for_clickhouse(
     input: Arc<dyn ExecutionPlan>,
     input_schema: &SchemaRef,
     directives: Option<&[streamling_config::ColumnDirective]>,
+    compact_decimals: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::common::{Column, ToDFSchema};
     use datafusion::logical_expr::{Expr, ScalarUDF, expr::ScalarFunction, lit};
     use streamling_core::functions::decimal_arb_ops::{
-        DecimalArbToDecimal128Func, DecimalArbToDecimal256Func, DecimalArbToStringFunc,
+        DecimalArbToCompactStringFunc, DecimalArbToDecimal128Func, DecimalArbToDecimal256Func,
+        DecimalArbToStringFunc,
     };
 
     let df_schema = input_schema.clone().to_dfschema()?;
@@ -499,6 +541,13 @@ fn build_decimal_arb_projection_for_clickhouse(
                 // Decimal256 carries 38 < p ≤ 76.
                 let func = if precision <= 38 {
                     ScalarUDF::from(DecimalArbToDecimal128Func::new())
+                } else if f.metadata().contains_key(COMPACT_DECIMALS_CAPPED_KEY) {
+                    ScalarUDF::from(DecimalArbToDecimal256Func::with_overflow_hint(format!(
+                        "compact_decimals stores it as Decimal({precision}, {scale}), which holds \
+                         at most {} integer digits; set `coerce_to: string` on this column to \
+                         keep wider values",
+                        precision - scale,
+                    )))
                 } else {
                     ScalarUDF::from(DecimalArbToDecimal256Func::new())
                 };
@@ -510,8 +559,13 @@ fn build_decimal_arb_projection_for_clickhouse(
             }
             Some(ClickHouseDecimalArbConversion::CanonicalString) => {
                 needs_projection = true;
+                let func = if compact_decimals {
+                    ScalarUDF::from(DecimalArbToCompactStringFunc::new())
+                } else {
+                    ScalarUDF::from(DecimalArbToStringFunc::new())
+                };
                 Expr::ScalarFunction(ScalarFunction {
-                    func: Arc::new(ScalarUDF::from(DecimalArbToStringFunc::new())),
+                    func: Arc::new(func),
                     args: vec![col_expr],
                 })
                 .alias(name)
@@ -799,6 +853,7 @@ impl ClickHouseTableProvider {
             sink_params: None,
             metric_metadata_id,
             scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
+            checkpoint_control: None,
         })
     }
 
@@ -807,6 +862,11 @@ impl ClickHouseTableProvider {
     /// before the provider is wrapped in an `Arc`.
     pub fn with_scope(mut self, scope: Arc<streamling_core::shutdown::ComponentScope>) -> Self {
         self.scope = scope;
+        self
+    }
+
+    pub fn with_checkpoint_control(mut self, control: CheckpointControl) -> Self {
+        self.checkpoint_control = Some(control);
         self
     }
 
@@ -860,6 +920,7 @@ impl ClickHouseTableProvider {
         schema_override: Option<std::collections::HashMap<String, String>>,
         compression_override: Option<ClickHouseCompression>,
         compression_level_override: Option<GzipCompressionLevel>,
+        compact_decimals: bool,
         reference_name: String,
         telemetry: Option<Telemetry>,
     ) -> Result<Self, DataFusionError> {
@@ -888,6 +949,7 @@ impl ClickHouseTableProvider {
             deduplicate: deduplicate.unwrap_or(true),
             version_column_name,
             schema_override,
+            compact_decimals,
             telemetry,
         };
         Ok(ClickHouseTableProvider {
@@ -898,6 +960,7 @@ impl ClickHouseTableProvider {
             sink_params: Some(sink_params),
             metric_metadata_id,
             scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
+            checkpoint_control: None,
         })
     }
 
@@ -1075,15 +1138,24 @@ impl TableProvider for ClickHouseTableProvider {
         // decimal_arb column is the operator pinning its native type: read it
         // as the hint it is, so the conversion routes the column to the
         // native-byte path instead of rejecting it.
-        let input_schema = Arc::new(ClickHouseClient::apply_native_int_overrides(
+        let input_schema = ClickHouseClient::apply_native_int_overrides(
             projection_exec.schema().as_ref(),
             sink_params.schema_override.as_ref(),
-        ));
+        );
+        let input_schema = Arc::new(if sink_params.compact_decimals {
+            ClickHouseClient::cap_wide_decimal_arb(
+                &input_schema,
+                self.client.creds.columns.as_deref(),
+            )?
+        } else {
+            input_schema
+        });
         let projection_exec = build_decimal_arb_projection_for_clickhouse(
             state,
             projection_exec,
             &input_schema,
             self.client.creds.columns.as_deref(),
+            sink_params.compact_decimals,
         )?;
 
         let input_schema = projection_exec.schema();
@@ -1341,6 +1413,7 @@ impl DataSink for ClickHouseSinkExec {
             }
 
             let start_at = Instant::now();
+            let batch_bytes = batch_data_bytes(&batch);
 
             let normalized_schema_clone = normalized_schema.clone();
             let normalized_batch = match run_blocking(move || {
@@ -1498,7 +1571,12 @@ impl DataSink for ClickHouseSinkExec {
             );
 
             let num_rows = num_rows as u64;
-            metrics_recorder.record_output_rows_count(num_rows, &metric_metadata_id);
+            metrics_recorder.record_sink_delivery(
+                num_rows,
+                num_rows,
+                batch_bytes,
+                &metric_metadata_id,
+            );
             metrics_recorder.record_elapsed_compute(start_at.elapsed(), &metric_metadata_id);
 
             row_count += num_rows as usize;
@@ -1588,15 +1666,20 @@ impl ExecutionPlan for ClickHouseSourceExec {
     fn execute(
         &self,
         _partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let schema = self.provider.schema.clone();
+        let metric_metadata_id = self.provider.metric_metadata_id.clone();
+        let metrics_recorder = get_metrics_recorder().clone();
 
         let source_params = self
             .provider
             .source_params
             .as_ref()
             .ok_or_else(|| streamling_err!("ClickHouseSourceExec is not a source"))?;
+        // The scan runs in a spawned task. Reading pages is the source's own
+        // work (`busy`); only the backoff while ClickHouse fails is `starved`.
+        let task_wait = TaskWaitMeter::claim(&context);
 
         let mut builder = RecordBatchReceiverStreamBuilder::new(
             schema.clone(),
@@ -1646,12 +1729,15 @@ impl ExecutionPlan for ClickHouseSourceExec {
         let checkpoint_buffer = Arc::new(Mutex::new(Vec::<CheckpointMessage>::new()));
         let checkpoint_buffer_for_checkpointing = checkpoint_buffer.clone();
         let checkpoint_buffer_for_data = checkpoint_buffer.clone();
+        let marker_splits = Arc::new(Mutex::new(MarkerSplits::default()));
+        let marker_splits_for_checkpointing = marker_splits.clone();
 
         let scope_for_checkpointing = self.provider.scope.clone();
+        let checkpoint_control = self.provider.checkpoint_control.clone();
         builder.spawn(async move {
             let checkpointing_task = scope_for_checkpointing.spawn({
                 let reference_name = reference_name.clone();
-                let split_for_checkpointing = split.clone();
+                let marker_splits = marker_splits_for_checkpointing;
                 let state_store_for_checkpointing = state_store.clone();
                 debug!("Starting checkpointing task for {}", reference_name);
                 async move {
@@ -1682,15 +1768,16 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                     }
                                     Ok(Ok(CheckpointMessage::Finalizer(epoch))) => {
                                         debug!("Buffering checkpoint finalizer with epoch {}", epoch.0);
-                                        checkpoint_buffer_for_checkpointing.lock().unwrap().push(CheckpointMessage::Finalizer(epoch));
+                                        checkpoint_buffer_for_checkpointing.lock().expect("checkpoint buffer mutex poisoned").push(CheckpointMessage::Finalizer(epoch.clone()));
 
-                                        // Save split state for restart recovery
-                                        let split_clone = {
-                                            let split_guard = split_for_checkpointing.lock().unwrap();
-                                            split_guard.clone()
-                                        };
-                                        let result = state_store_for_checkpointing.save_split(split_clone).await;
-                                        trace!("ClickHouseSourceExec: saved split result: {:?} during checkpointing cycle", result);
+                                        let snapshot = marker_splits
+                                            .lock()
+                                            .expect("marker splits mutex poisoned")
+                                            .take_for_finalizer(epoch.0);
+                                        if let Some(snapshot) = snapshot {
+                                            let result = state_store_for_checkpointing.save_split(snapshot).await;
+                                            trace!("ClickHouseSourceExec: saved split result: {:?} during checkpointing cycle", result);
+                                        }
                                     }
                                     Ok(Ok(_)) => {
                                     }
@@ -1793,15 +1880,16 @@ impl ExecutionPlan for ClickHouseSourceExec {
             );
 
             let mut page_count = 0;
+            let mut scan_failed = false;
             let mut query_retry_attempts: u32 = 0;
             let mut query_retry_backoff_ms: u64 = 100;
 
-            // Observe the process-wide shutdown signal between pages so a
-            // SIGTERM during a long bounded scan ends the stream at a page
-            // boundary instead of running the table to completion (and
-            // blowing the shutdown budget). Nothing past the last emitted
-            // page is checkpoint-covered, so a restart resumes from the last
-            // finalized cursor. The retry/timeout backoff sleeps below select
+            // Observe the process-wide shutdown signal between pages and
+            // between a page's chunks (`emit_page`) so a SIGTERM during a long
+            // bounded scan ends the stream early instead of running the table
+            // to completion (and blowing the shutdown budget). The cursor
+            // only advances past a completed page, so a restart resumes from
+            // the last finalized cursor. The retry/timeout backoff sleeps below select
             // on the same signal — an uncancellable 30s backoff would outlive
             // the shutdown budget all by itself.
             let mut shutdown = streamling_core::shutdown::subscribe();
@@ -1810,12 +1898,19 @@ impl ExecutionPlan for ClickHouseSourceExec {
             // Clears the buffer after attaching, so messages ride exactly one batch.
             let attach_checkpoints = {
                 let buffer_arc = checkpoint_buffer_for_data.clone();
+                let split = split.clone();
                 move |batch: RecordBatch| -> RecordBatch {
                     let mut buffer = buffer_arc.lock().expect("checkpoint buffer mutex poisoned");
                     if buffer.is_empty() {
                         return batch;
                     }
                     debug!("Attaching {} buffered checkpoint messages to batch", buffer.len());
+                    // The cursor only advances after a page is fully emitted, so
+                    // here it still points at (or before) this batch's page.
+                    marker_splits.lock().expect("marker splits mutex poisoned").record(
+                        &buffer,
+                        &split.lock().expect("split mutex poisoned"),
+                    );
                     let mut metadata = batch.schema().metadata().clone();
                     enrich_batch_metadata_with_checkpoints(&mut metadata, &buffer);
                     let enriched = enrich_batch_with_metadata(batch, metadata)
@@ -1906,7 +2001,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
                 };
 
                 match run_result {
-                    Ok(mut stream) => {
+                    Ok(SourcePage { wire_bytes, batches: mut stream }) => {
                         query_retry_attempts = 0;
                         query_retry_backoff_ms = 100;
 
@@ -1930,10 +2025,11 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                 }
                                 Err(e) => {
                                     error!("Error processing ClickHouse batch: {}", e);
-                                    if tx.send(Err(DataFusionError::ArrowError(Box::new(e), None))).await.is_err() {
+                                    if task_wait.send(tx.send(Err(DataFusionError::ArrowError(Box::new(e), None)))).await.is_err() {
                                         warn!("ClickHouseSourceExec: receiver dropped while sending error");
                                     }
                                     stream_failed = true;
+                                    scan_failed = true;
                                     break;
                                 }
                             }
@@ -1961,12 +2057,13 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                 // split further. Surface it rather than silently skip
                                 // data — a key exceeding MAX_PAGE_BYTES alone would
                                 // overflow Arrow's per-array limit.
-                                let _ = tx.send(Err(DataFusionError::from(streamling_core::streamling_err!(
+                                let _ = task_wait.send(tx.send(Err(DataFusionError::from(streamling_core::streamling_err!(
                                     "ClickHouse source: range [{}, {}) at min width still exceeds page limits \
                                      (page_size={}, {} rows; max_page_bytes={}, {} bytes)",
                                     range_start, upper_bound, page_size, total_rows_in_page,
                                     MAX_PAGE_BYTES, total_page_bytes
-                                )))).await;
+                                ))))).await;
+                                scan_failed = true;
                                 break;
                             }
                             // Probe the exact row count for this range so the next
@@ -2012,10 +2109,11 @@ impl ExecutionPlan for ClickHouseSourceExec {
                         // Complete page. Emit all buffered batches, emitting one empty
                         // batch for an empty scan so buffered checkpoint messages flow.
                         let mut receiver_dropped = false;
+                        let mut shutdown_mid_page = false;
                         if total_rows_in_page == 0 {
                             info!("[{}] empty scan on range [{}, {})", reference_name, range_start, upper_bound);
                             let empty_batch = attach_checkpoints(RecordBatch::new_empty(empty_batch_schema.clone()));
-                            if tx.send(Ok(empty_batch)).await.is_err() {
+                            if task_wait.send(tx.send(Ok(empty_batch))).await.is_err() {
                                 receiver_dropped = true;
                             }
                         } else {
@@ -2048,14 +2146,15 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                             }
                                             Ok(deduped) => (vec![deduped], false),
                                             Err(e) => {
-                                                let _ = tx
+                                                let _ = task_wait.send(tx
                                                     .send(Err(DataFusionError::from(
                                                         streamling_err!(
                                                             "ClickHouse source dedup failed: {}",
                                                             e
                                                         ),
-                                                    )))
+                                                    ))))
                                                     .await;
+                                                scan_failed = true;
                                                 break;
                                             }
                                         }
@@ -2070,7 +2169,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                 let empty_batch = attach_checkpoints(RecordBatch::new_empty(
                                     empty_batch_schema.clone(),
                                 ));
-                                if tx.send(Ok(empty_batch)).await.is_err() {
+                                if task_wait.send(tx.send(Ok(empty_batch))).await.is_err() {
                                     receiver_dropped = true;
                                 }
                             } else {
@@ -2088,25 +2187,26 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                     {
                                         Ok(p) => emit_batches = p,
                                         Err(e) => {
-                                            let _ = tx.send(Err(e)).await;
+                                            let _ = task_wait.send(tx.send(Err(e))).await;
+                                            scan_failed = true;
                                             break;
                                         }
                                     }
                                 }
-                                for batch in emit_batches.into_iter() {
-                                    for chunk in chunk_record_batch(batch, record_batch_size) {
-                                        // attach_checkpoints drains the buffered messages onto
-                                        // the first chunk it sees (and no-ops once empty), so
-                                        // checkpoint messages still ride exactly one emitted
-                                        // batch — the first chunk of the page.
-                                        let chunk = attach_checkpoints(chunk);
-                                        if tx.send(Ok(chunk)).await.is_err() {
-                                            receiver_dropped = true;
-                                            break;
-                                        }
-                                    }
-                                    if receiver_dropped {
-                                        break;
+                                match emit_page(
+                                    emit_batches,
+                                    record_batch_size,
+                                    &tx,
+                                    &task_wait,
+                                    &shutdown,
+                                    &attach_checkpoints,
+                                )
+                                .await
+                                {
+                                    PageEmission::Complete => {}
+                                    PageEmission::ReceiverDropped => receiver_dropped = true,
+                                    PageEmission::ShutdownRequested => {
+                                        shutdown_mid_page = true;
                                     }
                                 }
                             }
@@ -2115,6 +2215,21 @@ impl ExecutionPlan for ClickHouseSourceExec {
                             warn!("ClickHouseSourceExec: receiver dropped during page {}", page_count);
                             break;
                         }
+                        if shutdown_mid_page {
+                            // The cursor stays at this page's start, so a
+                            // restart re-reads the page.
+                            info!(
+                                "[{}] shutdown requested; ending bounded scan mid-page {}",
+                                reference_name, page_count
+                            );
+                            break;
+                        }
+
+                        // Only a fully emitted page counts what it pulled in: an overflowed or
+                        // abandoned page is re-read, and that read counts instead. Rows count
+                        // before the version dedup above, so the source's wrapper does not.
+                        metrics_recorder.record_count("input_bytes_delta", wire_bytes as u64, &metric_metadata_id);
+                        metrics_recorder.record_input_rows_count(total_rows_in_page as u64, &metric_metadata_id);
 
                         // Completed range: advance the cursor and persist it. on_complete
                         // moves range_start past this range; the while condition (is_done)
@@ -2146,10 +2261,14 @@ impl ExecutionPlan for ClickHouseSourceExec {
                             page_count -= 1;
                             // Shutdown-aware backoff: fall through to the
                             // loop-top check as soon as the signal flips.
-                            tokio::select! {
-                                _ = tokio::time::sleep(Duration::from_millis(1_000)) => {}
-                                _ = shutdown.changed() => {}
-                            }
+                            task_wait
+                                .wait_input(async {
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(Duration::from_millis(1_000)) => {}
+                                        _ = shutdown.changed() => {}
+                                    }
+                                })
+                                .await;
                             continue;
                         }
 
@@ -2171,10 +2290,14 @@ impl ExecutionPlan for ClickHouseSourceExec {
                         // Shutdown-aware backoff: a full 30s uncancellable
                         // sleep would outlive the shutdown budget on its own;
                         // fall through to the loop-top check on signal.
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
-                            _ = shutdown.changed() => {}
-                        }
+                        task_wait
+                            .wait_input(async {
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+                                    _ = shutdown.changed() => {}
+                                }
+                            })
+                            .await;
                         query_retry_backoff_ms = std::cmp::min(query_retry_backoff_ms.saturating_mul(2), 30_000);
                         continue;
                     }
@@ -2193,6 +2316,25 @@ impl ExecutionPlan for ClickHouseSourceExec {
             }
             debug!("Checkpointing task completed for {}", reference_name);
 
+            // Unsubscribe from checkpoint channel before dropping the receiver
+            // to avoid SendError when the coordinator tries to send to this channel
+            unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, checkpoint_subscriber_id);
+            debug!("ClickHouseSourceExec: unsubscribed from checkpoint channel for {}", reference_name);
+
+            // With the checkpointing task gone, Finalizers for epochs still
+            // draining downstream never reach `save_split`. A terminal epoch whose
+            // Marker rides the flush below, after all data, covers them. As in the
+            // file source, a shutdown-stopped scan closes with one too (its cursor
+            // covers only fully emitted pages); a failed scan does not.
+            let terminal = checkpoint_control.filter(|_| !scan_failed).map(|control| {
+                let epoch = control.begin_terminal_checkpoint();
+                checkpoint_buffer_for_data
+                    .lock()
+                    .expect("checkpoint buffer mutex poisoned")
+                    .push(CheckpointMessage::Marker { epoch: epoch.clone(), created_at_ms: now_ms() });
+                (control, epoch, split.lock().expect("split mutex poisoned").clone())
+            });
+
             // Flush any checkpoint messages buffered after the last data batch.
             // attach_checkpoints only drains onto an outgoing data batch; a Marker
             // that arrived during the final pages (or after the scan loop exited)
@@ -2205,19 +2347,38 @@ impl ExecutionPlan for ClickHouseSourceExec {
                     empty_batch_schema.clone(),
                 );
                 if let Some(batch) = flush_batch
-                    && tx.send(Ok(batch)).await.is_err()
+                    && task_wait.send(tx.send(Ok(batch))).await.is_err()
                 {
                     warn!(
                         "ClickHouseSourceExec: receiver dropped before final checkpoint flush for {}",
                         reference_name
                     );
+                    return Ok(());
                 }
             }
 
-            // Unsubscribe from checkpoint channel before dropping the receiver
-            // to avoid SendError when the coordinator tries to send to this channel
-            unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, checkpoint_subscriber_id);
-            debug!("ClickHouseSourceExec: unsubscribed from checkpoint channel for {}", reference_name);
+            if let Some((control, epoch, final_split)) = terminal {
+                // A wait on the sinks is neither input, work, nor a send.
+                if !task_wait.untimed(control.await_terminal_finalized_on_completion()).await {
+                    // Persisting would move the cursor past rows no sink confirmed.
+                    warn!(
+                        "[{}] terminal epoch {} did not finalize (sinks that never acked: {:?}); \
+                         SKIPPING the final split persist so the tail is re-read on restart",
+                        reference_name, epoch.0, control.pending_terminal_ack_sinks()
+                    );
+                    return Ok(());
+                }
+                if let Err(e) = state_store.save_split(final_split).await {
+                    error!("[{}] failed to persist the final split: {} (the tail is re-read on restart)", reference_name, e);
+                }
+                let finalizer = build_checkpoint_flush_batch(
+                    &mut vec![CheckpointMessage::Finalizer(epoch)],
+                    empty_batch_schema.clone(),
+                );
+                if let Some(batch) = finalizer {
+                    let _ = task_wait.send(tx.send(Ok(batch))).await;
+                }
+            }
 
             Ok(())
         });
@@ -2250,15 +2411,54 @@ fn chunk_record_batch(batch: RecordBatch, max_rows: usize) -> Vec<RecordBatch> {
         .collect()
 }
 
+/// How [`emit_page`] ended.
+#[derive(Debug, PartialEq)]
+enum PageEmission {
+    Complete,
+    ShutdownRequested,
+    ReceiverDropped,
+}
+
+/// Send a page's batches downstream in `record_batch_size` chunks.
+///
+/// Stops before the next chunk once shutdown is requested: one page can hold
+/// `page_size` rows (10M by default), and draining them all through a slow
+/// sink outlives the shutdown budget. The check runs before
+/// `attach_checkpoints`, so no buffered checkpoint message is dropped.
+async fn emit_page(
+    batches: Vec<RecordBatch>,
+    record_batch_size: usize,
+    tx: &tokio::sync::mpsc::Sender<Result<RecordBatch>>,
+    task_wait: &TaskWaitHandle,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    attach_checkpoints: impl Fn(RecordBatch) -> RecordBatch,
+) -> PageEmission {
+    for batch in batches {
+        for chunk in chunk_record_batch(batch, record_batch_size) {
+            if *shutdown.borrow() {
+                return PageEmission::ShutdownRequested;
+            }
+            // attach_checkpoints drains the buffered messages onto the first
+            // chunk it sees (and no-ops once empty), so checkpoint messages
+            // ride exactly one emitted batch.
+            if task_wait
+                .send(tx.send(Ok(attach_checkpoints(chunk))))
+                .await
+                .is_err()
+            {
+                return PageEmission::ReceiverDropped;
+            }
+        }
+    }
+    PageEmission::Complete
+}
+
 impl ClickHouseSourceExec {
     pub async fn run(
         client: ClickHouseClient,
         query: &str,
         limit: Option<usize>,
-    ) -> Result<
-        Pin<Box<dyn Stream<Item = arrow::error::Result<RecordBatch>> + Send>>,
-        DataFusionError,
-    > {
+    ) -> Result<SourcePage, DataFusionError> {
         let query = format!(
             "{} {} FORMAT Arrow",
             query,
@@ -2273,10 +2473,14 @@ impl ClickHouseSourceExec {
             .process_http_response(response_result, query.as_str(), "run")
             .await?;
 
+        let wire_bytes = response_bytes.len();
         let batches = decode_arrow_ipc_blocking(client, response_bytes, query).await;
 
         trace!("Created async record batch stream");
-        Ok(Box::pin(futures::stream::iter(batches)))
+        Ok(SourcePage {
+            wire_bytes,
+            batches: Box::pin(futures::stream::iter(batches)),
+        })
     }
 
     pub fn extract_keyset_from_batch(
@@ -2306,6 +2510,13 @@ impl ClickHouseSourceExec {
 
         Ok(keyset_values)
     }
+}
+
+/// One page read from a ClickHouse source query.
+pub struct SourcePage {
+    /// Bytes of the HTTP response body the page was decoded from.
+    pub wire_bytes: usize,
+    pub batches: Pin<Box<dyn Stream<Item = arrow::error::Result<RecordBatch>> + Send>>,
 }
 
 /// Decodes a ClickHouse Arrow IPC response on the blocking pool, so a large page
@@ -2813,6 +3024,54 @@ impl ClickHouseClient {
         arrow::datatypes::Schema::new_with_metadata(fields, schema.metadata().clone())
     }
 
+    /// The `compact_decimals` sink option: re-declare each top-level
+    /// `decimal_arb(p > 76, s ≤ 76)` column as `decimal_arb(76, s)`, so it
+    /// lands in a native `Decimal(76, s)` column (what Mirror creates)
+    /// instead of failing the 76-digit cap. Values keep their scale; one with
+    /// more than `76 - s` integer digits fails the `Decimal256` conversion
+    /// with an error naming the column and the `coerce_to: string` remedy. A
+    /// column with a `coerce_to` directive or a native-int hint keeps its own
+    /// route.
+    pub fn cap_wide_decimal_arb(
+        schema: &arrow::datatypes::Schema,
+        directives: Option<&[streamling_config::ColumnDirective]>,
+    ) -> Result<arrow::datatypes::Schema, DataFusionError> {
+        use streamling_core::types::decimal_arb::DecimalArbType;
+        use streamling_core::types::decimal_arb_capability::MAX_CLICKHOUSE_DECIMAL_PRECISION;
+        let fields = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let Some((precision, scale)) = DecimalArbType::precision_scale_from_field(field)
+                else {
+                    return Ok(Arc::clone(field));
+                };
+                let keeps_own_route = precision <= MAX_CLICKHOUSE_DECIMAL_PRECISION
+                    || scale > MAX_CLICKHOUSE_DECIMAL_PRECISION
+                    || DecimalArbType::native_int_kind_from_field(field).is_some()
+                    || streamling_config::ColumnDirective::find(directives, field.name())
+                        .is_some_and(|d| d.coerces_to_string());
+                if keeps_own_route {
+                    return Ok(Arc::clone(field));
+                }
+                let capped = DecimalArbType::field(
+                    field.name(),
+                    MAX_CLICKHOUSE_DECIMAL_PRECISION,
+                    scale,
+                    field.is_nullable(),
+                )?;
+                let mut metadata = field.metadata().clone();
+                metadata.extend(capped.metadata().clone());
+                metadata.insert(COMPACT_DECIMALS_CAPPED_KEY.to_string(), "true".to_string());
+                Ok(Arc::new(capped.with_metadata(metadata)))
+            })
+            .collect::<Result<Vec<arrow::datatypes::FieldRef>, DataFusionError>>()?;
+        Ok(arrow::datatypes::Schema::new_with_metadata(
+            fields,
+            schema.metadata().clone(),
+        ))
+    }
+
     /// Normalize schema for ClickHouse Arrow IPC: convert view types to standard types
     fn normalize_schema_for_clickhouse(
         schema: &arrow::datatypes::Schema,
@@ -2880,8 +3139,8 @@ impl ClickHouseClient {
                 }
 
                 let normalized_type = match field.data_type() {
-                    DataType::Utf8View => DataType::Utf8,
-                    DataType::BinaryView => DataType::Binary,
+                    DataType::Utf8View => DataType::LargeUtf8,
+                    DataType::BinaryView => DataType::LargeBinary,
                     other => other.clone(),
                 };
 
@@ -2962,13 +3221,13 @@ impl ClickHouseClient {
                 let column = &batch.columns()[idx];
                 let original_field = &original_schema.fields()[idx];
                 match (original_field.data_type(), normalized_field.data_type()) {
-                    (DataType::Utf8View, DataType::Utf8) => {
-                        Ok(cast(column.as_ref(), &DataType::Utf8)
-                            .streamling_context("failed to cast Utf8View to Utf8")?)
+                    (DataType::Utf8View, DataType::LargeUtf8) => {
+                        Ok(cast(column.as_ref(), &DataType::LargeUtf8)
+                            .streamling_context("failed to cast Utf8View to LargeUtf8")?)
                     }
-                    (DataType::BinaryView, DataType::Binary) => {
-                        Ok(cast(column.as_ref(), &DataType::Binary)
-                            .streamling_context("failed to cast BinaryView to Binary")?)
+                    (DataType::BinaryView, DataType::LargeBinary) => {
+                        Ok(cast(column.as_ref(), &DataType::LargeBinary)
+                            .streamling_context("failed to cast BinaryView to LargeBinary")?)
                     }
                     // The FSB(32)+U256/I256 endian-flip arm is gone —
                     // no source produces those
@@ -4064,6 +4323,66 @@ mod tests {
         make_int64_batch_with_meta(n, None)
     }
 
+    #[tokio::test]
+    async fn emit_page_stops_before_the_next_chunk_once_shutdown_is_requested() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        // The emitter owns `tx`, so the channel closes when it returns.
+        let emitter = async move {
+            emit_page(
+                vec![make_int64_batch(100)],
+                10,
+                &tx,
+                &TaskWaitHandle::default(),
+                &shutdown_rx,
+                |b| b,
+            )
+            .await
+        };
+        let consumer = async {
+            rx.recv().await.expect("first chunk").expect("ok chunk");
+            shutdown_tx.send(true).expect("receiver alive");
+            let mut after_shutdown = 0;
+            while rx.recv().await.is_some() {
+                after_shutdown += 1;
+            }
+            after_shutdown
+        };
+        let (outcome, after_shutdown) = tokio::join!(emitter, consumer);
+
+        assert_eq!(outcome, PageEmission::ShutdownRequested);
+        // At most the chunk already in the channel plus the one blocked in
+        // `send` when the signal flipped — not the 9 left in the page.
+        assert!(
+            after_shutdown <= 2,
+            "{after_shutdown} chunks were emitted after shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn emit_page_sends_every_chunk_without_shutdown() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let outcome = emit_page(
+            vec![make_int64_batch(100)],
+            10,
+            &tx,
+            &TaskWaitHandle::default(),
+            &shutdown_rx,
+            |b| b,
+        )
+        .await;
+        drop(tx);
+
+        assert_eq!(outcome, PageEmission::Complete);
+        let mut chunks = 0;
+        while rx.recv().await.is_some() {
+            chunks += 1;
+        }
+        assert_eq!(chunks, 10);
+    }
+
     #[test]
     fn chunk_record_batch_splits_evenly() {
         let chunks = chunk_record_batch(make_int64_batch(10), 5);
@@ -4206,16 +4525,16 @@ mod tests {
         // Normalize the schema
         let normalized = ClickHouseClient::normalize_schema_for_clickhouse(&schema);
 
-        // Check that view types are converted
+        // Check that view types are converted to 64-bit Large* types (matching expand_views_at_output)
         assert_eq!(
             normalized.field(0).data_type(),
-            &DataType::Utf8,
-            "Utf8View should be converted to Utf8"
+            &DataType::LargeUtf8,
+            "Utf8View should be converted to LargeUtf8"
         );
         assert_eq!(
             normalized.field(1).data_type(),
-            &DataType::Binary,
-            "BinaryView should be converted to Binary"
+            &DataType::LargeBinary,
+            "BinaryView should be converted to LargeBinary"
         );
         assert_eq!(
             normalized.field(2).data_type(),
@@ -4227,6 +4546,155 @@ mod tests {
         assert_eq!(normalized.field(0).name(), "utf8_view_col");
         assert_eq!(normalized.field(1).name(), "binary_view_col");
         assert_eq!(normalized.field(2).name(), "regular_col");
+    }
+
+    #[test]
+    fn test_normalize_batch_for_clickhouse_casts_views_to_large_types() {
+        use arrow::array::{AsArray, BinaryViewArray, StringViewArray};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("text", DataType::Utf8View, true),
+            Field::new("raw", DataType::BinaryView, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringViewArray::from(vec![
+                    Some("0x1234567890abcdef_long_string"),
+                    None,
+                ])),
+                Arc::new(BinaryViewArray::from_iter(vec![
+                    Some(b"0123456789abcdef_long_bytes".as_slice()),
+                    None,
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let normalized_schema =
+            Arc::new(ClickHouseClient::normalize_schema_for_clickhouse(&schema));
+        let out =
+            ClickHouseClient::normalize_batch_for_clickhouse(&batch, &normalized_schema).unwrap();
+        assert_eq!(out.schema().field(0).data_type(), &DataType::LargeUtf8);
+        assert_eq!(out.schema().field(1).data_type(), &DataType::LargeBinary);
+        assert_eq!(
+            out.column(0).as_string::<i64>().value(0),
+            "0x1234567890abcdef_long_string"
+        );
+        assert!(out.column(0).is_null(1));
+        assert_eq!(
+            out.column(1).as_binary::<i64>().value(0),
+            b"0123456789abcdef_long_bytes"
+        );
+        assert!(out.column(1).is_null(1));
+    }
+
+    #[test]
+    fn test_normalize_batch_from_clickhouse_casts_strings_and_binaries_to_views() {
+        use arrow::array::{
+            Array, AsArray, BinaryArray, FixedSizeListArray, LargeStringArray, ListBuilder,
+            StringArray, StringBuilder,
+        };
+
+        let mut list_builder = ListBuilder::new(StringBuilder::new());
+        list_builder
+            .values()
+            .append_value("nested_topic_long_value");
+        list_builder.append(true);
+        list_builder.append_null();
+
+        let fsl_values: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("fixed_slot_a_long_value"),
+            Some("fixed_slot_b_long_value"),
+            None,
+            None,
+        ]));
+        let fsl = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Utf8, true)),
+            2,
+            fsl_values,
+            None,
+        )
+        .unwrap();
+
+        let ch_schema = Arc::new(Schema::new(vec![
+            Field::new("input", DataType::LargeUtf8, true),
+            Field::new("raw", DataType::Binary, true),
+            Field::new(
+                "tags",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ),
+            Field::new(
+                "pair",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Utf8, true)), 2),
+                true,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            ch_schema,
+            vec![
+                Arc::new(LargeStringArray::from(vec![
+                    Some("0x1234567890abcdef_calldata"),
+                    None,
+                ])),
+                Arc::new(BinaryArray::from_opt_vec(vec![
+                    Some(b"0123456789abcdef_raw".as_slice()),
+                    None,
+                ])),
+                Arc::new(list_builder.finish()),
+                Arc::new(fsl),
+            ],
+        )
+        .unwrap();
+
+        let target = Arc::new(Schema::new(vec![
+            Field::new("input", DataType::Utf8View, true),
+            Field::new("raw", DataType::BinaryView, true),
+            Field::new(
+                "tags",
+                DataType::List(Arc::new(Field::new("element", DataType::Utf8View, true))),
+                true,
+            ),
+            Field::new(
+                "pair",
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("element", DataType::Utf8View, true)),
+                    2,
+                ),
+                true,
+            ),
+        ]));
+
+        let out = ClickHouseClient::normalize_batch_from_clickhouse(&batch, &target).unwrap();
+        assert_eq!(out.schema().field(0).data_type(), &DataType::Utf8View);
+        assert_eq!(out.schema().field(1).data_type(), &DataType::BinaryView);
+        assert_eq!(
+            out.column(0).as_string_view().value(0),
+            "0x1234567890abcdef_calldata"
+        );
+        assert!(out.column(0).is_null(1));
+        assert_eq!(
+            out.column(1).as_binary_view().value(0),
+            b"0123456789abcdef_raw"
+        );
+        assert!(out.column(1).is_null(1));
+        let list = out.column(2).as_list::<i32>();
+        assert_eq!(
+            list.values().as_string_view().value(0),
+            "nested_topic_long_value"
+        );
+        assert!(list.is_null(1));
+        let pair = out.column(3).as_fixed_size_list();
+        assert_eq!(
+            pair.values().as_string_view().value(0),
+            "fixed_slot_a_long_value"
+        );
+        assert_eq!(
+            pair.values().as_string_view().value(1),
+            "fixed_slot_b_long_value"
+        );
+        assert!(pair.values().is_null(2));
     }
 
     #[test]
@@ -5445,6 +5913,7 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
 
         let arrow_bytes = create_test_arrow_ipc_bytes(&[1, 2, 3]);
+        let response_len = arrow_bytes.len();
         let _mock = server
             .mock("GET", "/")
             .match_query(mockito::Matcher::Any)
@@ -5457,7 +5926,12 @@ mod tests {
         let result = ClickHouseSourceExec::run(client, "SELECT id FROM test_table", None).await;
         assert!(result.is_ok(), "run() should succeed with valid Arrow IPC");
 
-        let mut stream = result.unwrap();
+        let page = result.unwrap();
+        assert_eq!(
+            page.wire_bytes, response_len,
+            "wire bytes = response body length"
+        );
+        let mut stream = page.batches;
         let mut row_count = 0;
         while let Some(batch_result) = stream.next().await {
             let batch = batch_result.expect("batch should be valid");
@@ -5601,6 +6075,7 @@ mod tests {
             sink_params: None,
             metric_metadata_id: "test_metric".to_string(),
             scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
+            checkpoint_control: None,
         };
 
         let session = SessionContext::new();
@@ -5618,6 +6093,127 @@ mod tests {
             source_exec.split.args, initial_split_args,
             "scan should seed execution split with initial start args"
         );
+    }
+
+    /// A standalone source over a mock ClickHouse whose every query returns the
+    /// single key `5`: the max-key probe, the count probe and the one page.
+    async fn terminal_checkpoint_source(
+        server: &mut mockito::Server,
+        control: CheckpointControl,
+    ) -> (Arc<dyn ExecutionPlan>, Arc<ClickHouseSourceStateStore>) {
+        use datafusion::execution::context::SessionContext;
+        use streamling_state::StateOperatorBackendFactory;
+        use streamling_state::in_memory::InMemoryStateOperatorBackendFactory;
+
+        server
+            .mock("GET", "/")
+            .match_query(mockito::Matcher::Any)
+            .with_status(200)
+            .with_body(create_test_arrow_ipc_bytes(&[5]))
+            .create_async()
+            .await;
+        let state_store = Arc::new(ClickHouseSourceStateStore {
+            reference_name: "terminal_source".to_string(),
+            state_backend: InMemoryStateOperatorBackendFactory::new()
+                .expect("in-memory state backend factory")
+                .create::<ClickHouseSourceSplit>("terminal_ns"),
+        });
+        let provider = ClickHouseTableProvider {
+            reference_name: "terminal_source".to_string(),
+            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            client: create_test_client(&server.url()),
+            source_params: Some(SourceParams {
+                query_builder: ClickHouseQueryBuilder::of(
+                    "test_table".to_string(),
+                    vec!["id".to_string()],
+                    None,
+                    Some(ClickHousePaginationConfig {
+                        sorting_keys: vec!["id".to_string()],
+                        page_size: 1000,
+                    }),
+                ),
+                sorting_keys: vec!["id".to_string()],
+                initial_split_args: vec![],
+                state_store: state_store.clone(),
+                datafusion_buffer_size: 16,
+                record_batch_size: 1000,
+                sort_key_range: Some(1_000_000),
+                table_name: "test_table".to_string(),
+                has_persisted_split: false,
+                dedup_version_column: None,
+                project_out_version_index: None,
+            }),
+            sink_params: None,
+            metric_metadata_id: "terminal_metric".to_string(),
+            scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
+            checkpoint_control: None,
+        }
+        .with_checkpoint_control(control);
+        let plan = provider
+            .scan(&SessionContext::new().state(), None, &[], None)
+            .await
+            .expect("scan should succeed");
+        (plan, state_store)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn completed_scan_persists_the_final_split_only_once_the_terminal_epoch_finalizes() {
+        use streamling_core::checkpoints::checkpoint_management::{
+            CheckpointCoordinator, send_checkpoint_ack,
+        };
+        const SINK: &str = "ch_terminal_sink";
+        let mut coordinator = CheckpointCoordinator::with_timeout(300);
+        coordinator.start(3600, vec![SINK.to_string()]);
+        let control = coordinator.control();
+        let mut server = mockito::Server::new_async().await;
+        let (plan, state_store) = terminal_checkpoint_source(&mut server, control.clone()).await;
+        let mut stream = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute should succeed");
+
+        // The sink holds back its acks until the stream stalls on them.
+        let mut markers = Vec::new();
+        while let Ok(next) = tokio::time::timeout(Duration::from_millis(500), stream.next()).await {
+            let batch = next
+                .expect("the stream ended without waiting on the terminal epoch")
+                .expect("batch");
+            markers.extend(
+                extract_checkpoint_messages(batch.schema().metadata())
+                    .into_iter()
+                    .filter(|message| matches!(message, CheckpointMessage::Marker { .. })),
+            );
+        }
+        assert!(
+            !markers.is_empty(),
+            "the terminal marker must reach the sink"
+        );
+        assert!(
+            state_store.load_split().await.is_none(),
+            "nothing may be persisted before the sinks ack the terminal epoch"
+        );
+
+        for marker in markers {
+            if let CheckpointMessage::Marker { epoch, .. } = marker {
+                send_checkpoint_ack(epoch, SINK);
+            }
+        }
+        while let Some(batch) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("the stream must end once the terminal epoch finalizes")
+        {
+            batch.expect("batch");
+        }
+        let persisted = state_store
+            .load_split()
+            .await
+            .expect("the scan-end split must be persisted");
+        assert!(
+            persisted.range_start().expect("a range_start") > 5,
+            "the persisted cursor must be past max_key 5, got {:?}",
+            persisted.range_start()
+        );
+        coordinator.stop().await;
     }
 
     #[tokio::test]
@@ -5654,7 +6250,10 @@ mod tests {
         for _ in 0..max_test_attempts {
             match ClickHouseSourceExec::run(client.clone(), "SELECT id FROM test_table", None).await
             {
-                Ok(mut stream) => {
+                Ok(SourcePage {
+                    batches: mut stream,
+                    ..
+                }) => {
                     query_retry_attempts = 0;
                     query_retry_backoff_ms = 100;
 
@@ -6114,6 +6713,51 @@ mod tests {
             "flushed batch must carry epoch 42 marker"
         );
     }
+
+    #[test]
+    fn marker_splits_finalizer_persists_marker_time_split_not_live_cursor() {
+        fn split_at(start: i64) -> ClickHouseSourceSplit {
+            ClickHouseSourceSplit {
+                sorting_keys: vec!["block_number".to_string()],
+                args: vec![ScalarValue::Int64(Some(start))],
+            }
+        }
+        let marker = |e: u64| CheckpointMessage::Marker {
+            epoch: CheckpointEpoch(e),
+            created_at_ms: 0,
+        };
+        let mut splits = MarkerSplits::default();
+        let mut live = split_at(100);
+        splits.record(&[marker(1)], &live);
+        live.update_args(vec![ScalarValue::Int64(Some(300))]);
+        splits.record(
+            &[marker(2), CheckpointMessage::Finalizer(CheckpointEpoch(0))],
+            &live,
+        );
+        live.update_args(vec![ScalarValue::Int64(Some(500))]);
+        assert_eq!(live.range_start(), Some(500));
+
+        // The old code saved the live cursor (500) on Finalizer(1).
+        assert_eq!(
+            splits.take_for_finalizer(1).and_then(|s| s.range_start()),
+            Some(100)
+        );
+        assert!(
+            splits.take_for_finalizer(1).is_none(),
+            "snapshot is taken once"
+        );
+
+        // A Finalizer with no snapshot saves nothing and prunes older epochs.
+        assert!(splits.take_for_finalizer(7).is_none());
+        assert!(
+            splits.take_for_finalizer(2).is_none(),
+            "epoch 2 pruned by Finalizer(7)"
+        );
+
+        // Finalizers alone record nothing.
+        splits.record(&[CheckpointMessage::Finalizer(CheckpointEpoch(9))], &live);
+        assert!(splits.take_for_finalizer(9).is_none());
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -6535,19 +7179,22 @@ pub fn clickhouse_decimal_to_decimal_arb(
 }
 
 /// Rebuild a ClickHouse column (`source` describes it) so that every
-/// `decimal_arb` or retired wide-int leaf `target` declares, at any depth
-/// under lists and structs, holds the target's encoding. A `decimal_arb` leaf
-/// arrives as native `UInt256`/`Int256` (hinted targets), `Decimal(p, s)` or
-/// decimal text. Struct fields are reordered to the target's order, matched by
-/// name. Containers on a changed path adopt the target's field, so the item vs
-/// element naming and widened nullability match the target.
-/// `None` when nothing below `target` needs converting or reordering.
+/// `decimal_arb`, retired wide-int, or `Utf8View`/`BinaryView` leaf `target`
+/// declares, at any depth under lists and structs, holds the target's encoding.
+/// A `decimal_arb` leaf arrives as native `UInt256`/`Int256` (hinted targets),
+/// `Decimal(p, s)` or decimal text; a view target arrives as `Utf8`/`LargeUtf8`
+/// or `Binary`/`LargeBinary`. Struct fields are reordered to the target's
+/// order, matched by name. Containers on a changed path adopt the target's
+/// field, so the item vs element naming and widened nullability match the
+/// target. `None` when nothing below `target` needs converting or reordering.
 fn clickhouse_column_to_target(
     column: &ArrayRef,
     source: &arrow::datatypes::Field,
     target: &FieldRef,
 ) -> streamling_core::error::Result<Option<(ArrayRef, FieldRef)>> {
-    use arrow::array::{Array, AsArray, LargeListArray, ListArray, StructArray};
+    use arrow::array::{
+        Array, AsArray, FixedSizeListArray, LargeListArray, ListArray, StructArray,
+    };
     use arrow::datatypes::{DataType, Field};
     use streamling_core::types::decimal_arb::DecimalArbType;
     use streamling_core::types::decimal_arb_legacy::legacy_wide_int_kind;
@@ -6580,6 +7227,18 @@ fn clickhouse_column_to_target(
     }
 
     let rebuilt: ArrayRef = match (column.data_type(), target.data_type()) {
+        (DataType::Utf8 | DataType::LargeUtf8, DataType::Utf8View)
+        | (DataType::Binary | DataType::LargeBinary, DataType::BinaryView) => {
+            arrow::compute::cast(column.as_ref(), target.data_type()).map_err(|e| {
+                streamling_err!(
+                    "column '{}': failed to cast {:?} to {:?}: {}",
+                    target.name(),
+                    column.data_type(),
+                    target.data_type(),
+                    e
+                )
+            })?
+        }
         (DataType::List(s), DataType::List(t)) => {
             let list = column.as_list::<i32>();
             let Some((values, child)) = clickhouse_column_to_target(list.values(), s, t)? else {
@@ -6600,6 +7259,18 @@ fn clickhouse_column_to_target(
             Arc::new(LargeListArray::try_new(
                 child,
                 list.offsets().clone(),
+                values,
+                list.nulls().cloned(),
+            )?)
+        }
+        (DataType::FixedSizeList(s, size), DataType::FixedSizeList(t, _)) => {
+            let list = column.as_fixed_size_list();
+            let Some((values, child)) = clickhouse_column_to_target(list.values(), s, t)? else {
+                return Ok(None);
+            };
+            Arc::new(FixedSizeListArray::try_new(
+                child,
+                *size,
                 values,
                 list.nulls().cloned(),
             )?)
@@ -7577,6 +8248,7 @@ mod pr37_adversarial_connector_tests {
             input.clone(),
             &schema,
             None,
+            false,
         ) {
             Ok(projected) => projected,
             Err(_) => return,
@@ -7672,5 +8344,174 @@ mod pr37_adversarial_connector_tests {
                 assert!(decoded.is_null(1));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod compact_decimals_tests {
+    use super::*;
+    use arrow::array::{Array, Decimal256Array, LargeBinaryArray, StringArray};
+    use arrow::datatypes::{DataType, Schema};
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::physical_plan::collect;
+    use datafusion::prelude::SessionContext;
+    use std::str::FromStr;
+    use streamling_config::{CoercionTarget, ColumnDirective};
+    use streamling_core::types::decimal_arb::{DecimalArbType, DecimalArbValue, NativeIntKind};
+    use streamling_core::types::decimal_arb_capability::{
+        ConnectorKind, validate_pipeline_decimal_arb,
+    };
+
+    fn amount_batch(values: &[&str]) -> (SchemaRef, RecordBatch) {
+        let schema = Arc::new(Schema::new(vec![
+            DecimalArbType::field("amount", 100, 18, true).unwrap(),
+        ]));
+        let bytes: Vec<Vec<u8>> = values
+            .iter()
+            .map(|v| {
+                DecimalArbValue::from_str(v)
+                    .unwrap()
+                    .to_canonical_bytes_at_scale(18)
+            })
+            .collect();
+        let array = LargeBinaryArray::from(bytes.iter().map(|b| b.as_slice()).collect::<Vec<_>>());
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array)]).unwrap();
+        (schema, batch)
+    }
+
+    async fn write_form(values: &[&str]) -> Result<RecordBatch> {
+        write_form_with(values, None).await
+    }
+
+    async fn write_form_with(
+        values: &[&str],
+        directives: Option<&[ColumnDirective]>,
+    ) -> Result<RecordBatch> {
+        let (schema, batch) = amount_batch(values);
+        let capped = Arc::new(ClickHouseClient::cap_wide_decimal_arb(&schema, directives)?);
+        let input: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None)?;
+        let context = SessionContext::new();
+        let projected = build_decimal_arb_projection_for_clickhouse(
+            &context.state(),
+            input,
+            &capped,
+            directives,
+            true,
+        )?;
+        Ok(collect(projected, context.task_ctx()).await?.remove(0))
+    }
+
+    #[test]
+    fn caps_wide_decimal_arb_and_keeps_other_routes() {
+        let hinted = DecimalArbType::with_native_int_kind(
+            DecimalArbType::field("wide_int", 100, 0, false).unwrap(),
+            NativeIntKind::I256,
+        )
+        .unwrap();
+        let schema = Schema::new(vec![
+            DecimalArbType::field("amount", 100, 18, true).unwrap(),
+            DecimalArbType::field("narrow", 30, 2, false).unwrap(),
+            DecimalArbType::field("coerced", 100, 18, false).unwrap(),
+            DecimalArbType::field("tiny", 100, 80, false).unwrap(),
+            hinted,
+        ]);
+        let directives = [ColumnDirective {
+            name: "coerced".into(),
+            coerce_to: Some(CoercionTarget::String),
+        }];
+        let capped = ClickHouseClient::cap_wide_decimal_arb(&schema, Some(&directives)).unwrap();
+        let declared = |name: &str| {
+            DecimalArbType::precision_scale_from_field(capped.field_with_name(name).unwrap())
+                .unwrap()
+        };
+        assert_eq!(declared("amount"), (76, 18));
+        assert!(capped.field_with_name("amount").unwrap().is_nullable());
+        assert_eq!(declared("narrow"), (30, 2));
+        assert_eq!(declared("coerced"), (100, 18));
+        assert_eq!(
+            declared("tiny"),
+            (100, 80),
+            "scale above 76 still fails validation"
+        );
+        assert_eq!(declared("wide_int"), (100, 0));
+        assert!(
+            validate_pipeline_decimal_arb(
+                &Arc::new(Schema::new(vec![
+                    capped.field_with_name("amount").unwrap().clone()
+                ])),
+                ConnectorKind::ClickHouse,
+                &[],
+            )
+            .is_ok(),
+            "the capped column passes the ClickHouse rule without a directive"
+        );
+    }
+
+    #[tokio::test]
+    async fn capped_column_writes_decimal_76_with_values_unchanged() {
+        let out = write_form(&["5", "1.5", "0.123456789012345678"])
+            .await
+            .unwrap();
+        assert_eq!(
+            out.schema().field(0).data_type(),
+            &DataType::Decimal256(76, 18)
+        );
+        let col = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal256Array>()
+            .unwrap();
+        let rendered: Vec<String> = (0..col.len()).map(|i| col.value_as_string(i)).collect();
+        assert_eq!(
+            rendered,
+            [
+                "5.000000000000000000",
+                "1.500000000000000000",
+                "0.123456789012345678"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn value_above_58_integer_digits_fails_instead_of_truncating() {
+        let too_wide = format!("1{}", "0".repeat(58));
+        let err = write_form(&[too_wide.as_str()]).await.unwrap_err();
+        assert!(err.to_string().contains(&too_wide[..10]), "{err}");
+    }
+
+    #[tokio::test]
+    async fn coerce_to_string_writes_compact_text_for_any_width() {
+        let wide = format!("1{}.5", "0".repeat(58));
+        let directives = [ColumnDirective {
+            name: "amount".into(),
+            coerce_to: Some(CoercionTarget::String),
+        }];
+        let out = write_form_with(&["5", "1.5", wide.as_str()], Some(&directives))
+            .await
+            .unwrap();
+        assert_eq!(out.schema().field(0).data_type(), &DataType::Utf8);
+        let col = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let rendered: Vec<&str> = (0..col.len()).map(|i| col.value(i)).collect();
+        assert_eq!(rendered, ["5", "1.5", wide.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn capped_overflow_names_column_and_coerce_to_remedy() {
+        let too_wide = format!("1{}", "0".repeat(58));
+        let err = write_form(&[too_wide.as_str()]).await.unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("column 'amount'"), "{message}");
+        assert!(
+            message.contains(
+                "compact_decimals stores it as Decimal(76, 18), which holds at most 58 integer \
+                 digits; set `coerce_to: string` on this column to keep wider values"
+            ),
+            "{message}"
+        );
     }
 }

@@ -99,23 +99,14 @@ pub struct StateBackendConfig {
 impl StateBackendConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         match self.backend_type {
-            StateBackendType::Postgres => {
-                if self.postgres.is_none() {
-                    return Err(ConfigError::Message(
-                        "Postgres backend type requires postgres configuration".to_string(),
-                    ));
-                }
-            }
-            StateBackendType::Sqlite => {
-                if self.sqlite.is_none() {
-                    return Err(ConfigError::Message(
-                        "Sqlite backend type requires sqlite configuration".to_string(),
-                    ));
-                }
-            }
-            _ => {}
+            StateBackendType::Postgres if self.postgres.is_none() => Err(ConfigError::Message(
+                "Postgres backend type requires postgres configuration".to_string(),
+            )),
+            StateBackendType::Sqlite if self.sqlite.is_none() => Err(ConfigError::Message(
+                "Sqlite backend type requires sqlite configuration".to_string(),
+            )),
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -884,6 +875,13 @@ pub struct ExternalHttpHandlerConfig {
     pub trigger_max_count: u32,
     pub operator_timeout_sec: u32,
     pub buffer_size: u32,
+    /// Refuse webhook/handler destinations that are, or resolve to, private or
+    /// internal addresses (loopback, RFC 1918, link-local, ...).
+    #[serde(default)]
+    pub block_private_destinations: bool,
+    /// Exact hostnames exempt from `block_private_destinations`.
+    #[serde(default, deserialize_with = "deserialize_string_list")]
+    pub allowed_private_hosts: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -894,7 +892,7 @@ pub struct WasmScriptConfig {
     pub runtime_wasm_file_path: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct PluginConfig {
     pub path: Option<String>,
     #[serde(default = "default_plugin_channel_capacity")]
@@ -907,6 +905,35 @@ pub struct PluginConfig {
     pub side_output_ids: Vec<String>,
     #[serde(default)]
     pub side_output_options: HashMap<String, HashMap<String, String>>,
+}
+
+// Plugin options are opaque to the host and may be credentials, so `Debug`
+// prints the option names only.
+impl std::fmt::Debug for PluginConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        fn option_names(
+            options: &HashMap<String, HashMap<String, String>>,
+        ) -> std::collections::BTreeMap<&str, std::collections::BTreeSet<&str>> {
+            options
+                .iter()
+                .map(|(id, options)| (id.as_str(), options.keys().map(String::as_str).collect()))
+                .collect()
+        }
+        f.debug_struct("PluginConfig")
+            .field("path", &self.path)
+            .field("channel_capacity", &self.channel_capacity)
+            .field("preprocessor_ids", &self.preprocessor_ids)
+            .field(
+                "preprocessor_option_names",
+                &option_names(&self.preprocessor_options),
+            )
+            .field("side_output_ids", &self.side_output_ids)
+            .field(
+                "side_output_option_names",
+                &option_names(&self.side_output_options),
+            )
+            .finish()
+    }
 }
 
 fn default_plugin_channel_capacity() -> u32 {
@@ -1026,6 +1053,7 @@ pub struct AppConfig {
     // Some supported sinks will stop polling after this many records have been processed
     pub num_records_before_stop: Option<u64>,
     pub checkpoint_interval_sec: u64,
+    pub checkpoint_timeout_sec: u64,
     #[serde(default)]
     pub enforce_primary_keys: bool,
     pub state_backend: StateBackendConfig,
@@ -1475,6 +1503,130 @@ mod tests {
         let config = result.expect("test body panicked");
         assert_eq!(config.clickhouse_sink.batch_size, 250_000);
         assert_eq!(config.clickhouse_sink.batch_flush_interval, "500ms");
+    }
+
+    #[test]
+    fn plugin_config_debug_shows_option_names_but_not_values() {
+        let config = PluginConfig {
+            path: None,
+            channel_capacity: 50,
+            preprocessor_ids: vec!["enricher".to_string()],
+            preprocessor_options: HashMap::from([(
+                "enricher".to_string(),
+                HashMap::from([("api_key".to_string(), "preprocessor-secret".to_string())]),
+            )]),
+            side_output_ids: vec!["dlq".to_string()],
+            side_output_options: HashMap::from([(
+                "dlq".to_string(),
+                HashMap::from([("password".to_string(), "side-output-secret".to_string())]),
+            )]),
+        };
+
+        let logged = format!("{config:?}");
+
+        for secret in ["preprocessor-secret", "side-output-secret"] {
+            assert!(!logged.contains(secret), "{secret} leaked: {logged}");
+        }
+        for name in ["enricher", "api_key", "dlq", "password"] {
+            assert!(logged.contains(name), "{name} missing: {logged}");
+        }
+    }
+
+    /// Preprocessor options are documented as settable per preprocessor id via
+    /// env vars; the id and key segments must arrive lowercased and intact.
+    #[test]
+    fn preprocessor_options_are_env_overridable() {
+        let _guard = env_guard();
+
+        const NAME: &str = "STREAMLING__PLUGIN__PREPROCESSOR_OPTIONS__SUBGRAPH_ENTITY_PREPROCESSOR__TOPOLOGY_RESPONSE_TIMEOUT_SECS";
+        let previous = std::env::var(NAME).ok();
+
+        // SAFETY: we hold ENV_LOCK, serializing all env-var mutation in this test module.
+        unsafe {
+            std::env::set_var(NAME, "600");
+        }
+
+        let result = std::panic::catch_unwind(|| {
+            AppConfig::load().expect("embedded defaults plus env overrides must load")
+        });
+
+        // SAFETY: see above.
+        unsafe {
+            match previous {
+                Some(v) => std::env::set_var(NAME, v),
+                None => std::env::remove_var(NAME),
+            }
+        }
+
+        let config = result.expect("test body panicked");
+        assert_eq!(
+            config
+                .plugin
+                .preprocessor_options
+                .get("subgraph_entity_preprocessor")
+                .and_then(|options| options.get("topology_response_timeout_secs")),
+            Some(&"600".to_string())
+        );
+    }
+
+    #[test]
+    fn external_http_handler_private_destination_guard_defaults_off() {
+        let config = base_app_config();
+        assert!(!config.external_http_handler.block_private_destinations);
+        assert!(
+            config
+                .external_http_handler
+                .allowed_private_hosts
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn external_http_handler_private_destination_guard_env_overridable() {
+        let _guard = env_guard();
+
+        let vars = [
+            (
+                "STREAMLING__EXTERNAL_HTTP_HANDLER__BLOCK_PRIVATE_DESTINATIONS",
+                "true",
+            ),
+            (
+                "STREAMLING__EXTERNAL_HTTP_HANDLER__ALLOWED_PRIVATE_HOSTS",
+                "a.internal, b.internal",
+            ),
+        ];
+        let previous: Vec<_> = vars
+            .iter()
+            .map(|(name, _)| (*name, std::env::var(name).ok()))
+            .collect();
+
+        // SAFETY: we hold ENV_LOCK, serializing all env-var mutation in this test module.
+        unsafe {
+            for (name, value) in vars {
+                std::env::set_var(name, value);
+            }
+        }
+
+        let result = std::panic::catch_unwind(|| {
+            AppConfig::load().expect("embedded defaults plus env overrides must load")
+        });
+
+        // SAFETY: see above.
+        unsafe {
+            for (name, value) in previous {
+                match value {
+                    Some(v) => std::env::set_var(name, v),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+
+        let config = result.expect("test body panicked");
+        assert!(config.external_http_handler.block_private_destinations);
+        assert_eq!(
+            config.external_http_handler.allowed_private_hosts,
+            vec!["a.internal", "b.internal"]
+        );
     }
 
     /// A typo in the interval env var must fail startup, not survive until the
@@ -1928,6 +2080,7 @@ coerce_to: bigint_truncated
         // Overridden key wins; unspecified keys still come from the embedded baseline.
         assert_eq!(config.application_id, "from_file");
         assert_eq!(config.checkpoint_interval_sec, 5);
+        assert_eq!(config.checkpoint_timeout_sec, 300);
     }
 
     /// Environment variables win over both the external file and the embedded baseline

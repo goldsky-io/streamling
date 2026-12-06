@@ -1,5 +1,5 @@
 use crate::checkpoints::checkpoint_management::{
-    CHECKPOINT_COORDINATOR_CHANNEL, CheckpointEpoch, CheckpointMessage,
+    CHECKPOINT_COORDINATOR_CHANNEL, CheckpointControl, CheckpointEpoch, CheckpointMessage,
     enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages, now_ms,
     report_marker_at_sink,
 };
@@ -41,6 +41,7 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use streamling_plugin::{PluginCheckpointEpoch, PluginMsg};
 use tracing::log::trace;
 use tracing::{debug, error, info, warn};
@@ -91,6 +92,14 @@ struct PluginSourceExec {
     internal_buffer_size: u32,
     metric_metadata_id: String,
     scope: Arc<crate::shutdown::ComponentScope>,
+    /// Present under the drain policy: on shutdown each partition runs the
+    /// terminal checkpoint through its plugin before ending its stream.
+    checkpoint_control: Option<CheckpointControl>,
+    /// The process-wide shutdown signal; a field so tests can flip their own.
+    shutdown: watch::Receiver<bool>,
+    /// Bound on the whole terminal exchange (marker round trip, sink acks,
+    /// finalizer round trip), measured from when shutdown is observed.
+    terminal_timeout: Duration,
 }
 
 impl PluginSourceExec {
@@ -101,6 +110,7 @@ impl PluginSourceExec {
         internal_buffer_size: u32,
         metric_metadata_id: String,
         scope: Arc<crate::shutdown::ComponentScope>,
+        checkpoint_control: Option<CheckpointControl>,
     ) -> Self {
         let cached_properties = Self::compute_properties(schema.clone(), instances.len());
         Self {
@@ -111,6 +121,9 @@ impl PluginSourceExec {
             internal_buffer_size,
             metric_metadata_id,
             scope,
+            checkpoint_control,
+            shutdown: crate::shutdown::subscribe(),
+            terminal_timeout: crate::shutdown::terminal_checkpoint_finalize_timeout(),
         }
     }
 
@@ -125,6 +138,23 @@ impl PluginSourceExec {
             },
         )
     }
+}
+
+/// A partition's terminal checkpoint, begun when shutdown is observed.
+///
+/// The plugin owns the source position, so the terminal epoch has to make the
+/// same round trip a timer epoch does: the Marker goes into the plugin, which
+/// snapshots its position and echoes the Marker after the data it covers; the
+/// sinks ack it; the coordinator's Finalizer goes into the plugin, which
+/// persists the position and echoes the Finalizer for downstream operators.
+struct TerminalCheckpoint {
+    epoch: u64,
+    deadline: tokio::time::Instant,
+    /// The plugin echoed the Marker and it was sent downstream. Data the
+    /// plugin emits after it belongs to no epoch that will finalize, so it is
+    /// dropped and replays on restart.
+    marker_sent: bool,
+    dropped_batches: u64,
 }
 
 impl DisplayAs for PluginSourceExec {
@@ -193,10 +223,15 @@ impl ExecutionPlan for PluginSourceExec {
         let metrics_receiver = instance.channels.metrics.receiver.clone();
         let metrics_recorder = get_metrics_recorder();
         let metric_metadata_id = self.metric_metadata_id.clone();
+        let input_bytes_recorder = metrics_recorder.clone();
+        let input_bytes_id = metric_metadata_id.clone();
         let plugin_label = instance.key.clone();
         let forwarder_scope = self.scope.clone();
         let projection = self.projection.clone();
         let schema_for_flush = self.schema.clone();
+        let checkpoint_control = self.checkpoint_control.clone();
+        let shutdown_rx = self.shutdown.clone();
+        let terminal_timeout = self.terminal_timeout;
 
         builder.spawn(async move {
             // PostPlugin-stage scope: exits on channel disconnect at plugin
@@ -222,28 +257,70 @@ impl ExecutionPlan for PluginSourceExec {
             // producing and ends its stream (front-to-back drain), instead of
             // emitting until the watchdog hard-exits. The plugin process itself
             // keeps running until the run loop sends Terminate AFTER the sinks
-            // drain — here we only stop forwarding: drain the messages the
-            // plugin had already emitted at signal time (a snapshot, so a
-            // still-producing plugin cannot pin the drain), then end the
-            // stream so downstream sinks see stream-end and flush.
-            let shutdown_rx = crate::shutdown::subscribe();
+            // drain — here we only stop forwarding.
+            //
+            // With a checkpoint control (drain policy) the stream first runs
+            // the terminal checkpoint through the plugin, so the restart
+            // resumes from the shutdown point instead of the last timer epoch.
+            // Without one, or when the exchange outlives its deadline, drain
+            // the messages the plugin had already emitted at signal time (a
+            // snapshot, so a still-producing plugin cannot pin the drain),
+            // then end the stream so downstream sinks see stream-end and flush.
+            //
             // Some(n) once shutdown was observed: at most n more messages are
             // forwarded before the stream ends.
             let mut drain_remaining: Option<usize> = None;
+            let mut terminal: Option<TerminalCheckpoint> = None;
 
             'outer: loop {
                 loop {
                     let dispatcher_exited = instance_exit.has_exited();
-                    if drain_remaining.is_none() && *shutdown_rx.borrow() {
-                        let in_flight = plugin_output_receiver.len();
-                        info!(
-                            "PluginSourceExec: shutdown requested; draining {} in-flight plugin message(s), then ending stream",
-                            in_flight
-                        );
-                        drain_remaining = Some(in_flight);
+                    if drain_remaining.is_none() && terminal.is_none() && *shutdown_rx.borrow() {
+                        if let Some(control) = &checkpoint_control {
+                            let epoch = control.begin_terminal_checkpoint();
+                            info!(
+                                "PluginSourceExec: shutdown requested; sending terminal checkpoint epoch {} to plugin {}",
+                                epoch.0, plugin_label
+                            );
+                            epoch_created_at.insert(epoch.0, now_ms());
+                            crate::plugin::send_to_plugin(
+                                &plugin_input_sender,
+                                NonExhaustive::new(PluginMsg::CheckpointMarker {
+                                    epoch: PluginCheckpointEpoch(epoch.0),
+                                }),
+                                &plugin_label,
+                                &instance_exit,
+                            )
+                            .await?;
+                            terminal = Some(TerminalCheckpoint {
+                                epoch: epoch.0,
+                                deadline: tokio::time::Instant::now() + terminal_timeout,
+                                marker_sent: false,
+                                dropped_batches: 0,
+                            });
+                        } else {
+                            let in_flight = plugin_output_receiver.len();
+                            info!(
+                                "PluginSourceExec: shutdown requested; draining {} in-flight plugin message(s), then ending stream",
+                                in_flight
+                            );
+                            drain_remaining = Some(in_flight);
+                        }
                     }
                     if drain_remaining == Some(0) {
                         break 'outer;
+                    }
+                    if let Some(t) = &terminal {
+                        if tx.is_closed() {
+                            break 'outer;
+                        }
+                        if tokio::time::Instant::now() >= t.deadline {
+                            warn!(
+                                "PluginSourceExec: terminal checkpoint epoch {} for plugin {} did not complete within {:?} (marker sent downstream: {}); ending stream, the tail replays on restart",
+                                t.epoch, plugin_label, terminal_timeout, t.marker_sent
+                            );
+                            break 'outer;
+                        }
                     }
                     if !plugin_output_receiver.is_empty() {
                         if let Some(n) = drain_remaining.as_mut() {
@@ -251,8 +328,22 @@ impl ExecutionPlan for PluginSourceExec {
                         }
                         if let Ok(message) = plugin_output_receiver.recv() {
                             match message.into_enum() {
+                                Ok(PluginMsg::NextBatch { .. })
+                                    if terminal.as_ref().is_some_and(|t| t.marker_sent) =>
+                                {
+                                    if let Some(t) = terminal.as_mut() {
+                                        t.dropped_batches += 1;
+                                    }
+                                }
                                 Ok(PluginMsg::NextBatch { data }) => {
                                     let mut record_batch: RecordBatch = data.into();
+                                    // Sized before the projection: a plugin has no wire bytes,
+                                    // and the full row is what it read.
+                                    input_bytes_recorder.record_data_bytes(
+                                        "input_bytes_delta",
+                                        &record_batch,
+                                        &input_bytes_id,
+                                    );
                                     // The plugin emits full rows; apply the scan's column
                                     // projection so batches match the declared (projected)
                                     // schema. `RecordBatch::project` preserves schema
@@ -325,6 +416,23 @@ impl ExecutionPlan for PluginSourceExec {
                                         epoch: CheckpointEpoch(epoch.0),
                                         created_at_ms,
                                     });
+                                    // Sent now rather than on the next batch:
+                                    // batches after it are dropped.
+                                    if let Some(t) = terminal.as_mut()
+                                        && t.epoch == epoch.0
+                                    {
+                                        flush_checkpoint_buffer_on_empty_batch(
+                                            &tx,
+                                            &schema_for_flush,
+                                            &mut checkpoint_buffer,
+                                        )
+                                        .await;
+                                        t.marker_sent = true;
+                                        info!(
+                                            "PluginSourceExec: terminal checkpoint epoch {} marker sent downstream for plugin {}; awaiting finalization",
+                                            t.epoch, plugin_label
+                                        );
+                                    }
                                 }
                                 Ok(PluginMsg::CheckpointFinalizer { epoch }) => {
                                     debug!(
@@ -334,6 +442,18 @@ impl ExecutionPlan for PluginSourceExec {
                                     checkpoint_buffer.push(CheckpointMessage::Finalizer(
                                         CheckpointEpoch(epoch.0),
                                     ));
+                                    // The plugin persisted the terminal
+                                    // position; the flush after the loop
+                                    // carries this Finalizer downstream.
+                                    if let Some(t) = &terminal
+                                        && t.epoch == epoch.0
+                                    {
+                                        info!(
+                                            "PluginSourceExec: terminal checkpoint epoch {} finalized by plugin {} ({} batch(es) after the marker dropped); ending stream",
+                                            t.epoch, plugin_label, t.dropped_batches
+                                        );
+                                        break 'outer;
+                                    }
                                 }
                                 Ok(PluginMsg::Terminate) => {
                                     // Output-direction Terminate: the plugin
@@ -530,6 +650,8 @@ pub struct PluginSourceProvider {
     /// dispatcher drain (it serves the dispatcher's flush), so it drains
     /// between the dispatcher drain and coordinator stop.
     scope: Arc<crate::shutdown::ComponentScope>,
+    /// See [`PluginSourceExec::checkpoint_control`].
+    checkpoint_control: Option<CheckpointControl>,
 }
 
 impl PluginSourceProvider {
@@ -546,7 +668,15 @@ impl PluginSourceProvider {
             internal_buffer_size,
             metric_metadata_id,
             scope,
+            checkpoint_control: None,
         }
+    }
+
+    /// Run a terminal checkpoint through the plugin on shutdown, so a restart
+    /// resumes from the shutdown point rather than the last timer epoch.
+    pub fn with_checkpoint_control(mut self, control: CheckpointControl) -> Self {
+        self.checkpoint_control = Some(control);
+        self
     }
 
     pub(crate) async fn create_physical_plan(
@@ -570,6 +700,7 @@ impl PluginSourceProvider {
             self.internal_buffer_size,
             self.metric_metadata_id.clone(),
             self.scope.clone(),
+            self.checkpoint_control.clone(),
         )))
     }
 }
@@ -1190,6 +1321,210 @@ mod tests {
 
         unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, coordinator_sub_id);
         fake_plugin.join().expect("test plugin thread panicked");
+    }
+
+    type ReceivedLog = Arc<parking_lot::Mutex<Vec<(&'static str, u64)>>>;
+
+    /// A source plugin dispatcher stand-in that logs the checkpoint messages
+    /// it receives. With `echo` it answers them as the SDK dispatcher does,
+    /// emitting a batch `[e * 10]` before its marker echo for epoch `e` and a
+    /// batch `[e * 10 + 1]` after it.
+    fn spawn_fake_source_plugin(
+        channels: Arc<PluginChannels>,
+        echo: bool,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (std::thread::JoinHandle<()>, ReceivedLog) {
+        let received: ReceivedLog = Arc::default();
+        let log = received.clone();
+        let handle = std::thread::spawn(move || {
+            // Plugin-SIDE sends on a dedicated test thread — the lint guards
+            // HOST-side async contexts, which this is not.
+            #[allow(clippy::disallowed_methods)]
+            let emit = |msg: PluginMsg| {
+                channels
+                    .output
+                    .sender
+                    .send(NonExhaustive::new(msg))
+                    .expect("test plugin failed to send");
+            };
+            while !stop.load(Ordering::SeqCst) {
+                let Ok(msg) = channels
+                    .input
+                    .receiver
+                    .recv_timeout(Duration::from_millis(10))
+                else {
+                    continue;
+                };
+                match msg.into_enum() {
+                    Ok(PluginMsg::CheckpointMarker { epoch }) => {
+                        log.lock().push(("marker", epoch.0));
+                        if echo {
+                            let id = epoch.0 as i64 * 10;
+                            emit(PluginMsg::NextBatch {
+                                data: batch(&[id], &[]).into(),
+                            });
+                            emit(PluginMsg::CheckpointMarker { epoch });
+                            emit(PluginMsg::NextBatch {
+                                data: batch(&[id + 1], &[]).into(),
+                            });
+                        }
+                    }
+                    Ok(PluginMsg::CheckpointFinalizer { epoch }) => {
+                        log.lock().push(("finalizer", epoch.0));
+                        if echo {
+                            emit(PluginMsg::CheckpointFinalizer { epoch });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        (handle, received)
+    }
+
+    /// A single-partition source exec over `channels` that observes shutdown
+    /// from the start. The returned execution future must be held: dropping
+    /// it counts as the plugin exiting.
+    fn shut_down_source(
+        key: &str,
+        channels: &Arc<PluginChannels>,
+        control: CheckpointControl,
+        terminal_timeout: Duration,
+    ) -> (PluginSourceExec, crate::plugin::ExecutionFuture) {
+        let (execution, exit) = crate::plugin::track_exit(Box::pin(std::future::pending()));
+        let mut exec = PluginSourceExec::new(
+            source_schema(),
+            None,
+            vec![PluginInstance {
+                key: key.to_string(),
+                channels: channels.clone(),
+                exit,
+            }],
+            10,
+            format!("app::{key}"),
+            crate::shutdown::ComponentScope::detached("test"),
+            Some(control),
+        );
+        exec.shutdown = watch::channel(true).1;
+        exec.terminal_timeout = terminal_timeout;
+        (exec, execution)
+    }
+
+    /// On shutdown the terminal epoch makes the plugin round trip before the
+    /// stream ends: the plugin snapshots and persists its position, the sinks
+    /// see the marker after the data it covers, and data the plugin emitted
+    /// past the marker is not written (it replays from the persisted point).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn shutdown_runs_the_terminal_checkpoint_through_the_plugin() {
+        let channels = test_channels();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (plugin, received) = spawn_fake_source_plugin(channels.clone(), true, stop.clone());
+
+        let mut coordinator =
+            crate::checkpoints::checkpoint_management::CheckpointCoordinator::with_timeout(300);
+        coordinator.start(3600, vec!["terminal_sink".to_string()]);
+        let control = coordinator.control();
+        let (exec, _execution) = shut_down_source(
+            "terminal_source",
+            &channels,
+            control.clone(),
+            Duration::from_secs(5),
+        );
+        let mut stream = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+
+        // Act as the sink: ack every marker, record rows and Finalizers.
+        let mut rows = Vec::new();
+        let mut finalizers = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(batch) = stream.next().await {
+                let batch = batch.expect("stream error");
+                rows.extend(ids(&batch));
+                for message in extract_checkpoint_messages(batch.schema().metadata()) {
+                    match message {
+                        CheckpointMessage::Marker { epoch, .. } => {
+                            send(
+                                CHECKPOINT_COORDINATOR_CHANNEL,
+                                CheckpointMessage::Ack {
+                                    epoch,
+                                    sink_id: "terminal_sink".to_string(),
+                                },
+                            )
+                            .expect("ack");
+                        }
+                        CheckpointMessage::Finalizer(epoch) => finalizers.push(epoch.0),
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the stream must end once the terminal checkpoint completes");
+
+        let terminal = control.begin_terminal_checkpoint().0;
+        assert!(control.is_terminal_finalized());
+        let covered = terminal as i64 * 10;
+        assert!(rows.contains(&covered), "rows {rows:?}");
+        assert!(
+            !rows.contains(&(covered + 1)),
+            "data after the terminal marker must not be written: {rows:?}"
+        );
+        assert!(finalizers.contains(&terminal), "finalizers {finalizers:?}");
+        let received = received.lock().clone();
+        let marker_at = received.iter().position(|m| *m == ("marker", terminal));
+        let finalizer_at = received.iter().position(|m| *m == ("finalizer", terminal));
+        assert!(
+            matches!((marker_at, finalizer_at), (Some(m), Some(f)) if m < f),
+            "plugin must receive the terminal marker, then its finalizer: {received:?}"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        plugin.join().expect("test plugin thread panicked");
+        coordinator.stop().await;
+    }
+
+    /// A plugin that never answers the terminal marker cannot hold the
+    /// shutdown past the terminal deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn unanswered_terminal_checkpoint_ends_the_stream_at_its_deadline() {
+        let channels = test_channels();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (plugin, received) = spawn_fake_source_plugin(channels.clone(), false, stop.clone());
+
+        let control =
+            crate::checkpoints::checkpoint_management::CheckpointCoordinator::new().control();
+        let (exec, _execution) = shut_down_source(
+            "silent_source",
+            &channels,
+            control.clone(),
+            Duration::from_millis(300),
+        );
+        let started = Instant::now();
+        let batches: Vec<RecordBatch> = tokio::time::timeout(
+            Duration::from_secs(5),
+            exec.execute(0, Arc::new(TaskContext::default()))
+                .expect("execute")
+                .map(|b| b.expect("stream error"))
+                .collect(),
+        )
+        .await
+        .expect("the stream must end at the terminal deadline");
+
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(
+            batches
+                .iter()
+                .all(|b| b.num_rows() == 0 && marker_epochs(b).is_empty())
+        );
+        assert!(!control.is_terminal_finalized());
+        let terminal = control.begin_terminal_checkpoint().0;
+        assert_eq!(*received.lock(), vec![("marker", terminal)]);
+
+        stop.store(true, Ordering::SeqCst);
+        plugin.join().expect("test plugin thread panicked");
     }
 
     const EXIT_BOUND: Duration = Duration::from_secs(5);

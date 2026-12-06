@@ -2,6 +2,7 @@ use crate::data::RowKind;
 use crate::error::StreamlingError;
 use crate::formats::json::{FromArrowToJsonConverter, JsonToArrowConverter};
 use crate::formats::{FromArrowConverter, ToArrowConverter};
+use crate::operators::egress_guard::{EgressGuard, find_refusal};
 use crate::retry::retry_if_retriable_until_cancelled;
 use crate::utils::batch::enrich_batch_with_metadata;
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
@@ -34,6 +35,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
 use crate::telemetry::recorder::get_metrics_recorder;
+use crate::telemetry::task_wait::TaskWaitMeter;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub struct ExternalHandlerConfig {
@@ -46,6 +48,7 @@ pub struct ExternalHandlerConfig {
     pub schema_override: Option<BTreeMap<String, Option<String>>>,
     pub buffer_size: u32,
     pub metric_metadata_id: String,
+    pub egress_guard: Option<EgressGuard>,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Hash)]
@@ -238,8 +241,10 @@ impl ExecutionPlan for ExternalHandlerExec {
             false,
             true,
             Some(self.config.metric_metadata_id.clone()),
-        );
+            self.config.egress_guard.clone(),
+        )?;
 
+        let task_wait = TaskWaitMeter::claim(&context);
         let input_stream = self.input.execute(partition, context)?;
 
         let buffer_size = self.config.buffer_size as usize;
@@ -250,7 +255,7 @@ impl ExecutionPlan for ExternalHandlerExec {
         builder.spawn(async move {
             let mut buffered_input = input_stream.ready_chunks(buffer_size);
 
-            while let Some(batches) = buffered_input.next().await {
+            while let Some(batches) = task_wait.next(&mut buffered_input).await {
                 let batches_futures =
                     futures::future::join_all(batches.into_iter().map(|item| async {
                         let data: Result<Option<RecordBatch>> = match item {
@@ -274,14 +279,14 @@ impl ExecutionPlan for ExternalHandlerExec {
 
                 let batches = batches_futures.await;
                 for item in batches {
-                    match item {
-                        Ok(Some(modified_batch)) => {
-                            tx.send(Ok(modified_batch)).await.unwrap();
-                        }
-                        Err(e) => {
-                            tx.send(Err(e)).await.unwrap();
-                        }
-                        _ => {}
+                    let item = match item {
+                        Ok(Some(modified_batch)) => Ok(modified_batch),
+                        Err(e) => Err(e),
+                        Ok(None) => continue,
+                    };
+                    // A dropped receiver means the consumer is gone; stop.
+                    if task_wait.send(tx.send(item)).await.is_err() {
+                        return Ok(());
                     }
                 }
             }
@@ -413,6 +418,13 @@ impl ExternalHandlerClient {
         }
     }
 
+    /// Send `decimal_arb` values in compact form (the webhook sink's
+    /// `compact_decimals` option).
+    pub fn with_compact_decimals(mut self, compact: bool) -> Self {
+        self.from_json_converter = self.from_json_converter.with_compact_decimals(compact);
+        self
+    }
+
     pub fn new(
         schema: SchemaRef,
         url: String,
@@ -425,18 +437,24 @@ impl ExternalHandlerClient {
         skip_on_error: bool,
         is_output_expected: bool,
         metric_metadata_id: Option<String>,
-    ) -> Self {
+        egress_guard: Option<EgressGuard>,
+    ) -> crate::error::Result<Self> {
         let one_row_per_request = one_row_per_request.unwrap_or(DEFAULT_ONE_ROW_PER_REQUEST);
         let payload_version = payload_version.unwrap_or(DEFAULT_PAYLOAD_VERSION);
 
-        let client = reqwest::Client::builder()
+        let mut client_builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(operator_timeout_sec as u64))
             .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(20))
             .pool_max_idle_per_host(4)
-            .tcp_keepalive(Duration::from_secs(15))
-            .build()
-            .expect("failed to build HTTP client");
+            .tcp_keepalive(Duration::from_secs(15));
+        if let Some(guard) = egress_guard {
+            guard
+                .check_url(&url)
+                .map_err(|e| StreamlingError::user(e.to_string()))?;
+            client_builder = guard.install(client_builder);
+        }
+        let client = client_builder.build().expect("failed to build HTTP client");
 
         let mut headers = if let Some(headers) = &headers {
             // Converting to HashMap since reqwest expects it
@@ -473,7 +491,7 @@ impl ExternalHandlerClient {
             "skip_on_error is not compatible with output-producing handlers"
         );
 
-        Self {
+        Ok(Self {
             schema,
             url,
             client,
@@ -487,7 +505,7 @@ impl ExternalHandlerClient {
             to_json_converter,
             is_output_expected,
             metric_metadata_id,
-        }
+        })
     }
 
     fn create_request_builder(&self) -> reqwest::RequestBuilder {
@@ -534,6 +552,18 @@ impl ExternalHandlerClient {
                         .send()
                         .await
                         .map_err(|e| {
+                            // Retrying cannot make a refused destination acceptable.
+                            if let Some(refusal) = find_refusal(&e) {
+                                self.record_http_request_metric(
+                                    metrics_recorder.as_ref(),
+                                    "non_retriable_error",
+                                    "blocked_destination",
+                                    request_started_at,
+                                );
+                                return StreamlingError::user(format!(
+                                    "{operation_name}: {refusal}"
+                                ));
+                            }
                             let status_class = if e.is_timeout() {
                                 "timeout"
                             } else {
@@ -917,8 +947,9 @@ mod tests {
 
     mod test_helpers {
         use super::*;
-        use axum::extract::State;
+        use axum::extract::{RawQuery, State};
         use axum::http::StatusCode;
+        use axum::http::header::{HeaderName, LOCATION};
         use axum::routing::post;
         use axum::{Json, Router};
         use serde::{Deserialize, Serialize};
@@ -1051,6 +1082,8 @@ mod tests {
                     "/handler_retriable_error",
                     post(http_handler_retriable_error),
                 )
+                .route("/handler_slow_batch", post(http_handler_slow_batch))
+                .route("/redirect", post(http_handler_redirect))
                 .with_state(state.clone());
 
             let port = find_available_port().unwrap();
@@ -1154,6 +1187,29 @@ mod tests {
             (StatusCode::OK, Json(updated_payloads))
         }
 
+        /// Echoes the batch after `SLOW_HANDLER_DELAY`, so the operator spends
+        /// that long in its own HTTP work per request.
+        async fn http_handler_slow_batch(
+            State(state): State<HttpAppState>,
+            Json(payloads): Json<Vec<SlimTestMessage>>,
+        ) -> (StatusCode, Json<Vec<SlimTestMessage>>) {
+            state.inc_requests();
+            tokio::time::sleep(SLOW_HANDLER_DELAY).await;
+            (StatusCode::OK, Json(payloads))
+        }
+
+        pub const SLOW_HANDLER_DELAY: Duration = Duration::from_millis(40);
+
+        /// Redirects (307, keeping the POST) to the URL given as the raw query.
+        async fn http_handler_redirect(
+            RawQuery(target): RawQuery,
+        ) -> (StatusCode, [(HeaderName, String); 1]) {
+            (
+                StatusCode::TEMPORARY_REDIRECT,
+                [(LOCATION, target.unwrap_or_default())],
+            )
+        }
+
         async fn http_handler_slim_test_message_batch_with_envelope(
             State(state): State<HttpAppState>,
             Json(payloads): Json<Vec<SlimTestMessageEnvelope>>,
@@ -1206,7 +1262,9 @@ mod tests {
             false,
             true,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1255,7 +1313,9 @@ mod tests {
             false,
             true,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1304,7 +1364,9 @@ mod tests {
             false,
             true,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1353,7 +1415,9 @@ mod tests {
             false,
             true,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1403,7 +1467,9 @@ mod tests {
             false,
             true,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             TestMessage::schema(),
@@ -1451,7 +1517,9 @@ mod tests {
             false,
             true,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1498,7 +1566,9 @@ mod tests {
             false,
             false,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1555,7 +1625,9 @@ mod tests {
             true,
             false,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1591,7 +1663,9 @@ mod tests {
             true,
             false,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1625,7 +1699,9 @@ mod tests {
             true,
             false,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1661,7 +1737,9 @@ mod tests {
             false,
             false,
             None,
-        );
+            None,
+        )
+        .unwrap();
 
         let batch = RecordBatch::try_new(
             SlimTestMessage::schema(),
@@ -1680,6 +1758,205 @@ mod tests {
         assert!(
             result.is_err(),
             "expected timeout since retries should continue forever on connection errors"
+        );
+    }
+
+    fn guarded_client(
+        url: String,
+        allowed_private_hosts: &[&str],
+        skip_on_error: bool,
+    ) -> crate::error::Result<ExternalHandlerClient> {
+        ExternalHandlerClient::new(
+            SlimTestMessage::schema(),
+            url,
+            None,
+            Some(true),
+            Some(0),
+            DEFAULT_TRIGGER_MAX_COUNT,
+            2,
+            None,
+            skip_on_error,
+            !skip_on_error,
+            None,
+            Some(EgressGuard::new(allowed_private_hosts)),
+        )
+    }
+
+    fn one_row_batch() -> RecordBatch {
+        RecordBatch::try_new(
+            SlimTestMessage::schema(),
+            vec![
+                Arc::new(StringArray::from(vec!["1"])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["alpha"])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["i"])) as ArrayRef,
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn guard_refuses_private_ip_literal_before_dialing() {
+        for url in ["http://10.100.0.1/", "http://[::1]:8080/hook"] {
+            let err = match guarded_client(url.to_string(), &[], false) {
+                Ok(_) => panic!("{url} must be refused at construction"),
+                Err(err) => err,
+            };
+            assert!(!err.is_retriable(), "{url}: {err}");
+            assert!(
+                err.to_string()
+                    .contains("resolves to a private or internal address"),
+                "{url}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_refuses_hostname_resolving_to_loopback_without_retrying() {
+        let (http_server_address, http_server_state) = start_http_server().await;
+        let port = http_server_address.0.rsplit(':').next().unwrap();
+        let url = format!("http://localhost:{port}/handler_slim_test_message");
+
+        // Skip mode retries transport failures forever, so it must not swallow
+        // or retry a refusal either.
+        for skip_on_error in [false, true] {
+            let client = guarded_client(url.clone(), &[], skip_on_error).unwrap();
+            let err = tokio::time::timeout(
+                Duration::from_secs(10),
+                client.execute_with_stats(one_row_batch()),
+            )
+            .await
+            .expect("a refused destination must fail, not retry")
+            .err()
+            .expect("a refused destination must fail");
+            assert!(
+                err.to_string()
+                    .contains("refusing to send to localhost: resolves to a private"),
+                "skip_on_error={skip_on_error}: {err}"
+            );
+        }
+        assert_eq!(http_server_state.total_requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn guard_allows_allowlisted_private_host() {
+        let (http_server_address, http_server_state) = start_http_server().await;
+        let port = http_server_address.0.rsplit(':').next().unwrap();
+        let client = guarded_client(
+            format!("http://localhost:{port}/handler_slim_test_message"),
+            &["LOCALHOST."],
+            false,
+        )
+        .unwrap();
+
+        let batch = client.execute(one_row_batch()).await.unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(http_server_state.total_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn guard_refuses_redirect_to_private_ip_literal() {
+        let (http_server_address, http_server_state) = start_http_server().await;
+        let port = http_server_address.0.rsplit(':').next().unwrap();
+        let client = guarded_client(
+            format!(
+                "http://localhost:{port}/redirect?http://127.0.0.1:{port}/handler_slim_test_message"
+            ),
+            &["localhost"],
+            false,
+        )
+        .unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(10), client.execute(one_row_batch()))
+            .await
+            .expect("a refused redirect must fail, not retry")
+            .expect_err("a refused redirect must fail");
+        assert!(
+            err.to_string().contains("refusing to send to 127.0.0.1"),
+            "{err}"
+        );
+        assert_eq!(http_server_state.total_requests(), 0);
+    }
+
+    /// A slow endpoint is the handler's own work, not upstream wait. Under a
+    /// fast input and a fast consumer, the handler node must report the HTTP
+    /// time as busy, not as `starved`.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // see wrapping_exec_emits_starved_when_input_is_slow
+    async fn slow_handler_reports_busy_not_starved() {
+        use crate::operators::wrapping::WrappingExec;
+        use crate::telemetry::recorder::test_support;
+        use datafusion::catalog::TableProvider;
+        use datafusion::datasource::MemTable;
+        use datafusion::prelude::SessionContext;
+
+        let _guard = test_support::TEST_LOCK.lock().unwrap();
+        let node_id = "slow_handler_busy";
+        test_support::init_recorder_with_node(node_id);
+
+        let (http_server_address, _state) = start_http_server().await;
+
+        const NUM_BATCHES: u32 = 3;
+        let batches = (0..NUM_BATCHES)
+            .map(|i| {
+                RecordBatch::try_new(
+                    SlimTestMessage::schema(),
+                    vec![
+                        Arc::new(StringArray::from(vec![i.to_string()])) as ArrayRef,
+                        Arc::new(StringArray::from(vec!["alpha"])) as ArrayRef,
+                        Arc::new(StringArray::from(vec!["i"])) as ArrayRef,
+                    ],
+                )
+                .unwrap()
+            })
+            .collect();
+        let mem_table = MemTable::try_new(SlimTestMessage::schema(), vec![batches]).unwrap();
+        let ctx = SessionContext::new();
+        let input = mem_table.scan(&ctx.state(), None, &[], None).await.unwrap();
+
+        let handler: Arc<dyn ExecutionPlan> = Arc::new(ExternalHandlerExec::new(
+            input,
+            ExternalHandlerConfig {
+                url: format!("http://{}/handler_slow_batch", http_server_address.0),
+                headers: None,
+                one_row_per_request: Some(false),
+                payload_version: Some(0),
+                trigger_max_count: DEFAULT_TRIGGER_MAX_COUNT,
+                operator_timeout_sec: DEFAULT_OPERATOR_TIMEOUT_SEC,
+                schema_override: None,
+                // One batch per request round, so the requests run back to back.
+                buffer_size: 1,
+                metric_metadata_id: node_id.to_string(),
+                egress_guard: None,
+            },
+        ));
+        let wrapping = Arc::new(WrappingExec::new(
+            handler,
+            node_id.to_string(),
+            vec![],
+            vec![],
+            None,
+        ));
+
+        let mut stream = wrapping.execute(0, ctx.task_ctx()).unwrap();
+        let mut rows = 0;
+        while let Some(batch) = stream.next().await {
+            rows += batch.expect("batch must be Ok").num_rows();
+        }
+        assert_eq!(rows, NUM_BATCHES as usize);
+
+        let starved = test_support::node_wait_ms(node_id, "starved", None);
+        let busy = test_support::node_wait_ms(node_id, "busy", None);
+        let handler_ms = SLOW_HANDLER_DELAY.as_millis() as u64 * NUM_BATCHES as u64;
+        // The input is in memory, so real input wait is near zero. Allow well
+        // under one request of slack for scheduling jitter.
+        assert!(
+            starved < SLOW_HANDLER_DELAY.as_millis() as u64 / 2,
+            "handler HTTP time must not be reported as starved: starved={starved}ms"
+        );
+        assert!(
+            busy >= handler_ms / 2,
+            "handler HTTP time (~{handler_ms}ms) must be reported as busy: \
+             busy={busy}ms starved={starved}ms"
         );
     }
 }

@@ -57,6 +57,7 @@ pub struct PostgresSinkTableProvider {
     append_only_mode: bool,
     checkpoint_truncation: bool,
     deduplicate: bool,
+    compact_decimals: bool,
     parallelism: usize,
     telemetry: Option<Telemetry>,
 }
@@ -98,6 +99,7 @@ impl PostgresSinkTableProvider {
         append_only_mode: bool,
         checkpoint_truncation: bool,
         deduplicate: Option<bool>,
+        compact_decimals: bool,
         reference_name: String,
         parallelism: Option<usize>,
         telemetry: Option<Telemetry>,
@@ -122,6 +124,7 @@ impl PostgresSinkTableProvider {
             append_only_mode,
             checkpoint_truncation,
             deduplicate: deduplicate.unwrap_or(true),
+            compact_decimals,
             parallelism,
             telemetry,
         }
@@ -155,7 +158,12 @@ impl TableProvider for PostgresSinkTableProvider {
         _insert_op: InsertOp,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let input_schema = input.schema();
-        let adjusted_input = build_projection_for_postgres(state, input.clone(), &input_schema)?;
+        let adjusted_input = build_projection_for_postgres(
+            state,
+            input.clone(),
+            &input_schema,
+            self.compact_decimals,
+        )?;
 
         let postgres_sink = Arc::new(PostgresSinkExec::new(
             self.config.clone(),
@@ -170,6 +178,7 @@ impl TableProvider for PostgresSinkTableProvider {
             self.update_where.clone(),
             self.append_only_mode,
             self.checkpoint_truncation,
+            self.compact_decimals,
             self.reference_name.clone(),
             self.parallelism,
         ));
@@ -209,6 +218,7 @@ pub struct PostgresSinkExec {
     update_where: Option<BTreeMap<String, String>>,
     append_only_mode: bool,
     checkpoint_truncation: bool,
+    compact_decimals: bool,
     parallelism: usize,
     /// Global `num_records_before_stop` progress, shared across
     /// `ParallelSinkExec`'s concurrent per-partition `write_all` calls. Built
@@ -235,6 +245,7 @@ impl PostgresSinkExec {
         update_where: Option<BTreeMap<String, String>>,
         append_only_mode: bool,
         checkpoint_truncation: bool,
+        compact_decimals: bool,
         reference_name: String,
         parallelism: usize,
     ) -> Self {
@@ -252,6 +263,7 @@ impl PostgresSinkExec {
             update_where,
             append_only_mode,
             checkpoint_truncation,
+            compact_decimals,
             parallelism,
             records_processed: Arc::new(Mutex::new(0u64)),
             connection: tokio::sync::OnceCell::new(),
@@ -308,6 +320,7 @@ impl DataSink for PostgresSinkExec {
                     self.primary_key.as_ref(),
                     self.append_only_mode,
                     self.checkpoint_truncation,
+                    self.compact_decimals,
                 )
                 .await
                 .streamling_with_context(|| {
@@ -364,6 +377,7 @@ impl DataSink for PostgresSinkExec {
             update_where: self.update_where.clone(),
             append_only_mode: self.append_only_mode,
             checkpoint_truncation: self.checkpoint_truncation,
+            compact_decimals: self.compact_decimals,
             current_checkpoint_epoch: Arc::new(Mutex::new(0)),
             client_statement_timeout: self.config.client_statement_timeout(),
         };

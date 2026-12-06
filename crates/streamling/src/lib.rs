@@ -29,6 +29,7 @@ use streamling_core::error::{Result, ResultExt};
 use streamling_core::node_context::{NodeContext, TopologyNodeType, init_node_registry};
 use streamling_core::operators::broadcast::{MultiSinkEntry, MultiSinkLogicalNode};
 use streamling_core::operators::checkpointable::CheckpointableNode;
+use streamling_core::operators::egress_guard::EgressGuard;
 use streamling_core::operators::external_handlers::{ExternalHandlerConfig, ExternalHandlerNode};
 use streamling_core::operators::wasm_runner::WasmRunnerNode;
 use streamling_core::session::{SessionManager, SubqueryHandling};
@@ -601,6 +602,7 @@ async fn build_source_providers(
                         hybrid.bounded_sources,
                         hybrid.unbounded_source,
                         hybrid.offset_table,
+                        hybrid.primary_key,
                         &app_config,
                         state_backend_factory.as_ref(),
                         session_manager,
@@ -618,6 +620,7 @@ async fn build_source_providers(
             }
             topology::Source::file(file) => {
                 let file = file.clone();
+                let metric_id = metric_key(application_id, reference_name.as_str());
                 let session_manager = session_manager.clone();
                 let state_backend_factory = Arc::clone(state_backend_factory);
                 let namespace = app_config.state_backend_namespace().to_string();
@@ -660,6 +663,7 @@ async fn build_source_providers(
                     };
                     let provider: Arc<dyn TableProvider> = FileSourceTableProvider::try_new(
                         &name,
+                        metric_id,
                         &file.path,
                         file.format,
                         mode,
@@ -1207,7 +1211,8 @@ impl Streamling {
         // physical planning; their execution futures are collected after it.
         let mut partitioned_plugins: Vec<Arc<PartitionedPlugin>> = Vec::new();
 
-        let mut checkpoint_coordinator = CheckpointCoordinator::new();
+        let mut checkpoint_coordinator =
+            CheckpointCoordinator::with_timeout(app_config.checkpoint_timeout_sec);
         // Control handle shared with bounded sources (to begin the terminal
         // checkpoint) and sink futures (to signal completion). Valid before the
         // coordinator is started since it shares the coordinator's state.
@@ -1394,16 +1399,22 @@ impl Streamling {
                             .with_scope(
                                 shutdown_controller
                                     .scope(format!("clickhouse-source:{reference_name}")),
-                            ),
+                            )
+                            .with_checkpoint_control(checkpoint_control.clone()),
                     );
                     let extracted_pk = clickhouse_source_provider.get_extracted_primary_key();
 
-                    let provider_with_telemetry = Arc::new(WrappingSourceTableProvider::new(
-                        clickhouse_source_provider,
-                        metric_key(&application_id, reference_name.as_str()),
-                        scan_sharing.clone(),
-                        clickhouse.telemetry.as_ref(),
-                    ));
+                    // The ClickHouse exec counts its input rows itself, before its
+                    // version dedup.
+                    let provider_with_telemetry = Arc::new(
+                        WrappingSourceTableProvider::new(
+                            clickhouse_source_provider,
+                            metric_key(&application_id, reference_name.as_str()),
+                            scan_sharing.clone(),
+                            clickhouse.telemetry.as_ref(),
+                        )
+                        .with_input_rows_id(None),
+                    );
 
                     self.register_operator_for_side_outputs(
                         reference_name.as_str(),
@@ -1469,15 +1480,19 @@ impl Streamling {
                             .with_shutdown(shutdown_rx.clone()),
                     );
 
-                    let provider_with_telemetry = Arc::new(WrappingSourceTableProvider::new(
-                        hybrid_source_provider.clone(),
-                        metric_key(&application_id, reference_name.as_str()),
-                        scan_sharing.clone(),
-                        // Outer wrapping passes None — telemetry is handled
-                        // by the per-phase inner providers above; emitting
-                        // here would double-count.
-                        None,
-                    ));
+                    let provider_with_telemetry = Arc::new(
+                        WrappingSourceTableProvider::new(
+                            hybrid_source_provider.clone(),
+                            metric_key(&application_id, reference_name.as_str()),
+                            scan_sharing.clone(),
+                            // Outer wrapping passes None — telemetry is handled
+                            // by the per-phase inner providers above; emitting
+                            // here would double-count.
+                            None,
+                        )
+                        // The phases count the rows they pull in as this node's input.
+                        .with_input_rows_id(None),
+                    );
                     hybrid_providers
                         .push((hybrid_source_provider, provider_with_telemetry.clone()));
 
@@ -1616,17 +1631,23 @@ impl Streamling {
                             )
                         }
                     };
-                    let plugin_source_provider: Arc<PluginSourceProvider> =
-                        Arc::new(PluginSourceProvider::new(
-                            output_schema,
-                            instances,
-                            app_config.internal_buffer_size,
-                            metric_key(&application_id, reference_name.as_str()),
-                            shutdown_controller.scope_at(
-                                format!("plugin-forwarders:{reference_name}"),
-                                streamling_core::shutdown::DrainStage::PostPlugin,
-                            ),
-                        ));
+                    let plugin_source_provider = PluginSourceProvider::new(
+                        output_schema,
+                        instances,
+                        app_config.internal_buffer_size,
+                        metric_key(&application_id, reference_name.as_str()),
+                        shutdown_controller.scope_at(
+                            format!("plugin-forwarders:{reference_name}"),
+                            streamling_core::shutdown::DrainStage::PostPlugin,
+                        ),
+                    );
+                    // Same terminal checkpointing as the Kafka source: under
+                    // the drain policy a SIGTERM checkpoints the shutdown point.
+                    let plugin_source_provider = Arc::new(if drain_on_shutdown {
+                        plugin_source_provider.with_checkpoint_control(checkpoint_control.clone())
+                    } else {
+                        plugin_source_provider
+                    });
 
                     let provider_with_telemetry = Arc::new(WrappingSourceTableProvider::new(
                         plugin_source_provider,
@@ -1946,6 +1967,7 @@ impl Streamling {
                         schema_override: schema_override.clone(),
                         buffer_size: config.buffer_size,
                         metric_metadata_id: metric_key(&application_id, reference_name.as_str()),
+                        egress_guard: EgressGuard::from_config(&config),
                     };
 
                     // Resolved before the node is built because the exchange
@@ -2372,6 +2394,7 @@ impl Streamling {
                         one_row_per_request,
                         payload_version,
                         skip_on_error,
+                        webhook.compact_decimals,
                         source_schema.clone(),
                         app_config.num_records_before_stop,
                         from.clone(),
@@ -2530,6 +2553,7 @@ impl Streamling {
                         false, // append_only_mode (normal Postgres sink)
                         false, // checkpoint_truncation (disabled for normal sink)
                         postgres.deduplicate,
+                        postgres.compact_decimals,
                         reference_name.clone(),
                         postgres.parallelism,
                         sink_telemetry.clone(),
@@ -2665,6 +2689,7 @@ impl Streamling {
                         true, // append_only_mode (aggregation sink)
                         true, // checkpoint_truncation (enabled for aggregation sink)
                         postgres.deduplicate,
+                        false, // compact_decimals (no such option on the aggregation sink)
                         reference_name.clone(),
                         postgres.parallelism,
                         sink_telemetry.clone(),
@@ -2787,6 +2812,17 @@ impl Streamling {
                         _ => streamling_common::types::decimal_arb_capability::ConnectorKind::KafkaJson,
                     };
                     validate_sink_decimal_arb(&source_schema, kafka_kind, None, &reference_name)?;
+                    if kafka_sink.compact_decimals
+                        && matches!(
+                            kafka_kind,
+                            streamling_common::types::decimal_arb_capability::ConnectorKind::KafkaAvro { .. }
+                        )
+                    {
+                        streamling_user_bail!(
+                            "sink '{}': compact_decimals applies to data_format json only; an Avro decimal keeps the scale declared in its schema",
+                            reference_name
+                        );
+                    }
 
                     let kafka_sink_provider = Arc::new(KafkaSinkTableProvider::new(
                         metric_key(&application_id, reference_name.as_str()),
@@ -2802,6 +2838,7 @@ impl Streamling {
                         kafka_sink.message_max_bytes,
                         kafka_sink.compression,
                         kafka_sink.deduplicate,
+                        kafka_sink.compact_decimals,
                         sink_telemetry.clone(),
                     ));
                     session_manager
@@ -2867,6 +2904,16 @@ impl Streamling {
                             &source_schema,
                             clickhouse_sink.schema_override.as_ref(),
                         );
+                    // `compact_decimals` re-declares wide decimal_arb columns
+                    // as Decimal(76, s); validate what the sink will write.
+                    let validated_schema = if clickhouse_sink.compact_decimals {
+                        streamling_connectors::table_providers::clickhouse::ClickHouseClient::cap_wide_decimal_arb(
+                            &validated_schema,
+                            app_config.clickhouse_sink.connection.columns.as_deref(),
+                        )?
+                    } else {
+                        validated_schema
+                    };
                     validate_sink_decimal_arb(
                         &validated_schema,
                         streamling_common::types::decimal_arb_capability::ConnectorKind::ClickHouse,
@@ -2888,6 +2935,7 @@ impl Streamling {
                         clickhouse_sink.schema_override.clone(),
                         clickhouse_sink.compression,
                         clickhouse_sink.compression_level,
+                        clickhouse_sink.compact_decimals,
                         reference_name.clone(),
                         sink_telemetry.clone(),
                     )?);
@@ -3043,7 +3091,7 @@ impl Streamling {
         // propagate as typed, contextualized errors via `?` — inside a
         // closure they could only unwrap, panicking the run loop on a
         // sink/source schema mismatch instead of failing it.
-        for (_, (source_plan, mut sinks)) in sources_to_sinks {
+        for (producer_name, (source_plan, mut sinks)) in sources_to_sinks.into_iter() {
             let future_name = sinks
                 .iter()
                 .map(|e| e.name.as_str())
@@ -3070,10 +3118,18 @@ impl Streamling {
                         rebatch_config: e.rebatch_config,
                     })
                     .collect();
+                // The map key is the producer's `from` reference name; its
+                // metric_key is the BroadcastStream's upstream_metadata_id so
+                // per-sink blocked-send is attributed to the producer node.
+                let upstream_metadata_id: Option<Arc<str>> = Some(Arc::from(metric_key(
+                    &application_id,
+                    producer_name.as_str(),
+                )));
                 LogicalPlan::Extension(Extension {
                     node: Arc::new(MultiSinkLogicalNode::new(
                         partitioned_plan,
                         entries,
+                        upstream_metadata_id,
                         shutdown_controller.scope(format!("multi-sink:{future_name}")),
                     )),
                 })
@@ -4491,6 +4547,7 @@ mod tests {
                     schema_override: None,
                     buffer_size: 1,
                     metric_metadata_id: "app::enrich".to_string(),
+                    egress_guard: None,
                 },
             )),
         });

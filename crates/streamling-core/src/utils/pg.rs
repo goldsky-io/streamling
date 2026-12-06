@@ -173,12 +173,21 @@ pub struct PostgresTypeInfo {
 
 /// Get PostgreSQL type information for an Arrow field
 /// This is the single source of truth for Arrow → PostgreSQL type mapping
-pub fn get_postgres_type_info(field: &Field) -> PostgresTypeInfo {
+///
+/// `compact_decimals` (the sink option) maps `decimal_arb` to unconstrained
+/// `NUMERIC`: a declared scale would pad every value back to it.
+pub fn get_postgres_type_info(field: &Field, compact_decimals: bool) -> PostgresTypeInfo {
     // decimal_arb fields with the
     // `streamling.decimal_arb` extension metadata route to
     // `NUMERIC(p, s)`. Pre-checked before the LargeBinary catch-all so
     // wide-integer columns don't fall through to BYTEA.
     if let Some((precision, scale)) = DecimalArbType::precision_scale_from_field(field) {
+        if compact_decimals {
+            return PostgresTypeInfo {
+                column_type: "NUMERIC".to_string(),
+                string_cast_sql: Some("numeric".to_string()),
+            };
+        }
         return PostgresTypeInfo {
             column_type: format!("NUMERIC({}, {})", precision, scale),
             string_cast_sql: Some(format!("numeric({},{})", precision, scale)),
@@ -310,7 +319,7 @@ pub fn get_postgres_type_info(field: &Field) -> PostgresTypeInfo {
 
 /// Convert Arrow Field to PostgreSQL type string
 pub fn arrow_field_to_postgres_type(field: &Field) -> String {
-    get_postgres_type_info(field).column_type
+    get_postgres_type_info(field, false).column_type
 }
 
 /// Parse the precision and scale out of a parameterised PostgreSQL `NUMERIC(p, s)`
@@ -489,6 +498,7 @@ pub async fn create_schema_and_table_if_needed(
     primary_key: Option<&String>,
     append_only_mode: bool,
     checkpoint_truncation: bool,
+    compact_decimals: bool,
 ) -> Result<()> {
     // Create schema if needed
     let schema_sql = format!(r#"CREATE SCHEMA IF NOT EXISTS "{}""#, schema);
@@ -519,7 +529,7 @@ pub async fn create_schema_and_table_if_needed(
                 continue;
             }
         }
-        let col_type = arrow_field_to_postgres_type(f);
+        let col_type = get_postgres_type_info(f, compact_decimals).column_type;
         cols.push(format!(r#""{}" {}"#, f.name(), col_type));
     }
 
@@ -676,6 +686,103 @@ pub fn override_schema_for_postgres_insert(source_schema: &SchemaRef) -> Schema 
     Schema::new(fields)
 }
 
+/// Minimal fake PostgreSQL server: completes the startup handshake, then
+/// never responds to anything else while still reading (and ACKing) the
+/// client's bytes. This models a peer that died silently mid-connection —
+/// the client's write succeeds and its read waits forever, which is
+/// exactly the state that used to hang the sink with no logs.
+#[cfg(test)]
+pub(crate) async fn spawn_silent_postgres()
+-> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    let (addr, connections, _received) = spawn_silent_postgres_recording().await;
+    (addr, connections)
+}
+
+/// [`spawn_silent_postgres`], also returning every byte the server received
+/// after the startup handshake (e.g. session setup SQL from `after_connect`).
+#[cfg(test)]
+pub(crate) async fn spawn_silent_postgres_recording() -> (
+    std::net::SocketAddr,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<u8>>>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let connections = Arc::new(AtomicUsize::new(0));
+    let accepted = connections.clone();
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorder = received.clone();
+
+    // Sanctioned: test-only fake server; dies with the test runtime.
+    #[allow(clippy::disallowed_methods)]
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            accepted.fetch_add(1, Ordering::SeqCst);
+            let recorder = recorder.clone();
+
+            #[allow(clippy::disallowed_methods)]
+            tokio::spawn(async move {
+                // Read the client's StartupMessage (length-prefixed, no type byte).
+                let mut len_buf = [0u8; 4];
+                if socket.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let len = (u32::from_be_bytes(len_buf) as usize).saturating_sub(4);
+                let mut body = vec![0u8; len];
+                if socket.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+
+                let mut reply: Vec<u8> = Vec::new();
+                // AuthenticationOk
+                reply.extend([b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
+                // ParameterStatus messages the client parses during connect
+                for (key, value) in [
+                    ("server_version", "14.0"),
+                    ("client_encoding", "UTF8"),
+                    ("DateStyle", "ISO, MDY"),
+                ] {
+                    let payload_len = 4 + key.len() + 1 + value.len() + 1;
+                    reply.push(b'S');
+                    reply.extend((payload_len as u32).to_be_bytes());
+                    reply.extend(key.as_bytes());
+                    reply.push(0);
+                    reply.extend(value.as_bytes());
+                    reply.push(0);
+                }
+                // BackendKeyData
+                reply.extend([b'K', 0, 0, 0, 12]);
+                reply.extend(1234u32.to_be_bytes());
+                reply.extend(5678u32.to_be_bytes());
+                // ReadyForQuery (idle)
+                reply.extend([b'Z', 0, 0, 0, 5, b'I']);
+                if socket.write_all(&reply).await.is_err() {
+                    return;
+                }
+
+                // Handshake complete. Play dead: keep draining client bytes
+                // so writes succeed, but never send another byte back.
+                let mut sink_buf = [0u8; 4096];
+                while let Ok(n @ 1..) = socket.read(&mut sink_buf).await {
+                    recorder
+                        .lock()
+                        .expect("recorder lock")
+                        .extend_from_slice(&sink_buf[..n]);
+                }
+            });
+        }
+    });
+
+    (addr, connections, received)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,7 +892,7 @@ mod tests {
                     ext.to_string(),
                 )]),
             );
-            let info = get_postgres_type_info(&field);
+            let info = get_postgres_type_info(&field, false);
             assert_eq!(info.column_type, "NUMERIC(78, 0)", "{ext}");
             assert_eq!(
                 info.string_cast_sql,
@@ -896,86 +1003,7 @@ mod tests {
     }
 
     use sqlx::postgres::PgPoolOptions;
-    use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    /// Minimal fake PostgreSQL server: completes the startup handshake, then
-    /// never responds to anything else while still reading (and ACKing) the
-    /// client's bytes. This models a peer that died silently mid-connection —
-    /// the client's write succeeds and its read waits forever, which is
-    /// exactly the state that used to hang the sink with no logs.
-    async fn spawn_silent_postgres() -> (SocketAddr, Arc<AtomicUsize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("local_addr");
-        let connections = Arc::new(AtomicUsize::new(0));
-        let accepted = connections.clone();
-
-        // Sanctioned: test-only fake server; dies with the test runtime.
-        #[allow(clippy::disallowed_methods)]
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                accepted.fetch_add(1, Ordering::SeqCst);
-
-                #[allow(clippy::disallowed_methods)]
-                tokio::spawn(async move {
-                    // Read the client's StartupMessage (length-prefixed, no type byte).
-                    let mut len_buf = [0u8; 4];
-                    if socket.read_exact(&mut len_buf).await.is_err() {
-                        return;
-                    }
-                    let len = (u32::from_be_bytes(len_buf) as usize).saturating_sub(4);
-                    let mut body = vec![0u8; len];
-                    if socket.read_exact(&mut body).await.is_err() {
-                        return;
-                    }
-
-                    let mut reply: Vec<u8> = Vec::new();
-                    // AuthenticationOk
-                    reply.extend([b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
-                    // ParameterStatus messages the client parses during connect
-                    for (key, value) in [
-                        ("server_version", "14.0"),
-                        ("client_encoding", "UTF8"),
-                        ("DateStyle", "ISO, MDY"),
-                    ] {
-                        let payload_len = 4 + key.len() + 1 + value.len() + 1;
-                        reply.push(b'S');
-                        reply.extend((payload_len as u32).to_be_bytes());
-                        reply.extend(key.as_bytes());
-                        reply.push(0);
-                        reply.extend(value.as_bytes());
-                        reply.push(0);
-                    }
-                    // BackendKeyData
-                    reply.extend([b'K', 0, 0, 0, 12]);
-                    reply.extend(1234u32.to_be_bytes());
-                    reply.extend(5678u32.to_be_bytes());
-                    // ReadyForQuery (idle)
-                    reply.extend([b'Z', 0, 0, 0, 5, b'I']);
-                    if socket.write_all(&reply).await.is_err() {
-                        return;
-                    }
-
-                    // Handshake complete. Play dead: keep draining client bytes
-                    // so writes succeed, but never send another byte back.
-                    let mut sink_buf = [0u8; 4096];
-                    while socket
-                        .read(&mut sink_buf)
-                        .await
-                        .map(|n| n > 0)
-                        .unwrap_or(false)
-                    {}
-                });
-            }
-        });
-
-        (addr, connections)
-    }
+    use std::sync::atomic::Ordering;
 
     /// Reproduces the silent-hang bug: without the client-side bound in
     /// `execute_bounded`, executing a statement against a peer that stopped

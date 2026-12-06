@@ -675,6 +675,11 @@ pub struct WebhookSink {
     pub one_row_per_request: Option<bool>,
     pub payload_version: Option<u32>,
     pub skip_on_error: Option<bool>,
+    /// Write decimal values in their shortest form: no fractional trailing
+    /// zeros (`5.000` → `5`, `1.500` → `1.5`). Matches Mirror sinks for
+    /// migrated pipelines. Defaults to false.
+    #[serde(default)]
+    pub compact_decimals: bool,
     pub primary_key: Option<String>,
     /// Number of concurrent write streams, keyed by `primary_key` so a key is
     /// never delivered by two streams at once — the payload carries a per-row
@@ -748,6 +753,11 @@ pub struct PostgresSink {
     #[serde(default = "default_on_conflict")]
     pub on_conflict: String,
     pub update_where: Option<std::collections::BTreeMap<String, String>>,
+    /// Write decimal values in their shortest form: no fractional trailing
+    /// zeros (`5.000` → `5`, `1.500` → `1.5`). Matches Mirror sinks for
+    /// migrated pipelines. Defaults to false.
+    #[serde(default)]
+    pub compact_decimals: bool,
     /// Number of concurrent write streams into the table, keyed by
     /// `primary_key` so a key is never written by two streams at once.
     /// Also sizes the connection pool. Defaults to 1.
@@ -838,6 +848,11 @@ pub struct KafkaSink {
     /// Set `gzip` or `none` for brokers that reject lz4.
     #[serde(default)]
     pub compression: KafkaCompression,
+    /// Write decimal values in their shortest form: no fractional trailing
+    /// zeros (`5.000` → `5`, `1.500` → `1.5`). Matches Mirror sinks for
+    /// migrated pipelines. Defaults to false.
+    #[serde(default)]
+    pub compact_decimals: bool,
     /// When true (default), each batch is collapsed to the latest row per
     /// `primary_key` before it is written.
     pub deduplicate: Option<bool>,
@@ -864,6 +879,11 @@ pub struct ClickhouseSink {
     /// When false, uses plain ReplacingMergeTree() with INSERT for upserts and
     /// ALTER TABLE DELETE for deletes.
     pub append_only_mode: Option<bool>,
+    /// Write decimal values in their shortest form: no fractional trailing
+    /// zeros (`5.000` → `5`, `1.500` → `1.5`). Matches Mirror sinks for
+    /// migrated pipelines. Defaults to false.
+    #[serde(default)]
+    pub compact_decimals: bool,
     /// When true (default), each batch is collapsed to the latest row per
     /// `primary_key` before it is written.
     pub deduplicate: Option<bool>,
@@ -1062,7 +1082,7 @@ impl PipelineTopology {
             .build()
             .streamling_context("failed to build config")?
             .try_deserialize()
-            .streamling_with_context(|| format!("failed to deserialize config:\n{}", config_str))?;
+            .streamling_context("failed to deserialize config")?;
         config.validate_labels()?;
         info!("PipelineTopology: {:?}", config.redacted_for_logging());
         Ok(config)
@@ -1211,27 +1231,48 @@ impl PipelineTopology {
 
     pub fn redacted_for_logging(&self) -> Self {
         let mut redacted = self.clone();
+        for (_name, source) in redacted.sources.iter_mut() {
+            if let Source::plugin(plugin) = source {
+                redact_plugin_options(&mut plugin.options);
+            }
+        }
         // Redact headers in transforms
         for (_name, transform) in redacted.transforms.iter_mut() {
-            if let Transform::handler(handler) = transform
-                && let Some(h) = handler.headers.as_mut()
-            {
-                for (_k, v) in h.iter_mut() {
-                    *v = "[REDACTED]".to_string();
+            match transform {
+                Transform::handler(handler) => {
+                    if let Some(h) = handler.headers.as_mut() {
+                        for (_k, v) in h.iter_mut() {
+                            *v = "[REDACTED]".to_string();
+                        }
+                    }
                 }
+                Transform::plugin(plugin) => redact_plugin_options(&mut plugin.options),
+                _ => {}
             }
         }
         // Redact headers and credentials in sinks
         for (_name, sink) in redacted.sinks.iter_mut() {
-            if let Sink::webhook(webhook) = sink
-                && let Some(h) = webhook.headers.as_mut()
-            {
-                for (_k, v) in h.iter_mut() {
-                    *v = "[REDACTED]".to_string();
+            match sink {
+                Sink::webhook(webhook) => {
+                    if let Some(h) = webhook.headers.as_mut() {
+                        for (_k, v) in h.iter_mut() {
+                            *v = "[REDACTED]".to_string();
+                        }
+                    }
                 }
+                Sink::plugin(plugin) => redact_plugin_options(&mut plugin.options),
+                _ => {}
             }
         }
         redacted
+    }
+}
+
+// Plugin options are opaque to the host: any value may be a credential, and
+// so may a key nested inside one. Only the option names are kept.
+fn redact_plugin_options(options: &mut Option<HashMap<String, serde_yaml::Value>>) {
+    for value in options.iter_mut().flat_map(|o| o.values_mut()) {
+        *value = serde_yaml::Value::String("[REDACTED]".to_string());
     }
 }
 
@@ -1607,6 +1648,79 @@ sinks:
             sink.options.is_none(),
             "a misplaced parallelism must not reach the plugin"
         );
+    }
+
+    #[test]
+    fn test_redacted_for_logging_hides_plugin_options() {
+        let yaml = r#"
+sources:
+  src:
+    type: test_source_plugin
+    options:
+      rpc_url: https://user:src-secret@rpc.example.com
+      api_key: 987654321
+transforms:
+  xform:
+    type: test_transform_plugin
+    from: src
+    rpc_api_key: xform-secret
+    auth:
+      headers: [Bearer xform-nested-secret]
+sinks:
+  out:
+    type: test_sink_plugin
+    from: xform
+    options:
+      connection_string: postgres://admin:sink-secret@db/data
+      tenants:
+        nested-key-secret: tenant_a
+"#;
+        let topology = PipelineTopology::load_from_string(yaml).unwrap();
+        let logged = format!("{:?}", topology.redacted_for_logging());
+
+        for secret in [
+            "src-secret",
+            "987654321",
+            "xform-secret",
+            "xform-nested-secret",
+            "sink-secret",
+            "nested-key-secret",
+        ] {
+            assert!(!logged.contains(secret), "{secret} leaked: {logged}");
+        }
+        for key in [
+            "rpc_url",
+            "api_key",
+            "rpc_api_key",
+            "connection_string",
+            "tenants",
+        ] {
+            assert!(logged.contains(key), "option name {key} missing: {logged}");
+        }
+    }
+
+    #[test]
+    fn test_deserialize_error_does_not_echo_the_config() {
+        let yaml = r#"
+sources:
+  src:
+    type: test_source_plugin
+    options:
+      rpc_url: https://user:src-secret@rpc.example.com
+transforms: {}
+sinks:
+  out:
+    type: test_sink_plugin
+    from: [not, a, string]
+    options:
+      connection_string: postgres://admin:sink-secret@db/data
+"#;
+        let error = PipelineTopology::load_from_string(yaml).unwrap_err();
+        let rendered = format!("{error:?} {error}");
+
+        for secret in ["src-secret", "sink-secret"] {
+            assert!(!rendered.contains(secret), "{secret} leaked: {rendered}");
+        }
     }
 
     // PluginSource has NO typed batch fields, so `batch_size` /
