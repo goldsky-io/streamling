@@ -1251,9 +1251,12 @@ pub fn preprocess_bigint_decimal_casts(sql: &str) -> String {
         // cast ever runs, so `CAST(... AS VARCHAR)` saw an approximation and the
         // exact digits were gone. Quoting the token keeps them.
         let literal = number_literal_text(inner);
+        // The text conversion keeps the outer cast's kind: TRY_CAST must not
+        // throw on a value VARCHAR cannot hold.
+        let to_varchar = if non_throwing { "TRY_CAST" } else { "CAST" };
         let inner_sql = match &literal {
             Some(text) => format!("'{text}'"),
-            None => format!("CAST({inner} AS VARCHAR)"),
+            None => format!("{to_varchar}({inner} AS VARCHAR)"),
         };
         let hint = u32::try_from(precision)
             .ok()
