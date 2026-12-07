@@ -1,5 +1,8 @@
 //! Experimental recovery images for an aligned, quiescent in-memory table.
 //! Images contain live state only. Existing readers and their marks end at restart.
+mod page;
+pub mod postgres;
+
 use super::*;
 use arrow::datatypes::Schema;
 use serde::{Deserialize, Serialize};

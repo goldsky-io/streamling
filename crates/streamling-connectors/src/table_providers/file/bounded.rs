@@ -178,6 +178,11 @@ pub(super) async fn read_bounded_partition(
     checkpoint_control: Option<CheckpointControl>,
     tx: Sender<DataFusionResult<RecordBatch>>,
 ) -> DataFusionResult<()> {
+    if let Some(control) = checkpoint_control.as_ref()
+        && control.recovery().is_some()
+    {
+        return read_recovery_partition(plan, reader, inbox, control, &tx).await;
+    }
     let end = read_rounds(&mut plan, &mut reader, &mut inbox, &tx).await;
     let is_last = plan.tracker.finish(plan.partition);
     let end = end?;
@@ -239,6 +244,121 @@ pub(super) async fn read_bounded_partition(
         vec![CheckpointMessage::Finalizer(epoch)],
     )
     .await;
+    Ok(())
+}
+
+pub(super) fn recovery_file(file: &PartitionedFile) -> (String, String) {
+    let meta = &file.object_meta;
+    let stamp = serde_json::json!([meta.size, meta.last_modified, meta.e_tag, meta.version]);
+    (meta.location.to_string(), stamp.to_string())
+}
+
+/// A completed file is the smallest restart position the bounded reader can
+/// represent. Align only between files, before polling any post-marker data.
+async fn read_recovery_partition(
+    mut plan: BoundedPlan,
+    reader: PartitionReader,
+    inbox: CheckpointInbox,
+    control: &CheckpointControl,
+    tx: &Sender<DataFusionResult<RecordBatch>>,
+) -> DataFusionResult<()> {
+    use super::{build_output_batch, to_df_err};
+    use futures::StreamExt;
+    use std::time::Duration;
+    use streamling_core::checkpoints::checkpoint_management::DEFAULT_CHECKPOINT_TIMEOUT_SEC;
+    let recovery = control
+        .recovery()
+        .expect("recovery reader has a checkpoint store");
+    if reader.limit.is_some() || reader.num_records_before_stop.is_some() {
+        return Err(datafusion::error::DataFusionError::Plan("file recovery requires whole files; row limits cannot identify a resumable file position".into()));
+    }
+    let shutdown = streamling_core::shutdown::subscribe();
+    let mut delivered = None;
+    loop {
+        let mut messages = inbox.receive();
+        let stopped = messages
+            .iter()
+            .any(|m| matches!(m, CheckpointMessage::SourceComplete(_)));
+        // Poll the coordinator for the outstanding marker. Broadcast delivery
+        // alone can miss readers whose streams start after the timer fires.
+        messages.retain(|message| {
+            matches!(
+                message,
+                CheckpointMessage::Finalizer(_) | CheckpointMessage::SourceComplete(_)
+            )
+        });
+        let marker = control.pending_marker(delivered.as_ref());
+        if let Some((epoch, created_at_ms)) = &marker {
+            messages.push(CheckpointMessage::Marker {
+                epoch: epoch.clone(),
+                created_at_ms: *created_at_ms,
+            });
+            delivered = Some(epoch.clone());
+        }
+        if !send_checkpoint_messages(tx, &reader.output_schema, messages).await {
+            return Err(datafusion::error::DataFusionError::Execution(
+                "downstream closed before recovery marker".into(),
+            ));
+        }
+        if let Some((epoch, _)) = marker {
+            tokio::time::timeout(
+                Duration::from_secs(DEFAULT_CHECKPOINT_TIMEOUT_SEC),
+                recovery.wait(epoch.0),
+            )
+            .await
+            .map_err(to_df_err)?
+            .map_err(to_df_err)?;
+        }
+        if stopped || reader.stop_requested(&shutdown) {
+            break;
+        }
+        let RoundOutcome::Files(files) = plan.next_round().await? else {
+            break;
+        };
+        let mut stream = reader.open_round(files.clone(), None)?;
+        while let Some(batch) = stream.next().await {
+            let batch =
+                build_output_batch(batch?, &reader.projection.columns, &reader.output_schema)?;
+            tx.send(Ok(batch)).await.map_err(|_| {
+                datafusion::error::DataFusionError::Execution(
+                    "downstream closed within a recovery file".into(),
+                )
+            })?;
+        }
+        for file in files {
+            recovery.file_emitted(recovery_file(&file));
+        }
+    }
+    if plan.tracker.finish(plan.partition) {
+        let epoch = control.begin_terminal_checkpoint();
+        if !send_checkpoint_messages(
+            tx,
+            &reader.output_schema,
+            vec![CheckpointMessage::Marker {
+                epoch: epoch.clone(),
+                created_at_ms: now_ms(),
+            }],
+        )
+        .await
+        {
+            return Err(datafusion::error::DataFusionError::Execution(
+                "downstream closed before terminal recovery marker".into(),
+            ));
+        }
+        tokio::time::timeout(
+            Duration::from_secs(DEFAULT_CHECKPOINT_TIMEOUT_SEC),
+            recovery.wait(epoch.0),
+        )
+        .await
+        .map_err(to_df_err)?
+        .map_err(to_df_err)?;
+        send_checkpoint_messages(
+            tx,
+            &reader.output_schema,
+            vec![CheckpointMessage::Finalizer(epoch)],
+        )
+        .await;
+    }
     Ok(())
 }
 

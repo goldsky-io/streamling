@@ -1,4 +1,5 @@
 use crate::checkpoints::channels::{SubscriberId, send, subscribe_with_id, unsubscribe};
+use crate::table::in_memory::recovery::postgres::PipelineRecovery;
 use crate::telemetry::recorder::{
     ControlPlaneMetricsRecorder, MetricsRecorder, get_control_plane_metrics_recorder,
 };
@@ -342,6 +343,7 @@ fn get_checkpoint_metrics_recorder() -> Arc<ControlPlaneMetricsRecorder> {
 }
 
 pub struct CheckpointCoordinator {
+    recovery: Option<Arc<PipelineRecovery>>,
     epochs: Arc<Mutex<BTreeMap<CheckpointEpoch, EpochState>>>,
     /// Monotonically increasing epoch counter. Never reuses epoch numbers,
     /// even if previous epochs are removed due to timeout.
@@ -380,6 +382,7 @@ pub struct CheckpointCoordinator {
 /// data-plane markers, acks, and finalizers.
 #[derive(Clone)]
 pub struct CheckpointControl {
+    recovery: Option<Arc<PipelineRecovery>>,
     epochs: Arc<Mutex<BTreeMap<CheckpointEpoch, EpochState>>>,
     expected_sinks: Arc<Mutex<HashSet<String>>>,
     next_epoch: Arc<AtomicU64>,
@@ -397,6 +400,34 @@ pub struct CheckpointControl {
 /// `epochs` then `expected_sinks`, so no method here may hold
 /// `expected_sinks` while acquiring `epochs`.
 impl CheckpointControl {
+    /// The atomic table and source checkpoint, when this pipeline uses one.
+    pub fn recovery(&self) -> Option<&Arc<PipelineRecovery>> {
+        self.recovery.as_ref()
+    }
+
+    /// Read the outstanding cut at a file boundary. A reader that subscribed
+    /// after the timer broadcast must still park and contribute its marker.
+    pub fn pending_marker(
+        &self,
+        delivered: Option<&CheckpointEpoch>,
+    ) -> Option<(CheckpointEpoch, u64)> {
+        let guard = self.epochs.lock();
+        let (epoch, state) = guard.last_key_value()?;
+        if delivered.is_some_and(|last| last >= epoch) {
+            return None;
+        }
+        let created_at = match state {
+            EpochState::Started { created_at } | EpochState::InProgress { created_at, .. } => {
+                created_at
+            }
+            EpochState::Finalized => return None,
+        };
+        Some((
+            epoch.clone(),
+            now_ms().saturating_sub(created_at.elapsed().as_millis() as u64),
+        ))
+    }
+
     /// Mark a sink as drained: it will never ack again, so drop it from the
     /// expected-ack set and finalize any in-flight epoch the remaining live
     /// sinks have already acked. Without this, an epoch waiting on a completed
@@ -427,6 +458,10 @@ impl CheckpointControl {
             expected_snapshot.len()
         );
 
+        // The subscriber owns the durable decision, including after a sink drains.
+        if self.recovery.is_some() {
+            return;
+        }
         let newly_finalized = finalize_ready_epochs(&self.epochs, &expected_snapshot);
         if newly_finalized.is_empty() {
             return;
@@ -727,6 +762,7 @@ impl CheckpointCoordinator {
         Self {
             epochs: Arc::new(Mutex::new(BTreeMap::new())),
             next_epoch: Arc::new(AtomicU64::new(1)),
+            recovery: None,
             expected_sinks: Arc::new(Mutex::new(HashSet::new())),
             terminal_started: Arc::new(AtomicBool::new(false)),
             terminal_epoch: Arc::new(Mutex::new(None)),
@@ -738,12 +774,26 @@ impl CheckpointCoordinator {
         }
     }
 
+    /// Continue epoch numbering from the last durable decision.
+    pub fn enable_recovery(&mut self, recovery: Arc<PipelineRecovery>) -> anyhow::Result<()> {
+        self.next_epoch.store(
+            recovery
+                .epoch()?
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("checkpoint epoch overflow"))?,
+            Ordering::SeqCst,
+        );
+        self.recovery = Some(recovery);
+        Ok(())
+    }
+
     /// Returns a cloneable control handle for signalling lifecycle events
     /// (sink completion, beginning the terminal checkpoint) from outside the
     /// coordinator's tasks. The handle shares the coordinator's state, so it is
     /// valid before or after [`CheckpointCoordinator::start`].
     pub fn control(&self) -> CheckpointControl {
         CheckpointControl {
+            recovery: self.recovery.clone(),
             epochs: Arc::clone(&self.epochs),
             expected_sinks: Arc::clone(&self.expected_sinks),
             next_epoch: Arc::clone(&self.next_epoch),
@@ -776,6 +826,7 @@ impl CheckpointCoordinator {
 
         // Sanctioned: structured concurrency — the handle is stored on self
         // and joined by `stop()`, which the run loop awaits under the budget.
+        let recovery = self.recovery.clone();
         #[allow(clippy::disallowed_methods)]
         let subscriber_handle = tokio::spawn(async move {
             let metrics_recorder = get_checkpoint_metrics_recorder();
@@ -833,7 +884,7 @@ impl CheckpointCoordinator {
                                             .lock()
                                             .iter()
                                             .all(|s| acked_sinks.contains(s));
-                                        if is_complete {
+                                        if is_complete && recovery.is_none() {
                                             finalized_epoch_duration = Some(ack_latency);
                                             *state = EpochState::Finalized;
                                         } else {
@@ -869,7 +920,7 @@ impl CheckpointCoordinator {
                                             .lock()
                                             .iter()
                                             .all(|s| acked_sinks.contains(s));
-                                        if is_complete {
+                                        if is_complete && recovery.is_none() {
                                             finalized_epoch_duration = Some(created_at.elapsed());
                                             *state = EpochState::Finalized;
                                         }
@@ -920,6 +971,52 @@ impl CheckpointCoordinator {
                     }
                     Err(e) => {
                         error!("Error receiving message: {:?}", e);
+                    }
+                }
+                if let Some(recovery) = &recovery {
+                    let ready = {
+                        let epochs = epochs.lock();
+                        let sinks = expected_sinks_sub.lock();
+                        epochs
+                            .iter()
+                            .filter_map(|(epoch, state)| match state {
+                                EpochState::Started { created_at } if sinks.is_empty() => {
+                                    Some((epoch.clone(), *created_at))
+                                }
+                                EpochState::InProgress {
+                                    acked_sinks,
+                                    created_at,
+                                } if sinks.is_subset(acked_sinks) => {
+                                    Some((epoch.clone(), *created_at))
+                                }
+                                _ => None,
+                            })
+                            .next_back()
+                    };
+                    if let Some((epoch, created_at)) = ready {
+                        if let Err(error) = recovery.commit(epoch.0).await {
+                            error!("durable checkpoint {} failed: {error:#}", epoch.0);
+                            metrics_recorder.record_count("checkpoint_epochs_failed", 1);
+                            recovery.fail(format!("checkpoint {}: {error:#}", epoch.0));
+                            break;
+                        }
+                        // Terminal can cover an earlier timer epoch. Keep decisions monotone.
+                        let mut guard = epochs.lock();
+                        for (_, state) in guard.range_mut(..=epoch.clone()) {
+                            *state = EpochState::Finalized;
+                        }
+                        drop(guard);
+                        metrics_recorder
+                            .record_time("checkpoint_epoch_duration", created_at.elapsed());
+                        metrics_recorder.record_count("checkpoint_finalizers_sent", 1);
+                        record_in_flight_gauge(&epochs, &metrics_recorder);
+                        info!("Durable epoch finalized: {}", epoch.0);
+                        let _ = send(
+                            CHECKPOINT_COORDINATOR_CHANNEL,
+                            CheckpointMessage::Finalizer(epoch),
+                        );
+                        finalized_notify_sub.notify_waiters();
+                        metrics_recorder.record_count("checkpoint_epochs_succeeded", 1);
                     }
                 }
             }
@@ -1118,6 +1215,11 @@ impl CheckpointCoordinator {
         });
         self.handles.push(producer_handle);
 
+        // Recovery inputs await a bounded decision and fail the pipeline on expiry.
+        // Removing their epoch would allow a second overlapping cut.
+        if self.recovery.is_some() {
+            return;
+        }
         // Timeout checker task — periodically REMOVES stalled epochs so the
         // timer producer (which waits for the newest epoch to finalize before
         // minting the next one) can never wedge permanently on an epoch whose
@@ -1860,6 +1962,8 @@ mod tests {
         }
 
         let control = coordinator.control();
+        assert_eq!(control.pending_marker(None).unwrap().0, timer_epoch);
+        assert!(control.pending_marker(Some(&timer_epoch)).is_none());
         let terminal = control.begin_terminal_checkpoint();
 
         {

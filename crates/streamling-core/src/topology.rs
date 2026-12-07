@@ -557,7 +557,7 @@ pub struct TableTransform {
     pub backend_type: TableBackendType,
     /// Comma-separated for composite keys.
     pub primary_key: String,
-    /// `in_memory` only, [`DEFAULT_MAX_DEAD_RATIO`] when unset. Storage stays
+    /// In-memory storage (including `checkpoint_postgres`), [`DEFAULT_MAX_DEAD_RATIO`] when unset. Storage stays
     /// within about (1 + max_dead_ratio) × the live rows. Lower values use
     /// less memory and spend more time cleaning.
     pub max_dead_ratio: Option<f64>,

@@ -255,6 +255,13 @@ impl FileSourceTableProvider {
             .map_err(to_df_err)?
             .unwrap_or_default();
 
+        let recovery = checkpoint_control
+            .as_ref()
+            .and_then(CheckpointControl::recovery);
+        if recovery.is_some() && !persisted.completed.is_empty() {
+            return Err(datafusion::error::DataFusionError::Plan("standalone file progress exists; use a fresh recovery application and state namespace".into()));
+        }
+
         let object_store = state
             .runtime_env()
             .object_store(self.discovery.table_url.object_store())?;
@@ -269,10 +276,31 @@ impl FileSourceTableProvider {
             .map(|file| file.object_meta.location.as_ref().to_string())
             .collect();
         listing.sort_unstable();
-        let remaining: Vec<PartitionedFile> = listed
-            .into_iter()
-            .filter(|file| !persisted.covers(file.object_meta.location.as_ref()))
-            .collect();
+        let remaining: Vec<PartitionedFile> = if let Some(recovery) = recovery {
+            let mut remaining = Vec::new();
+            let mut files = listed.into_iter().peekable();
+            while files.peek().is_some() {
+                let page: Vec<_> = files.by_ref().take(128).collect();
+                let identities = page
+                    .iter()
+                    .map(super::bounded::recovery_file)
+                    .collect::<Vec<_>>();
+                let covered = recovery
+                    .covered_files(&identities)
+                    .await
+                    .map_err(to_df_err)?;
+                remaining.extend(
+                    page.into_iter()
+                        .filter(|file| !covered.contains(file.object_meta.location.as_ref())),
+                );
+            }
+            remaining
+        } else {
+            listed
+                .into_iter()
+                .filter(|file| !persisted.covers(file.object_meta.location.as_ref()))
+                .collect()
+        };
         let remaining_count = remaining.len();
 
         let target_partitions = parallelism

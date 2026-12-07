@@ -80,7 +80,7 @@ pub(super) struct PartitionReader {
 impl PartitionReader {
     /// Process shutdown (SIGTERM, or a record-limit sink), a provider shutdown,
     /// or this source's own record limit.
-    fn stop_requested(&self, global_shutdown_rx: &watch::Receiver<bool>) -> bool {
+    pub(super) fn stop_requested(&self, global_shutdown_rx: &watch::Receiver<bool>) -> bool {
         *global_shutdown_rx.borrow()
             || *self.shutdown_rx.borrow()
             || self
@@ -88,7 +88,7 @@ impl PartitionReader {
                 .is_some_and(|limit| self.records_emitted.load(Ordering::SeqCst) >= limit)
     }
 
-    fn open_round(
+    pub(super) fn open_round(
         &self,
         files: Vec<PartitionedFile>,
         limit: Option<usize>,

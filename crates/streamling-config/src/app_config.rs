@@ -168,6 +168,8 @@ fn normalize_backend_type(value: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableBackendType {
     InMemory,
+    /// Live in-memory state with atomic Postgres checkpoints.
+    CheckpointPostgres,
     /// The id of a table backend a plugin library provides.
     Plugin(String),
 }
@@ -180,8 +182,9 @@ impl<'de> SerdeDeserialize<'de> for TableBackendType {
         let s: String = String::deserialize(deserializer)?;
         match normalize_backend_type(&s).as_str() {
             "inmemory" => Ok(TableBackendType::InMemory),
+            "checkpointpostgres" => Ok(TableBackendType::CheckpointPostgres),
             "" => Err(DeError::custom(
-                "table backend_type must be 'in_memory' or a table backend plugin's id",
+                "table backend_type must be 'in_memory', 'checkpoint_postgres', or a table backend plugin's id",
             )),
             _ => Ok(TableBackendType::Plugin(s)),
         }

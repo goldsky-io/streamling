@@ -150,9 +150,9 @@ fn pushable_filters(filters: &[Expr], table_schema: &Schema) -> Vec<Expr> {
 
 fn to_df_err<E>(e: E) -> DataFusionError
 where
-    E: std::error::Error + Send + Sync + 'static,
+    E: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    DataFusionError::External(Box::new(e))
+    DataFusionError::External(e.into())
 }
 
 #[cfg(test)]

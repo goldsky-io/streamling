@@ -149,12 +149,7 @@ async fn through_marker(
     panic!("input ended before checkpoint marker")
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires the companion recovery_store SQL and disposable Postgres"]
-async fn aligned_aggregate_restart() {
-    let mut pg = Database::new().await;
-    let backend = Arc::new(InMemoryBackend::with_recovery(BASE, MAX_DEAD_RATIO).unwrap());
-    let f = fixture(backend.clone()).await;
+async fn seed_groups(f: &Fixture) {
     let labels: Vec<_> = (0..1024).map(|i| format!("group{i}")).collect();
     let seed: Vec<_> = (0..8192)
         .map(|i| {
@@ -167,6 +162,75 @@ async fn aligned_aggregate_restart() {
         })
         .collect();
     f.apply(&seed).await;
+}
+
+#[tokio::test]
+#[ignore = "requires companion Postgres"]
+async fn materialized_aggregate_restart() {
+    use crate::table::in_memory::recovery::postgres::PipelineRecovery;
+    let mut db = Database::new().await;
+    let url = std::env::var("RECOVERY_TEST_DATABASE_URL").unwrap();
+    let schema = db.schema.clone();
+    let open = || PipelineRecovery::open(&url, &schema, BASE, "aggregate trial");
+    let pg = open().await.unwrap();
+    let f = fixture(pg.table(BASE, MAX_DEAD_RATIO).await.unwrap()).await;
+    seed_groups(&f).await;
+    pg.commit(1).await.unwrap();
+    for i in 0..64 {
+        f.apply(&[
+            (9000, Some("shared"), Some(61 + i % 3), "i"),
+            (9001, Some("shared"), Some(62 + i % 3), "i"),
+        ])
+        .await;
+    }
+    let wal = db.wal_bytes().await;
+    let start = Instant::now();
+    pg.commit(2).await.unwrap();
+    let duration = start.elapsed();
+    let wal = db.wal_bytes().await - wal;
+    let (changed, payload_bytes): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), sum(octet_length(payload)) FROM aggregate_checkpoint_rows r
+        JOIN aggregate_checkpoint_head h ON r.app=h.app AND r.xmin=h.xmin",
+    )
+    .fetch_one(&mut db.conn)
+    .await
+    .unwrap();
+    assert_eq!(changed, 4);
+    drop(f);
+    drop(pg);
+    let start = Instant::now();
+    let pg = open().await.unwrap();
+    let f = fixture(pg.table(BASE, MAX_DEAD_RATIO).await.unwrap()).await;
+    eprintln!(
+        "materialized hot cut: changed={changed} payload_bytes={payload_bytes} wal_bytes={wal} commit_ms={:.2} restore_ms={:.2}",
+        duration.as_secs_f64() * 1000.0,
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    assert_eq!(f.floats(&["shared"], "mean"), [Some(61.5)]);
+    f.apply(&[(9000, Some("shared"), Some(200), "i")]).await;
+    f.apply(&[(9000, Some("shared"), None, "d")]).await;
+    pg.commit(3).await.unwrap();
+    drop(f);
+    drop(pg);
+    let pg = open().await.unwrap();
+    let f = fixture(pg.table(BASE, MAX_DEAD_RATIO).await.unwrap()).await;
+    f.apply(&[(9050, Some("late"), Some(61), "i")]).await;
+    assert_eq!(
+        f.ints(&["shared", "group0", "late"], "n"),
+        [None, None, None]
+    );
+    drop(f);
+    drop(pg);
+    db.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the companion recovery_store SQL and disposable Postgres"]
+async fn aligned_aggregate_restart() {
+    let mut pg = Database::new().await;
+    let backend = Arc::new(InMemoryBackend::with_recovery(BASE, MAX_DEAD_RATIO).unwrap());
+    let f = fixture(backend.clone()).await;
+    seed_groups(&f).await;
     let started = Instant::now();
     let base = backend.freeze(false).unwrap();
     assert_eq!(base.changed_rows(), 8192 + 2 * 1024);
@@ -332,12 +396,92 @@ async fn aligned_aggregate_restart() {
     pg.finish().await;
 }
 
+/// An aggregate implementation can keep a histogram in one Arrow list row.
+/// Changing one interior bin must preserve the rest across a fresh connection.
+#[tokio::test]
+#[ignore = "requires companion Postgres"]
+async fn fragment_large_accumulator() {
+    use crate::table::backend::NamespaceSpec;
+    use crate::table::in_memory::recovery::postgres::PipelineRecovery;
+    use arrow::array::{ArrayRef, Int64Array, ListArray};
+    use arrow::datatypes::Int64Type;
+
+    let mut db = Database::new().await;
+    let url = std::env::var("RECOVERY_TEST_DATABASE_URL").unwrap();
+    let schema_name = db.schema.clone();
+    let open = || PipelineRecovery::open(&url, &schema_name, "histograms", "test");
+    let row = |changed| {
+        let bins = (0..100_000).map(|i| Some(if changed && i == 50_000 { 7_001 } else { 7_000 }));
+        let histogram = ListArray::from_iter_primitive::<Int64Type, _, _>([Some(bins)]);
+        RecordBatch::try_from_iter([
+            ("group_id", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+            ("bins", Arc::new(histogram) as ArrayRef),
+        ])
+        .unwrap()
+    };
+    let ns = "aggregate_state.histogram";
+    let first = row(false);
+    let updated = row(true);
+    let keys = first.project(&[0]).unwrap();
+    let empty = RecordBatch::new_empty(keys.schema());
+    for (epoch, value) in [(1u64, &first), (2, &updated)] {
+        let pg = open().await.unwrap();
+        let backend = pg.table("histograms", MAX_DEAD_RATIO).await.unwrap();
+        if epoch == 1 {
+            backend
+                .create_namespace(&NamespaceSpec {
+                    name: ns.into(),
+                    schema: first.schema(),
+                    key: vec!["group_id".into()],
+                    versioned: false,
+                    range_column: None,
+                })
+                .await
+                .unwrap();
+        } else {
+            let previous = backend.lookup(ns, &keys, &[0, 1], None).await.unwrap();
+            assert_eq!(previous.rows.columns(), first.columns());
+        }
+        let mut tx = backend.begin().await.unwrap();
+        tx.write(ns, value, &empty).await.unwrap();
+        tx.commit().await.unwrap();
+        pg.commit(epoch).await.unwrap();
+    }
+    let (parts, changed): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE r.xmin=h.xmin)
+         FROM aggregate_checkpoint_rows r JOIN aggregate_checkpoint_head h USING(app)",
+    )
+    .fetch_one(&mut db.conn)
+    .await
+    .unwrap();
+    assert!(parts > 4);
+    assert_eq!(changed, 1);
+    let pg = open().await.unwrap();
+    let backend = pg.table("histograms", MAX_DEAD_RATIO).await.unwrap();
+    let restored = backend.lookup(ns, &keys, &[0, 1], None).await.unwrap();
+    assert_eq!(restored.rows.columns(), updated.columns());
+    eprintln!("100000-bin histogram: {changed}/{parts} fragments rewritten");
+    drop(pg);
+    db.finish().await;
+}
+
 // DEX trades here are append-only output rows. They are the high-cardinality
 // counterexample to the hot aggregate trial above.
 #[tokio::test]
 #[ignore = "requires companion Postgres and the five native DEX fixture outputs"]
 async fn dex_trade_rows_restart() {
+    dex_trial(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires companion Postgres and the five native DEX fixture outputs"]
+async fn dex_materialized_rows_restart() {
+    dex_trial(true).await;
+}
+
+async fn dex_trial(materialized: bool) {
     use crate::table::backend::NamespaceSpec;
+    use crate::table::in_memory::recovery::postgres::PipelineRecovery;
     use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
     let dir = std::path::PathBuf::from(std::env::var("RECOVERY_DEX_DIR").unwrap());
@@ -357,7 +501,18 @@ async fn dex_trade_rows_restart() {
             .build()
             .unwrap();
         let batches: Vec<_> = reader.collect::<std::result::Result<_, _>>().unwrap();
-        let backend = InMemoryBackend::with_recovery(store, MAX_DEAD_RATIO).unwrap();
+        let url = std::env::var("RECOVERY_TEST_DATABASE_URL").unwrap();
+        let open = || PipelineRecovery::open(&url, &db.schema, store, "dex");
+        let recovery = if materialized {
+            Some(open().await.unwrap())
+        } else {
+            None
+        };
+        let backend = if let Some(recovery) = &recovery {
+            recovery.table(store, MAX_DEAD_RATIO).await.unwrap()
+        } else {
+            Arc::new(InMemoryBackend::with_recovery(store, MAX_DEAD_RATIO).unwrap())
+        };
         let schema = batches[0].schema();
         assert_eq!(schema.fields().len(), 27);
         backend
@@ -385,6 +540,11 @@ async fn dex_trade_rows_restart() {
             tx.commit().await.unwrap();
             pos += batch.num_rows();
             if (i + 1) % 8 == 0 || i + 1 == batches.len() {
+                if let Some(recovery) = &recovery {
+                    recovery.file_emitted((pos.to_string(), String::new()));
+                    recovery.commit(pos as u64).await.unwrap();
+                    continue;
+                }
                 let image = backend.freeze(false).unwrap();
                 let json = serde_json::to_string(&image).unwrap();
                 bytes += json.len();
@@ -399,14 +559,40 @@ async fn dex_trade_rows_restart() {
         let write_ms = started.elapsed().as_secs_f64() * 1000.0;
         let wal = db.wal_bytes().await - wal_start;
         drop(backend);
+        drop(recovery);
         db.reconnect().await;
         let started = Instant::now();
-        let (position, chain) = db.load(store).await;
-        let recovered = InMemoryBackend::recover(store, MAX_DEAD_RATIO, &chain)
-            .await
-            .unwrap();
+        let recovered = if materialized {
+            let pg = PipelineRecovery::open(&url, &db.schema, store, "dex")
+                .await
+                .unwrap();
+            assert_eq!(pg.epoch().unwrap(), expected as u64);
+            assert!(
+                pg.covered_files(&[(pos.to_string(), String::new())])
+                    .await
+                    .unwrap()
+                    .contains(&pos.to_string())
+            );
+            pg.table(store, MAX_DEAD_RATIO).await.unwrap()
+        } else {
+            let (position, chain) = db.load(store).await;
+            assert_eq!(position, [expected]);
+            Arc::new(
+                InMemoryBackend::recover(store, MAX_DEAD_RATIO, &chain)
+                    .await
+                    .unwrap(),
+            )
+        };
         let restore_ms = started.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(position, [expected]);
+        if materialized {
+            bytes = sqlx::query_scalar::<_, i64>(
+                "SELECT sum(octet_length(payload)) FROM aggregate_checkpoint_rows WHERE app=$1",
+            )
+            .bind(store)
+            .fetch_one(&mut db.conn)
+            .await
+            .unwrap() as usize;
+        }
         let columns = (0..27).collect::<Vec<_>>();
         for batch in batches {
             let keys = batch.project(&[idx]).unwrap();

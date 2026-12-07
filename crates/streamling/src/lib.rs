@@ -35,7 +35,7 @@ use streamling_core::operators::wasm_runner::WasmRunnerNode;
 use streamling_core::session::{SessionManager, SubqueryHandling};
 use streamling_core::table::aggregate as table_aggregate;
 use streamling_core::table::backend::TableBackend;
-use streamling_core::table::in_memory::InMemoryBackend;
+use streamling_core::table::in_memory::{InMemoryBackend, recovery::postgres::PipelineRecovery};
 use streamling_core::table::plugin::create_plugin_table_backend;
 use streamling_core::table::side_output::TableSideOutput;
 use streamling_core::table::{JournalTrim, TableStore, WindowConfig};
@@ -81,6 +81,97 @@ use streamling_core::side_output::SupportsSideOutputs;
 use streamling_core::sql_parse::extract_table_references_from_sql;
 use streamling_core::telemetry::recorder::{get_metrics_recorder, initialize_metrics_recorder};
 use streamling_state::{StateBackendFactories, StateOperatorBackendFactory};
+
+/// Bind durable positions to the input and the definitions that produced the table state.
+fn recovery_identity(topology: &PipelineTopology, app: &AppConfig) -> Result<Option<String>> {
+    let uses_recovery = topology.transforms.values().any(|transform| {
+        matches!(transform, topology::Transform::table(table)
+            if table.backend_type == TableBackendType::CheckpointPostgres)
+    });
+    if !uses_recovery {
+        return Ok(None);
+    }
+    let mut sources = topology.sources.iter();
+    let Some((source, topology::Source::file(file))) = sources.next() else {
+        streamling_user_bail!(
+            "checkpoint_postgres requires a bounded file source with checkpoint-aligned positions"
+        )
+    };
+    if sources.next().is_some() || !matches!(file.mode, topology::FileSourceMode::Bounded) {
+        streamling_user_bail!(
+            "checkpoint_postgres supports one bounded file source with any number of reader partitions"
+        )
+    }
+    let mut definitions = BTreeMap::new();
+    for (name, t) in &topology.transforms {
+        let parts = match t {
+            topology::Transform::table(t)
+                if t.backend_type == TableBackendType::CheckpointPostgres =>
+            {
+                if t.on_schema_change == streamling_core::table::OnSchemaChange::Reset {
+                    streamling_user_bail!(
+                        "checkpoint_postgres cannot reset table '{}' while retaining completed input files; use a fresh application ID to replay the input",
+                        name
+                    );
+                }
+                vec![
+                    "table",
+                    t.sql.as_str(),
+                    t.primary_key.as_str(),
+                    t.window.as_deref().unwrap_or(""),
+                    match t.lookup_versions {
+                        streamling_core::table::VersionRetention::Journal => "journal",
+                        streamling_core::table::VersionRetention::Latest => "latest",
+                    },
+                ]
+            }
+            topology::Transform::table_agg(t) => vec!["table_agg", &t.sql],
+            topology::Transform::sql(t) => vec!["sql", &t.sql, &t.primary_key],
+            _ => streamling_user_bail!(
+                "checkpoint_postgres cannot restore state of transform '{}'; use checkpoint tables, table_agg or stateless SQL",
+                name
+            ),
+        };
+        definitions.insert(name, parts);
+    }
+    let mut sinks = BTreeMap::new();
+    for (name, sink) in &topology.sinks {
+        let identity = match sink {
+            topology::Sink::blackhole(s) => serde_json::json!(["blackhole", s.from]),
+            topology::Sink::postgres(s) if s.on_conflict == "update" => {
+                let pg = app.postgres_sink_for(name);
+                serde_json::json!([
+                    "postgres",
+                    pg.host,
+                    pg.port,
+                    pg.db,
+                    s.schema,
+                    s.table,
+                    s.from,
+                    s.primary_key,
+                    s.update_where,
+                    s.deduplicate
+                ])
+            }
+            _ => streamling_user_bail!(
+                "checkpoint_postgres requires replayable sinks; use a Postgres upsert sink or blackhole for '{}'",
+                name
+            ),
+        };
+        sinks.insert(name, identity);
+    }
+    Ok(Some(
+        serde_json::to_string(&(
+            source,
+            &file.path,
+            &file.primary_key,
+            format!("{:?}", file.format),
+            definitions,
+            sinks,
+        ))
+        .streamling_context("encode recovery topology")?,
+    ))
+}
 
 /// Represents the source of a primary key definition
 #[derive(Debug, Clone, PartialEq)]
@@ -1225,6 +1316,38 @@ impl Streamling {
         let mut partitioned_plugins: Vec<Arc<PartitionedPlugin>> = Vec::new();
 
         let mut checkpoint_coordinator = CheckpointCoordinator::new();
+        let recovery_topology = recovery_identity(&pipeline_topology, &app_config)?;
+        let uses_recovery = recovery_topology.is_some();
+        if let Some(identity) = recovery_topology {
+            let pg = app_config
+                .state_backend
+                .postgres
+                .as_ref()
+                .filter(|_| {
+                    matches!(
+                        app_config.state_backend.backend_type,
+                        streamling_config::StateBackendType::Postgres
+                    )
+                })
+                .ok_or_else(|| {
+                    streamling_user_err!("checkpoint_postgres requires a Postgres state_backend")
+                })?;
+            if app_config.num_records_before_stop.is_some() {
+                streamling_user_bail!(
+                    "checkpoint_postgres needs complete input files; remove num_records_before_stop"
+                )
+            }
+            if !dry_run {
+                let recovery = PipelineRecovery::open(
+                    &pg.connection_url(),
+                    pg.state_schema_name.as_deref().unwrap_or("streamling"),
+                    &application_id,
+                    &identity,
+                )
+                .await?;
+                checkpoint_coordinator.enable_recovery(recovery)?;
+            }
+        }
         // Control handle shared with bounded sources (to begin the terminal
         // checkpoint) and sink futures (to signal completion). Valid before the
         // coordinator is started since it shares the coordinator's state.
@@ -1913,10 +2036,20 @@ impl Streamling {
                                     .unwrap_or(topology::DEFAULT_MAX_DEAD_RATIO),
                             )?)
                         }
+                        TableBackendType::CheckpointPostgres => {
+                            let ratio = table
+                                .max_dead_ratio
+                                .unwrap_or(topology::DEFAULT_MAX_DEAD_RATIO);
+                            if let Some(recovery) = checkpoint_control.recovery() {
+                                recovery.table(&reference_name, ratio).await?
+                            } else {
+                                Arc::new(InMemoryBackend::with_recovery(&reference_name, ratio)?)
+                            }
+                        }
                         TableBackendType::Plugin(id) => {
                             if table.max_dead_ratio.is_some() {
                                 streamling_user_bail!(
-                                    "{}: max_dead_ratio only applies to backend_type: in_memory",
+                                    "{}: max_dead_ratio applies to in_memory and checkpoint_postgres tables",
                                     ctx.format()
                                 );
                             }
@@ -2713,6 +2846,12 @@ impl Streamling {
                         &source_schema,
                     )?;
 
+                    if uses_recovery && pk_columns(&pk_metadata_opt).is_empty() {
+                        streamling_user_bail!(
+                            "checkpoint_postgres requires an upsert key for sink '{}'",
+                            reference_name
+                        );
+                    }
                     if let Some(uw) = update_where {
                         validate_update_where(uw, &source_schema, &reference_name)?;
                     }
