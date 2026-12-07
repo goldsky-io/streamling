@@ -241,10 +241,10 @@ sinks:
     );
 }
 
-/// Rows ~240 KB wide: 300 of them pass the accumulator's 64 MiB byte limit
-/// long before `batch_size` (100000) or the 1h interval. Only the byte limit
-/// can flush them, so a regression hangs at the record limit instead of
-/// writing the rows.
+/// 300 rows of ~22.5 KB (6.75 MB) against a 1 MiB `max_batch_bytes`: far below
+/// `batch_size` (100000), the 1h flush interval, the 1h checkpoint interval
+/// (a marker drains the rebatcher) and the default 64 MiB limit. Only the
+/// configured byte limit can flush them, so a regression times out.
 #[tokio::test]
 async fn test_sink_byte_limit_drives_flush() {
     init_tracing();
@@ -289,7 +289,7 @@ transforms:
   wide:
     type: sql
     primary_key: id
-    sql: SELECT id, repeat(value, 25000) AS value, timestamp FROM kafka_source
+    sql: SELECT id, repeat(value, 2500) AS value, timestamp FROM kafka_source
 
 sinks:
   ch_sink:
@@ -303,9 +303,12 @@ sinks:
         topic = ctx.kafka_topic,
     );
 
-    // Fewer than one byte-limited flush (~280 rows), so the limit must fire.
+    // A 1 MiB flush holds ~46 rows, so six flushes pass the limit.
     let record_limit = 250;
-    let mut opts = PipelineOpts::new().record_limit(record_limit);
+    let mut opts = PipelineOpts::new()
+        .record_limit(record_limit)
+        .env("STREAMLING__MAX_BATCH_BYTES", "1048576")
+        .env("STREAMLING__CHECKPOINT_INTERVAL_SEC", "3600");
     for (k, v) in clickhouse_env(&ctx) {
         opts = opts.env(&k, &v);
     }
@@ -323,7 +326,7 @@ sinks:
         .expect("Failed to query count");
     assert!(
         count >= record_limit,
-        "only the 64 MiB byte limit can flush before the 1h interval; wrote {count} rows"
+        "only the 1 MiB byte limit can flush before the 1h intervals; wrote {count} rows"
     );
 }
 

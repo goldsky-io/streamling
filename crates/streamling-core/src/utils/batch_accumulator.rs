@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 /// once a sink materializes it, i.e. copies every view and dictionary value out
 /// per row (the ClickHouse sink casts `Utf8View` to `LargeUtf8`). Rows sharing
 /// one value pay for it once each, so `batch_size` alone cannot bound sink
-/// memory. The config load keeps any override under `i32::MAX`, which keeps
-/// `concat_batches` clear of i32 offset overflow.
+/// memory. The config load keeps any override under `i32::MAX`; a row's bytes
+/// are never fewer than its i32 offset units (string bytes, list elements), so
+/// that also keeps `concat_batches` clear of i32 offset overflow.
 pub const DEFAULT_MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// Adds each row's materialized size in bytes to `sizes`, one entry per row.
@@ -63,8 +64,19 @@ fn add_row_bytes(array: &dyn Array, sizes: &mut [usize]) {
                 return;
             }
             let value_bytes = row_bytes(values.as_ref());
-            for (size, key) in sizes.iter_mut().zip(dictionary.normalized_keys()) {
-                *size += key_width + value_bytes[key];
+            let keys = dictionary.keys();
+            for (row, (size, key)) in sizes
+                .iter_mut()
+                .zip(dictionary.normalized_keys())
+                .enumerate()
+            {
+                // A null key's normalized index is arbitrary: it has no value.
+                *size += key_width
+                    + if keys.is_valid(row) {
+                        value_bytes[key]
+                    } else {
+                        0
+                    };
             }
         }
         data_type => {
@@ -107,16 +119,21 @@ fn add_child_ranges<O: OffsetSizeTrait>(offsets: &[O], values: &dyn Array, sizes
     let end = offsets[offsets.len() - 1].as_usize();
     let child = row_bytes(values.slice(start, end - start).as_ref());
     for (size, window) in sizes.iter_mut().zip(offsets.windows(2)) {
+        // An element counts at least 1 byte: list offsets count elements, and
+        // the byte limit is what keeps a merged batch's i32 offsets in range.
         *size += child[window[0].as_usize() - start..window[1].as_usize() - start]
             .iter()
+            .map(|bytes| (*bytes).max(1))
             .sum::<usize>();
     }
 }
 
-/// A queued batch and each of its rows' materialized size in bytes.
+/// A queued batch, each of its rows' materialized size in bytes, and how many
+/// rows from its front have already been flushed.
 struct Pending {
     batch: RecordBatch,
     row_bytes: Vec<usize>,
+    taken: usize,
 }
 
 impl Pending {
@@ -125,19 +142,33 @@ impl Pending {
         for column in batch.columns() {
             add_row_bytes(column.as_ref(), &mut row_bytes);
         }
-        Self { batch, row_bytes }
+        Self {
+            batch,
+            row_bytes,
+            taken: 0,
+        }
     }
 
-    /// Splits off the rows from `at` on. Checkpoint messages stay with the
-    /// head, so each is acknowledged once.
-    fn split_off(&mut self, at: usize) -> Self {
-        let tail = self.batch.slice(at, self.batch.num_rows() - at);
-        let tail = Self {
-            batch: strip_checkpoint_messages(&tail),
-            row_bytes: self.row_bytes.split_off(at),
-        };
-        self.batch = self.batch.slice(0, at);
-        tail
+    fn remaining(&self) -> &[usize] {
+        &self.row_bytes[self.taken..]
+    }
+
+    /// Takes the next `rows` rows without the checkpoint messages: a marker
+    /// follows every row of its batch, so it leaves with the last of them.
+    fn take(&mut self, rows: usize) -> RecordBatch {
+        let head = strip_checkpoint_messages(&self.batch.slice(self.taken, rows));
+        self.taken += rows;
+        head
+    }
+
+    /// The rows not yet taken, with the checkpoint messages.
+    fn into_batch(self) -> RecordBatch {
+        if self.taken == 0 {
+            self.batch
+        } else {
+            self.batch
+                .slice(self.taken, self.batch.num_rows() - self.taken)
+        }
     }
 }
 
@@ -242,7 +273,9 @@ impl BatchAccumulator {
             };
 
             let mut rows = 0;
-            for &row_bytes in pending.row_bytes.iter().take(row_budget) {
+            let remaining = pending.remaining();
+            let remaining_rows = remaining.len();
+            for &row_bytes in remaining.iter().take(row_budget) {
                 if rows_included + rows > 0 && bytes_included + row_bytes > self.max_batch_bytes {
                     break;
                 }
@@ -251,17 +284,14 @@ impl BatchAccumulator {
             }
             rows_included += rows;
 
-            if rows < pending.row_bytes.len() {
+            if rows < remaining_rows {
                 if rows > 0 {
-                    let remainder = pending.split_off(rows);
-                    batches_to_return.push_back(pending.batch);
-                    self.accumulated_batches.push_front(remainder);
-                } else {
-                    self.accumulated_batches.push_front(pending);
+                    batches_to_return.push_back(pending.take(rows));
                 }
+                self.accumulated_batches.push_front(pending);
                 break;
             }
-            batches_to_return.push_back(pending.batch);
+            batches_to_return.push_back(pending.into_batch());
         }
 
         self.current_row_count -= rows_included;
@@ -1270,42 +1300,99 @@ mod tests {
     }
 
     #[test]
-    fn test_slice_does_not_duplicate_checkpoint_metadata() {
+    fn test_split_emits_checkpoint_metadata_once_with_the_last_rows() {
         let mut accumulator = BatchAccumulator::new(100, Some(Duration::from_secs(60)));
+        let markers = |batches: &VecDeque<RecordBatch>| -> usize {
+            batches
+                .iter()
+                .map(|b| extract_checkpoint_messages(b.schema().metadata()).len())
+                .sum()
+        };
 
-        // Push a 150-row batch with checkpoint marker
-        let batch = create_test_batch_with_checkpoint(150, 1);
-        let result = accumulator.push(batch);
+        let first = accumulator
+            .push(create_test_batch_with_checkpoint(150, 1))
+            .expect("150 rows pass the 100-row limit");
+        assert_eq!(first.iter().map(|b| b.num_rows()).sum::<usize>(), 100);
+        assert_eq!(markers(&first), 0, "50 rows the marker follows are queued");
 
-        // First flush should yield batches with the marker (first 100 rows)
-        assert!(result.is_some());
-        let flushed = result.unwrap();
-        let total_rows: usize = flushed.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows, 100);
+        let second = accumulator.flush().expect("the remainder is queued");
+        assert_eq!(second.iter().map(|b| b.num_rows()).sum::<usize>(), 50);
+        assert_eq!(markers(&second), 1);
+    }
 
-        // Verify first flush has checkpoint metadata
-        let has_checkpoint = flushed
-            .iter()
-            .any(|b| !extract_checkpoint_messages(b.schema().metadata()).is_empty());
+    /// Same columns with a 1,000-byte `name` per row and the input's schema
+    /// metadata, as a widening transform between two rebatchers returns.
+    fn widen(batch: &RecordBatch) -> RecordBatch {
+        let names: ArrayRef = Arc::new(StringArray::from(vec!["x".repeat(1000); batch.num_rows()]));
+        RecordBatch::try_new(batch.schema(), vec![batch.column(0).clone(), names]).unwrap()
+    }
+
+    /// A sink acks a marker once it has written the batch carrying it, so a
+    /// marker ahead of rows it follows lets a crash resume past unwritten rows.
+    #[test]
+    fn test_byte_split_keeps_marker_behind_the_rows_it_follows() {
+        // The first rebatcher merges a trailing marker onto the rows before it.
+        let mut first = BatchAccumulator::new(1000, None);
+        assert!(first.push(create_test_batch(10)).is_none());
         assert!(
-            has_checkpoint,
-            "First flush should have checkpoint metadata"
+            first
+                .push(create_test_batch_with_checkpoint(0, 1))
+                .is_none()
         );
+        let merged = merge_batches(first.flush().unwrap()).unwrap().unwrap();
 
-        // Second flush (remainder 50 rows) should have NO checkpoint metadata
-        let result2 = accumulator.flush();
-        assert!(result2.is_some());
-        let flushed2 = result2.unwrap();
-        let total_rows2: usize = flushed2.iter().map(|b| b.num_rows()).sum();
-        assert_eq!(total_rows2, 50);
+        // The second splits the widened rows on bytes: 1,004 each, two per batch.
+        let mut second = BatchAccumulator::new(1000, None).with_max_batch_bytes(3000);
+        let mut flushed = Vec::new();
+        if let Some(batches) = second.push(widen(&merged)) {
+            flushed.push(merge_batches(batches).unwrap().unwrap());
+        }
+        drain(&mut second, &mut flushed);
 
-        let has_checkpoint2 = flushed2
+        let markers: Vec<usize> = flushed
             .iter()
-            .any(|b| !extract_checkpoint_messages(b.schema().metadata()).is_empty());
-        assert!(
-            !has_checkpoint2,
-            "Second flush (remainder) should NOT have checkpoint metadata"
-        );
+            .map(|b| extract_checkpoint_messages(b.schema().metadata()).len())
+            .collect();
+        assert_eq!(markers, [0, 0, 0, 0, 1]);
+    }
+
+    /// `List<Null>` children hold no bytes, but i32 list offsets count them, so
+    /// the byte limit has to bound how many one merged batch concatenates.
+    #[test]
+    fn test_byte_limit_bounds_list_children_that_hold_no_bytes() {
+        use datafusion::arrow::array::{ListArray, NullArray};
+        use datafusion::arrow::buffer::OffsetBuffer;
+
+        let field = Arc::new(Field::new_list_field(DataType::Null, true));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "l",
+            DataType::List(field.clone()),
+            false,
+        )]));
+        let batch = || {
+            let list = ListArray::new(
+                field.clone(),
+                OffsetBuffer::from_lengths([1000]),
+                Arc::new(NullArray::new(1000)),
+                None,
+            );
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(list)]).unwrap()
+        };
+
+        let mut accumulator = BatchAccumulator::new(100_000, None).with_max_batch_bytes(2500);
+        let mut flushed = Vec::new();
+        for _ in 0..5 {
+            if let Some(batches) = accumulator.push(batch()) {
+                flushed.push(merge_batches(batches).unwrap().unwrap());
+            }
+        }
+        drain(&mut accumulator, &mut flushed);
+
+        let children: Vec<usize> = flushed
+            .iter()
+            .map(|b| b.column(0).as_list::<i32>().values().len())
+            .collect();
+        assert_eq!(children, [2000, 2000, 1000]);
     }
 
     #[test]
@@ -1587,6 +1674,15 @@ mod tests {
         // Each row pays for its dictionary value, shared or not.
         let dictionary: DictionaryArray<Int32Type> = vec!["abc", "abc", "de"].into_iter().collect();
         assert_eq!(row_bytes(&dictionary), [7, 7, 6]);
+
+        // A null key points at no value, whatever index its slot holds.
+        let wide = "x".repeat(1000);
+        let nullable = DictionaryArray::<Int32Type>::new(
+            vec![None, Some(0), None].into(),
+            Arc::new(StringArray::from(vec![wide.as_str()])),
+        );
+        assert_eq!(row_bytes(&nullable), [4, 1004, 4]);
+        assert_eq!(row_bytes(&nullable.slice(1, 2)), [1004, 4]);
     }
 
     // ==================== merge_batches tests ====================
