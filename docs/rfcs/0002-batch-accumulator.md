@@ -1,5 +1,7 @@
 # BatchAccumulator and the Checkpoint Protocol
 
+Status: Accepted
+
 > **Formal spec:** [`batch-accumulator.allium`](./batch-accumulator.allium) — the authoritative behavioural specification for the BatchAccumulator's checkpoint-aware batching. This document is a narrative companion; where they diverge, the Allium spec is canonical.
 
 ## What BatchAccumulator Does
