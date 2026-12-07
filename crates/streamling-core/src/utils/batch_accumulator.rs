@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 /// one value pay for it once each, so `batch_size` alone cannot bound sink
 /// memory. The config load keeps any override under `i32::MAX`; a row's bytes
 /// are never fewer than its i32 offset units (string bytes, list elements), so
-/// that also keeps `concat_batches` clear of i32 offset overflow.
+/// that also keeps `concat_batches` clear of i32 offset overflow for string,
+/// binary, list and map columns. Dictionary values no row refers to are not
+/// counted, although a concat copies them.
 pub const DEFAULT_MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// Adds each row's materialized size in bytes to `sizes`, one entry per row.
