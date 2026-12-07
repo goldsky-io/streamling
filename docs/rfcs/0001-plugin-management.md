@@ -11,7 +11,6 @@ References:
 
 * `crates/streamling-core/src/plugin.rs`: the current loader
 * [streamling-community-plugins](https://github.com/goldsky-io/streamling-community-plugins): release workflow and asset layout
-* [kbman](https://github.com/goldsky-io/kbman): `install.sh` and `kbman streamling pull`
 
 ## Current Design
 
@@ -30,24 +29,28 @@ The loader has two properties that any extension has to respect:
 
 * **Every file in the directory is treated as a library.** A checksum or
   metadata file placed in `plugin.path` fails the load.
-* **A repeated plugin id is last-wins, silently.** `s2_sink` is registered by
-  both the community bundle and the Goldsky bundle. `libgoldsky_plugins.so`
-  wins because it sorts after `libcommunity_plugins.so`.
+* **A repeated plugin id is last-wins, silently.** When two libraries register
+  the same id, the one that sorts later by path wins. Existing deployments use
+  this to replace a plugin from one bundle with their own.
 
 ABI compatibility is checked at load time by `abi_stable`'s layout check in
 `load_plugin_module`, which also has a compatibility mode for libraries built
 against an older SDK.
 
-### Publishers
+### Distribution
 
-Three projects publish plugins today. Each gets its library onto `plugin.path`
-in a different way.
+Plugin authors publish in one of two ways today:
 
-| Publisher | SDK dependency | Distribution |
-|---|---|---|
-| `streamling-goldsky-plugins` (turbo) | path dependency on a sibling `streamling` checkout | `Dockerfile.plugin` builds a busybox image holding `/plugins/*.so`. Its CI downloads the community bundle's release archive and adds it. The turbo agent mounts the image as an init container (`plugin_image_tag`) and sets `STREAMLING__PLUGIN__PATH=/opt/streamling/plugins`. |
-| `kbman` | `streamling-plugin` from crates.io | GitHub release `kbman-<os>-<arch>.tar.gz` holding the CLI and `libkbman_plugins.so`. `kbman streamling pull` downloads the `streamling` release that matches the SDK version and checks its sha256. `STREAMLING__PLUGIN__PATH` points at the single library. |
-| `streamling-community-plugins` | `streamling-plugin` from crates.io | GitHub release `community-plugins-<os>-<arch>.tar.gz` (`.zip` on Windows), with the library flat at the archive root. Users download it and set `STREAMLING__PLUGIN__PATH`. |
+* **A GitHub release.** The community bundle publishes
+  `community-plugins-<os>-<arch>.tar.gz` (`.zip` on Windows), with the library
+  flat at the archive root. Users download it, extract it, and set
+  `STREAMLING__PLUGIN__PATH`.
+* **A container image.** The libraries are copied into an image and mounted
+  into the `streamling` pod at a directory that `STREAMLING__PLUGIN__PATH`
+  names.
+
+In both cases the plugin SDK comes from the `streamling-plugin` crate, and the
+last step is the same: a file or directory on `plugin.path`.
 
 ## Problem
 
@@ -57,9 +60,9 @@ in a different way.
 2. **Nothing pins what was loaded.** A deployment records a path, not a version
    or a digest. Two machines with the same configuration can load different
    bytes.
-3. **Every publisher wrote its own download step.** kbman has an installer and
-   a `pull` command. The Goldsky plugin CI has a shell step for the community
-   bundle. Each has its own checksum handling.
+3. **Every consumer writes its own download step.** Fetching a bundle in CI or
+   in an installer means a hand-written script, each with its own platform
+   detection and checksum handling.
 4. **A plugin can take over another plugin's id.** Last-wins registration is
    acceptable between libraries one operator chose. It is not acceptable once
    third-party libraries can be added by name.
@@ -77,8 +80,8 @@ in a different way.
 
 Non-goals:
 
-* Third-party plugins on hosted turbo pipelines. Turbo keeps loading only the
-  Goldsky-built plugin image.
+* Third-party plugins on hosted pipelines. A hosted deployment keeps loading
+  only the plugin image its operator built.
 * Sandboxing. A plugin is native code in the `streamling` process.
 * Dependency resolution. Plugins do not depend on other plugins.
 
@@ -144,8 +147,8 @@ entry, with `{os}` and `{arch}` placeholders:
     asset: foo-{os}-{arch}-plugin.tar.gz
 ```
 
-The community bundle and kbman releases follow these rules as published. The
-kbman archive also holds its CLI binary, which rule 3 ignores.
+The community bundle's releases follow these rules as published. An archive
+may hold other files, such as a CLI binary, which rule 3 ignores.
 
 _NOTE: The platform key is OS and arch only. A library built against a newer
 glibc than the host's fails at `dlopen` with the linker's message. A `libc`
@@ -276,8 +279,8 @@ A manifest library fails the load if it registers an id that another library
 has registered, or if a later library registers one of its ids. The error names
 the id and both libraries.
 
-A collision between two `plugin.path` libraries stays last-wins. Turbo depends
-on it for `s2_sink`.
+A collision between two `plugin.path` libraries stays last-wins. Existing
+deployments depend on it.
 
 ### Allowlist
 
@@ -314,8 +317,8 @@ All new keys are optional and sit under the existing `plugin` block.
 
 | Deployment | Effect |
 |---|---|
-| Turbo | None. The agent sets `plugin.path` and supplies no manifest. The pod's working directory holds no `streamling-plugins.yaml`. |
-| kbman | None. It sets `STREAMLING__PLUGIN__PATH` to one file. |
+| `plugin.path` set to a directory, such as a mounted plugin image | None, as long as no manifest is configured and the working directory holds no `streamling-plugins.yaml`. |
+| `plugin.path` set to a single library | None. |
 | Community bundle users | None. They may replace a manual download with a manifest entry. |
 | Plugin authors | None for authors who already publish `-<os>-<arch>` archives. Others add a release workflow, or tell users to set `asset`. |
 
@@ -372,7 +375,7 @@ runtime image. Every current publisher already ships prebuilt libraries.
 ### Declaring Plugins in the Pipeline YAML
 
 A top-level `plugins:` block would make a pipeline self-describing. It also
-changes the pipeline schema, which the turbo agent and `streamling-spec` parse,
+changes the pipeline schema, which tools outside this repository also parse,
 and it gives the pipeline author the choice of native code to load. A separate
 manifest leaves the schema alone.
 
@@ -391,8 +394,7 @@ selection that includes libc, and publisher provenance.
 It was rejected for these reasons:
 
 * Either `npm` must be installed wherever plugins are installed, or streamling
-  must implement a registry client. Nothing in streamling, turbo, or kbman uses
-  npm today.
+  must implement a registry client. Nothing in streamling uses npm today.
 * Plugin authors would need an npm account, a scope, and one package per
   platform, in place of archives attached to a GitHub release.
 * An npm package name is a separate namespace from the repository that built
@@ -403,12 +405,12 @@ The lockfile already gives immutability.
 
 ### OCI Registry
 
-Turbo already ships the Goldsky plugins as a container image. OCI registries
+Some deployments already ship plugins as a container image. OCI registries
 have multi-arch manifests, content-addressed digests, and signing. This is the
 closest fit if a registry is ever needed.
 
-It was rejected for this RFC because the community bundle and kbman publish
-GitHub releases, not images, and because self-hosted users would need registry
+It was rejected for this RFC because the community bundle publishes GitHub
+releases, not images, and because self-hosted users would need registry
 credentials to install a public plugin. The `source` field is a host-prefixed
 string, so a registry host can be added later without changing the manifest's
 shape.
@@ -436,8 +438,8 @@ assets later without changing where plugins are hosted.
 ### Failing on Every Id Collision
 
 Rejecting any repeated plugin id, including between two `plugin.path`
-libraries, is the simpler rule. It would break turbo, where the Goldsky bundle
-replaces the community bundle's `s2_sink` on purpose.
+libraries, is the simpler rule. It would break existing deployments that
+replace a bundled plugin on purpose.
 
 ## Addendum
 
