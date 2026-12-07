@@ -936,6 +936,25 @@ impl std::fmt::Debug for PluginConfig {
     }
 }
 
+/// Plugin options whose values are logged. They say what a plugin was asked
+/// to do and are never credentials. Any other plugin option value may be one,
+/// so it is redacted.
+const LOGGABLE_PLUGIN_OPTIONS: &[&str] = &[
+    "account_ids",
+    "block_ranges",
+    "end_block",
+    "filter",
+    "format",
+    "program_ids",
+    "start_at",
+    "start_block",
+    "transform",
+];
+
+pub fn is_loggable_plugin_option(name: &str) -> bool {
+    LOGGABLE_PLUGIN_OPTIONS.contains(&name)
+}
+
 fn default_plugin_channel_capacity() -> u32 {
     50
 }
