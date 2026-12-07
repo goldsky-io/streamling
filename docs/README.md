@@ -35,6 +35,12 @@ Covers the bounded-then-unbounded phase progression, the three independent kinds
 
 - `hybrid-source-state.allium` — formal spec
 
+### RFCs
+
+Design proposals live in `rfcs/`, named `NNNN-slug.md`. Each has a status (`Draft`, `Accepted`, or `Rejected`), the current design, the problem, the proposed solution, and the rejected alternatives.
+
+- `rfcs/0001-plugin-management.md` — declaring plugins by git repository and version, with a manifest, a lockfile, and a `streamling plugin` command. Draft, not implemented.
+
 ## How to keep this up to date
 
 When behavior changes:
