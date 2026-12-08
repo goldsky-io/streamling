@@ -583,7 +583,7 @@ async fn nested_native_int_into_a_quoted_table_name() {
   nested:
     type: sql
     primary_key: id
-    sql: SELECT id, make_array(unsigned_max) AS native FROM src
+    sql: SELECT id, make_array(named_struct('v', unsigned_max)) AS native FROM src
 "#;
     let yaml = clickhouse_yaml(&ctx, transforms, "nested", "`trace-events`");
 
@@ -599,7 +599,7 @@ async fn nested_native_int_into_a_quoted_table_name() {
     );
     let clickhouse = ctx.clickhouse.as_ref().unwrap();
     let value: String = clickhouse
-        .query_one("SELECT toString(native) FROM `trace-events`")
+        .query_one("SELECT toString(arrayMap(t -> t.1, native)) FROM `trace-events`")
         .await
         .unwrap();
     assert_eq!(value, format!("[{U256_MAX}]"));
