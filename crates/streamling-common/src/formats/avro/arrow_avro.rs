@@ -25,7 +25,7 @@ use crate::types::decimal_arb::{DecimalArbType, DecimalArbValue};
 use apache_avro::Schema as ApacheAvroSchema;
 use arrow::array::{
     Array, ArrayRef, BinaryArray, FixedSizeBinaryArray, LargeBinaryArray, LargeBinaryBuilder,
-    LargeStringArray, ListArray, PrimitiveArray, StringArray, StructArray, new_null_array,
+    LargeStringArray, ListArray, MapArray, PrimitiveArray, StringArray, StructArray, new_null_array,
 };
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::compute::{cast, concat_batches};
@@ -165,6 +165,7 @@ fn coerce_array(src: &ArrayRef, target: &Field) -> Result<ArrayRef> {
         DataType::Decimal128(p, s) => binary_or_passthrough_decimal128(src, *p, *s),
         DataType::Decimal256(p, s) => binary_or_passthrough_decimal256(src, *p, *s),
         DataType::List(child) => coerce_list(src, child),
+        DataType::Map(entries, sorted) => coerce_map(src, entries, *sorted),
         DataType::Struct(fields) => coerce_struct(src, fields),
         // High-precision (>76) *scaled* decimal → Utf8: arrow-avro decoded the stripped decimal as
         // raw big-endian bytes, so a generic `cast` to Utf8 would reinterpret those bytes as text
@@ -231,6 +232,39 @@ fn coerce_list(src: &ArrayRef, target_child: &FieldRef) -> Result<ArrayRef> {
     let list = ListArray::try_new(target_child.clone(), offsets, coerced_values, nulls)
         .map_err(arrow_err)?;
     Ok(Arc::new(list))
+}
+
+fn coerce_map(src: &ArrayRef, target_entries: &FieldRef, sorted: bool) -> Result<ArrayRef> {
+    let ma = src.as_any().downcast_ref::<MapArray>().ok_or_else(|| {
+        DataFusionError::Internal(format!(
+            "arrow-avro coerce_map: expected Map, got {:?}",
+            src.data_type()
+        ))
+    })?;
+    let DataType::Struct(target_kv) = target_entries.data_type() else {
+        return Err(DataFusionError::Internal(format!(
+            "arrow-avro coerce_map: map entries must be a struct, got {:?}",
+            target_entries.data_type()
+        )));
+    };
+    // Keys and values pair by position: Avro map entries carry no names.
+    let columns = ma
+        .entries()
+        .columns()
+        .iter()
+        .zip(target_kv.iter())
+        .map(|(col, tf)| coerce_array(col, tf))
+        .collect::<Result<Vec<_>>>()?;
+    let entries = StructArray::try_new(target_kv.clone(), columns, None).map_err(arrow_err)?;
+    let map = MapArray::try_new(
+        Arc::clone(target_entries),
+        ma.offsets().clone(),
+        entries,
+        ma.nulls().cloned(),
+        sorted,
+    )
+    .map_err(arrow_err)?;
+    Ok(Arc::new(map))
 }
 
 fn coerce_struct(src: &ArrayRef, target_fields: &Fields) -> Result<ArrayRef> {
