@@ -22,7 +22,6 @@ use streamling_config::ExternalHttpHandlerConfig;
 use streamling_core::checkpoints::checkpoint_management::{
     extract_checkpoint_messages, now_ms, process_checkpoint_acks,
 };
-use streamling_core::operators::egress_guard::EgressGuard;
 use streamling_core::operators::external_handlers::{
     ExternalHandlerClient, ExternalHandlerExecutionOutcome,
 };
@@ -31,6 +30,7 @@ use streamling_core::telemetry::arrow_bytes::batch_data_bytes;
 use streamling_core::telemetry::provider::get_reference_name_from_metric_key;
 use streamling_core::telemetry::recorder::get_metrics_recorder;
 use streamling_core::topology::Telemetry;
+use streamling_plugin::egress_guard::EgressGuard;
 use tracing::trace;
 
 #[allow(dead_code)]

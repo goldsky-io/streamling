@@ -29,12 +29,12 @@ use streamling_core::error::{Result, ResultExt};
 use streamling_core::node_context::{NodeContext, TopologyNodeType, init_node_registry};
 use streamling_core::operators::broadcast::{MultiSinkEntry, MultiSinkLogicalNode};
 use streamling_core::operators::checkpointable::CheckpointableNode;
-use streamling_core::operators::egress_guard::EgressGuard;
 use streamling_core::operators::external_handlers::{ExternalHandlerConfig, ExternalHandlerNode};
 use streamling_core::operators::wasm_runner::WasmRunnerNode;
 use streamling_core::session::{SessionManager, SubqueryHandling};
 use streamling_core::topology::PipelineTopology;
 use streamling_core::{streamling_bail, streamling_err, streamling_user_bail, streamling_user_err};
+use streamling_plugin::egress_guard::EgressGuard;
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
 // Re-export for convenience

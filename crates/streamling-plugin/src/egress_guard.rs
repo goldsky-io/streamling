@@ -1,6 +1,6 @@
 //! Refuses HTTP destinations that are, or resolve to, private or internal
-//! addresses, for clients that send to user-supplied URLs (webhook sinks and
-//! HTTP handler transforms).
+//! addresses, for clients that send to user-supplied URLs (webhook sinks, HTTP
+//! handler transforms, and plugin UDFs).
 //!
 //! Hostnames are vetted by a DNS resolver installed on the client, so the
 //! addresses that are checked are the same ones that get dialed (no window for

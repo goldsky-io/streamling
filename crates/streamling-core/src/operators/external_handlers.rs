@@ -2,7 +2,6 @@ use crate::data::RowKind;
 use crate::error::StreamlingError;
 use crate::formats::json::{FromArrowToJsonConverter, JsonToArrowConverter};
 use crate::formats::{FromArrowConverter, ToArrowConverter};
-use crate::operators::egress_guard::{EgressGuard, find_refusal};
 use crate::retry::retry_if_retriable_until_cancelled;
 use crate::utils::batch::enrich_batch_with_metadata;
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
@@ -32,6 +31,7 @@ use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use streamling_plugin::egress_guard::{EgressGuard, find_refusal};
 use tracing::{debug, warn};
 
 use crate::telemetry::recorder::get_metrics_recorder;
