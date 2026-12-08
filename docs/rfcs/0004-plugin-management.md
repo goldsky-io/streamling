@@ -116,6 +116,17 @@ registration code.
 A source is `github.com/<owner>/<repo>`. A version is an exact release tag such
 as `v1.2.0`. The manifest is a flat list.
 
+On the command line, `<owner>/<repo>` is shorthand for
+`github.com/<owner>/<repo>`:
+
+```bash
+streamling plugin add acme/streamling-foo@v1.2.0
+```
+
+The shorthand is accepted only by `streamling plugin add`. The manifest and
+lockfile always hold the full source, so the allowlist and the store path have
+one form to match.
+
 Only GitHub releases are supported. Private repositories are read with
 `GH_TOKEN` or `GITHUB_TOKEN`. The token is sent only to `github.com` and
 `api.github.com`.
@@ -153,6 +164,56 @@ may hold other files, such as a CLI binary, which rule 3 ignores.
 _NOTE: The platform key is OS and arch only. A library built against a newer
 glibc than the host's fails at `dlopen` with the linker's message. A `libc`
 component can be added to the key if musl builds appear._
+
+### Plugin Authors
+
+An author provides a GitHub release. No manifest or metadata file is needed in
+the repository or in the archive.
+
+What an author must do:
+
+1. **Build a `cdylib` against a published `streamling-plugin` version.** This
+   is what plugin crates already do.
+2. **Tag a release.** The tag is the version users write in their manifest.
+3. **Attach one archive per platform**, named so that it ends in
+   `-<os>-<arch>.tar.gz` (`.zip` on Windows), with the library inside. For
+   example:
+
+   ```
+   streamling-foo-linux-x86_64.tar.gz      -> libfoo.so
+   streamling-foo-linux-aarch64.tar.gz     -> libfoo.so
+   streamling-foo-darwin-aarch64.tar.gz    -> libfoo.dylib
+   streamling-foo-windows-x86_64.zip       -> foo.dll
+   ```
+
+   A platform with no archive cannot install the plugin.
+
+What an author should do:
+
+* **Never move or re-upload a published tag.** Every user who locked the old
+  assets gets a checksum error on their next install.
+* **Use plugin ids that are unlikely to collide**, for example prefixed with
+  the project name. A manifest plugin that shares an id with another library
+  fails the load.
+* **State the `streamling-plugin` version each release was built against** in
+  the release notes, so users can match it to their `streamling` version before
+  installing.
+
+Everything else is read from the release or from the library:
+
+| Fact | Where it comes from |
+|---|---|
+| Version | The release tag. |
+| Commit | The tag, resolved when the entry is locked. |
+| Checksums | The `digest` GitHub computes for each asset. An author publishes no checksum file. |
+| Platforms | The asset names. |
+| Plugin ids | The library's `init`, at load time. |
+| SDK version | The `abi_stable` header in the library. |
+
+_NOTE: Because plugin ids and the SDK version are read from the library,
+`streamling plugin install` cannot report an id collision or an incompatible
+SDK. Both surface at load time, or earlier through `streamling plugin list`,
+which opens the installed libraries._
 
 ### File Structure
 
@@ -211,7 +272,7 @@ all existing flags parse as before.
 
 | Command | Effect |
 |---|---|
-| `streamling plugin add <source>[@<version>]` | Add or bump a manifest entry and lock it. `@latest`, or no version, resolves to the newest non-prerelease release and writes the exact tag. |
+| `streamling plugin add <source>[@<version>]` | Add or bump a manifest entry and lock it. `<source>` is a full source or the `<owner>/<repo>` shorthand. `@latest`, or no version, resolves to the newest non-prerelease release and writes the exact tag. |
 | `streamling plugin install` | Lock any manifest entry missing from the lockfile, then download and verify the host platform's libraries into the store. |
 | `streamling plugin install --locked` | The same, but fail if the lockfile would change. For CI and image builds. |
 | `streamling plugin install --target <dir>` | Write the libraries flat into `<dir>` instead of the store, named `<owner>__<repo>__<library>`. Nothing else is written there. |
@@ -434,6 +495,19 @@ Verifying a publisher signature would establish who built a plugin, which the
 sha256 pin does not. No current publisher signs releases, and there is no
 requirement yet. GitHub artifact attestations can be verified against release
 assets later without changing where plugins are hosted.
+
+### Author-Side Manifest
+
+A metadata file in the plugin repository, such as `streamling-plugin.yaml`,
+could declare the plugin ids, the supported `streamling` versions, and the
+asset names. That would let `plugin install` reject a collision or an
+incompatible SDK before downloading anything, and would move the `asset`
+override from every user's manifest into the repository.
+
+It was rejected because each of those facts already has an authoritative source
+in the release or the library. A second copy can disagree with the bytes that
+are loaded, and the loader would have to check the library anyway. It also
+raises the cost of publishing: releases that exist today work without it.
 
 ### Failing on Every Id Collision
 
