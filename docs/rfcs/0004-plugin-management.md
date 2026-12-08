@@ -199,6 +199,9 @@ What an author should do:
   the release notes, so users can match it to their `streamling` version before
   installing.
 
+The release workflow in [Author Tooling](#author-tooling) does all of the
+release steps and the first and third of these.
+
 Everything else is read from the release or from the library:
 
 | Fact | Where it comes from |
@@ -214,6 +217,90 @@ _NOTE: Because plugin ids and the SDK version are read from the library,
 `streamling plugin install` cannot report an id collision or an incompatible
 SDK. Both surface at load time, or earlier through `streamling plugin list`,
 which opens the installed libraries._
+
+### Author Tooling
+
+The steps above are mechanical, so this repository ships them. Authors can use
+all three pieces, or only the workflow.
+
+#### Template
+
+`plugin_examples/template/` is a minimal plugin crate that an author copies to
+start a repository:
+
+```
+Cargo.toml                      # cdylib, streamling-plugin from crates.io
+rust-toolchain.toml
+justfile
+src/lib.rs                      # one registered sink
+.github/workflows/release.yml   # calls the reusable workflow
+README.md
+```
+
+The `plugin-examples` CI job builds it against the in-repo SDK, so the
+template cannot fall behind the SDK without CI failing.
+
+#### justfile
+
+The template's `justfile` covers the local loop:
+
+| Recipe | Effect |
+|---|---|
+| `just build` | Build the library. |
+| `just test` | Run unit tests. |
+| `just lint` | `cargo fmt --check` and clippy. |
+| `just run <pipeline>` | Build, then run `streamling <pipeline>` with `STREAMLING__PLUGIN__PATH` set to the built library. |
+| `just package` | Build in release mode and write `dist/<name>-<os>-<arch>.tar.gz` (`.zip` on Windows) for the host platform. |
+| `just release` | Check the tree is clean and `v<Cargo version>` is unused, then create and push that tag. The workflow does the rest. |
+
+#### Release Workflow
+
+`.github/workflows/plugin-release.yml` in this repository is a reusable
+workflow. An author's whole release pipeline is:
+
+```yaml
+# .github/workflows/release.yml
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    uses: goldsky-io/streamling/.github/workflows/plugin-release.yml@<streamling tag>
+```
+
+The workflow does the following:
+
+1. Check that the tag equals `v<Cargo version>`, and fail if a release for it
+   already exists. A release is never overwritten.
+2. Build `cargo build --release --locked` once per platform, on GitHub-hosted
+   runners. Linux builds use the oldest supported Ubuntu image, so the library
+   links against an old glibc.
+3. Package each library as `<name>-<os>-<arch>.tar.gz` or `.zip`.
+4. Create the release and attach the archives. The release notes get the
+   `streamling-plugin` version from `Cargo.lock`.
+5. Install the new release with `streamling plugin add` and open it with
+   `streamling plugin list`, using the `streamling` release that matches the
+   SDK version. A release that does not install fails the workflow.
+
+Inputs, all optional:
+
+| Input | Default | Meaning |
+|---|---|---|
+| `package` | the only `cdylib` in the workspace | Cargo package to build. |
+| `platforms` | `linux-x86_64`, `linux-aarch64`, `darwin-aarch64`, `windows-x86_64` | Platforms to build. `darwin-x86_64` is opt-in. |
+| `system-packages` | none | Extra apt packages for Linux builds, such as `protobuf-compiler`. |
+
+The workflow packages the archives itself and does not call `just`, so it works
+for a repository that did not start from the template. Step 5 is what keeps the
+workflow, the `just package` recipe, and the resolver's naming rules in
+agreement.
+
+_NOTE: The template, the `justfile`, and steps 1 to 4 of the workflow depend on
+nothing else in this RFC. They produce archives that are useful today with a
+manual download._
 
 ### File Structure
 
@@ -409,8 +496,9 @@ Each phase can ship alone.
    manifest libraries. This phase adds lock verification at startup, the
    allowlist, and the collision rule.
 3. **Auto-install.** `plugin.auto_install`.
-4. **Author tooling.** A README section, and a release workflow in
-   `plugin_examples/basic` that publishes conforming assets.
+4. **Author tooling.** The template, its `justfile`, and the reusable release
+   workflow. Only the workflow's install check needs phase 1, so the rest can
+   ship first.
 
 Testing:
 
@@ -508,6 +596,12 @@ It was rejected because each of those facts already has an authoritative source
 in the release or the library. A second copy can disagree with the bytes that
 are loaded, and the loader would have to check the library anyway. It also
 raises the cost of publishing: releases that exist today work without it.
+
+### Separate Template Repository
+
+A GitHub template repository gives authors a "Use this template" button. It
+would live outside this repository's CI, so an SDK change could break it
+without anyone noticing. A directory here is built on every SDK change.
 
 ### Failing on Every Id Collision
 
