@@ -423,7 +423,7 @@ mod tests {
     fn rewrite(field: &Field, array: &ArrayRef) -> (Field, ArrayRef, Vec<String>) {
         let mut visited = Vec::new();
         let (f, a) = rewrite_decimal_arb_leaves(field, array, field.name(), &mut |f, a, path| {
-            let text = decimal_arb_to_strings(f, a).unwrap();
+            let text = decimal_arb_to_strings(f, a, false).unwrap();
             visited.extend(text.iter().flatten().map(str::to_string));
             Ok((
                 Field::new(f.name(), DataType::Utf8, f.is_nullable())
@@ -673,7 +673,7 @@ mod tests {
         let error = rewrite_decimal_arb_leaves(&field, &array, "m", &mut |f, a, _| {
             Ok((
                 field_with_type(f, DataType::Utf8),
-                Arc::new(decimal_arb_to_strings(f, a)?),
+                Arc::new(decimal_arb_to_strings(f, a, false)?),
             ))
         })
         .unwrap_err();

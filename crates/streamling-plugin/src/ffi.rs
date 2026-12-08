@@ -20,8 +20,19 @@ use std::time::Duration;
 use tracing::{debug, warn};
 
 #[repr(C)]
-#[derive(StableAbi, Debug)]
+#[derive(StableAbi, Clone)]
 pub struct PluginOptions(RHashMap<RString, RString>);
+
+// Option values are opaque and may be credentials, so only the names are printed.
+impl fmt::Debug for PluginOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut names: Vec<&str> = self.0.keys().map(RString::as_str).collect();
+        names.sort_unstable();
+        f.debug_map()
+            .entries(names.into_iter().map(|name| (name, "[REDACTED]")))
+            .finish()
+    }
+}
 
 impl PluginOptions {
     pub fn new(options: HashMap<String, String>) -> Self {
@@ -560,4 +571,25 @@ pub enum PluginMsg {
     Error {
         message: RString,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_options_debug_shows_names_but_not_values() {
+        let options = PluginOptions::new(HashMap::from([(
+            "connection_string".to_string(),
+            "postgres://admin:hunter2@db/data".to_string(),
+        )]));
+
+        let logged = format!("{options:?}");
+
+        assert!(
+            logged.contains("connection_string"),
+            "name missing: {logged}"
+        );
+        assert!(!logged.contains("hunter2"), "value leaked: {logged}");
+    }
 }

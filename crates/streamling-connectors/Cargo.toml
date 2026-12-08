@@ -1,8 +1,8 @@
 [package]
 name = "streamling-connectors"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
-rust-version = "1.91.0"
+rust-version = "1.96.0"
 description = "Source and sink connectors for Streamling."
 license-file.workspace = true
 repository.workspace = true
@@ -64,5 +64,7 @@ lz4_flex.workspace = true
 
 [dev-dependencies]
 mockito.workspace = true
+serial_test.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 streamling-state = { workspace = true, features = ["test-utils"] }
+streamling-core = { workspace = true, features = ["test-utils"] }

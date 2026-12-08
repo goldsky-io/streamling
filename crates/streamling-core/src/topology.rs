@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU32;
 
 use crate::error::ResultExt;
 use config::Config;
@@ -235,6 +236,9 @@ pub struct PluginSource {
     pub r#type: String,
     pub options: Option<HashMap<String, serde_yaml::Value>>,
     pub primary_key: Option<String>,
+    /// Number of partition instances, for plugins that support partitioned
+    /// execution. Defaults to the plugin's preferred count, or 1.
+    pub parallelism: Option<usize>,
     pub telemetry: Option<Telemetry>,
 }
 
@@ -242,7 +246,8 @@ impl PluginSource {
     /// Must list exactly this struct's fields (see `merge_plugin_options`).
     /// Anything listed here is invisible to the plugin as an option;
     /// anything missing leaks a typed field into the plugin's options map.
-    const TYPED_FIELDS: &'static [&'static str] = &["type", "primary_key", "telemetry"];
+    const TYPED_FIELDS: &'static [&'static str] =
+        &["type", "primary_key", "parallelism", "telemetry"];
 }
 
 /// Source that reads files from `path` in the given `format`. `path` may be a
@@ -502,7 +507,8 @@ impl Source {
         match self {
             Source::kafka(s) => s.parallelism,
             Source::file(s) => s.parallelism,
-            Source::clickhouse(_) | Source::hybrid(_) | Source::plugin(_) => None,
+            Source::plugin(s) => s.parallelism,
+            Source::clickhouse(_) | Source::hybrid(_) => None,
         }
     }
 }
@@ -533,6 +539,11 @@ pub struct DynamicTableTransform {
     /// stay visible immediately (see `append`).
     #[serde(default)]
     pub cache_refresh_debounce_ms: Option<u64>,
+    /// Size of this table's Postgres connection pool. When omitted, falls back
+    /// to the global `dynamic_table_backend.postgres.max_connections` config,
+    /// then to 20. Each Postgres dynamic table opens its own pool.
+    #[serde(default)]
+    pub max_connections: Option<NonZeroU32>,
     pub telemetry: Option<Telemetry>,
 }
 
@@ -594,6 +605,9 @@ pub struct PluginTransform {
     pub from: String,
     pub options: Option<HashMap<String, serde_yaml::Value>>,
     pub primary_key: Option<String>,
+    /// Number of partition instances, for plugins that support partitioned
+    /// execution. Defaults to the input's width.
+    pub parallelism: Option<usize>,
     pub telemetry: Option<Telemetry>,
     pub batch_size: Option<u32>,
     pub batch_flush_interval: Option<String>,
@@ -605,6 +619,7 @@ impl PluginTransform {
         "type",
         "from",
         "primary_key",
+        "parallelism",
         "telemetry",
         "batch_size",
         "batch_flush_interval",
@@ -638,13 +653,14 @@ impl Transform {
 
     /// Requested output width for this transform.
     ///
-    /// `plugin` and `dynamic_table` are `SinglePartition` operators.
+    /// `dynamic_table` is a `SinglePartition` operator.
     pub fn parallelism(&self) -> Option<usize> {
         match self {
             Transform::sql(t) => t.parallelism,
             Transform::handler(t) => t.parallelism,
             Transform::script(t) => t.parallelism,
-            Transform::dynamic_table(_) | Transform::plugin(_) => None,
+            Transform::plugin(t) => t.parallelism,
+            Transform::dynamic_table(_) => None,
         }
     }
 }
@@ -659,6 +675,11 @@ pub struct WebhookSink {
     pub one_row_per_request: Option<bool>,
     pub payload_version: Option<u32>,
     pub skip_on_error: Option<bool>,
+    /// Write decimal values in their shortest form: no fractional trailing
+    /// zeros (`5.000` → `5`, `1.500` → `1.5`). Matches Mirror sinks for
+    /// migrated pipelines. Defaults to false.
+    #[serde(default)]
+    pub compact_decimals: bool,
     pub primary_key: Option<String>,
     /// Number of concurrent write streams, keyed by `primary_key` so a key is
     /// never delivered by two streams at once — the payload carries a per-row
@@ -732,6 +753,11 @@ pub struct PostgresSink {
     #[serde(default = "default_on_conflict")]
     pub on_conflict: String,
     pub update_where: Option<std::collections::BTreeMap<String, String>>,
+    /// Write decimal values in their shortest form: no fractional trailing
+    /// zeros (`5.000` → `5`, `1.500` → `1.5`). Matches Mirror sinks for
+    /// migrated pipelines. Defaults to false.
+    #[serde(default)]
+    pub compact_decimals: bool,
     /// Number of concurrent write streams into the table, keyed by
     /// `primary_key` so a key is never written by two streams at once.
     /// Also sizes the connection pool. Defaults to 1.
@@ -822,6 +848,11 @@ pub struct KafkaSink {
     /// Set `gzip` or `none` for brokers that reject lz4.
     #[serde(default)]
     pub compression: KafkaCompression,
+    /// Write decimal values in their shortest form: no fractional trailing
+    /// zeros (`5.000` → `5`, `1.500` → `1.5`). Matches Mirror sinks for
+    /// migrated pipelines. Defaults to false.
+    #[serde(default)]
+    pub compact_decimals: bool,
     /// When true (default), each batch is collapsed to the latest row per
     /// `primary_key` before it is written.
     pub deduplicate: Option<bool>,
@@ -848,6 +879,11 @@ pub struct ClickhouseSink {
     /// When false, uses plain ReplacingMergeTree() with INSERT for upserts and
     /// ALTER TABLE DELETE for deletes.
     pub append_only_mode: Option<bool>,
+    /// Write decimal values in their shortest form: no fractional trailing
+    /// zeros (`5.000` → `5`, `1.500` → `1.5`). Matches Mirror sinks for
+    /// migrated pipelines. Defaults to false.
+    #[serde(default)]
+    pub compact_decimals: bool,
     /// When true (default), each batch is collapsed to the latest row per
     /// `primary_key` before it is written.
     pub deduplicate: Option<bool>,
@@ -876,6 +912,9 @@ pub struct PluginSink {
     pub r#type: String,
     pub options: Option<HashMap<String, serde_yaml::Value>>,
     pub primary_key: Option<String>,
+    /// Number of partition instances (concurrent write streams), for plugins
+    /// that support partitioned execution. Defaults to the input's width.
+    pub parallelism: Option<usize>,
     pub telemetry: Option<Telemetry>,
     pub batch_size: Option<u32>,
     pub batch_flush_interval: Option<String>,
@@ -887,6 +926,7 @@ impl PluginSink {
         "type",
         "from",
         "primary_key",
+        "parallelism",
         "telemetry",
         "batch_size",
         "batch_flush_interval",
@@ -937,7 +977,7 @@ impl Sink {
             Sink::blackhole(s) => s.parallelism,
             Sink::memory(s) => s.parallelism,
             Sink::webhook(s) => s.parallelism,
-            Sink::plugin(_) => None,
+            Sink::plugin(s) => s.parallelism,
         }
     }
 }
@@ -992,11 +1032,13 @@ pub(crate) const MAX_LABEL_VALUE_LEN: usize = 256;
 /// would find zero series with no diagnostic. Hybrid reserves both
 /// `table` and `topic` because its bounded phase emits `table` and its
 /// unbounded phase emits `topic`, and parent labels propagate to both.
+/// Kafka consumption (including hybrid's unbounded phase) also reserves
+/// `partition`, which tags each point of the consumer lag gauge.
 fn source_per_type_reserved_keys(source: &Source) -> &'static [&'static str] {
     match source {
-        Source::kafka(_) => &["topic"],
+        Source::kafka(_) => &["topic", "partition"],
         Source::clickhouse(_) => &["table"],
-        Source::hybrid(_) => &["table", "topic"],
+        Source::hybrid(_) => &["table", "topic", "partition"],
         Source::file(_) => &["path"],
         Source::plugin(_) => &["type"],
     }
@@ -1040,7 +1082,7 @@ impl PipelineTopology {
             .build()
             .streamling_context("failed to build config")?
             .try_deserialize()
-            .streamling_with_context(|| format!("failed to deserialize config:\n{}", config_str))?;
+            .streamling_context("failed to deserialize config")?;
         config.validate_labels()?;
         info!("PipelineTopology: {:?}", config.redacted_for_logging());
         Ok(config)
@@ -1189,27 +1231,48 @@ impl PipelineTopology {
 
     pub fn redacted_for_logging(&self) -> Self {
         let mut redacted = self.clone();
+        for (_name, source) in redacted.sources.iter_mut() {
+            if let Source::plugin(plugin) = source {
+                redact_plugin_options(&mut plugin.options);
+            }
+        }
         // Redact headers in transforms
         for (_name, transform) in redacted.transforms.iter_mut() {
-            if let Transform::handler(handler) = transform
-                && let Some(h) = handler.headers.as_mut()
-            {
-                for (_k, v) in h.iter_mut() {
-                    *v = "[REDACTED]".to_string();
+            match transform {
+                Transform::handler(handler) => {
+                    if let Some(h) = handler.headers.as_mut() {
+                        for (_k, v) in h.iter_mut() {
+                            *v = "[REDACTED]".to_string();
+                        }
+                    }
                 }
+                Transform::plugin(plugin) => redact_plugin_options(&mut plugin.options),
+                _ => {}
             }
         }
         // Redact headers and credentials in sinks
         for (_name, sink) in redacted.sinks.iter_mut() {
-            if let Sink::webhook(webhook) = sink
-                && let Some(h) = webhook.headers.as_mut()
-            {
-                for (_k, v) in h.iter_mut() {
-                    *v = "[REDACTED]".to_string();
+            match sink {
+                Sink::webhook(webhook) => {
+                    if let Some(h) = webhook.headers.as_mut() {
+                        for (_k, v) in h.iter_mut() {
+                            *v = "[REDACTED]".to_string();
+                        }
+                    }
                 }
+                Sink::plugin(plugin) => redact_plugin_options(&mut plugin.options),
+                _ => {}
             }
         }
         redacted
+    }
+}
+
+// Plugin options are opaque to the host: any value may be a credential, and
+// so may a key nested inside one. Only the option names are kept.
+fn redact_plugin_options(options: &mut Option<HashMap<String, serde_yaml::Value>>) {
+    for value in options.iter_mut().flat_map(|o| o.values_mut()) {
+        *value = serde_yaml::Value::String("[REDACTED]".to_string());
     }
 }
 
@@ -1287,6 +1350,37 @@ sinks: {}
             }
             _ => panic!("expected dynamic_table transform"),
         }
+    }
+
+    #[test]
+    fn dynamic_table_max_connections_parses_and_rejects_zero() {
+        let topology_with = |max_connections: &str| {
+            PipelineTopology::load_from_string(&format!(
+                r#"
+sources:
+  src: {{ type: kafka, topic: t, primary_key: id }}
+transforms:
+  dt:
+    type: dynamic_table
+    backend_type: Postgres
+    backend_entity_name: tbl
+    {max_connections}
+sinks: {{}}
+"#
+            ))
+        };
+        let max_connections = |topology: PipelineTopology| match topology.transforms.get("dt") {
+            Some(Transform::dynamic_table(dt)) => dt.max_connections.map(NonZeroU32::get),
+            _ => panic!("expected dynamic_table transform"),
+        };
+
+        assert_eq!(max_connections(topology_with("").unwrap()), None);
+        assert_eq!(
+            max_connections(topology_with("max_connections: 5").unwrap()),
+            Some(5)
+        );
+        // A zero-sized pool can never hand out a connection.
+        assert!(topology_with("max_connections: 0").is_err());
     }
 
     #[test]
@@ -1503,6 +1597,129 @@ sinks:
             assert_eq!(plugin.batch_flush_interval.as_deref(), Some("1s"));
         } else {
             panic!("Expected plugin sink");
+        }
+    }
+
+    // `parallelism` is a host-level knob on every plugin node: it binds to the
+    // typed field, and like every typed field it never reaches the plugin as
+    // an option, even when misplaced under `options:`.
+    #[test]
+    fn test_plugin_parallelism_is_typed_on_every_node_kind() {
+        let yaml = r#"
+sources:
+  src:
+    type: test_source_plugin
+    parallelism: 3
+    options:
+      start_block: "100"
+transforms:
+  xform:
+    type: test_transform_plugin
+    from: src
+    parallelism: 2
+sinks:
+  out:
+    type: test_sink_plugin
+    from: xform
+    options:
+      parallelism: 4
+"#;
+        let topology = PipelineTopology::load_from_string(yaml).unwrap();
+
+        let source = topology.sources.get("src").unwrap();
+        assert_eq!(source.parallelism(), Some(3));
+        let transform = topology.transforms.get("xform").unwrap();
+        assert_eq!(transform.parallelism(), Some(2));
+        let sink = topology.sinks.get("out").unwrap();
+        assert_eq!(sink.parallelism(), None);
+
+        let Source::plugin(source) = source else {
+            panic!("Expected plugin source")
+        };
+        assert!(!source.options.as_ref().unwrap().contains_key("parallelism"));
+        let Transform::plugin(transform) = transform else {
+            panic!("Expected plugin transform")
+        };
+        assert!(transform.options.is_none());
+        let Sink::plugin(sink) = sink else {
+            panic!("Expected plugin sink")
+        };
+        assert!(
+            sink.options.is_none(),
+            "a misplaced parallelism must not reach the plugin"
+        );
+    }
+
+    #[test]
+    fn test_redacted_for_logging_hides_plugin_options() {
+        let yaml = r#"
+sources:
+  src:
+    type: test_source_plugin
+    options:
+      rpc_url: https://user:src-secret@rpc.example.com
+      api_key: 987654321
+transforms:
+  xform:
+    type: test_transform_plugin
+    from: src
+    rpc_api_key: xform-secret
+    auth:
+      headers: [Bearer xform-nested-secret]
+sinks:
+  out:
+    type: test_sink_plugin
+    from: xform
+    options:
+      connection_string: postgres://admin:sink-secret@db/data
+      tenants:
+        nested-key-secret: tenant_a
+"#;
+        let topology = PipelineTopology::load_from_string(yaml).unwrap();
+        let logged = format!("{:?}", topology.redacted_for_logging());
+
+        for secret in [
+            "src-secret",
+            "987654321",
+            "xform-secret",
+            "xform-nested-secret",
+            "sink-secret",
+            "nested-key-secret",
+        ] {
+            assert!(!logged.contains(secret), "{secret} leaked: {logged}");
+        }
+        for key in [
+            "rpc_url",
+            "api_key",
+            "rpc_api_key",
+            "connection_string",
+            "tenants",
+        ] {
+            assert!(logged.contains(key), "option name {key} missing: {logged}");
+        }
+    }
+
+    #[test]
+    fn test_deserialize_error_does_not_echo_the_config() {
+        let yaml = r#"
+sources:
+  src:
+    type: test_source_plugin
+    options:
+      rpc_url: https://user:src-secret@rpc.example.com
+transforms: {}
+sinks:
+  out:
+    type: test_sink_plugin
+    from: [not, a, string]
+    options:
+      connection_string: postgres://admin:sink-secret@db/data
+"#;
+        let error = PipelineTopology::load_from_string(yaml).unwrap_err();
+        let rendered = format!("{error:?} {error}");
+
+        for secret in ["src-secret", "sink-secret"] {
+            assert!(!rendered.contains(secret), "{secret} leaked: {rendered}");
         }
     }
 
@@ -2917,6 +3134,51 @@ sources:
     telemetry:
       labels:
         table: override
+transforms: {}
+sinks: {}
+"#;
+        let err = PipelineTopology::load_from_string(yaml).expect_err("should reject");
+        assert!(err.to_string().contains("reserved for this source kind"));
+    }
+
+    #[test]
+    fn test_labels_partition_rejected_on_kafka_source() {
+        // The Kafka lag gauge tags each point with the real `partition`.
+        let yaml = r#"
+sources:
+  s1:
+    type: kafka
+    topic: real_topic
+    telemetry:
+      labels:
+        partition: override
+transforms: {}
+sinks: {}
+"#;
+        let err = PipelineTopology::load_from_string(yaml).expect_err("should reject");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("reserved for this source kind"),
+            "message: {msg}"
+        );
+        assert!(msg.contains("'partition'"), "message: {msg}");
+    }
+
+    #[test]
+    fn test_labels_partition_rejected_on_hybrid_source() {
+        let yaml = r#"
+sources:
+  s1:
+    type: hybrid
+    bounded_sources:
+      - source_type: clickhouse
+        table_name: blocks_historic
+    unbounded_source:
+      source_type: kafka
+      topic: blocks_live
+    telemetry:
+      labels:
+        partition: override
 transforms: {}
 sinks: {}
 "#;

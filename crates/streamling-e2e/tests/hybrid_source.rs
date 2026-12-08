@@ -29,6 +29,17 @@ const TEST_SCHEMA: &str = r#"{"type":"record","name":"TestMessage","fields":[
     {"name":"timestamp","type":"long"}
 ]}"#;
 
+/// Record with a nullable field, for tests where the Kafka schema declares a
+/// column the ClickHouse backfill table does not have.
+#[derive(Debug, Clone, Serialize)]
+struct TestRecordNullable {
+    block: i64,
+    id: String,
+    data: String,
+    timestamp: i64,
+    is_deleted: Option<bool>,
+}
+
 // ============================================================================
 // Scenario 1: Hybrid source from ClickHouse to Kafka
 // ============================================================================
@@ -1811,5 +1822,563 @@ sinks:
         Some(&None),
         "Nullable u256 must propagate NULL, got {:?}",
         by_id.get("null")
+    );
+}
+
+// ============================================================================
+// Scenario: rows archived during the bounded scan must survive the handoff
+// ============================================================================
+
+/// BDA-3880: the ClickHouse scan reads `max(block)` once at start, and the
+/// archive keeps ingesting from Kafka while the scan runs. Rows archived in
+/// that window sit above the scan's upper bound, so only Kafka can deliver
+/// them: Kafka must resume from the archive's position at scan start, not from
+/// its position at the handoff.
+#[tokio::test]
+async fn test_hybrid_handoff_delivers_rows_archived_during_bounded_scan() {
+    init_tracing();
+
+    const ARCHIVE_ROWS: i64 = 2000;
+    const LATE_ROWS: i64 = 5;
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+
+    let clickhouse = ctx.clickhouse.as_ref().expect("ClickHouse not initialized");
+
+    clickhouse
+        .execute(
+            "CREATE TABLE hybrid_handoff_test (
+                block Int64,
+                id String,
+                data String,
+                timestamp Int64,
+                is_deleted UInt8
+            ) ENGINE = MergeTree()
+            ORDER BY (block, id)",
+        )
+        .await
+        .expect("Failed to create ClickHouse table");
+
+    let archive_values: Vec<String> = (1..=ARCHIVE_ROWS)
+        .map(|i| format!("({i}, 'archive_{i}', 'data_{i}', {i}, 0)"))
+        .collect();
+    clickhouse
+        .execute(&format!(
+            "INSERT INTO hybrid_handoff_test VALUES {}",
+            archive_values.join(",")
+        ))
+        .await
+        .expect("Failed to insert ClickHouse data");
+
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+
+    // Kafka offsets 0..LATE_ROWS: on the topic before the pipeline starts, not
+    // yet archived.
+    let late_records: Vec<TestRecord> = (1..=LATE_ROWS)
+        .map(|i| TestRecord {
+            block: ARCHIVE_ROWS + i,
+            id: format!("late_{i}"),
+            data: format!("late_data_{i}"),
+            timestamp: ARCHIVE_ROWS + i,
+        })
+        .collect();
+    ctx.kafka
+        .produce_avro_records(&late_records)
+        .await
+        .expect("Failed to produce late Kafka records");
+
+    clickhouse
+        .execute(
+            "CREATE TABLE kafka_offsets_handoff (
+                topic String,
+                partition Int32,
+                offset UInt32
+            ) ENGINE = MergeTree()
+            ORDER BY (topic, partition)",
+        )
+        .await
+        .expect("Failed to create offset table");
+    clickhouse
+        .execute(&format!(
+            "INSERT INTO kafka_offsets_handoff VALUES ('{}', 0, 0)",
+            ctx.kafka_topic
+        ))
+        .await
+        .expect("Failed to insert initial archive offset");
+
+    let pipeline = format!(
+        r#"
+sources:
+  hybrid_source:
+    type: hybrid
+    bounded_sources:
+      - source_type: clickhouse
+        table_name: hybrid_handoff_test
+        columns: block,id,data,timestamp
+    unbounded_source:
+      source_type: kafka
+      topic: {kafka_topic}
+      start_at: earliest
+    offset_table:
+      topic_name: {kafka_topic}
+      table_name: kafka_offsets_handoff
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  pg_sink:
+    type: postgres
+    from: hybrid_source
+    table: hybrid_handoff_results
+    schema: public
+    primary_key: id
+    on_conflict: update
+"#,
+        kafka_topic = ctx.kafka_topic,
+    );
+
+    // One-row pages make the scan last thousands of ClickHouse round trips, so
+    // the archive writes below land while it is in progress.
+    let run_pipeline = ctx.run_pipeline_with_opts(
+        &pipeline,
+        PipelineOpts::new()
+            // Either the late rows (correct) or the tail rows (regression)
+            // complete the count, so the pipeline stops in both cases and the
+            // assertion below decides.
+            .record_limit((ARCHIVE_ROWS + LATE_ROWS) as u64)
+            .timeout(std::time::Duration::from_secs(300))
+            .env("STREAMLING__RECORD_BATCH_SIZE", "1")
+            .env("STREAMLING__CLICKHOUSE_SOURCE__PAGE_SIZE", "1")
+            .env("STREAMLING__CLICKHOUSE_SOURCE__SORT_KEY_RANGE", "1"),
+    );
+
+    let archive_late_rows = async {
+        let sink_count = || async {
+            ctx.postgres
+                .count("SELECT COUNT(*) FROM public.hybrid_handoff_results")
+                .await
+                .unwrap_or(0)
+        };
+
+        // A sink row proves the scan already fixed its upper bound.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        while sink_count().await == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "bounded scan produced no sink rows within 120s"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        // The archive catches up with Kafka: the late rows and its new position.
+        let late_values: Vec<String> = (1..=LATE_ROWS)
+            .map(|i| {
+                let block = ARCHIVE_ROWS + i;
+                format!("({block}, 'late_{i}', 'late_data_{i}', {block}, 0)")
+            })
+            .collect();
+        clickhouse
+            .execute(&format!(
+                "INSERT INTO hybrid_handoff_test VALUES {}",
+                late_values.join(",")
+            ))
+            .await
+            .expect("Failed to archive late rows");
+        clickhouse
+            .execute(&format!(
+                "INSERT INTO kafka_offsets_handoff VALUES ('{}', 0, {})",
+                ctx.kafka_topic, LATE_ROWS
+            ))
+            .await
+            .expect("Failed to advance archive offset");
+
+        let scanned = sink_count().await;
+        assert!(
+            scanned < ARCHIVE_ROWS / 2,
+            "archive writes must land while the bounded scan is in progress; \
+             sink already holds {scanned} of {ARCHIVE_ROWS} rows"
+        );
+
+        let tail_records: Vec<TestRecord> = (1..=LATE_ROWS)
+            .map(|i| TestRecord {
+                block: ARCHIVE_ROWS + LATE_ROWS + i,
+                id: format!("tail_{i}"),
+                data: format!("tail_data_{i}"),
+                timestamp: ARCHIVE_ROWS + LATE_ROWS + i,
+            })
+            .collect();
+        ctx.kafka
+            .produce_avro_records(&tail_records)
+            .await
+            .expect("Failed to produce tail Kafka records");
+    };
+
+    let (status, ()) = tokio::join!(run_pipeline, archive_late_rows);
+    assert!(
+        status.expect("Streamling execution failed").success(),
+        "Streamling should exit successfully"
+    );
+
+    let archive_count = ctx
+        .postgres
+        .count("SELECT COUNT(*) FROM public.hybrid_handoff_results WHERE id LIKE 'archive_%'")
+        .await
+        .expect("Failed to query archive count");
+    assert_eq!(archive_count, ARCHIVE_ROWS, "bounded phase rows missing");
+
+    let late_ids: Vec<(String,)> = ctx
+        .postgres
+        .query("SELECT id FROM public.hybrid_handoff_results WHERE id LIKE 'late_%' ORDER BY id")
+        .await
+        .expect("Failed to query late rows");
+    assert_eq!(
+        late_ids.len() as i64,
+        LATE_ROWS,
+        "rows archived during the bounded scan were skipped at the handoff; delivered: {late_ids:?}"
+    );
+}
+
+// ============================================================================
+// Scenario 9: Nullable Kafka field absent from the ClickHouse table
+// ============================================================================
+
+/// Nullable `is_deleted` field exists only in the Kafka (Avro) schema — the
+/// ClickHouse backfill table dropped it (mirrors arbitrum_one.native_transfers,
+/// whose Avro schema carries nitro-only `after_evm_transfers` fields the stored
+/// dataset lacks).
+const NULLABLE_FIELD_SCHEMA: &str = r#"{"type":"record","name":"TestMessageNullable","fields":[
+    {"name":"block","type":"long"},
+    {"name":"id","type":"string"},
+    {"name":"data","type":"string"},
+    {"name":"timestamp","type":"long"},
+    {"name":"is_deleted","type":["null","boolean"],"default":null}
+]}"#;
+
+/// Bounded-phase records must null-fill the absent nullable column instead of
+/// failing startup with "column not found in ClickHouse table"; unbounded
+/// Kafka records must pass the field through untouched.
+#[tokio::test]
+async fn test_hybrid_clickhouse_null_fills_absent_nullable_kafka_field() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+
+    let clickhouse = ctx.clickhouse.as_ref().expect("ClickHouse not initialized");
+
+    // No is_deleted column: the stored dataset predates the Kafka schema field.
+    clickhouse
+        .execute(
+            "CREATE TABLE hybrid_nullable_test (
+                block Int64,
+                id String,
+                data String,
+                timestamp Int64
+            ) ENGINE = MergeTree()
+            ORDER BY (block, id)",
+        )
+        .await
+        .expect("Failed to create ClickHouse table");
+
+    clickhouse
+        .execute(
+            "INSERT INTO hybrid_nullable_test VALUES
+            (1, 'Alice', 'A', 0),
+            (2, 'Bob', 'B', 0),
+            (3, 'Charlie', 'C', 0)",
+        )
+        .await
+        .expect("Failed to insert ClickHouse data");
+
+    ctx.kafka
+        .register_schema(NULLABLE_FIELD_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+
+    let kafka_records: Vec<TestRecordNullable> = vec![
+        TestRecordNullable {
+            block: 101,
+            id: "kafka_deleted_1".to_string(),
+            data: "kafka_data_1".to_string(),
+            timestamp: 2001,
+            is_deleted: Some(true),
+        },
+        TestRecordNullable {
+            block: 102,
+            id: "kafka_deleted_2".to_string(),
+            data: "kafka_data_2".to_string(),
+            timestamp: 2002,
+            is_deleted: Some(false),
+        },
+        TestRecordNullable {
+            block: 103,
+            id: "kafka_deleted_3".to_string(),
+            data: "kafka_data_3".to_string(),
+            timestamp: 2003,
+            is_deleted: None,
+        },
+    ];
+
+    ctx.kafka
+        .produce_avro_records(&kafka_records)
+        .await
+        .expect("Failed to produce Kafka records");
+
+    clickhouse
+        .execute(
+            "CREATE TABLE kafka_offsets_nullable (
+                topic String,
+                partition Int32,
+                offset UInt32
+            ) ENGINE = MergeTree()
+            ORDER BY (topic, partition)",
+        )
+        .await
+        .expect("Failed to create offset table");
+
+    let pipeline = format!(
+        r#"
+sources:
+  hybrid_source:
+    type: hybrid
+    bounded_sources:
+      - source_type: clickhouse
+        table_name: hybrid_nullable_test
+        columns: block,id,data,timestamp
+    unbounded_source:
+      source_type: kafka
+      topic: {kafka_topic}
+      start_at: earliest
+    offset_table:
+      topic_name: {kafka_topic}
+      table_name: kafka_offsets_nullable
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  pg_sink:
+    type: postgres
+    from: hybrid_source
+    table: hybrid_nullable_results
+    schema: public
+    primary_key: id
+    on_conflict: update
+"#,
+        kafka_topic = ctx.kafka_topic,
+    );
+
+    let status = ctx
+        .run_pipeline_with_opts(
+            &pipeline,
+            PipelineOpts::new()
+                .record_limit(6) // 3 from ClickHouse + 3 from Kafka
+                .timeout(std::time::Duration::from_secs(120)),
+        )
+        .await
+        .expect("Streamling execution failed");
+
+    assert!(
+        status.success(),
+        "Pipeline must not fail when a nullable Kafka field is absent from the ClickHouse table"
+    );
+
+    let rows: Vec<(String, Option<bool>)> = ctx
+        .postgres
+        .query("SELECT id, is_deleted FROM public.hybrid_nullable_results ORDER BY id")
+        .await
+        .expect("Failed to query postgres");
+
+    let by_id: std::collections::HashMap<String, Option<bool>> = rows.into_iter().collect();
+
+    // Bounded (ClickHouse) records: the absent nullable column arrives as NULL.
+    for id in ["Alice", "Bob", "Charlie"] {
+        assert_eq!(
+            by_id.get(id),
+            Some(&None),
+            "ClickHouse record '{id}' must null-fill the absent is_deleted column"
+        );
+    }
+
+    // Unbounded (Kafka) records: the field passes through untouched.
+    assert_eq!(
+        by_id.get("kafka_deleted_1"),
+        Some(&Some(true)),
+        "Kafka is_deleted=true must survive the pipeline"
+    );
+    assert_eq!(
+        by_id.get("kafka_deleted_2"),
+        Some(&Some(false)),
+        "Kafka is_deleted=false must survive the pipeline"
+    );
+    assert_eq!(
+        by_id.get("kafka_deleted_3"),
+        Some(&None),
+        "Kafka is_deleted=null must survive the pipeline"
+    );
+}
+
+// ============================================================================
+// Scenario 10: MATERIALIZED ClickHouse column invisible to the SELECT * probe
+// ============================================================================
+
+/// Nullable `region` field backed by a MATERIALIZED column in ClickHouse.
+/// `SELECT *` omits MATERIALIZED columns, so the schema probe cannot see the
+/// column even though it holds real data — null-filling it would be silent
+/// loss, so the pipeline must fail loudly instead.
+const MATERIALIZED_FIELD_SCHEMA: &str = r#"{"type":"record","name":"TestMessageMaterialized","fields":[
+    {"name":"block","type":"long"},
+    {"name":"id","type":"string"},
+    {"name":"data","type":"string"},
+    {"name":"timestamp","type":"long"},
+    {"name":"region","type":["null","string"],"default":null}
+]}"#;
+
+#[derive(Debug, Clone, Serialize)]
+struct TestRecordMaterialized {
+    block: i64,
+    id: String,
+    data: String,
+    timestamp: i64,
+    region: Option<String>,
+}
+
+/// A target field backed by a MATERIALIZED ClickHouse column must fail the
+/// pipeline at startup with an accurate error — not silently backfill NULLs
+/// over data that exists, and not fail with the misleading "column not found".
+#[tokio::test]
+async fn test_hybrid_clickhouse_fails_loudly_on_materialized_column() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+
+    let clickhouse = ctx.clickhouse.as_ref().expect("ClickHouse not initialized");
+
+    // `region` is MATERIALIZED from `zone`: a real, populated column that
+    // `SELECT *` does not list.
+    clickhouse
+        .execute(
+            "CREATE TABLE hybrid_materialized_test (
+                block Int64,
+                id String,
+                data String,
+                timestamp Int64,
+                zone String,
+                region MATERIALIZED zone
+            ) ENGINE = MergeTree()
+            ORDER BY (block, id)",
+        )
+        .await
+        .expect("Failed to create ClickHouse table");
+
+    clickhouse
+        .execute(
+            "INSERT INTO hybrid_materialized_test VALUES
+            (1, 'Mat_A', 'A', 0, 'eu-1'),
+            (2, 'Mat_B', 'B', 0, 'us-1'),
+            (3, 'Mat_C', 'C', 0, 'ap-1')",
+        )
+        .await
+        .expect("Failed to insert ClickHouse data");
+
+    ctx.kafka
+        .register_schema(MATERIALIZED_FIELD_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+
+    let kafka_records: Vec<TestRecordMaterialized> = vec![TestRecordMaterialized {
+        block: 201,
+        id: "kafka_region_1".to_string(),
+        data: "kafka_data_1".to_string(),
+        timestamp: 3001,
+        region: Some("kafka-eu".to_string()),
+    }];
+
+    ctx.kafka
+        .produce_avro_records(&kafka_records)
+        .await
+        .expect("Failed to produce Kafka records");
+
+    clickhouse
+        .execute(
+            "CREATE TABLE kafka_offsets_materialized (
+                topic String,
+                partition Int32,
+                offset UInt32
+            ) ENGINE = MergeTree()
+            ORDER BY (topic, partition)",
+        )
+        .await
+        .expect("Failed to create offset table");
+
+    let pipeline = format!(
+        r#"
+sources:
+  hybrid_source:
+    type: hybrid
+    bounded_sources:
+      - source_type: clickhouse
+        table_name: hybrid_materialized_test
+        columns: block,id,data,timestamp
+    unbounded_source:
+      source_type: kafka
+      topic: {kafka_topic}
+      start_at: earliest
+    offset_table:
+      topic_name: {kafka_topic}
+      table_name: kafka_offsets_materialized
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  pg_sink:
+    type: postgres
+    from: hybrid_source
+    table: hybrid_materialized_results
+    schema: public
+    primary_key: id
+    on_conflict: update
+"#,
+        kafka_topic = ctx.kafka_topic,
+    );
+
+    // The harness maps a nonzero streamling exit to Err, which is the
+    // expected loud failure here; an Ok status must still be non-success.
+    match ctx
+        .run_pipeline_with_opts(
+            &pipeline,
+            PipelineOpts::new()
+                .record_limit(4)
+                .timeout(std::time::Duration::from_secs(120)),
+        )
+        .await
+    {
+        Err(_) => {}
+        Ok(status) => assert!(
+            !status.success(),
+            "Pipeline must fail loudly when a target field is backed by a MATERIALIZED ClickHouse \
+             column, instead of null-filling data that exists"
+        ),
+    }
+
+    // No silent backfill happened: the sink table never receives rows.
+    let written = ctx
+        .postgres
+        .count("SELECT COUNT(*) FROM public.hybrid_materialized_results")
+        .await
+        .unwrap_or(0);
+    assert_eq!(
+        written, 0,
+        "no rows may reach the sink when the bounded phase cannot read a MATERIALIZED column"
     );
 }

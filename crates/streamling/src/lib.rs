@@ -29,6 +29,7 @@ use streamling_core::error::{Result, ResultExt};
 use streamling_core::node_context::{NodeContext, TopologyNodeType, init_node_registry};
 use streamling_core::operators::broadcast::{MultiSinkEntry, MultiSinkLogicalNode};
 use streamling_core::operators::checkpointable::CheckpointableNode;
+use streamling_core::operators::egress_guard::EgressGuard;
 use streamling_core::operators::external_handlers::{ExternalHandlerConfig, ExternalHandlerNode};
 use streamling_core::operators::wasm_runner::WasmRunnerNode;
 use streamling_core::session::{SessionManager, SubqueryHandling};
@@ -63,13 +64,14 @@ pub mod error_format;
 mod topology_sort;
 pub mod validate;
 use streamling_core::plugin::operator::PluginNode;
+use streamling_core::plugin::partitioned::{PartitionedPlugin, PluginInstances, PluginKind};
 use streamling_core::plugin::side_output::{
     register_plugin_side_outputs, shutdown_plugin_side_outputs,
 };
 use streamling_core::plugin::table_provider::{PluginSinkProvider, PluginSourceProvider};
 use streamling_core::plugin::{
-    DEFAULT_PLUGIN_METRICS_CHANNEL_CAPACITY, InitializedPlugin, create_sink_plugin,
-    create_source_plugin, create_transform_plugin, terminate_all_plugins,
+    DEFAULT_PLUGIN_METRICS_CHANNEL_CAPACITY, ExecutionFuture, InitializedPlugin,
+    create_sink_plugin, create_source_plugin, create_transform_plugin, terminate_all_plugins,
 };
 use streamling_core::side_output::SupportsSideOutputs;
 use streamling_core::sql_parse::extract_table_references_from_sql;
@@ -600,6 +602,7 @@ async fn build_source_providers(
                         hybrid.bounded_sources,
                         hybrid.unbounded_source,
                         hybrid.offset_table,
+                        hybrid.primary_key,
                         &app_config,
                         state_backend_factory.as_ref(),
                         session_manager,
@@ -617,6 +620,7 @@ async fn build_source_providers(
             }
             topology::Source::file(file) => {
                 let file = file.clone();
+                let metric_id = metric_key(application_id, reference_name.as_str());
                 let session_manager = session_manager.clone();
                 let state_backend_factory = Arc::clone(state_backend_factory);
                 let namespace = app_config.state_backend_namespace().to_string();
@@ -659,6 +663,7 @@ async fn build_source_providers(
                     };
                     let provider: Arc<dyn TableProvider> = FileSourceTableProvider::try_new(
                         &name,
+                        metric_id,
                         &file.path,
                         file.format,
                         mode,
@@ -930,29 +935,48 @@ fn wrap_multi_sink_with_repartition(
     }
 }
 
-/// Inserts a transform's exchange at its *input* — directly above the scan of
-/// the upstream node it reads.
+/// Inserts a transform's exchange at its *input* — directly above every scan of
+/// an upstream node it reads, so each branch of a `UNION` is widened too.
+///
+/// `upstream_keys` maps each pipeline node the SQL may read to that node's key.
+/// `key_columns` is the transform's own key, which names its OUTPUT columns. A
+/// column the SQL computes is not in the scan, so the placement is chosen per
+/// scan by [`transform_input_placement`].
 fn wrap_transform_input_with_repartition(
     sql_plan: LogicalPlan,
-    source_name: &str,
-    placement: &Placement,
+    upstream_keys: &HashMap<String, Option<Vec<String>>>,
+    key_columns: &[String],
     parallelism: usize,
     name: &str,
 ) -> Result<LogicalPlan> {
     let mut wrapped = 0;
     let plan = sql_plan
         .transform_up(|node| {
-            let reads_upstream = matches!(
-                &node,
-                LogicalPlan::TableScan(scan) if scan.table_name.table() == source_name
-            );
-            if !reads_upstream {
-                return Ok(Transformed::no(node));
-            }
+            let upstream_key = match &node {
+                LogicalPlan::TableScan(scan) => match upstream_keys.get(scan.table_name.table()) {
+                    Some(key) => key.as_deref(),
+                    None => return Ok(Transformed::no(node)),
+                },
+                _ => return Ok(Transformed::no(node)),
+            };
             wrapped += 1;
+            let input_field_names: Vec<String> = node
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect();
+            let chosen = transform_input_placement(key_columns, upstream_key, &input_field_names);
+            if !chosen.generated_columns.is_empty() {
+                warn!(
+                    "{name}: primary key column(s) {:?} are produced by the SQL and are not in \
+                     its input schema; placing its input by {:?}",
+                    chosen.generated_columns, chosen.placement
+                );
+            }
             Ok(Transformed::yes(wrap_with_repartition(
                 node,
-                placement,
+                &chosen.placement,
                 Some(parallelism),
                 name.to_string(),
             )))
@@ -962,7 +986,7 @@ fn wrap_transform_input_with_repartition(
     if wrapped == 0 {
         streamling_user_bail!(
             "{name}: cannot apply parallelism {parallelism}, the transform's SQL \
-             has no scan of its source '{source_name}'"
+             has no scan of an upstream node"
         );
     }
     Ok(plan)
@@ -981,24 +1005,24 @@ fn pk_columns(pk_metadata: &Option<PrimaryKeyMetadata>) -> Vec<String> {
 /// asking for N streams needs the exchange to produce them. With neither, the
 /// plan is returned untouched and the sink simply inherits its input's width.
 /// The planner elides the node when the input already satisfies the placement.
-/// How a `script` transform's INPUT should be placed across streams.
+/// How a `script` or `sql` transform's INPUT should be placed across streams.
 #[derive(Debug, PartialEq)]
-struct ScriptInputPlacement {
+struct TransformInputPlacement {
     placement: Placement,
-    /// Declared key columns the script produces rather than receives, if those
+    /// Declared key columns the transform produces rather than receives, if those
     /// are what forced a different placement. Reported so the caller can warn.
     generated_columns: Vec<String>,
     /// True when placement fell back to the upstream node's own key.
     used_upstream_key: bool,
 }
 
-/// Chooses how a `script` transform's INPUT is placed across streams.
+/// Chooses how a transform's INPUT is placed across streams.
 ///
-/// A script's `primary_key` describes its OUTPUT — the columns the script
-/// produces, declared in its own `schema` block — so those columns need not
-/// exist upstream. Keying the input exchange by them fails planning ("cannot
-/// partition by primary key column '<c>', which is not in the input schema")
-/// for any script whose key includes a generated column.
+/// A transform's `primary_key` describes its OUTPUT — columns a script declares
+/// in its `schema` block, or columns a SQL query computes — so those columns
+/// need not exist upstream. Keying the input exchange by them fails planning
+/// ("cannot partition by primary key column '<c>', which is not in the input
+/// schema") for any transform whose key includes a generated column.
 ///
 /// Preference order:
 ///
@@ -1011,16 +1035,16 @@ struct ScriptInputPlacement {
 ///
 /// Falling straight to round-robin would scatter an entity's rows across
 /// streams, so step 2 keeps the useful property that step 1 was reaching for.
-fn script_input_placement(
+fn transform_input_placement(
     key_columns: &[String],
     upstream_key_columns: Option<&[String]>,
     input_field_names: &[String],
-) -> ScriptInputPlacement {
+) -> TransformInputPlacement {
     let resolvable =
         |cols: &[String]| !cols.is_empty() && cols.iter().all(|c| input_field_names.contains(c));
 
     if resolvable(key_columns) {
-        return ScriptInputPlacement {
+        return TransformInputPlacement {
             placement: Placement::ByKey(key_columns.to_vec()),
             generated_columns: Vec::new(),
             used_upstream_key: false,
@@ -1034,12 +1058,12 @@ fn script_input_placement(
         .collect();
 
     match upstream_key_columns {
-        Some(upstream) if resolvable(upstream) => ScriptInputPlacement {
+        Some(upstream) if resolvable(upstream) => TransformInputPlacement {
             placement: Placement::ByKey(upstream.to_vec()),
             generated_columns,
             used_upstream_key: true,
         },
-        _ => ScriptInputPlacement {
+        _ => TransformInputPlacement {
             placement: Placement::RoundRobin,
             generated_columns,
             used_upstream_key: false,
@@ -1183,8 +1207,12 @@ impl Streamling {
 
         // Unified registry of initialized plugins keyed by a stable id.
         let mut plugins: BTreeMap<String, InitializedPlugin> = BTreeMap::new();
+        // Partition-capable plugins, whose instances are created during
+        // physical planning; their execution futures are collected after it.
+        let mut partitioned_plugins: Vec<Arc<PartitionedPlugin>> = Vec::new();
 
-        let mut checkpoint_coordinator = CheckpointCoordinator::new();
+        let mut checkpoint_coordinator =
+            CheckpointCoordinator::with_timeout(app_config.checkpoint_timeout_sec);
         // Control handle shared with bounded sources (to begin the terminal
         // checkpoint) and sink futures (to signal completion). Valid before the
         // coordinator is started since it shares the coordinator's state.
@@ -1371,16 +1399,22 @@ impl Streamling {
                             .with_scope(
                                 shutdown_controller
                                     .scope(format!("clickhouse-source:{reference_name}")),
-                            ),
+                            )
+                            .with_checkpoint_control(checkpoint_control.clone()),
                     );
                     let extracted_pk = clickhouse_source_provider.get_extracted_primary_key();
 
-                    let provider_with_telemetry = Arc::new(WrappingSourceTableProvider::new(
-                        clickhouse_source_provider,
-                        metric_key(&application_id, reference_name.as_str()),
-                        scan_sharing.clone(),
-                        clickhouse.telemetry.as_ref(),
-                    ));
+                    // The ClickHouse exec counts its input rows itself, before its
+                    // version dedup.
+                    let provider_with_telemetry = Arc::new(
+                        WrappingSourceTableProvider::new(
+                            clickhouse_source_provider,
+                            metric_key(&application_id, reference_name.as_str()),
+                            scan_sharing.clone(),
+                            clickhouse.telemetry.as_ref(),
+                        )
+                        .with_input_rows_id(None),
+                    );
 
                     self.register_operator_for_side_outputs(
                         reference_name.as_str(),
@@ -1446,15 +1480,19 @@ impl Streamling {
                             .with_shutdown(shutdown_rx.clone()),
                     );
 
-                    let provider_with_telemetry = Arc::new(WrappingSourceTableProvider::new(
-                        hybrid_source_provider.clone(),
-                        metric_key(&application_id, reference_name.as_str()),
-                        scan_sharing.clone(),
-                        // Outer wrapping passes None — telemetry is handled
-                        // by the per-phase inner providers above; emitting
-                        // here would double-count.
-                        None,
-                    ));
+                    let provider_with_telemetry = Arc::new(
+                        WrappingSourceTableProvider::new(
+                            hybrid_source_provider.clone(),
+                            metric_key(&application_id, reference_name.as_str()),
+                            scan_sharing.clone(),
+                            // Outer wrapping passes None — telemetry is handled
+                            // by the per-phase inner providers above; emitting
+                            // here would double-count.
+                            None,
+                        )
+                        // The phases count the rows they pull in as this node's input.
+                        .with_input_rows_id(None),
+                    );
                     hybrid_providers
                         .push((hybrid_source_provider, provider_with_telemetry.clone()));
 
@@ -1537,39 +1575,79 @@ impl Streamling {
                     let ctx = node_contexts
                         .get(reference_name)
                         .expect("node context must exist");
-                    let opts = plugin.options.clone().unwrap_or_default();
+                    let opts =
+                        Self::convert_plugin_options(plugin.options.clone().unwrap_or_default());
                     let primary_key_opt = &plugin.primary_key;
 
-                    // Keying by reference name (no cross-source sharing)
-                    if !plugins.contains_key(reference_name) {
-                        let created = create_source_plugin(
-                            &app_config,
-                            reference_name.clone(),
-                            plugin.r#type.clone(),
-                            Self::convert_plugin_options(opts.clone()),
-                        )
-                        .map_err(|e| {
-                            e.context(format!("{}: failed to initialize plugin", ctx.format()))
-                        })?;
-                        plugins.insert(reference_name.clone(), created);
-                    }
-                    let created = plugins.get(reference_name).expect("plugin must exist");
-                    let channels = created.channels.clone();
-                    let output_schema = created
-                        .output_schema
-                        .clone()
-                        .expect("Source plugin must have output schema");
-                    let plugin_source_provider: Arc<PluginSourceProvider> =
-                        Arc::new(PluginSourceProvider::new(
-                            output_schema,
-                            Arc::new(channels),
-                            app_config.internal_buffer_size,
-                            metric_key(&application_id, reference_name.as_str()),
-                            shutdown_controller.scope_at(
-                                format!("plugin-forwarders:{reference_name}"),
-                                streamling_core::shutdown::DrainStage::PostPlugin,
-                            ),
-                        ));
+                    let described = PartitionedPlugin::describe(
+                        &app_config,
+                        reference_name,
+                        &plugin.r#type,
+                        PluginKind::Source,
+                        None,
+                        opts.clone(),
+                        plugin.parallelism,
+                    )
+                    .map_err(|e| {
+                        e.context(format!("{}: failed to describe plugin", ctx.format()))
+                    })?;
+                    let (output_schema, instances) = match described {
+                        // Instances are created during physical planning, one
+                        // per stream.
+                        Some(partitioned) => {
+                            partitioned_plugins.push(partitioned.clone());
+                            (
+                                partitioned
+                                    .output_schema()
+                                    .expect("a source description has an output schema"),
+                                PluginInstances::Partitioned(partitioned),
+                            )
+                        }
+                        None => {
+                            // Keying by reference name (no cross-source sharing)
+                            if !plugins.contains_key(reference_name) {
+                                let created = create_source_plugin(
+                                    &app_config,
+                                    reference_name.clone(),
+                                    plugin.r#type.clone(),
+                                    opts,
+                                )
+                                .map_err(|e| {
+                                    e.context(format!(
+                                        "{}: failed to initialize plugin",
+                                        ctx.format()
+                                    ))
+                                })?;
+                                plugins.insert(reference_name.clone(), created);
+                            }
+                            let created = plugins.get(reference_name).expect("plugin must exist");
+                            let output_schema = created
+                                .output_schema
+                                .clone()
+                                .expect("Source plugin must have output schema");
+                            (
+                                output_schema,
+                                PluginInstances::Single(created.instance(reference_name.clone())),
+                            )
+                        }
+                    };
+                    let plugin_source_provider = PluginSourceProvider::new(
+                        output_schema,
+                        instances,
+                        app_config.internal_buffer_size,
+                        metric_key(&application_id, reference_name.as_str()),
+                        shutdown_controller.scope_at(
+                            format!("plugin-forwarders:{reference_name}"),
+                            streamling_core::shutdown::DrainStage::PostPlugin,
+                        ),
+                    );
+                    // Same terminal checkpointing as the Kafka source: under
+                    // the drain policy a SIGTERM checkpoints the shutdown point.
+                    let plugin_source_provider = Arc::new(if drain_on_shutdown {
+                        plugin_source_provider.with_checkpoint_control(checkpoint_control.clone())
+                    } else {
+                        plugin_source_provider
+                    });
 
                     let provider_with_telemetry = Arc::new(WrappingSourceTableProvider::new(
                         plugin_source_provider,
@@ -1693,6 +1771,7 @@ impl Streamling {
                             time_column,
                             cache_refresh_debounce_ms,
                             dt.cache,
+                            dt.max_connections,
                         )
                         .await
                         .map_err(|e| {
@@ -1789,15 +1868,27 @@ impl Streamling {
                     // An explicit `parallelism` widens the transform itself: the
                     // exchange goes under its SQL, so the filter/projection above
                     // run at the requested width. Keyed by the transform's
-                    // primary key, so per-key ordering survives the widening.
+                    // primary key, so per-key ordering survives the widening, or
+                    // by the upstream key when the SQL computes a key column.
                     let sql_plan = match sql_transform.parallelism {
-                        Some(parallelism) => wrap_transform_input_with_repartition(
-                            sql_plan,
-                            &source_name,
-                            &Placement::ByKey(pk_columns.clone()),
-                            parallelism,
-                            &reference_name,
-                        )?,
+                        Some(parallelism) => {
+                            let upstream_keys: HashMap<String, Option<Vec<String>>> =
+                                pipeline_topology
+                                    .sources
+                                    .keys()
+                                    .chain(pipeline_topology.transforms.keys())
+                                    .map(|node| {
+                                        (node.clone(), pk_registry.get(node).map(|m| m.columns))
+                                    })
+                                    .collect();
+                            wrap_transform_input_with_repartition(
+                                sql_plan,
+                                &upstream_keys,
+                                &pk_columns,
+                                parallelism,
+                                &reference_name,
+                            )?
+                        }
                         None => sql_plan,
                     };
 
@@ -1876,6 +1967,7 @@ impl Streamling {
                         schema_override: schema_override.clone(),
                         buffer_size: config.buffer_size,
                         metric_metadata_id: metric_key(&application_id, reference_name.as_str()),
+                        egress_guard: EgressGuard::from_config(&config),
                     };
 
                     // Resolved before the node is built because the exchange
@@ -1996,7 +2088,7 @@ impl Streamling {
                     // Read-only lookup: `propagate` would re-register the key under
                     // this node and clobber the script's own declared key.
                     let upstream_key = pk_registry.get(from.as_str()).map(|m| m.columns);
-                    let chosen = script_input_placement(
+                    let chosen = transform_input_placement(
                         &input_primary_key.columns,
                         upstream_key.as_deref(),
                         &input_field_names,
@@ -2113,37 +2205,102 @@ impl Streamling {
                             streamling_user_err!("{}: source '{}' not found", ctx.format(), from)
                         })?
                         .clone();
+                    let options = Self::convert_plugin_options(options.clone().unwrap_or_default());
 
-                    let transform_input = wrap_with_rebatch(
-                        source_plan.clone(),
-                        batch_size,
-                        batch_flush_interval,
-                        reference_name.clone(),
-                    );
-
-                    let initialized_plugin = create_transform_plugin(
+                    let described = PartitionedPlugin::describe(
                         &app_config,
-                        reference_name.clone(), // name
-                        r#type.clone(),         // plugin_type
-                        Self::convert_plugin_options(options.clone().unwrap_or_default()),
-                        transform_input.schema().inner().clone(),
+                        &reference_name,
+                        r#type,
+                        PluginKind::Transform,
+                        Some(source_plan.schema().inner().clone()),
+                        options.clone(),
+                        plugin_transform.parallelism,
                     )
                     .map_err(|e| {
-                        e.context(format!("{}: failed to initialize plugin", ctx.format()))
+                        e.context(format!("{}: failed to describe plugin", ctx.format()))
                     })?;
-                    let output_schema = Arc::new(DFSchema::try_from(
-                        initialized_plugin
-                            .output_schema
-                            .as_ref()
-                            .expect("Transform plugin must have output schema")
-                            .as_ref()
-                            .clone(),
-                    )?);
+                    let (transform_input, output_schema, instances) = match described {
+                        Some(partitioned) => {
+                            let own_key = primary_key_opt
+                                .as_deref()
+                                .map(|pk| {
+                                    PrimaryKeyMetadata::from_str(
+                                        pk,
+                                        PrimaryKeySource::TopologyDefined,
+                                        reference_name.clone(),
+                                    )
+                                    .columns
+                                })
+                                .unwrap_or_default();
+                            // Read-only lookup: `propagate` would re-register
+                            // the key under this node.
+                            let upstream_key = pk_registry.get(from.as_str()).map(|m| m.columns);
+                            let placement = partitioned.input_placement(
+                                &own_key,
+                                upstream_key.as_deref(),
+                                source_plan.schema().inner(),
+                            )?;
+                            // The exchange goes below the rebatcher, as at the
+                            // sink edge: rebatching after the split keeps each
+                            // instance's batches whole.
+                            let transform_input = wrap_with_rebatch(
+                                wrap_with_repartition(
+                                    source_plan,
+                                    &placement,
+                                    plugin_transform.parallelism,
+                                    reference_name.clone(),
+                                ),
+                                batch_size,
+                                batch_flush_interval,
+                                reference_name.clone(),
+                            );
+                            partitioned_plugins.push(partitioned.clone());
+                            (
+                                transform_input,
+                                partitioned
+                                    .output_schema()
+                                    .expect("a transform description has an output schema"),
+                                PluginInstances::Partitioned(partitioned),
+                            )
+                        }
+                        None => {
+                            let transform_input = wrap_with_rebatch(
+                                source_plan,
+                                batch_size,
+                                batch_flush_interval,
+                                reference_name.clone(),
+                            );
+                            let initialized_plugin = create_transform_plugin(
+                                &app_config,
+                                reference_name.clone(), // name
+                                r#type.clone(),         // plugin_type
+                                options,
+                                transform_input.schema().inner().clone(),
+                            )
+                            .map_err(|e| {
+                                e.context(format!("{}: failed to initialize plugin", ctx.format()))
+                            })?;
+                            let output_schema = initialized_plugin
+                                .output_schema
+                                .clone()
+                                .expect("Transform plugin must have output schema");
+                            let instance = initialized_plugin.instance(reference_name.clone());
+                            // Register transform plugin under its reference name
+                            plugins.insert(reference_name.clone(), initialized_plugin);
+                            (
+                                transform_input,
+                                output_schema,
+                                PluginInstances::Single(instance),
+                            )
+                        }
+                    };
+                    let output_schema =
+                        Arc::new(DFSchema::try_from(output_schema.as_ref().clone())?);
                     let logical_plan = LogicalPlan::Extension(Extension {
                         node: Arc::new(PluginNode::new(
                             transform_input,
                             output_schema,
-                            Arc::new(initialized_plugin.channels.clone()),
+                            instances,
                             app_config.internal_buffer_size,
                             metric_key(&application_id, reference_name.as_str()),
                             shutdown_controller.scope_at(
@@ -2180,9 +2337,6 @@ impl Streamling {
                     let logical_plan_with_telemetry = LogicalPlan::Extension(Extension {
                         node: wrapping_node,
                     });
-
-                    // Register transform plugin under its reference name
-                    plugins.insert(reference_name.clone(), initialized_plugin);
 
                     // also register this as a view in case another transform (e.g. SQL) refers to it
                     let view = ViewTable::new(logical_plan_with_telemetry.clone(), None);
@@ -2251,6 +2405,7 @@ impl Streamling {
                         one_row_per_request,
                         payload_version,
                         skip_on_error,
+                        webhook.compact_decimals,
                         source_schema.clone(),
                         app_config.num_records_before_stop,
                         from.clone(),
@@ -2409,6 +2564,7 @@ impl Streamling {
                         false, // append_only_mode (normal Postgres sink)
                         false, // checkpoint_truncation (disabled for normal sink)
                         postgres.deduplicate,
+                        postgres.compact_decimals,
                         reference_name.clone(),
                         postgres.parallelism,
                         sink_telemetry.clone(),
@@ -2544,6 +2700,7 @@ impl Streamling {
                         true, // append_only_mode (aggregation sink)
                         true, // checkpoint_truncation (enabled for aggregation sink)
                         postgres.deduplicate,
+                        false, // compact_decimals (no such option on the aggregation sink)
                         reference_name.clone(),
                         postgres.parallelism,
                         sink_telemetry.clone(),
@@ -2666,6 +2823,17 @@ impl Streamling {
                         _ => streamling_common::types::decimal_arb_capability::ConnectorKind::KafkaJson,
                     };
                     validate_sink_decimal_arb(&source_schema, kafka_kind, None, &reference_name)?;
+                    if kafka_sink.compact_decimals
+                        && matches!(
+                            kafka_kind,
+                            streamling_common::types::decimal_arb_capability::ConnectorKind::KafkaAvro { .. }
+                        )
+                    {
+                        streamling_user_bail!(
+                            "sink '{}': compact_decimals applies to data_format json only; an Avro decimal keeps the scale declared in its schema",
+                            reference_name
+                        );
+                    }
                     // A column the Avro writer has no encoding for (a union, a
                     // time, a map with non-string keys, …) is a startup error
                     // here rather than a panic on the first batch.
@@ -2693,6 +2861,7 @@ impl Streamling {
                         kafka_sink.message_max_bytes,
                         kafka_sink.compression,
                         kafka_sink.deduplicate,
+                        kafka_sink.compact_decimals,
                         sink_telemetry.clone(),
                     ));
                     session_manager
@@ -2758,6 +2927,16 @@ impl Streamling {
                             &source_schema,
                             clickhouse_sink.schema_override.as_ref(),
                         );
+                    // `compact_decimals` re-declares wide decimal_arb columns
+                    // as Decimal(76, s); validate what the sink will write.
+                    let validated_schema = if clickhouse_sink.compact_decimals {
+                        streamling_connectors::table_providers::clickhouse::ClickHouseClient::cap_wide_decimal_arb(
+                            &validated_schema,
+                            app_config.clickhouse_sink.connection.columns.as_deref(),
+                        )?
+                    } else {
+                        validated_schema
+                    };
                     validate_sink_decimal_arb(
                         &validated_schema,
                         streamling_common::types::decimal_arb_capability::ConnectorKind::ClickHouse,
@@ -2779,6 +2958,7 @@ impl Streamling {
                         clickhouse_sink.schema_override.clone(),
                         clickhouse_sink.compression,
                         clickhouse_sink.compression_level,
+                        clickhouse_sink.compact_decimals,
                         reference_name.clone(),
                         sink_telemetry.clone(),
                     )?);
@@ -2814,7 +2994,7 @@ impl Streamling {
                     let (source_plan, source_schema) =
                         Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
 
-                    pk_registry.track_primary_key_for_transform_or_sink(
+                    let pk_metadata_opt = pk_registry.track_primary_key_for_transform_or_sink(
                         primary_key_opt,
                         from.clone(),
                         reference_name.clone(),
@@ -2835,24 +3015,65 @@ impl Streamling {
                             serde_yaml::Value::String(pk.clone()),
                         );
                     }
+                    let plugin_opts = Self::convert_plugin_options(plugin_opts);
 
-                    let initialized_plugin = create_sink_plugin(
+                    let described = PartitionedPlugin::describe(
                         &app_config,
-                        reference_name.clone(), // name
-                        r#type.clone(),         // plugin_type
-                        Self::convert_plugin_options(plugin_opts),
-                        source_schema.clone(),
+                        &reference_name,
+                        r#type,
+                        PluginKind::Sink,
+                        Some(source_schema.clone()),
+                        plugin_opts.clone(),
+                        plugin_sink.parallelism,
                     )
                     .map_err(|e| {
-                        e.context(format!("{}: failed to initialize plugin", ctx.format()))
+                        e.context(format!("{}: failed to describe plugin", ctx.format()))
                     })?;
+                    let (instances, placement, parallelism) = match described {
+                        // One instance per write stream, created when the sink
+                        // is planned against its input's width.
+                        Some(partitioned) => {
+                            // A sink's key is tracked against its input, so
+                            // there is no upstream key to fall back to.
+                            let placement = partitioned.input_placement(
+                                &pk_columns(&pk_metadata_opt),
+                                None,
+                                &source_schema,
+                            )?;
+                            partitioned_plugins.push(partitioned.clone());
+                            (
+                                PluginInstances::Partitioned(partitioned),
+                                placement,
+                                plugin_sink.parallelism,
+                            )
+                        }
+                        None => {
+                            let initialized_plugin = create_sink_plugin(
+                                &app_config,
+                                reference_name.clone(), // name
+                                r#type.clone(),         // plugin_type
+                                plugin_opts,
+                                source_schema.clone(),
+                            )
+                            .map_err(|e| {
+                                e.context(format!("{}: failed to initialize plugin", ctx.format()))
+                            })?;
+                            let instance = initialized_plugin.instance(reference_name.clone());
+                            // Register sink plugin under its reference name for lifecycle management
+                            plugins.insert(reference_name.clone(), initialized_plugin);
+                            // One instance serves every stream, so its input is
+                            // narrowed to one stream — and in a fan-out, so is
+                            // every sibling's.
+                            (PluginInstances::Single(instance), Placement::Single, None)
+                        }
+                    };
                     let batch_flush_interval = parse_batch_flush_interval(
                         &plugin_sink.batch_flush_interval,
                         &ctx.format(),
                     )?;
                     let plugin_sink_provider = Arc::new(PluginSinkProvider::new(
                         source_schema.clone(),
-                        Arc::new(initialized_plugin.channels.clone()),
+                        instances,
                         app_config.num_records_before_stop,
                         metric_key(&application_id, reference_name.as_str()),
                         sink_telemetry.clone(),
@@ -2872,18 +3093,11 @@ impl Streamling {
                             reference_name.clone(),
                             plugin_sink_provider,
                             RebatchConfig::new(plugin_sink.batch_size, batch_flush_interval),
-                            // A plugin acks epochs from inside the plugin, on a
-                            // channel poll decoupled from the marker that triggered
-                            // it, so the per-stream ack gate cannot see its markers.
-                            // The plugin ABI has no partition dimension either.
-                            Placement::Single,
-                            None,
+                            placement,
+                            parallelism,
                         ),
                     );
                     checkpoint_sink_names.push(reference_name.clone());
-
-                    // Register sink plugin under its reference name for lifecycle management
-                    plugins.insert(reference_name.clone(), initialized_plugin);
                 }
             }
         }
@@ -2896,13 +3110,11 @@ impl Streamling {
         // label set instead of an orphan pre-merge series.
         get_metrics_recorder().seed_elapsed_compute_series();
 
-        let mut dry_run_plans: Vec<(String, LogicalPlan)> = Vec::new();
-
         // A plain `for` loop, NOT `.for_each`: plan-build failures below must
         // propagate as typed, contextualized errors via `?` — inside a
         // closure they could only unwrap, panicking the run loop on a
         // sink/source schema mismatch instead of failing it.
-        for (_, (source_plan, mut sinks)) in sources_to_sinks {
+        for (producer_name, (source_plan, mut sinks)) in sources_to_sinks.into_iter() {
             let future_name = sinks
                 .iter()
                 .map(|e| e.name.as_str())
@@ -2929,10 +3141,18 @@ impl Streamling {
                         rebatch_config: e.rebatch_config,
                     })
                     .collect();
+                // The map key is the producer's `from` reference name; its
+                // metric_key is the BroadcastStream's upstream_metadata_id so
+                // per-sink blocked-send is attributed to the producer node.
+                let upstream_metadata_id: Option<Arc<str>> = Some(Arc::from(metric_key(
+                    &application_id,
+                    producer_name.as_str(),
+                )));
                 LogicalPlan::Extension(Extension {
                     node: Arc::new(MultiSinkLogicalNode::new(
                         partitioned_plan,
                         entries,
+                        upstream_metadata_id,
                         shutdown_controller.scope(format!("multi-sink:{future_name}")),
                     )),
                 })
@@ -2971,75 +3191,62 @@ impl Streamling {
                 })?
             };
 
-            if !dry_run {
-                let session_manager = session_manager.clone();
-                let checkpoint_control = checkpoint_control.clone();
-                let sink_future = async move {
-                    // `DataFrame::collect`, split so the planned physical
-                    // plan can be logged before execution starts.
-                    let df = session_manager.new_df(sink_plan);
-                    let task_ctx = Arc::new(df.task_ctx());
-                    let result = match df.create_physical_plan().await {
-                        Ok(plan) => {
-                            info!(
-                                "Pipeline physical plan:\n{}",
-                                displayable(plan.as_ref()).indent(true)
-                            );
-                            collect(plan, task_ctx).await
-                        }
-                        Err(err) => Err(err),
-                    };
-                    match &result {
-                        Ok(_) => {
-                            // The sink has SUCCESSFULLY drained its input and
-                            // will not ack any further checkpoint epochs. Tell
-                            // the coordinator so it drops these sinks from the
-                            // expected-ack set and can finalize in-flight
-                            // epochs the remaining live sinks already acked,
-                            // instead of blocking on a sink that is gone (the
-                            // multi-source completion case).
-                            for sink_name in &sink_names {
-                                checkpoint_control.sink_completed(sink_name);
-                            }
-                        }
-                        Err(err) => {
-                            // A FAILED sink must NOT be deregistered: its
-                            // missing acks are the coordinator's only signal
-                            // that the epochs it touched are not durable.
-                            // Removing it would let those epochs (including
-                            // the terminal one) finalize as if the data had
-                            // been written. The pipeline is failing anyway —
-                            // let the epochs stall and the error propagate.
-                            error!(
-                                "Sink future [{}] completed with error: {}",
-                                future_name, err
-                            );
+            // Planned here rather than inside the sink future: physical
+            // planning creates partitioned plugins' instances (one per
+            // stream, once the widths are known), and every instance must be
+            // in `plugin_set` below so teardown terminates and drains it —
+            // dry runs included. Planning also catches type coercion and
+            // other SQL errors that only manifest at physical planning time.
+            let df = session_manager.new_df(sink_plan);
+            let task_ctx = Arc::new(df.task_ctx());
+            let physical_plan = df
+                .create_physical_plan()
+                .await
+                .streamling_with_context(|| {
+                    format!(
+                        "failed to plan sink [{future_name}]: the query plan would fail at runtime"
+                    )
+                })?;
+            if dry_run {
+                continue;
+            }
+            info!(
+                "Pipeline physical plan:\n{}",
+                displayable(physical_plan.as_ref()).indent(true)
+            );
+            let checkpoint_control = checkpoint_control.clone();
+            let sink_future = async move {
+                let result = collect(physical_plan, task_ctx).await;
+                match &result {
+                    Ok(_) => {
+                        // The sink has SUCCESSFULLY drained its input and
+                        // will not ack any further checkpoint epochs. Tell
+                        // the coordinator so it drops these sinks from the
+                        // expected-ack set and can finalize in-flight
+                        // epochs the remaining live sinks already acked,
+                        // instead of blocking on a sink that is gone (the
+                        // multi-source completion case).
+                        for sink_name in &sink_names {
+                            checkpoint_control.sink_completed(sink_name);
                         }
                     }
-                    result
-                };
-                sink_futures.push(sink_future);
-            } else {
-                dry_run_plans.push((future_name, sink_plan));
-            }
-        }
-
-        // During dry_run, create physical plans to catch type coercion
-        // and other SQL errors that only manifest at physical planning time.
-        if dry_run {
-            for (name, plan) in dry_run_plans {
-                session_manager
-                    .new_df(plan)
-                    .create_physical_plan()
-                    .await
-                    .streamling_with_context(|| {
-                        format!(
-                            "SQL validation failed for sink [{}]: \
-                             the query plan contains type errors that would crash at runtime",
-                            name
-                        )
-                    })?;
-            }
+                    Err(err) => {
+                        // A FAILED sink must NOT be deregistered: its
+                        // missing acks are the coordinator's only signal
+                        // that the epochs it touched are not durable.
+                        // Removing it would let those epochs (including
+                        // the terminal one) finalize as if the data had
+                        // been written. The pipeline is failing anyway —
+                        // let the epochs stall and the error propagate.
+                        error!(
+                            "Sink future [{}] completed with error: {}",
+                            future_name, err
+                        );
+                    }
+                }
+                result
+            };
+            sink_futures.push(sink_future);
         }
 
         // Start checkpoint coordinator only if not in dry_run mode
@@ -3100,14 +3307,25 @@ impl Streamling {
         type NamedPluginFuture = std::pin::Pin<
             Box<dyn std::future::Future<Output = (String, std::result::Result<(), String>)> + Send>,
         >;
-        let mut pending_plugins: std::collections::BTreeSet<String> =
-            plugins.keys().cloned().collect();
-        let mut plugin_set: futures::stream::FuturesUnordered<NamedPluginFuture> = plugins
+        // Every instance exists by now: single-stream plugins were created
+        // while the topology was built, partition instances while the sinks
+        // were planned. Each is keyed by its own instance key.
+        let plugin_futures: Vec<(String, ExecutionFuture)> = plugins
             .into_iter()
-            .map(|(plugin_id, p)| {
-                let fut = p.execution_future;
-                Box::pin(async move { (plugin_id, fut.await) }) as _
-            })
+            .map(|(plugin_id, p)| (plugin_id, p.execution_future))
+            .chain(
+                partitioned_plugins
+                    .iter()
+                    .flat_map(|plugin| plugin.take_execution_futures()),
+            )
+            .collect();
+        let mut pending_plugins: std::collections::BTreeSet<String> = plugin_futures
+            .iter()
+            .map(|(plugin_id, _)| plugin_id.clone())
+            .collect();
+        let mut plugin_set: futures::stream::FuturesUnordered<NamedPluginFuture> = plugin_futures
+            .into_iter()
+            .map(|(plugin_id, fut)| Box::pin(async move { (plugin_id, fut.await) }) as _)
             .collect();
 
         // Drive to completion. The terminal condition is "all sinks drained"
@@ -4047,7 +4265,7 @@ impl Streamling {
 
 #[cfg(test)]
 mod tests {
-    use super::{Placement, Streamling, script_input_placement};
+    use super::{Placement, Streamling, transform_input_placement};
 
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
@@ -4079,7 +4297,7 @@ mod tests {
         let upstream_key = names(&["id"]);
         let upstream_schema = names(&["id", "hash", "chain_id", "label", "wallet", "value_rows"]);
 
-        let chosen = script_input_placement(&key, Some(&upstream_key), &upstream_schema);
+        let chosen = transform_input_placement(&key, Some(&upstream_key), &upstream_schema);
 
         assert_eq!(chosen.placement, Placement::ByKey(names(&["id"])));
         assert!(chosen.used_upstream_key);
@@ -4096,7 +4314,7 @@ mod tests {
         let key = names(&["community_id"]);
         let upstream_schema = names(&["value_rows"]);
 
-        let chosen = script_input_placement(&key, None, &upstream_schema);
+        let chosen = transform_input_placement(&key, None, &upstream_schema);
 
         assert_eq!(chosen.placement, Placement::RoundRobin);
         assert!(!chosen.used_upstream_key);
@@ -4106,7 +4324,7 @@ mod tests {
     /// An upstream key that is itself absent from the schema is not usable either.
     #[test]
     fn unusable_upstream_key_falls_through_to_round_robin() {
-        let chosen = script_input_placement(
+        let chosen = transform_input_placement(
             &names(&["community_id"]),
             Some(&names(&["not_here"])),
             &names(&["value_rows"]),
@@ -4119,7 +4337,7 @@ mod tests {
     /// win over the upstream key.
     #[test]
     fn script_key_present_upstream_still_partitions_by_its_own_key() {
-        let chosen = script_input_placement(
+        let chosen = transform_input_placement(
             &names(&["id"]),
             Some(&names(&["other"])),
             &names(&["id", "other", "payload"]),
@@ -4132,7 +4350,8 @@ mod tests {
     /// A script with no declared key falls to the upstream key when one exists.
     #[test]
     fn script_without_a_key_uses_the_upstream_key() {
-        let chosen = script_input_placement(&[], Some(&names(&["id"])), &names(&["id", "payload"]));
+        let chosen =
+            transform_input_placement(&[], Some(&names(&["id"])), &names(&["id", "payload"]));
         assert_eq!(chosen.placement, Placement::ByKey(names(&["id"])));
         assert!(
             chosen.generated_columns.is_empty(),
@@ -4193,15 +4412,15 @@ mod tests {
             .register_table("blocks", Arc::new(source))
             .unwrap();
 
-        let (sql_plan, source_name) = session_manager
+        let (sql_plan, _) = session_manager
             .create_supported_logical_plan("select * from blocks where vid = 100".to_string())
             .await
             .unwrap();
 
         let sql_plan = wrap_transform_input_with_repartition(
             sql_plan,
-            &source_name,
-            &by_key(&["id"]),
+            &HashMap::from([("blocks".to_string(), None)]),
+            &names(&["id"]),
             4,
             "filter_blocks",
         )
@@ -4233,6 +4452,70 @@ mod tests {
                 "expected {expected:?} in plan:\n{rendered}"
             );
         }
+    }
+
+    /// Regression: a SQL transform's `primary_key` names its OUTPUT columns,
+    /// so a column the SQL computes (`'base' AS chain`) is not in the input it
+    /// scans. Keying the input exchange by it failed planning with "cannot
+    /// partition by primary key column 'chain', which is not in the input
+    /// schema". The upstream node's key places the input instead. Every
+    /// `UNION` branch gets its own exchange; only the first one used to.
+    #[tokio::test]
+    async fn transform_parallelism_widens_every_union_branch_by_the_upstream_key() {
+        use arrow_schema::{DataType, Field, Schema};
+        use datafusion::physical_plan::displayable;
+        use streamling_core::dynamic_table::DynamicTableRegistry;
+        use streamling_core::session::SessionManager;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("_gs_op", DataType::Utf8, false),
+        ]));
+        let session_manager = SessionManager::new(100, 10, DynamicTableRegistry::new(), 4).unwrap();
+        for table in ["base_balances", "bsc_balances"] {
+            let source =
+                datafusion::datasource::MemTable::try_new(schema.clone(), vec![vec![], vec![]])
+                    .unwrap();
+            session_manager
+                .session_context()
+                .register_table(table, Arc::new(source))
+                .unwrap();
+        }
+
+        let (sql_plan, _) = session_manager
+            .create_supported_logical_plan(
+                "select 'base' as chain, id from base_balances \
+                 union all select 'bsc' as chain, id from bsc_balances"
+                    .to_string(),
+            )
+            .await
+            .unwrap();
+
+        let upstream_keys = HashMap::from([
+            ("base_balances".to_string(), Some(names(&["id"]))),
+            ("bsc_balances".to_string(), Some(names(&["id"]))),
+        ]);
+        let sql_plan = wrap_transform_input_with_repartition(
+            sql_plan,
+            &upstream_keys,
+            &names(&["chain", "id"]),
+            4,
+            "clean",
+        )
+        .unwrap();
+        let physical_plan = session_manager
+            .new_df(sql_plan)
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let rendered = displayable(physical_plan.as_ref()).indent(true).to_string();
+        let exchanges = rendered
+            .matches("StreamingRepartitionExec: partitions=4, keys=[id@0]")
+            .count();
+        assert_eq!(
+            exchanges, 2,
+            "expected one keyed exchange per branch:\n{rendered}"
+        );
     }
 
     /// A handler transform's `parallelism` has to reach the HTTP calls
@@ -4287,6 +4570,7 @@ mod tests {
                     schema_override: None,
                     buffer_size: 1,
                     metric_metadata_id: "app::enrich".to_string(),
+                    egress_guard: None,
                 },
             )),
         });
@@ -4626,6 +4910,20 @@ mod tests {
 
         let node = repartition_node(&plan).expect("expected a RepartitionNode");
         assert_eq!(node.placement, Placement::ByKey(vec!["id".to_string()]));
+    }
+
+    /// A `Forward` plugin transform is planned as round-robin with no
+    /// `parallelism`, and relies on this to keep stream `i` on instance `i`.
+    #[test]
+    fn round_robin_without_a_parallelism_plans_no_exchange() {
+        let plan = wrap_with_repartition(
+            empty_plan(),
+            &Placement::RoundRobin,
+            None,
+            "forward".to_string(),
+        );
+
+        assert!(repartition_node(&plan).is_none());
     }
 
     /// Print and blackhole neither dedupe nor depend on ordering, so a group of

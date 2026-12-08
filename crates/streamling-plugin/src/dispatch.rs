@@ -12,6 +12,7 @@ use arrow::array::RecordBatch;
 use async_ffi::FutureExt;
 use crossbeam_channel::TryRecvError;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tracing::{error, warn};
 
@@ -35,23 +36,40 @@ enum InitOutcome {
     Terminate,
 }
 
-/// Block until the host sends the first control message. Returns whether it
+/// Wait until the host sends the first control message. Returns whether it
 /// was `Init` (proceed to initialize) or `Terminate` (skip initialize and
 /// shut down cleanly). Any other message, malformed wrapper, or channel
 /// disconnect is treated as an error.
-fn wait_for_initialization(channels: &PluginChannels) -> Result<InitOutcome, PluginError> {
-    match channels.input.receiver.recv().map(|m| m.into_enum()) {
-        Ok(Ok(PluginMsg::Init)) => Ok(InitOutcome::Init),
-        Ok(Ok(PluginMsg::Terminate)) => Ok(InitOutcome::Terminate),
-        Ok(Ok(_other)) => Err(PluginError::Execution(
-            "Expected Init message as first message".to_string(),
-        )),
-        Ok(Err(_unwrap_err)) => Err(PluginError::Execution(
-            "Malformed message wrapper during initialization".to_string(),
-        )),
-        Err(_recv_err) => Err(PluginError::Execution(
-            "Channel disconnected during initialization".to_string(),
-        )),
+///
+/// Polls rather than blocking on `recv()`: a plugin sharing the host's runtime
+/// has one dispatcher per partition waiting here at once, and the host sends
+/// each `Init` from a task on that same runtime — blocked workers could leave
+/// none free to send it.
+async fn wait_for_initialization(
+    channels: &PluginChannels,
+    runtime: &PluginAsyncRuntimeObj,
+) -> Result<InitOutcome, PluginError> {
+    loop {
+        match channels.input.receiver.try_recv().map(|m| m.into_enum()) {
+            Ok(Ok(PluginMsg::Init)) => return Ok(InitOutcome::Init),
+            Ok(Ok(PluginMsg::Terminate)) => return Ok(InitOutcome::Terminate),
+            Ok(Ok(_other)) => {
+                return Err(PluginError::Execution(
+                    "Expected Init message as first message".to_string(),
+                ));
+            }
+            Ok(Err(_unwrap_err)) => {
+                return Err(PluginError::Execution(
+                    "Malformed message wrapper during initialization".to_string(),
+                ));
+            }
+            Err(TryRecvError::Empty) => runtime.sleep(IDLE_POLL_INTERVAL.into()).await,
+            Err(TryRecvError::Disconnected) => {
+                return Err(PluginError::Execution(
+                    "Channel disconnected during initialization".to_string(),
+                ));
+            }
+        }
     }
 }
 
@@ -158,6 +176,7 @@ async fn handle_control_messages(
     channels: &PluginChannels,
     source_plugin: &Arc<dyn SourcePlugin>,
     runtime: &PluginAsyncRuntimeObj,
+    host_terminated: &AtomicBool,
 ) -> Result<(), PluginError> {
     while !channels.input.receiver.is_empty() {
         match channels.input.receiver.recv().map(|m| m.into_enum()) {
@@ -179,6 +198,7 @@ async fn handle_control_messages(
                 handle_checkpoint_finalizer(channels, epoch, runtime).await?;
             }
             Ok(Ok(PluginMsg::Terminate)) => {
+                host_terminated.store(true, Ordering::SeqCst);
                 source_plugin.terminate().await?;
                 // Bounded wait for tasks spawned via `shutdown::spawn` so
                 // buffered work they hold is flushed before the library goes
@@ -210,6 +230,11 @@ async fn handle_control_messages(
 /// Not acking/forwarding markers here is load-bearing: an epoch covering
 /// dropped batches must never finalize, so its offsets stay uncommitted and
 /// the dropped data replays on restart — at-least-once holds.
+///
+/// Terminate only arrives at teardown, so the failure is also reported right
+/// away as `PluginMsg::Error` on the output channel, which the host turns
+/// into a stream error that starts the pipeline's drain. A host predating
+/// that ignores the message and learns of the failure at teardown, as before.
 async fn drain_discard_after_failure<F>(
     channels: &PluginChannels,
     runtime: &PluginAsyncRuntimeObj,
@@ -227,9 +252,21 @@ where
     let mut terminate = Some(terminate);
     let mut dropped_batches: u64 = 0;
     let mut swallowed_checkpoints: u64 = 0;
+    // Retried between drain iterations rather than awaited: the host may be
+    // blocked writing into our full input channel before it reads output
+    // again, so only draining can make room for the report.
+    let mut unsent_report = Some(NonExhaustive::new(PluginMsg::Error {
+        message: RString::from(error.to_string()),
+    }));
 
     loop {
         beacon.beat();
+        if let Some(report) = unsent_report.take() {
+            match channels.output.sender.try_send(report) {
+                Ok(()) | Err(crossbeam_channel::TrySendError::Disconnected(_)) => {}
+                Err(crossbeam_channel::TrySendError::Full(report)) => unsent_report = Some(report),
+            }
+        }
         match channels.input.receiver.try_recv().map(|m| m.into_enum()) {
             Ok(Ok(PluginMsg::NextBatch { .. })) => {
                 dropped_batches += 1;
@@ -284,7 +321,7 @@ impl SourcePluginDispatcher {
         // host guarantees `initialize()` does not run when termination comes
         // first, so plugins can open network connections, DB clients, etc. there
         // without worrying about hermetic-validation environments.
-        match wait_for_initialization(&self.channels)? {
+        match wait_for_initialization(&self.channels, &runtime).await? {
             InitOutcome::Terminate => {
                 self.source_plugin.terminate().await?;
                 return Ok(());
@@ -296,6 +333,7 @@ impl SourcePluginDispatcher {
         }
         self.source_plugin.initialize().await?;
         let mut beacon = LivenessBeacon::new(&self.channels);
+        let host_terminated = Arc::new(AtomicBool::new(false));
 
         loop {
             beacon.beat();
@@ -313,6 +351,7 @@ impl SourcePluginDispatcher {
             let runtime_clone = runtime.clone();
             let channels_clone = self.channels.clone();
             let source_plugin_clone = self.source_plugin.clone();
+            let host_terminated_clone = host_terminated.clone();
             let generate_batch_future = async move {
                 match source_plugin.generate_batch().await {
                     Ok(batch) => {
@@ -320,9 +359,10 @@ impl SourcePluginDispatcher {
                             let channels = channels_clone.clone();
                             let source_plugin = source_plugin_clone.clone();
                             let runtime = runtime_clone.clone();
+                            let host_terminated = host_terminated_clone.clone();
                             Box::pin(async move {
                                 // Handle control messages in case the output channel is full
-                                let _ = handle_control_messages(&channels, &source_plugin, &runtime).await;
+                                let _ = handle_control_messages(&channels, &source_plugin, &runtime, &host_terminated).await;
                                 // Check if plugin is still running
                                 source_plugin.is_running()
                             })
@@ -354,8 +394,13 @@ impl SourcePluginDispatcher {
             // input channel behind it — the host-side control writer would
             // stay blocked and the drain would wedge (same rationale as the
             // sink/transform hook paths above).
-            if let Err(e) =
-                handle_control_messages(&self.channels, &self.source_plugin, &runtime).await
+            if let Err(e) = handle_control_messages(
+                &self.channels,
+                &self.source_plugin,
+                &runtime,
+                &host_terminated,
+            )
+            .await
             {
                 return drain_discard_after_failure(
                     &self.channels,
@@ -367,15 +412,21 @@ impl SourcePluginDispatcher {
             }
         }
 
+        // Terminate during process shutdown: the host stopped reading output
+        // at the signal, so the send can only block on a full channel until
+        // the drain deadline. Outside shutdown the host still reads and uses
+        // this message to tell a clean exit from an unexpected one.
+        if host_terminated.load(Ordering::SeqCst) && crate::shutdown::is_shutting_down() {
+            return Ok(());
+        }
+
         // The source stopped on its own (`is_running()` went false — bounded
-        // work complete, or a Terminate was processed). Tell the host so it
-        // can end this source's record-batch stream: without the signal a
-        // bounded job's sinks never see end-of-stream and the pipeline cannot
-        // complete. Output-direction Terminate is the completion signal (see
-        // its doc on `PluginMsg` for why no new variant can be added). Best
-        // effort — on the host-initiated Terminate path the stream is already
-        // being torn down and the message is redundant; a host predating this
-        // meaning ignores it.
+        // work complete). Tell the host so it can end this source's
+        // record-batch stream: without the signal a bounded job's sinks never
+        // see end-of-stream and the pipeline cannot complete. Output-direction
+        // Terminate is the completion signal (see its doc on `PluginMsg` for
+        // why no new variant can be added). A host predating this meaning
+        // ignores it.
         if let Err(e) = self
             .channels
             .output
@@ -407,7 +458,7 @@ impl TransformPluginDispatcher {
     pub async fn start(&self, runtime: PluginAsyncRuntimeObj) -> Result<(), PluginError> {
         // See SourcePluginDispatcher::start for the rationale behind short-
         // circuiting on Terminate before calling `initialize()`.
-        match wait_for_initialization(&self.channels)? {
+        match wait_for_initialization(&self.channels, &runtime).await? {
             InitOutcome::Terminate => {
                 self.transform_plugin.terminate().await?;
                 return Ok(());
@@ -557,7 +608,7 @@ impl SinkPluginDispatcher {
     pub async fn start(&self, runtime: PluginAsyncRuntimeObj) -> Result<(), PluginError> {
         // See SourcePluginDispatcher::start for the rationale behind short-
         // circuiting on Terminate before calling `initialize()`.
-        match wait_for_initialization(&self.channels)? {
+        match wait_for_initialization(&self.channels, &runtime).await? {
             InitOutcome::Terminate => {
                 self.sink_plugin.terminate().await?;
                 return Ok(());
@@ -598,6 +649,7 @@ impl SinkPluginDispatcher {
                 Ok(Ok(PluginMsg::NextBatch { data })) => {
                     let batch: RecordBatch = data.into();
                     let num_rows = batch.num_rows();
+                    let batch_bytes = crate::arrow_bytes::batch_data_bytes(&batch);
                     let plugin_process_batch = std::time::Instant::now();
                     let result = self.sink_plugin.process_batch(batch).await;
                     let duration = plugin_process_batch.elapsed();
@@ -605,6 +657,14 @@ impl SinkPluginDispatcher {
                         Ok(()) => {
                             self.plugin_metrics_recorder
                                 .record_count("output_rows", num_rows as u64);
+                            match batch_bytes {
+                                Ok(bytes) => self
+                                    .plugin_metrics_recorder
+                                    .record_count("output_bytes_delta", bytes as u64),
+                                Err(e) => {
+                                    warn!("Skipping output_bytes_delta: cannot size the batch: {e}")
+                                }
+                            }
                             self.plugin_metrics_recorder
                                 .record_latency("elapsed_compute", duration);
                         }
@@ -1127,6 +1187,76 @@ mod tests {
         );
     }
 
+    /// Bounded source that finishes on its own after one batch.
+    struct SelfCompletingSource {
+        running: AtomicBool,
+    }
+
+    #[async_trait]
+    impl SupportsGracefulShutdown for SelfCompletingSource {
+        fn is_running(&self) -> bool {
+            self.running.load(Ordering::SeqCst)
+        }
+        async fn terminate(&self) -> Result<(), PluginError> {
+            self.running.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl SourcePlugin for SelfCompletingSource {
+        async fn initialize(&self) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn output_schema(&self) -> Result<SchemaRef, PluginError> {
+            Ok(empty_schema())
+        }
+        async fn generate_batch(&self) -> Result<RecordBatch, PluginError> {
+            self.running.store(false, Ordering::SeqCst);
+            Ok(RecordBatch::new_empty(empty_schema()))
+        }
+        async fn process_checkpoint_marker(
+            &self,
+            _epoch: crate::api::CheckpointEpoch,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+        async fn process_checkpoint_finalizer(
+            &self,
+            _epoch: crate::api::CheckpointEpoch,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn self_completing_source_still_sends_completion() {
+        let channels = make_channels();
+        let plugin: Arc<dyn SourcePlugin> = Arc::new(SelfCompletingSource {
+            running: AtomicBool::new(true),
+        });
+        channels
+            .input
+            .sender
+            .send(NonExhaustive::new(PluginMsg::Init))
+            .unwrap();
+
+        let runtime = DirectTokioProxy::new().into_async_runtime_obj();
+        SourcePluginDispatcher::new(channels.clone(), plugin)
+            .start(runtime)
+            .await
+            .unwrap();
+
+        let mut last = None;
+        while let Ok(m) = channels.output.receiver.try_recv() {
+            last = Some(m.into_enum());
+        }
+        assert!(
+            matches!(last, Some(Ok(PluginMsg::Terminate))),
+            "bounded source must signal completion with output Terminate, got {last:?}"
+        );
+    }
+
     #[tokio::test]
     async fn transform_start_skips_initialize_on_terminate_before_init() {
         let channels = make_channels();
@@ -1307,6 +1437,56 @@ mod tests {
         );
     }
 
+    /// A failed plugin keeps draining until Terminate, which the host only
+    /// sends at teardown — so the failure must also be reported on the output
+    /// channel right away, or the host learns about it only at the very end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sink_failure_is_reported_before_terminate() {
+        let channels = make_channels();
+        let recorder = Arc::new(LifecycleRecorder::default());
+        let plugin: Arc<dyn SinkPlugin> = Arc::new(FailingInitSink {
+            recorder,
+            running: AtomicBool::new(true),
+        });
+        let dispatcher = SinkPluginDispatcher::new(channels.clone(), plugin);
+        channels
+            .input
+            .sender
+            .send(NonExhaustive::new(PluginMsg::Init))
+            .unwrap();
+
+        let runtime = DirectTokioProxy::new().into_async_runtime_obj();
+        let running = tokio::spawn(async move { dispatcher.start(runtime).await });
+
+        let report = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(message) = channels.output.receiver.try_recv() {
+                    break message;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the failure must be reported without waiting for Terminate");
+        match report.into_enum() {
+            Ok(PluginMsg::Error { message }) => assert!(
+                message
+                    .as_str()
+                    .contains("failed to check if datasource exists"),
+                "{message}"
+            ),
+            other => panic!("expected PluginMsg::Error, got {other:?}"),
+        }
+
+        channels
+            .input
+            .sender
+            .send(NonExhaustive::new(PluginMsg::Terminate))
+            .unwrap();
+        let result = running.await.unwrap();
+        assert!(result.is_err(), "the original error still surfaces at exit");
+    }
+
     struct FailingMarkerTransform {
         recorder: Arc<LifecycleRecorder>,
         running: AtomicBool,
@@ -1400,6 +1580,40 @@ mod tests {
             1,
             "terminate() should run once (best effort) when Terminate arrives"
         );
+    }
+
+    /// Waiting for `Init` must not block the runtime thread: a plugin that
+    /// shares the host's runtime has one instance per partition waiting at
+    /// once, and `Init` for each is sent from host tasks on that runtime.
+    #[test]
+    fn waiting_for_init_leaves_the_runtime_free() {
+        let (finished, finished_receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let channels = make_channels();
+                let recorder = Arc::new(LifecycleRecorder::default());
+                let plugin: Arc<dyn SinkPlugin> = Arc::new(RecordingSink::new(recorder));
+                let dispatcher = SinkPluginDispatcher::new(channels.clone(), plugin);
+                let host = async {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    for msg in [PluginMsg::Init, PluginMsg::Terminate] {
+                        channels.input.sender.send(NonExhaustive::new(msg)).unwrap();
+                    }
+                };
+                let plugin_runtime = DirectTokioProxy::new().into_async_runtime_obj();
+                let (result, ()) = tokio::join!(dispatcher.start(plugin_runtime), host);
+                result.unwrap();
+            });
+            finished.send(()).unwrap();
+        });
+
+        finished_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the dispatcher blocked the only runtime thread while waiting for Init");
     }
 
     #[tokio::test]

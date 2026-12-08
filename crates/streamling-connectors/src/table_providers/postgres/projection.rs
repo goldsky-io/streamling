@@ -5,9 +5,9 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::ProjectionExec;
 use std::sync::Arc;
 use streamling_core::functions::decimal_arb_ops::{
-    DecimalArbToStringFunc, LegacyWideIntToDecimalArbFunc,
+    DecimalArbToCompactStringFunc, DecimalArbToStringFunc, LegacyWideIntToDecimalArbFunc,
 };
-use streamling_core::functions::json_string::JsonStringFunc;
+use streamling_core::functions::json_string::{JsonStringCompactDecimalsFunc, JsonStringFunc};
 use streamling_core::types::decimal_arb::DecimalArbType;
 use streamling_core::types::decimal_arb_legacy::legacy_wide_int_kind;
 // The retired U256/I256 imports are gone; only
@@ -15,10 +15,12 @@ use streamling_core::types::decimal_arb_legacy::legacy_wide_int_kind;
 
 /// Build projection expressions to convert decimal_arb and nested types to
 /// Utf8 for PostgreSQL insertion. (The U256/I256 paths are retired.)
+/// `compact_decimals` renders decimal_arb without fractional trailing zeros.
 pub fn build_projection_for_postgres(
     state: &dyn Session,
     input: Arc<dyn ExecutionPlan>,
     input_schema: &SchemaRef,
+    compact_decimals: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let df_schema = input_schema.clone().to_dfschema()?;
     let mut projection_exprs: Vec<(Arc<dyn datafusion::physical_expr::PhysicalExpr>, String)> =
@@ -59,9 +61,13 @@ pub fn build_projection_for_postgres(
             };
             datafusion::logical_expr::Expr::ScalarFunction(
                 datafusion::logical_expr::expr::ScalarFunction {
-                    func: Arc::new(datafusion::logical_expr::ScalarUDF::from(
-                        DecimalArbToStringFunc::new(),
-                    )),
+                    func: Arc::new(if compact_decimals {
+                        datafusion::logical_expr::ScalarUDF::from(
+                            DecimalArbToCompactStringFunc::new(),
+                        )
+                    } else {
+                        datafusion::logical_expr::ScalarUDF::from(DecimalArbToStringFunc::new())
+                    }),
                     args: vec![decimal],
                 },
             )
@@ -70,9 +76,13 @@ pub fn build_projection_for_postgres(
             needs_projection = true;
             datafusion::logical_expr::Expr::ScalarFunction(
                 datafusion::logical_expr::expr::ScalarFunction {
-                    func: Arc::new(datafusion::logical_expr::ScalarUDF::from(
-                        JsonStringFunc::new(),
-                    )),
+                    func: Arc::new(if compact_decimals {
+                        datafusion::logical_expr::ScalarUDF::from(
+                            JsonStringCompactDecimalsFunc::new(),
+                        )
+                    } else {
+                        datafusion::logical_expr::ScalarUDF::from(JsonStringFunc::new())
+                    }),
                     args: vec![datafusion::logical_expr::Expr::Column(
                         datafusion::common::Column::from_name(f.name()),
                     )],
@@ -130,7 +140,7 @@ mod tests {
         let ctx = SessionContext::new();
         let input =
             MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(&schema), None).unwrap();
-        let plan = build_projection_for_postgres(&ctx.state(), input, &schema).unwrap();
+        let plan = build_projection_for_postgres(&ctx.state(), input, &schema, false).unwrap();
         let out = datafusion::physical_plan::collect(plan, ctx.task_ctx())
             .await
             .unwrap();

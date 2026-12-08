@@ -164,7 +164,12 @@ pub(crate) fn field_with_type(orig: &Field, data_type: DataType) -> Field {
 
 /// Convert a `decimal_arb` `LargeBinaryArray` to a `StringArray` of canonical
 /// decimal text (nulls preserved), reading the scale from the field metadata.
-pub(crate) fn decimal_arb_to_strings(field: &Field, array: &ArrayRef) -> Result<StringArray> {
+/// `compact` renders [`DecimalArbValue::to_compact_string`] instead.
+pub(crate) fn decimal_arb_to_strings(
+    field: &Field,
+    array: &ArrayRef,
+    compact: bool,
+) -> Result<StringArray> {
     let (_, scale) = DecimalArbType::precision_scale_from_field(field).ok_or_else(|| {
         DataFusionError::from(streamling_err!(
             "decimal_arb field '{}' missing precision/scale metadata",
@@ -187,7 +192,11 @@ pub(crate) fn decimal_arb_to_strings(field: &Field, array: &ArrayRef) -> Result<
             values.push(None);
         } else {
             let value = DecimalArbValue::from_canonical_bytes_at_scale(lba.value(row_idx), scale)?;
-            values.push(Some(value.to_canonical_string()));
+            values.push(Some(if compact {
+                value.to_compact_string()
+            } else {
+                value.to_canonical_string()
+            }));
         }
     }
     Ok(StringArray::from(values))
@@ -197,12 +206,14 @@ pub(crate) fn decimal_arb_to_strings(field: &Field, array: &ArrayRef) -> Result<
 /// or nested inside Struct / List / LargeList / FixedSizeList / Map — becomes a
 /// Utf8 canonical-decimal string as canonical decimal text. Non-decimal_arb leaves and
 /// containers without any decimal_arb descendant are returned unchanged.
+/// `compact` selects the text form, as in [`decimal_arb_to_strings`].
 pub(crate) fn decimal_arb_leaves_to_text(
     field: &Field,
     array: &ArrayRef,
+    compact: bool,
 ) -> Result<(Field, ArrayRef)> {
     if DecimalArbType::is_decimal_arb_field(field) {
-        let strings = decimal_arb_to_strings(field, array)?;
+        let strings = decimal_arb_to_strings(field, array, compact)?;
         return Ok((
             Field::new(field.name(), DataType::Utf8, field.is_nullable()),
             Arc::new(strings) as ArrayRef,
@@ -218,7 +229,7 @@ pub(crate) fn decimal_arb_leaves_to_text(
     // writer rendered the leaves inside these as hex because the walk below
     // never reached them. Cast to the plain layout and walk that instead.
     if let Some((plain, plain_array)) = to_plain_layout(field, array)? {
-        return decimal_arb_leaves_to_text(&plain, &plain_array);
+        return decimal_arb_leaves_to_text(&plain, &plain_array, compact);
     }
 
     let downcast_err = |what: &str| {
@@ -239,7 +250,7 @@ pub(crate) fn decimal_arb_leaves_to_text(
             let mut new_fields: Vec<Arc<Field>> = Vec::with_capacity(children.len());
             let mut new_cols: Vec<ArrayRef> = Vec::with_capacity(children.len());
             for (child, col) in children.iter().zip(sa.columns()) {
-                let (nf, na) = decimal_arb_leaves_to_text(child, col)?;
+                let (nf, na) = decimal_arb_leaves_to_text(child, col, compact)?;
                 new_fields.push(Arc::new(nf));
                 new_cols.push(na);
             }
@@ -256,7 +267,7 @@ pub(crate) fn decimal_arb_leaves_to_text(
                 .downcast_ref::<ListArray>()
                 .ok_or_else(|| downcast_err("ListArray"))?;
             let (offsets, values) = trim_list_child(la.offsets(), la.values());
-            let (nf, nv) = decimal_arb_leaves_to_text(child, &values)?;
+            let (nf, nv) = decimal_arb_leaves_to_text(child, &values, compact)?;
             let nf = Arc::new(nf);
             let new_arr = ListArray::new(nf.clone(), offsets, nv, la.nulls().cloned());
             Ok((
@@ -270,7 +281,7 @@ pub(crate) fn decimal_arb_leaves_to_text(
                 .downcast_ref::<LargeListArray>()
                 .ok_or_else(|| downcast_err("LargeListArray"))?;
             let (offsets, values) = trim_list_child(la.offsets(), la.values());
-            let (nf, nv) = decimal_arb_leaves_to_text(child, &values)?;
+            let (nf, nv) = decimal_arb_leaves_to_text(child, &values, compact)?;
             let nf = Arc::new(nf);
             let new_arr = LargeListArray::new(nf.clone(), offsets, nv, la.nulls().cloned());
             Ok((
@@ -283,7 +294,7 @@ pub(crate) fn decimal_arb_leaves_to_text(
                 .as_any()
                 .downcast_ref::<FixedSizeListArray>()
                 .ok_or_else(|| downcast_err("FixedSizeListArray"))?;
-            let (nf, nv) = decimal_arb_leaves_to_text(child, fa.values())?;
+            let (nf, nv) = decimal_arb_leaves_to_text(child, fa.values(), compact)?;
             let nf = Arc::new(nf);
             // The length is given explicitly: `FixedSizeListArray::new` derives
             // it from the values, which for a zero-width list means zero rows.
@@ -306,7 +317,7 @@ pub(crate) fn decimal_arb_leaves_to_text(
                 .ok_or_else(|| downcast_err("MapArray"))?;
             let entries: ArrayRef = Arc::new(ma.entries().clone());
             let (offsets, entries) = trim_list_child(ma.offsets(), &entries);
-            let (nef, nea) = decimal_arb_leaves_to_text(entry_field, &entries)?;
+            let (nef, nea) = decimal_arb_leaves_to_text(entry_field, &entries, compact)?;
             let nef = Arc::new(nef);
             let new_entries = nea
                 .as_any()
@@ -618,7 +629,7 @@ mod tests {
             .unwrap(),
         );
         let field = Field::new("l", DataType::List(item), true);
-        let (f, a) = decimal_arb_leaves_to_text(&field, &list.slice(40, 2)).unwrap();
+        let (f, a) = decimal_arb_leaves_to_text(&field, &list.slice(40, 2), false).unwrap();
         let la = a.as_any().downcast_ref::<ListArray>().unwrap();
         assert_eq!(
             la.values().len(),
@@ -642,7 +653,7 @@ mod tests {
         )
         .unwrap();
         let field = Field::new("f", fixed.data_type().clone(), true);
-        let (_, a) = decimal_arb_leaves_to_text(&field, &fixed.slice(40, 2)).unwrap();
+        let (_, a) = decimal_arb_leaves_to_text(&field, &fixed.slice(40, 2), false).unwrap();
         let fa = a.as_any().downcast_ref::<FixedSizeListArray>().unwrap();
         assert_eq!(fa.len(), 2);
         assert_eq!(
@@ -677,7 +688,7 @@ mod tests {
             .unwrap(),
         );
         let field = Field::new("m", DataType::Map(entry, false), true);
-        let (_, a) = decimal_arb_leaves_to_text(&field, &map.slice(2, 1)).unwrap();
+        let (_, a) = decimal_arb_leaves_to_text(&field, &map.slice(2, 1), false).unwrap();
         let ma = a.as_any().downcast_ref::<MapArray>().unwrap();
         assert_eq!(ma.entries().len(), 1);
         assert_eq!(texts(ma.values()), vec![Some("3".into())]);
@@ -781,7 +792,7 @@ mod tests {
         // The outer dictionary has no metadata and no physical nulls. The
         // decimal extension and logical null both belong to its REE values.
         let field = Field::new("amount", dictionary.data_type().clone(), false);
-        let (text_field, text) = decimal_arb_leaves_to_text(&field, &dictionary).unwrap();
+        let (text_field, text) = decimal_arb_leaves_to_text(&field, &dictionary, false).unwrap();
         assert_eq!(text_field.data_type(), &DataType::Utf8);
         assert!(text_field.is_nullable());
         assert_eq!(

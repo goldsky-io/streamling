@@ -8,7 +8,9 @@
 //! buffered batches.
 
 use serde::Serialize;
-use streamling_e2e::{init_tracing, PipelineOpts, TestContext, TestContextOptions};
+use streamling_e2e::{
+    build_basic_example_plugin, init_tracing, PipelineOpts, TestContext, TestContextOptions,
+};
 
 /// Test record for Kafka messages — id is String to match the ClickHouse
 /// schema for hybrid source unification.
@@ -408,8 +410,7 @@ sinks:
 /// `stream.next()` until the whole table had been read, blew the shutdown
 /// budget, and the watchdog force-exited without a terminal drain. The table
 /// here is large enough that the scan is still running when the signal
-/// lands; if a fast machine finishes it first the test degrades to the
-/// (already covered) streaming-phase path rather than flaking.
+/// lands.
 #[cfg(unix)]
 #[tokio::test]
 async fn test_sigterm_during_bounded_phase_drains_and_exits() {
@@ -528,6 +529,12 @@ sinks:
         count > 0,
         "sink must contain the drained prefix of the bounded scan"
     );
+    // The default page size holds the whole table in one page, so this fails
+    // if the scan only observes the signal between pages.
+    assert!(
+        count < 500_000,
+        "the bounded scan must end early on SIGTERM, but all {count} rows were drained"
+    );
 }
 
 /// Job mode + SIGTERM before the bounded range finishes must exit NON-zero.
@@ -588,13 +595,38 @@ async fn test_job_mode_sigterm_mid_range_exits_nonzero_and_resumes() {
         .await
         .expect("Failed to create offset table");
 
-    // One application id and one persistent state file across both runs:
-    // exactly what the Job controller's replacement pod sees.
+    // One application id and one persistent state table across both runs:
+    // exactly what the Job controller's replacement pod sees. Postgres rather
+    // than Sqlite so the test can see when run 1 has a cursor to resume from.
     let application_id = format!("job_sigterm_{}", ctx.test_id);
-    let state_path = std::env::temp_dir()
-        .join(format!("job_sigterm_state_{}.sqlite", ctx.test_id))
-        .to_string_lossy()
-        .into_owned();
+    let state_table = format!("job_sigterm_state_{}", ctx.test_id.replace('-', "_"));
+
+    // Pace run 1's sink so the scan cannot finish the range before the
+    // SIGTERM, however fast the runner: >= 100ms per 200-row batch puts the
+    // whole range minutes away. Created with the sink's own DDL so its
+    // `CREATE TABLE IF NOT EXISTS` keeps it, trigger included.
+    ctx.postgres
+        .execute(
+            "CREATE TABLE public.job_sigterm_run1 \
+             (block BIGINT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, \
+              timestamp BIGINT NOT NULL, PRIMARY KEY (id))",
+        )
+        .await
+        .expect("Failed to create run 1 sink table");
+    ctx.postgres
+        .execute(
+            "CREATE FUNCTION public.pace_job_sigterm_run1() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN PERFORM pg_sleep(0.1); RETURN NULL; END; $$",
+        )
+        .await
+        .expect("Failed to create pacing function");
+    ctx.postgres
+        .execute(
+            "CREATE TRIGGER pace BEFORE INSERT ON public.job_sigterm_run1 \
+             FOR EACH STATEMENT EXECUTE FUNCTION public.pace_job_sigterm_run1()",
+        )
+        .await
+        .expect("Failed to attach pacing trigger");
     let pipeline_for = |table: &str| {
         format!(
             r#"
@@ -641,35 +673,46 @@ sinks:
             // across the range; resume granularity is one page.
             .env("STREAMLING__CLICKHOUSE_SOURCE__PAGE_SIZE", "1000")
             .env("STREAMLING__CLICKHOUSE_SOURCE__SORT_KEY_RANGE", "1000")
-            .env("STREAMLING__STATE_BACKEND__BACKEND_TYPE", "Sqlite")
+            .env("STREAMLING__STATE_BACKEND__BACKEND_TYPE", "Postgres")
             .env(
-                "STREAMLING__STATE_BACKEND__SQLITE__DATABASE_PATH",
-                &state_path,
+                "STREAMLING__STATE_BACKEND__POSTGRES__HOST",
+                &ctx.postgres.host,
+            )
+            .env(
+                "STREAMLING__STATE_BACKEND__POSTGRES__PORT",
+                ctx.postgres.port.to_string(),
+            )
+            .env("STREAMLING__STATE_BACKEND__POSTGRES__USER", "postgres")
+            .env("STREAMLING__STATE_BACKEND__POSTGRES__PASSWORD", "postgres")
+            .env("STREAMLING__STATE_BACKEND__POSTGRES__DB", &ctx.pg_database)
+            .env("STREAMLING__STATE_BACKEND__POSTGRES__SSLMODE", "disable")
+            .env(
+                "STREAMLING__STATE_BACKEND__POSTGRES__STATE_TABLE_NAME",
+                &state_table,
             )
     };
 
-    // Run 1: signal mid-range, 3s after rows first land, so at least one
-    // periodic checkpoint (1s interval) has finalized a scan cursor for run 2
-    // to resume from.
-    let rows_landed = async {
-        loop {
-            let landed = ctx
-                .postgres
-                .count("SELECT COUNT(*) FROM public.job_sigterm_run1")
-                .await
-                .is_ok_and(|n| n > 0);
-            if landed {
-                break;
-            }
+    // Run 1: signal once a finalized checkpoint has persisted a scan cursor
+    // past the start, so run 2 has something to resume from.
+    let cursor_persisted = format!(
+        "SELECT COUNT(*) FROM streamling.\"{state_table}\" \
+         WHERE key LIKE 'clickhouse_source:%' AND (data #>> '{{args,0,value}}')::numeric > 0"
+    );
+    let resumable = async {
+        while !ctx
+            .postgres
+            .count(&cursor_persisted)
+            .await
+            .is_ok_and(|n| n > 0)
+        {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     };
     let (status, _stderr) = ctx
         .run_pipeline_with_sigterm_when(
             &pipeline_for("job_sigterm_run1"),
             opts(),
-            rows_landed,
+            resumable,
             std::time::Duration::from_secs(30),
         )
         .await
@@ -734,36 +777,6 @@ sinks:
 // ============================================================================
 // Job mode: plugin sink terminal ack must finalize the terminal epoch
 // ============================================================================
-
-/// Build the in-repo example plugin (`plugin_examples/basic`, registers the
-/// `print_sink` sink plugin) as a cdylib and return the shared-library path.
-/// It lives in its own cargo workspace, so this is a separate (cached) build.
-async fn build_basic_example_plugin() -> std::path::PathBuf {
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("crates/streamling-e2e must sit two levels below the repo root")
-        .to_path_buf();
-    let plugin_dir = repo_root.join("plugin_examples/basic");
-
-    let status = tokio::process::Command::new("cargo")
-        .args(["build", "--lib"])
-        .current_dir(&plugin_dir)
-        .status()
-        .await
-        .expect("failed to invoke cargo build for plugin_examples/basic");
-    assert!(status.success(), "building plugin_examples/basic failed");
-
-    let debug_dir = plugin_dir.join("target/debug");
-    [
-        "libplugin_example_basic.so",
-        "libplugin_example_basic.dylib",
-    ]
-    .iter()
-    .map(|name| debug_dir.join(name))
-    .find(|p| p.exists())
-    .expect("built plugin cdylib not found in plugin_examples/basic/target/debug")
-}
 
 /// Job-mode pipelines with FFI plugin sinks must terminate: the terminal
 /// checkpoint marker rides the LAST batch of the stream, and the plugin's
@@ -908,6 +921,7 @@ sinks:
 /// (The overlap width without 1B is one checkpoint interval's worth of
 /// records — dozens at this test's rates — so a regression fails loudly, not
 /// marginally.)
+#[cfg(unix)]
 #[tokio::test]
 async fn test_sigterm_terminal_checkpoint_prevents_tail_replay_on_restart() {
     init_tracing();
@@ -1254,6 +1268,7 @@ sinks:
 ///
 /// The chosen offset is logged and can be pinned for reproduction with
 /// `STREAMLING_E2E_CHAOS_SIGNAL_MS=<ms>`.
+#[cfg(unix)]
 #[tokio::test]
 async fn test_sigterm_chaos_random_point_drains_and_exits_promptly() {
     init_tracing();

@@ -456,12 +456,9 @@ sinks:
         )
     });
 
-    // This error originates from DataFusion (schema error) which is classified
-    // as internal. Ideally filter column errors would be user-facing, but the
-    // DataFusion→StreamlingError conversion marks them internal.
     assert!(
-        !validation.success,
-        "Internal error → success should be false (validation could not complete)"
+        validation.success,
+        "User-facing validation error → success should be true (validation ran)"
     );
     assert!(
         !validation.is_valid,
@@ -479,8 +476,10 @@ sinks:
         validation.errors
     );
     assert!(
-        all_errors.contains("No field named number")
-            && all_errors.contains("Did you mean 'block_number'"),
+        all_errors.contains(
+            "invalid source filter `number > 27535200 and number < 27568220`: \
+             Schema error: No field named number. Did you mean 'block_number'?"
+        ),
         "Error should mention the missing column 'number' and suggest 'block_number', got: {:?}",
         validation.errors
     );
