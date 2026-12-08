@@ -753,8 +753,26 @@ fn nested_decimal_arb_column(
 /// the live table (`live`: name and ClickHouse type) declares any other type
 /// at that leaf. ClickHouse reads the leaf's 32 little-endian bytes as the
 /// destination type, so a mismatch (a table created earlier, a
-/// `schema_override`) stores different numbers without an error.
-fn check_nested_native_ints_against_table(wire: &Schema, live: &[(String, String)]) -> Result<()> {
+/// `schema_override`) stores different numbers without an error. `live` is
+/// `None` when the listing failed or came back empty: unverified, so a
+/// column holding a nested native-int leaf is refused (retriable) rather than
+/// written blind; a schema without one is unaffected.
+fn check_nested_native_ints_against_table(
+    wire: &Schema,
+    live: Option<&[(String, String)]>,
+) -> Result<()> {
+    let Some(live) = live.filter(|l| !l.is_empty()) else {
+        return match wire.fields().iter().find(|f| has_native_int_leaf(f)) {
+            Some(field) => Err(DataFusionError::from(
+                streamling_core::streamling_retriable_err!(
+                    "cannot verify the ClickHouse type of column `{}`, which holds nested \
+                     UInt256/Int256 values: the column listing failed or came back empty",
+                    field.name()
+                ),
+            )),
+            None => Ok(()),
+        };
+    };
     for field in wire.fields() {
         let Some((_, ch_type)) = live.iter().find(|(name, _)| name == field.name()) else {
             continue;
@@ -778,6 +796,22 @@ fn check_nested_native_ints_against_table(wire: &Schema, live: &[(String, String
         }
     }
     Ok(())
+}
+
+/// Is wire field `field`, or anything below it, a native-int
+/// (`FixedSizeBinary(32)` hinted) leaf? A top-level decimal_arb column is
+/// still `LargeBinary` here, so only nested leaves match.
+fn has_native_int_leaf(field: &arrow::datatypes::Field) -> bool {
+    use arrow::datatypes::DataType;
+    use streamling_core::types::decimal_arb::DecimalArbType;
+    match field.data_type() {
+        DataType::FixedSizeBinary(32) => {
+            DecimalArbType::native_int_kind_from_field_metadata(field.metadata()).is_some()
+        }
+        DataType::List(c) | DataType::LargeList(c) | DataType::Map(c, _) => has_native_int_leaf(c),
+        DataType::Struct(children) => children.iter().any(|c| has_native_int_leaf(c)),
+        _ => false,
+    }
 }
 
 /// The first native-int leaf of `wire` (as the sink writes it) whose type in
@@ -1681,9 +1715,10 @@ impl DataSink for ClickHouseSinkExec {
         // ClickHouse and every INSERT naming them fails. `_gs_op` is kept —
         // the CDC split below needs it, and it is stripped before INSERT.
         let live_columns = client.fetch_table_columns(&self.table_name).await;
-        if let Ok(live) = &live_columns {
-            check_nested_native_ints_against_table(&self.schema, live)?;
-        }
+        check_nested_native_ints_against_table(
+            &self.schema,
+            live_columns.as_ref().ok().map(Vec::as_slice),
+        )?;
         let normalized_schema = match live_columns {
             // An empty listing right after CREATE TABLE IF NOT EXISTS succeeded
             // means the lookup is unreliable (database/name resolution mismatch,
@@ -9130,10 +9165,10 @@ mod nested_decimal_arb_tests {
 
         check_nested_native_ints_against_table(
             &schema,
-            &live(
+            Some(&live(
                 "Array(Tuple(id Nullable(Int64), value Nullable(UInt256)))",
                 "Map(String, Nullable(Int256))",
-            ),
+            )),
         )
         .unwrap();
         for (traces, balances, leaf, found) in [
@@ -9150,14 +9185,37 @@ mod nested_decimal_arb_tests {
                 "`Decimal(76, 0)`",
             ),
         ] {
-            let err = check_nested_native_ints_against_table(&schema, &live(traces, balances))
-                .unwrap_err()
-                .to_string();
+            let err =
+                check_nested_native_ints_against_table(&schema, Some(&live(traces, balances)))
+                    .unwrap_err()
+                    .to_string();
             assert!(err.contains(leaf), "{err}");
             assert!(err.contains(found), "{err}");
         }
         // A column the table lacks is never written, so it is not checked.
-        check_nested_native_ints_against_table(&schema, &[]).unwrap();
+        let only_other = [("other".to_string(), "Int64".to_string())];
+        check_nested_native_ints_against_table(&schema, Some(&only_other)).unwrap();
+        // An unverified listing (lookup failed, or came back empty) must not
+        // let native-int bytes through; a schema without them still writes.
+        let err = check_nested_native_ints_against_table(&schema, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("traces"), "{err}");
+        let plain = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+        check_nested_native_ints_against_table(&plain, None).unwrap();
+        let bare = ClickHouseClient::normalize_sink_schema(
+            &nested_decimal_arb_schema_for_clickhouse(
+                &Schema::new(vec![Field::new(
+                    "signed",
+                    DataType::List(hinted("item", NativeIntKind::I256)),
+                    true,
+                )]),
+                None,
+            )
+            .unwrap(),
+            None,
+        );
+        check_nested_native_ints_against_table(&bare, None).unwrap_err();
     }
 
     /// ClickHouse 24.8's Arrow input reads `LIST` and `LARGE_LIST` only, so
