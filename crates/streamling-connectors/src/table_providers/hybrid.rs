@@ -2008,16 +2008,18 @@ impl ClickHouseSchemaAdapter {
         // `SELECT *` omits MATERIALIZED and ALIAS columns, so a name missing
         // from `table_schema` is not proof of absence: cross-check against
         // `system.columns` before treating a column as null-fillable.
-        let table_column_names = futures::executor::block_on(
-            self.client.fetch_table_column_names(table_name),
-        )
-        .map_err(|e| {
-            streamling_err!(
-                "failed to list columns of ClickHouse table '{}': {}",
-                table_name,
-                e
-            )
-        })?;
+        let table_column_names: Vec<String> =
+            futures::executor::block_on(self.client.fetch_table_columns(table_name))
+                .map_err(|e| {
+                    streamling_err!(
+                        "failed to list columns of ClickHouse table '{}': {}",
+                        table_name,
+                        e
+                    )
+                })?
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
 
         let all_clickhouse_columns: Vec<String> = table_schema
             .fields()
