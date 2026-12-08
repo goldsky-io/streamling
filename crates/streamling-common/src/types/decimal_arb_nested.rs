@@ -235,6 +235,138 @@ pub fn rewrite_decimal_arb_leaves(
     Ok((field_with_type(field, data_type), rebuilt))
 }
 
+/// Rebuild `(field, array)` for a reader that ignores container validity and
+/// reads `List` / `LargeList` / `Map` / `Struct` only (ClickHouse's Arrow
+/// input): no value is left behind a null. A struct's nulls reach every
+/// child, widened to nullable under a nullable struct; a null list or map row
+/// keeps no elements; a fixed-size list becomes a list, its null rows empty;
+/// a dictionary or run-end encoding below a container is unwrapped to its
+/// plain layout, which can take those nulls. The field depends only on the
+/// input field, so a schema built from an empty array matches every batch.
+pub fn positional_reader_layout(field: &Field, array: &ArrayRef) -> Result<(Field, ArrayRef)> {
+    let downcast_err = |what: &str| {
+        streamling_err!(
+            "expected {} for column '{}', got {:?}",
+            what,
+            field.name(),
+            array.data_type(),
+        )
+    };
+    let (data_type, rebuilt): (DataType, ArrayRef) = match field.data_type() {
+        DataType::Struct(_) => {
+            let sa = array
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| downcast_err("StructArray"))?;
+            let mut fields = Vec::with_capacity(sa.num_columns());
+            let mut columns = Vec::with_capacity(sa.num_columns());
+            // The array's own child fields: `StructArray::try_new` compares
+            // them with the columns exactly.
+            for (own, column) in sa.fields().iter().zip(sa.columns()) {
+                let (plain, column) = match to_plain_layout(own, column)? {
+                    Some((plain, column)) => (plain, column),
+                    None => (own.as_ref().clone(), Arc::clone(column)),
+                };
+                let (f, a) = positional_reader_layout(
+                    &under_struct_nulls(&plain, field),
+                    &with_parent_nulls(&column, sa.nulls())?,
+                )?;
+                fields.push(Arc::new(f));
+                columns.push(a);
+            }
+            let fields = Fields::from(fields);
+            let sa = StructArray::try_new(fields.clone(), columns, sa.nulls().cloned())?;
+            (DataType::Struct(fields), Arc::new(sa))
+        }
+        DataType::List(_) => {
+            let la = array
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(|| downcast_err("ListArray"))?;
+            let (offsets, values) = visible_list_child(la.offsets(), la.values(), la.nulls());
+            let (f, values) = plain_child(&item_field(la.data_type())?, &values)?;
+            let la = ListArray::try_new(Arc::clone(&f), offsets, values, la.nulls().cloned())?;
+            (DataType::List(f), Arc::new(la))
+        }
+        DataType::LargeList(_) => {
+            let la = array
+                .as_any()
+                .downcast_ref::<LargeListArray>()
+                .ok_or_else(|| downcast_err("LargeListArray"))?;
+            let (offsets, values) = visible_list_child(la.offsets(), la.values(), la.nulls());
+            let (f, values) = plain_child(&item_field(la.data_type())?, &values)?;
+            let la = LargeListArray::try_new(Arc::clone(&f), offsets, values, la.nulls().cloned())?;
+            (DataType::LargeList(f), Arc::new(la))
+        }
+        DataType::FixedSizeList(_, _) => {
+            let fa = array
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .ok_or_else(|| downcast_err("FixedSizeListArray"))?;
+            let width = fa.value_length() as usize;
+            let offsets = OffsetBuffer::<i32>::from_lengths(
+                (0..fa.len()).map(|row| if fa.is_valid(row) { width } else { 0 }),
+            );
+            let data = fa.values().to_data();
+            let mut visible = MutableArrayData::new(vec![&data], false, offsets.len() * width);
+            for row in (0..fa.len()).filter(|&row| fa.is_valid(row)) {
+                visible.extend(0, row * width, (row + 1) * width);
+            }
+            let (f, values) =
+                plain_child(&item_field(fa.data_type())?, &make_array(visible.freeze()))?;
+            let la = ListArray::try_new(Arc::clone(&f), offsets, values, fa.nulls().cloned())?;
+            (DataType::List(f), Arc::new(la))
+        }
+        DataType::Map(_, sorted) => {
+            let ma = array
+                .as_any()
+                .downcast_ref::<MapArray>()
+                .ok_or_else(|| downcast_err("MapArray"))?;
+            let entries: ArrayRef = Arc::new(ma.entries().clone());
+            let (offsets, entries) = visible_list_child(ma.offsets(), &entries, ma.nulls());
+            let (f, entries) =
+                positional_reader_layout(&item_field(ma.data_type())?.as_ref().clone(), &entries)?;
+            let entries = entries
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .ok_or_else(|| downcast_err("StructArray (map entries)"))?
+                .clone();
+            let f = Arc::new(f);
+            let ma = MapArray::try_new(
+                Arc::clone(&f),
+                offsets,
+                entries,
+                ma.nulls().cloned(),
+                *sorted,
+            )?;
+            (DataType::Map(f, *sorted), Arc::new(ma))
+        }
+        _ => return Ok((field.clone(), Arc::clone(array))),
+    };
+    Ok((field_with_type(field, data_type), rebuilt))
+}
+
+/// The child field an array of a list or map type declares.
+fn item_field(data_type: &DataType) -> Result<FieldRef> {
+    match data_type {
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => Ok(Arc::clone(f)),
+        other => Err(streamling_err!("expected a list or map, got {other:?}")),
+    }
+}
+
+/// [`positional_reader_layout`] of a list's item, unwrapped to its plain
+/// layout first.
+fn plain_child(item: &FieldRef, values: &ArrayRef) -> Result<(FieldRef, ArrayRef)> {
+    let (f, a) = match to_plain_layout(item, values)? {
+        Some((plain, values)) => positional_reader_layout(&plain, &values)?,
+        None => positional_reader_layout(item, values)?,
+    };
+    Ok((Arc::new(f), a))
+}
+
 /// Keep only child spans belonging to visible list/map rows. Null rows may
 /// have nonempty spans containing arbitrary placeholders; unlike fixed-size
 /// lists, their offsets can be collapsed without changing logical values.

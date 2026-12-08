@@ -676,7 +676,8 @@ fn nested_decimal_arb_field(
 
 /// Array-level mirror of [`nested_decimal_arb_field`]: rebuild a column's
 /// containers with every nested decimal_arb leaf converted to its ClickHouse
-/// wire value. `UInt256` / `Int256` leaves get the same little-endian bytes
+/// wire value, in the layout ClickHouse's Arrow reader can take (see
+/// `positional_reader_layout`). `UInt256` / `Int256` leaves get the same little-endian bytes
 /// and range checks as a top-level column — writing the canonical big-endian
 /// bytes there is what made `1` arrive as `2^248`.
 fn nested_decimal_arb_column(
@@ -687,7 +688,9 @@ fn nested_decimal_arb_column(
     use arrow::array::LargeBinaryArray;
     use streamling_core::types::decimal_arb::DecimalArbArray;
     use streamling_core::types::decimal_arb_legacy::upgrade_legacy_wide_ints;
-    use streamling_core::types::decimal_arb_nested::rewrite_decimal_arb_leaves;
+    use streamling_core::types::decimal_arb_nested::{
+        positional_reader_layout, rewrite_decimal_arb_leaves,
+    };
 
     let upgraded = upgrade_legacy_wide_ints(field, array).map_err(DataFusionError::from)?;
     let (field, array) = match &upgraded {
@@ -696,51 +699,53 @@ fn nested_decimal_arb_column(
     };
     let coerce_to_string = column_coerces_to_string(field.name(), directives);
     let column = field.name();
-    rewrite_decimal_arb_leaves(field, array, column, &mut |leaf, values, path| {
-        // A run-end-encoded column unwraps to a leaf at the top level.
-        let nested = path != column;
-        let conversion =
-            clickhouse_decimal_arb_leaf_conversion(leaf, coerce_to_string, path, nested)?
-                .ok_or_else(|| streamling_err!("'{path}' is not a decimal_arb leaf"))?;
-        let out_field = clickhouse_nested_leaf_field(leaf, conversion);
-        let converted: ArrayRef = match conversion {
-            ClickHouseDecimalArbConversion::NativeIntBytes => {
-                // Named by its path so a range error points at the leaf. A
-                // nested leaf's index counts the values the walk handed over
-                // (null rows' slots dropped), which is no position in the
-                // column, so its errors name no index.
-                let named = Arc::new(leaf.clone().with_name(path));
-                decimal_arb_to_clickhouse_native_at(values.as_ref(), &named, !nested)?
-            }
-            ClickHouseDecimalArbConversion::Decimal { .. }
-            | ClickHouseDecimalArbConversion::CanonicalString => {
-                let raw = values
-                    .as_any()
-                    .downcast_ref::<LargeBinaryArray>()
-                    .ok_or_else(|| {
-                        streamling_err!(
-                            "expected LargeBinaryArray for decimal_arb leaf '{}', got {:?}",
-                            path,
-                            values.data_type(),
-                        )
-                    })?;
-                let arb = DecimalArbArray::try_from_array_and_field(raw.clone(), leaf)?;
-                match conversion {
-                    ClickHouseDecimalArbConversion::Decimal { precision, scale }
-                        if precision <= 38 =>
-                    {
-                        Arc::new(arb.to_decimal128(precision as u8, scale as i8, path)?)
-                    }
-                    ClickHouseDecimalArbConversion::Decimal { precision, scale } => {
-                        Arc::new(arb.to_decimal256(precision as u8, scale as i8, path)?)
-                    }
-                    _ => Arc::new(arb.to_string_array()?),
+    let (field, array) =
+        rewrite_decimal_arb_leaves(field, array, column, &mut |leaf, values, path| {
+            // A run-end-encoded column unwraps to a leaf at the top level.
+            let nested = path != column;
+            let conversion =
+                clickhouse_decimal_arb_leaf_conversion(leaf, coerce_to_string, path, nested)?
+                    .ok_or_else(|| streamling_err!("'{path}' is not a decimal_arb leaf"))?;
+            let out_field = clickhouse_nested_leaf_field(leaf, conversion);
+            let converted: ArrayRef = match conversion {
+                ClickHouseDecimalArbConversion::NativeIntBytes => {
+                    // Named by its path so a range error points at the leaf. A
+                    // nested leaf's index counts the values the walk handed over
+                    // (null rows' slots dropped), which is no position in the
+                    // column, so its errors name no index.
+                    let named = Arc::new(leaf.clone().with_name(path));
+                    decimal_arb_to_clickhouse_native_at(values.as_ref(), &named, !nested)?
                 }
-            }
-        };
-        Ok((out_field, converted))
-    })
-    .map_err(DataFusionError::from)
+                ClickHouseDecimalArbConversion::Decimal { .. }
+                | ClickHouseDecimalArbConversion::CanonicalString => {
+                    let raw = values
+                        .as_any()
+                        .downcast_ref::<LargeBinaryArray>()
+                        .ok_or_else(|| {
+                            streamling_err!(
+                                "expected LargeBinaryArray for decimal_arb leaf '{}', got {:?}",
+                                path,
+                                values.data_type(),
+                            )
+                        })?;
+                    let arb = DecimalArbArray::try_from_array_and_field(raw.clone(), leaf)?;
+                    match conversion {
+                        ClickHouseDecimalArbConversion::Decimal { precision, scale }
+                            if precision <= 38 =>
+                        {
+                            Arc::new(arb.to_decimal128(precision as u8, scale as i8, path)?)
+                        }
+                        ClickHouseDecimalArbConversion::Decimal { precision, scale } => {
+                            Arc::new(arb.to_decimal256(precision as u8, scale as i8, path)?)
+                        }
+                        _ => Arc::new(arb.to_string_array()?),
+                    }
+                }
+            };
+            Ok((out_field, converted))
+        })
+        .map_err(DataFusionError::from)?;
+    positional_reader_layout(&field, &array).map_err(DataFusionError::from)
 }
 
 /// [`nested_decimal_arb_field`] over every column of `schema` that needs it;
@@ -8814,6 +8819,11 @@ mod nested_decimal_arb_tests {
             .as_any()
             .downcast_ref::<StructArray>()
             .unwrap();
+        // ClickHouse builds a tuple from its children and ignores the
+        // struct's own validity: a sibling's hidden value (`id = 3`) would
+        // land in the table unless the struct's nulls reach it too.
+        assert!(structs.is_null(2));
+        assert!(structs.column(0).is_null(2));
         let values = structs.column(1);
         assert_eq!(values.data_type(), &DataType::FixedSizeBinary(32));
         let raw = values
@@ -8938,6 +8948,57 @@ mod nested_decimal_arb_tests {
                 .field(0)
         );
         assert_eq!(converted.schema().field(1), batch.schema().field(1));
+    }
+
+    /// ClickHouse 24.8's Arrow input reads `LIST` and `LARGE_LIST` only, so
+    /// a fixed-size list goes out as a list; a null row carries no elements.
+    #[test]
+    fn fixed_size_lists_are_written_as_lists() {
+        use arrow::array::{AsArray, FixedSizeListArray};
+        let item = Arc::new(DecimalArbType::field("item", 20, 2, true).unwrap());
+        let fixed = FixedSizeListArray::try_new(
+            Arc::clone(&item),
+            2,
+            arb(
+                &[
+                    Some("1.5"),
+                    None,
+                    Some("9"),
+                    Some("9"),
+                    Some("-2"),
+                    Some("0"),
+                ],
+                20,
+                2,
+            ),
+            Some(NullBuffer::from(vec![true, false, true])),
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "fixed",
+                fixed.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(fixed)],
+        )
+        .unwrap();
+        let (schema, wire) = wire_batch(&batch);
+        assert!(
+            matches!(schema.field(0).data_type(), DataType::List(_)),
+            "{}",
+            schema.field(0).data_type()
+        );
+        let list = wire.column(0).as_list::<i32>();
+        assert_eq!(list.value_offsets(), &[0, 2, 2, 4]);
+        assert!(list.is_null(1));
+        let decimals = list
+            .values()
+            .as_primitive::<arrow::datatypes::Decimal128Type>();
+        assert_eq!(
+            decimals.iter().collect::<Vec<_>>(),
+            [Some(150), None, Some(-200), Some(0)]
+        );
     }
 
     #[test]

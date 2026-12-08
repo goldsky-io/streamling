@@ -25,7 +25,8 @@ use crate::types::decimal_arb::{DecimalArbType, DecimalArbValue};
 use apache_avro::Schema as ApacheAvroSchema;
 use arrow::array::{
     Array, ArrayRef, BinaryArray, FixedSizeBinaryArray, LargeBinaryArray, LargeBinaryBuilder,
-    LargeStringArray, ListArray, MapArray, PrimitiveArray, StringArray, StructArray, new_null_array,
+    LargeStringArray, ListArray, MapArray, PrimitiveArray, StringArray, StructArray,
+    new_null_array,
 };
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::compute::{cast, concat_batches};

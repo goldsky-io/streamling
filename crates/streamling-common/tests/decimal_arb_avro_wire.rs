@@ -702,8 +702,7 @@ fn union_root_framing_late_registration_and_large_scales() {
 /// same decimal values.
 #[test]
 fn sink_map_of_decimal_arb_reads_back_through_the_source_decoder() {
-    let u256_max =
-        "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+    let u256_max = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
     let value = Arc::new(DecimalArbType::field("value", 78, 0, true).unwrap());
     let mut b = DecimalArbArrayBuilder::with_capacity(3, "value", 78, 0).unwrap();
     b.append_str("1").unwrap();
@@ -740,7 +739,9 @@ fn sink_map_of_decimal_arb_reads_back_through_the_source_decoder() {
     let encoded = FromArrowToAvroConverter::new(Arc::clone(&schema), "MapV3".into())
         .convert_from_batch(&batch)
         .unwrap();
-    let mut decoder = ConfluentAvroDecoder::new().with_reader_schema(&avro).unwrap();
+    let mut decoder = ConfluentAvroDecoder::new()
+        .with_reader_schema(&avro)
+        .unwrap();
     decoder
         .register_writer_schema(1, &avro.canonical_form())
         .unwrap();
@@ -778,7 +779,10 @@ fn sink_map_of_decimal_arb_reads_back_through_the_source_decoder() {
     assert_eq!(
         rows,
         [
-            vec![("a".to_string(), Some("1".to_string())), ("b".to_string(), None)],
+            vec![
+                ("a".to_string(), Some("1".to_string())),
+                ("b".to_string(), None)
+            ],
             vec![("c".to_string(), Some(u256_max.to_string()))],
         ]
     );
