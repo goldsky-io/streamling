@@ -653,9 +653,15 @@ fn clickhouse_nested_leaf_field(
         }
         ClickHouseDecimalArbConversion::CanonicalString => {
             Field::new(leaf.name(), DataType::Utf8, leaf.is_nullable())
+                .with_metadata([(DECIMAL_TEXT_LEAF_KEY.to_string(), "true".to_string())].into())
         }
     }
 }
+
+/// Field metadata marking a nested leaf the sink writes as decimal text
+/// (`coerce_to: string`), so the live-table check can tell it from a plain
+/// string field.
+const DECIMAL_TEXT_LEAF_KEY: &str = "streamling.clickhouse.decimal_text";
 
 /// The field the ClickHouse sink writes for a column holding nested
 /// decimal_arb leaves (see [`has_nested_decimal_arb`]): every leaf rewritten
@@ -748,10 +754,34 @@ fn nested_decimal_arb_column(
     positional_reader_layout(&field, &array).map_err(DataFusionError::from)
 }
 
+/// The character a backslash escape in a quoted ClickHouse identifier
+/// stands for, `chars` positioned after the backslash: `\b \f \n \r \t
+/// \0 \a \v`, `\xHH`, and any other character for itself (ClickHouse's
+/// `parseComplexEscapeSequence`). `None` for a truncated or invalid escape,
+/// and for `\xHH` above `7F`, a raw byte this `String` cannot hold.
+fn clickhouse_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<char> {
+    Some(match chars.next()? {
+        'b' => '\u{8}',
+        'f' => '\u{c}',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        '0' => '\0',
+        'a' => '\u{7}',
+        'v' => '\u{b}',
+        'x' => {
+            let hex: String = [chars.next()?, chars.next()?].iter().collect();
+            // A byte above 0x7F is half of a UTF-8 sequence, not a character.
+            char::from(u8::from_str_radix(&hex, 16).ok().filter(u8::is_ascii)?)
+        }
+        other => other,
+    })
+}
+
 /// `[database.]table` of a ClickHouse table reference as ClickHouse parses
-/// it: each part bare, or quoted in backticks or double quotes (a backslash
-/// escapes the next character, a doubled quote is one quote). `None` for any
-/// other shape.
+/// it: each part bare, or quoted in backticks or double quotes (a doubled
+/// quote is one quote, a backslash starts an escape, see
+/// [`clickhouse_escape`]). `None` for any other shape.
 fn clickhouse_table_reference(reference: &str) -> Option<(Option<String>, String)> {
     let mut chars = reference.trim().chars().peekable();
     let mut parts = Vec::new();
@@ -762,7 +792,7 @@ fn clickhouse_table_reference(reference: &str) -> Option<(Option<String>, String
                 let mut part = String::new();
                 loop {
                     match chars.next()? {
-                        '\\' => part.push(chars.next()?),
+                        '\\' => part.push(clickhouse_escape(&mut chars)?),
                         c if c == quote && chars.peek() == Some(&quote) => {
                             chars.next();
                             part.push(quote);
@@ -883,9 +913,10 @@ fn check_nested_leaves_against_table(
 }
 
 /// Whether ClickHouse type `ch_type` stores leaf `wire` exactly: `None` for
-/// a leaf that is not checked (anything but a native int or a decimal). A
-/// `UInt256` / `Int256` leaf needs the same native int; a `Decimal(p, s)`
-/// leaf needs a decimal with at least its scale and its integer digits.
+/// a leaf that is not checked (anything but a native int, a decimal or
+/// decimal text). A `UInt256` / `Int256` leaf needs the same native int; a
+/// `Decimal(p, s)` leaf needs a decimal with at least its scale and its
+/// integer digits; decimal text needs a `String`.
 fn leaf_fits(wire: &arrow::datatypes::Field, ch_type: &str) -> Option<bool> {
     use arrow::datatypes::DataType;
     use streamling_core::types::decimal_arb::DecimalArbType;
@@ -893,6 +924,9 @@ fn leaf_fits(wire: &arrow::datatypes::Field, ch_type: &str) -> Option<bool> {
         DataType::FixedSizeBinary(32) => {
             let kind = DecimalArbType::native_int_kind_from_field_metadata(wire.metadata())?;
             Some(native_int_kind_from_clickhouse_type(ch_type) == Some(kind))
+        }
+        DataType::Utf8 if wire.metadata().contains_key(DECIMAL_TEXT_LEAF_KEY) => {
+            Some(ch_type == "String")
         }
         DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => {
             let (p, s) = (u32::from(*p), i64::from(*s));
@@ -9432,6 +9466,46 @@ mod nested_decimal_arb_tests {
         check_nested_leaves_against_table(&schema, &[], None).unwrap();
     }
 
+    /// A leaf the `coerce_to: string` directive writes as decimal text must
+    /// land in a `String`: ClickHouse casts the text to a numeric
+    /// destination, and `Float64` would store `9007199254740993` as
+    /// `9007199254740992`. A plain string sibling is the table's business.
+    #[test]
+    fn string_coerced_leaves_must_land_in_string_columns() {
+        let item = Arc::new(Field::new(
+            "item",
+            DataType::Struct(
+                vec![
+                    Arc::new(DecimalArbType::field("amt", 100, 18, true).unwrap()),
+                    Arc::new(Field::new("memo", DataType::Utf8, true)),
+                ]
+                .into(),
+            ),
+            true,
+        ));
+        let input = Schema::new(vec![Field::new("wide", DataType::List(item), true)]);
+        let directives = wide_directive();
+        let columns = nested_decimal_arb_column_names(&input);
+        let wire = ClickHouseClient::normalize_sink_schema(
+            &nested_decimal_arb_schema_for_clickhouse(&input, Some(&directives)).unwrap(),
+            None,
+        );
+        let check = |ty: &str| {
+            check_nested_leaves_against_table(
+                &wire,
+                &columns,
+                Some(&[("wide".to_string(), ty.to_string())]),
+            )
+        };
+        check("Array(Tuple(amt Nullable(String), memo Nullable(String)))").unwrap();
+        check("Array(Tuple(amt String, memo LowCardinality(String)))").unwrap();
+        let err = check("Array(Tuple(amt Float64, memo String))")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`wide.item.amt`"), "{err}");
+        assert!(err.contains("`Float64`"), "{err}");
+    }
+
     /// ClickHouse quotes a tuple element name that is not a bare identifier;
     /// the element's name and type split outside the quotes.
     #[test]
@@ -9510,6 +9584,14 @@ mod nested_decimal_arb_tests {
             Some((Some("a.b".to_string()), r#"c"d"#.to_string()))
         );
         assert_eq!(parts(r"`x\`y`"), Some((None, "x`y".to_string())));
+        // Escapes decode the way ClickHouse reads a quoted identifier.
+        assert_eq!(
+            parts(r"`events\treplay`"),
+            Some((None, "events\treplay".to_string()))
+        );
+        assert_eq!(parts(r"`a\x41\n\\`"), Some((None, "aA\n\\".to_string())));
+        assert_eq!(parts(r"`a\xZZ`"), None);
+        assert_eq!(parts(r"`a\xC3`"), None);
         assert_eq!(parts("a.b.c"), None);
         assert_eq!(parts("`open"), None);
     }
