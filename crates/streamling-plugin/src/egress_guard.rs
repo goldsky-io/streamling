@@ -83,6 +83,29 @@ impl EgressGuard {
 
     /// Installs the vetting resolver and redirect policy on `builder`, and
     /// disables proxies, which would otherwise resolve the destination instead.
+    ///
+    /// The connector skips the resolver for IP-literal hosts, so this alone
+    /// does not refuse a private IP literal in the URL a request starts from:
+    /// call [`Self::check_url`] on every initial URL as well. Redirect targets
+    /// are covered by the installed policy.
+    ///
+    /// ```no_run
+    /// # async fn send(url: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// use streamling_plugin::egress_guard::{EgressGuard, find_refusal};
+    ///
+    /// let guard = EgressGuard::new(Vec::<String>::new());
+    /// let client = guard.install(reqwest::Client::builder()).build()?;
+    ///
+    /// guard.check_url(url)?;
+    /// if let Err(err) = client.get(url).send().await {
+    ///     if let Some(refusal) = find_refusal(&err) {
+    ///         return Err(refusal.clone().into());
+    ///     }
+    ///     return Err(err.into());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn install(&self, builder: ClientBuilder) -> ClientBuilder {
         let guard = Arc::new(self.clone());
         let redirect_guard = Arc::clone(&guard);
