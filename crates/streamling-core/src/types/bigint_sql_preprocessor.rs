@@ -17,7 +17,6 @@ use datafusion::logical_expr::sqlparser::ast::{
 use datafusion::logical_expr::sqlparser::parser::ParserError;
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::Parser;
-use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
@@ -1196,94 +1195,14 @@ fn quote_inexact_literals_near_decimal_arb(stmt: &mut Statement, names: &Decimal
     });
 }
 
-/// Whether every `(` in `text` is closed and none is closed before it opens, ignoring parentheses
-/// inside single-quoted string literals (a doubled quote escapes itself and toggles twice).
-fn parentheses_balance(text: &str) -> bool {
-    let mut depth = 0i32;
-    let mut quoted = false;
-    for c in text.chars() {
-        match c {
-            '\'' => quoted = !quoted,
-            '(' if !quoted => depth += 1,
-            ')' if !quoted => {
-                depth -= 1;
-                if depth < 0 {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    depth == 0
-}
-
+/// Rewrite every `CAST` / `TRY_CAST` to a `DECIMAL` wider than 76 digits in
+/// `sql` to the decimal_arb cast UDFs.
+///
+/// This works on the parsed statement only: rewriting the raw text also
+/// rewrote cast-like text inside string literals (`message = 'TRY_CAST(…)'`).
 pub fn preprocess_bigint_decimal_casts(sql: &str) -> String {
-    // First, normalize TRY_CAST DECIMAL via regex (AST may not have TryCast variant)
-    lazy_static::lazy_static! {
-        static ref DECIMAL_TRY_RE: Regex = Regex::new(
-            r"(?i)TRY_CAST\s*\(\s*(.+?)\s+AS\s+(?:DECIMAL|NUMERIC|DEC|BIGNUMERIC|BIGDECIMAL)\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)\s*\)"
-        ).unwrap();
-        /// An unquoted SQL numeric literal (optionally signed, fractional,
-        /// exponent), as it appears inside `TRY_CAST(<literal> AS …)`.
-        static ref NUMERIC_LITERAL_RE: Regex =
-            Regex::new(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$").unwrap();
-    }
-    let sql = DECIMAL_TRY_RE
-        .replace_all(sql, |caps: &regex::Captures| {
-            let expr = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            // The lazy `(.+?)` stops at the first `AS DECIMAL(..))` it can reach. When the argument
-            // holds a call of its own, that is the inner call's tail and what was captured is not an
-            // expression: its parentheses do not balance. Leave the match untouched; the AST pass
-            // below rewrites every TRY_CAST node on its own.
-            if !parentheses_balance(expr) {
-                return caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string();
-            }
-            // Parse precision as u32 — decimal_arb supports declared
-            // precision well beyond u8::MAX. Scale parses as u32 too because
-            // negative scale isn't representable for decimal_arb.
-            let precision: u32 = caps
-                .get(2)
-                .and_then(|m| m.as_str().parse().ok())
-                .unwrap_or(0);
-            let scale: i32 = caps
-                .get(3)
-                .and_then(|m| m.as_str().parse().ok())
-                .unwrap_or(0);
-            if precision > 76 && scale >= 0 {
-                // All wide-precision CASTs route through the decimal_arb
-                // cast UDFs. TRY_CAST is
-                // contractually non-throwing, so it takes the `try_` variant,
-                // which yields NULL for a value that does not parse or does
-                // not fit the declared type instead of failing the query.
-                // A bare numeric literal is quoted rather than cast to
-                // VARCHAR: planned as Float64 it would lose digits first.
-                if NUMERIC_LITERAL_RE.is_match(expr.trim()) {
-                    return format!(
-                        "try_to_decimal_arb_from_string('{}', {}, {}{})",
-                        expr.trim(),
-                        precision,
-                        scale,
-                        native_int_hint_arg(precision, scale)
-                    );
-                }
-                // Any other operand may be decimal_arb, which rounds to the
-                // declared scale instead of going through text.
-                format!(
-                    "{TRY_WIDE_DECIMAL_CAST}({expr}, \
-                     try_to_decimal_arb_from_string(TRY_CAST({expr} AS VARCHAR), {}, {}{}))",
-                    precision,
-                    scale,
-                    native_int_hint_arg(precision, scale)
-                )
-            } else {
-                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
-            }
-        })
-        .to_string();
-
-    // Now parse AST and handle CAST(... AS DECIMAL(p,s))
-    let Some(mut stmt) = parse_single_statement(&sql) else {
-        return sql;
+    let Some(mut stmt) = parse_single_statement(sql) else {
+        return sql.to_string();
     };
 
     fn parse_cast_varchar(inner: &SqlExpr) -> Option<SqlExpr> {
@@ -1332,9 +1251,12 @@ pub fn preprocess_bigint_decimal_casts(sql: &str) -> String {
         // cast ever runs, so `CAST(... AS VARCHAR)` saw an approximation and the
         // exact digits were gone. Quoting the token keeps them.
         let literal = number_literal_text(inner);
+        // The text conversion keeps the outer cast's kind: TRY_CAST must not
+        // throw on a value VARCHAR cannot hold.
+        let to_varchar = if non_throwing { "TRY_CAST" } else { "CAST" };
         let inner_sql = match &literal {
             Some(text) => format!("'{text}'"),
-            None => format!("CAST({inner} AS VARCHAR)"),
+            None => format!("{to_varchar}({inner} AS VARCHAR)"),
         };
         let hint = u32::try_from(precision)
             .ok()
@@ -1554,6 +1476,25 @@ mod tests {
                 "{sql}\n -> {out}"
             );
         }
+    }
+
+    #[test]
+    fn wide_try_cast_text_inside_a_string_literal_is_left_alone() {
+        // A string literal is data, not SQL: rewriting the raw text turned the
+        // filter's value into a call and broke the comparison.
+        for sql in [
+            "SELECT * FROM t WHERE message = 'TRY_CAST(7 AS DECIMAL(78, 0))'",
+            "SELECT * FROM t WHERE message = 'TRY_CAST(x AS NUMERIC(100, 2))'",
+        ] {
+            assert_eq!(preprocess_bigint_decimal_casts(sql), sql);
+        }
+        // A real TRY_CAST next to the literal is still rewritten.
+        assert_eq!(
+            preprocess_bigint_decimal_casts(
+                "SELECT TRY_CAST(7 AS DECIMAL(78, 0)), 'TRY_CAST(7 AS DECIMAL(78, 0))' FROM t"
+            ),
+            "SELECT try_to_decimal_arb_from_string('7', 78, 0, 'u256'), 'TRY_CAST(7 AS DECIMAL(78, 0))' FROM t"
+        );
     }
 
     #[test]
