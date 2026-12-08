@@ -691,11 +691,15 @@ fn serialize_column<T: SerializeTarget>(
                         // `field_to_avro` admits a non-nullable key field
                         // only, and `StructArray` validation rejects nulls
                         // in one.
-                        v.insert(
-                            key.expect("non-nullable map key field holds a null")
-                                .to_string(),
-                            item,
-                        );
+                        let key = key.expect("non-nullable map key field holds a null");
+                        // An Avro map holds one value per key: keeping the
+                        // last would drop the others without an error.
+                        if v.insert(key.to_string(), item).is_some() {
+                            return Err(crate::streamling_err!(
+                                "column '{column_path}' repeats map key \"{key}\" in one row; \
+                                 an Avro map holds one value per key"
+                            ));
+                        }
                     }
                     Some(v)
                 } else {
@@ -2362,6 +2366,48 @@ mod tests {
     /// key field is declared nullable can carry a null key. The row encoder
     /// has no Avro value for one; the schema is refused before any row is
     /// written instead of the sink panicking on the first such row.
+    /// An Avro map holds one value per key; an Arrow map (ClickHouse's, for
+    /// one) may repeat a key. Keeping only the last value would acknowledge
+    /// a lossy write, so a repeated key is an error naming the column.
+    #[test]
+    fn map_with_a_repeated_key_is_an_error() {
+        use datafusion::arrow::array::{Int32Array, MapArray, StringArray, StructArray};
+        use datafusion::arrow::buffer::OffsetBuffer;
+
+        let kv: Fields = vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", DataType::Int32, true),
+        ]
+        .into();
+        let entry = Arc::new(Field::new("entries", DataType::Struct(kv.clone()), false));
+        let map = MapArray::try_new(
+            Arc::clone(&entry),
+            OffsetBuffer::new(vec![0, 2].into()),
+            StructArray::try_new(
+                kv,
+                vec![
+                    Arc::new(StringArray::from(vec!["a", "a"])),
+                    Arc::new(Int32Array::from(vec![1, 2])),
+                ],
+                None,
+            )
+            .unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "m",
+            DataType::Map(entry, false),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(map)]).unwrap();
+        let avro = try_to_avro("R", &schema.fields).unwrap();
+        let err = serialize(&avro, &batch).unwrap_err().to_string();
+        assert!(err.contains("'m'"), "{err}");
+        assert!(err.contains("\"a\""), "{err}");
+    }
+
     #[test]
     fn map_with_a_nullable_key_field_is_refused_before_any_row_is_written() {
         use datafusion::arrow::array::{Int32Array, MapArray, StringArray, StructArray};
