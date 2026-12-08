@@ -990,6 +990,35 @@ mod tests {
         );
     }
 
+    /// Below a struct or a list the same logical nulls are invalid Arrow:
+    /// both containers check a non-nullable child's logical nulls, so only
+    /// a top-level column can carry them and needs the key repair.
+    #[test]
+    fn nested_non_nullable_dictionary_cannot_hold_null_values() {
+        use datafusion::arrow::buffer::OffsetBuffer;
+        let mut b = DecimalArbArrayBuilder::with_capacity(2, "amount", 30, 2).unwrap();
+        b.append_null();
+        b.append_str("12.34").unwrap();
+        let (values, _, _) = b.finish().into_inner();
+        let dict: ArrayRef = Arc::new(
+            DictionaryArray::<datafusion::arrow::datatypes::Int32Type>::try_new(
+                Int32Array::from(vec![0, 1]),
+                Arc::new(values),
+            )
+            .unwrap(),
+        );
+        let leaf = Arc::new(Field::new("item", dict.data_type().clone(), false));
+        assert!(
+            StructArray::try_new(
+                Fields::from(vec![Arc::clone(&leaf)]),
+                vec![Arc::clone(&dict)],
+                None
+            )
+            .is_err()
+        );
+        assert!(ListArray::try_new(leaf, OffsetBuffer::from_lengths([2]), dict, None).is_err());
+    }
+
     #[test]
     fn test_decimal_arb_round_trip_through_json() {
         // Schema: id (Int64) + amount (decimal_arb(80, 40)).
