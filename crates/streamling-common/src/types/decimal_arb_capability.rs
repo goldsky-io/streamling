@@ -457,6 +457,42 @@ fn collect_nested_in_type(
     }
 }
 
+/// Path of the first map under `data_type` whose keys the Arrow JSON writer
+/// rejects (it encodes string keys only). A decimal_arb key is rewritten to
+/// text before encoding, so it passes.
+fn map_with_non_string_keys(data_type: &arrow_schema::DataType, path: &str) -> Option<String> {
+    use arrow_schema::DataType;
+    let child = |f: &arrow_schema::Field| {
+        map_with_non_string_keys(f.data_type(), &format!("{path}.{}", f.name()))
+    };
+    match data_type {
+        DataType::Map(entries, _) => {
+            let DataType::Struct(kv) = entries.data_type() else {
+                return None;
+            };
+            let key = kv.first()?;
+            let string_key = matches!(
+                key.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) || decimal_arb_view(key).is_some();
+            if string_key {
+                kv.iter().find_map(|f| child(f))
+            } else {
+                Some(path.to_string())
+            }
+        }
+        DataType::Struct(children) => children.iter().find_map(|c| child(c)),
+        DataType::List(c)
+        | DataType::LargeList(c)
+        | DataType::FixedSizeList(c, _)
+        | DataType::ListView(c)
+        | DataType::LargeListView(c)
+        | DataType::RunEndEncoded(_, c) => child(c),
+        DataType::Dictionary(_, values) => map_with_non_string_keys(values, path),
+        _ => None,
+    }
+}
+
 /// Walk an Arrow `Schema`'s decimal_arb fields and confirm the connector
 /// (`kind`) can carry each one — Native, OptInOnly with the user's
 /// `coerce_to: string` directive, or Reject (collected into the result).
@@ -546,6 +582,23 @@ pub fn validate_pipeline_decimal_arb(
                             | arrow_schema::DataType::FixedSizeList(_, _)
                             | arrow_schema::DataType::Map(_, _)
                     ));
+            if nested
+                && kind == ConnectorKind::Postgres
+                && let Some(map_path) = map_with_non_string_keys(field.data_type(), field.name())
+            {
+                errors.push(config_load_error(
+                    &path,
+                    kind,
+                    precision,
+                    scale,
+                    &format!(
+                        "the column is written as JSONB, but map `{map_path}` has non-string \
+                             keys, which JSON cannot encode. Cast its keys to strings in a \
+                             transform."
+                    ),
+                ));
+                continue;
+            }
             let capability = if nested {
                 capability_for_nested_decimal_arb(kind, precision, scale, coerce_to_string, hint)
             } else {
@@ -1301,6 +1354,47 @@ mod tests {
             let schema = Schema::new(vec![field]);
             assert!(validate_pipeline_decimal_arb(&schema, ConnectorKind::Postgres, &[]).is_ok());
         }
+    }
+
+    #[test]
+    fn postgres_rejects_nested_leaves_under_maps_json_cannot_key() {
+        use std::sync::Arc;
+        // The JSONB projection's JSON writer accepts only string map keys,
+        // so a column holding a map with any other key type fails on every
+        // batch; reject it at config load and name the map.
+        let map = |key: DataType| {
+            DataType::Map(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(
+                        vec![
+                            Field::new("keys", key, false),
+                            DecimalArbType::field("values", 1200, 0, true).unwrap(),
+                        ]
+                        .into(),
+                    ),
+                    false,
+                )),
+                false,
+            )
+        };
+        let rejected = [
+            Field::new("m", map(DataType::Int32), true),
+            Field::new(
+                "s",
+                DataType::Struct(vec![Field::new("inner", map(DataType::Int64), true)].into()),
+                true,
+            ),
+        ];
+        for (field, map_path) in rejected.into_iter().zip(["m", "s.inner"]) {
+            let schema = Schema::new(vec![field]);
+            let errs = validate_pipeline_decimal_arb(&schema, ConnectorKind::Postgres, &[])
+                .expect_err("non-string map key accepted");
+            let msg = format!("{errs}");
+            assert!(msg.contains(&format!("map `{map_path}`")), "{msg}");
+        }
+        let accepted = Schema::new(vec![Field::new("m", map(DataType::Utf8), true)]);
+        assert!(validate_pipeline_decimal_arb(&accepted, ConnectorKind::Postgres, &[]).is_ok());
     }
 
     #[test]

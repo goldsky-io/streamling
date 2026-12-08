@@ -13,8 +13,8 @@ use arrow_json::reader::Decoder;
 use arrow_json::writer::JsonFormat;
 use arrow_json::{ReaderBuilder, WriterBuilder};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use datafusion::arrow::array::ArrayRef;
-use datafusion::arrow::compute::{cast, concat_batches};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, UInt64Array, make_array, new_null_array};
+use datafusion::arrow::compute::{CastOptions, cast, cast_with_options, concat, concat_batches};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DataFusionError, Result};
 use serde_json::Value;
@@ -188,9 +188,14 @@ impl JsonToArrowConverter {
                     // back in `convert_batch_to_original_schema`.
                     // ponytail: other nested dictionaries still error. A dictionary-encoded
                     // decimal_arb leaf, nested or not, keeps its metadata and is read as text.
+                    // Nullable whatever the field says: a non-null key can point at a null
+                    // value, which the writer emits as `null`.
                     if let DataType::Dictionary(_, value) = f.data_type() {
                         return Ok(decimal_arb_leaves_as_text_field(
-                            &f.as_ref().clone().with_data_type(value.as_ref().clone()),
+                            &f.as_ref()
+                                .clone()
+                                .with_data_type(value.as_ref().clone())
+                                .with_nullable(true),
                         ));
                     }
                     // Legacy leaves become their decimal_arb equivalent first, so the text
@@ -356,12 +361,56 @@ impl JsonToArrowConverter {
             } else {
                 cast(&arr, field.data_type())?
             };
+            let arr = if !field.is_nullable() && arr.null_count() > 0 {
+                null_keys_to_null_value(&arr)?
+            } else {
+                arr
+            };
             new_columns.push(arr);
         }
 
         RecordBatch::try_new(self.schema.clone(), new_columns)
             .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
     }
+}
+
+/// Points every null key of dictionary `dict` at one appended null value: the
+/// logical nulls of a non-nullable dictionary field, which `cast` produces as
+/// null keys.
+fn null_keys_to_null_value(dict: &ArrayRef) -> Result<ArrayRef> {
+    let DataType::Dictionary(key_type, _) = dict.data_type() else {
+        return Err(DataFusionError::Internal(format!(
+            "expected a dictionary with null keys, got {}",
+            dict.data_type()
+        )));
+    };
+    let any = dict.as_any_dictionary();
+    let null_at = any.values().len() as u64;
+    let values = concat(&[
+        any.values().as_ref(),
+        new_null_array(any.values().data_type(), 1).as_ref(),
+    ])?;
+    let indices: UInt64Array = any
+        .normalized_keys()
+        .into_iter()
+        .enumerate()
+        .map(|(i, k)| Some(if dict.is_null(i) { null_at } else { k as u64 }))
+        .collect();
+    let keys = cast_with_options(
+        &indices,
+        key_type,
+        &CastOptions {
+            safe: false,
+            ..Default::default()
+        },
+    )?;
+    let data = keys
+        .to_data()
+        .into_builder()
+        .data_type(dict.data_type().clone())
+        .child_data(vec![values.to_data()])
+        .build()?;
+    Ok(make_array(data))
 }
 
 /// Whether `field` decodes from JSON through a different Arrow type than it declares
@@ -890,6 +939,54 @@ mod tests {
         assert_eq!(
             values,
             vec![Some("12.34".to_string()), None, Some("-0.50".to_string())]
+        );
+    }
+
+    /// A non-nullable dictionary column can still hold logical nulls: a
+    /// non-null key pointing at a null value. It writes as `null` and must
+    /// read back from it with the same schema and the null preserved.
+    #[test]
+    fn non_nullable_dictionary_with_null_values_round_trips() {
+        let mut b = DecimalArbArrayBuilder::with_capacity(2, "amount", 30, 2).unwrap();
+        b.append_null();
+        b.append_str("12.34").unwrap();
+        let (values, _, _) = b.finish().into_inner();
+        let dict = DictionaryArray::<datafusion::arrow::datatypes::Int32Type>::try_new(
+            Int32Array::from(vec![0, 1]),
+            Arc::new(values),
+        )
+        .unwrap();
+        let field = Field::new("amount", dict.data_type().clone(), false).with_metadata(
+            DecimalArbType::field("amount", 30, 2, true)
+                .unwrap()
+                .metadata()
+                .clone(),
+        );
+        let schema = Arc::new(Schema::new(vec![field]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(dict)]).unwrap();
+
+        let rows: Vec<String> = FromArrowToJsonConverter::new()
+            .convert_from_batch(&batch)
+            .unwrap()
+            .into_iter()
+            .map(|r| String::from_utf8(r).unwrap())
+            .collect();
+        assert_eq!(rows, [r#"{"amount":null}"#, r#"{"amount":"12.34"}"#]);
+
+        let mut converter = JsonToArrowConverter::new(Arc::clone(&schema), false, None);
+        converter.buffer(format!("[{}]", rows.join(",")));
+        let read = converter.convert_to_batch().unwrap();
+        assert_eq!(read.schema(), schema);
+        assert_eq!(read.column(0).logical_null_count(), 1);
+        assert!(read.column(0).logical_nulls().unwrap().is_null(0));
+        let plain =
+            datafusion::arrow::compute::cast(read.column(0), &DataType::LargeBinary).unwrap();
+        let plain = plain.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
+        assert_eq!(
+            DecimalArbValue::from_canonical_bytes_at_scale(plain.value(1), 2)
+                .unwrap()
+                .to_canonical_string(),
+            "12.34"
         );
     }
 

@@ -18,7 +18,6 @@ use regex::Regex;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 trait SerializeTarget {
     fn add(&mut self, i: usize, name: &str, value: Value);
@@ -342,16 +341,6 @@ fn get_field_schema<'a>(schema: &'a Schema, name: &str, nullable: bool) -> &'a S
     }
 }
 
-pub fn from_nanos(ts: u128) -> SystemTime {
-    UNIX_EPOCH
-        + Duration::from_secs((ts / 1_000_000_000) as u64)
-        + Duration::from_nanos((ts % 1_000_000_000) as u64)
-}
-
-pub fn to_micros(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH).unwrap().as_micros() as u64
-}
-
 fn sanitize_field(s: &str) -> String {
     static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-zA-Z0-9_.]").unwrap());
     RE.replace_all(s, "_").replace('.', "__")
@@ -581,7 +570,7 @@ fn serialize_column<T: SerializeTarget>(
         DataType::Timestamp(TimeUnit::Nanosecond, _) => write_arrow_value!(
             ArrayRef::as_primitive::<TimestampNanosecondType>,
             Value::TimestampMicros,
-            |v| to_micros(from_nanos(v as u128)) as i64
+            |v: i64| v.div_euclid(1_000)
         ),
 
         DataType::Date32 => {
@@ -2477,9 +2466,16 @@ mod tests {
     /// Time-zone-aware timestamps are epoch offsets declared as Avro `timestamp-*`.
     #[test]
     fn timezone_aware_timestamps_encode_as_avro_instants() {
-        use datafusion::arrow::array::{TimestampMicrosecondArray, TimestampMillisecondArray};
+        use datafusion::arrow::array::{
+            TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        };
 
         let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "at_ns",
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                false,
+            ),
             Field::new(
                 "at_us",
                 DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
@@ -2494,6 +2490,11 @@ mod tests {
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
+                // One nanosecond before -1 s: the instant lies in the
+                // microsecond that starts at -1_000_001 µs.
+                Arc::new(
+                    TimestampNanosecondArray::from(vec![-1_000_000_001_i64]).with_timezone("UTC"),
+                ),
                 Arc::new(
                     TimestampMicrosecondArray::from(vec![1_700_000_000_000_000_i64])
                         .with_timezone("+00:00"),
@@ -2524,6 +2525,7 @@ mod tests {
             assert_eq!(
                 decoded,
                 Value::Record(vec![
+                    ("at_ns".to_string(), Value::TimestampMicros(-1_000_001)),
                     (
                         "at_us".to_string(),
                         Value::TimestampMicros(1_700_000_000_000_000),
