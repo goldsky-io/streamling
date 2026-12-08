@@ -6940,6 +6940,7 @@ dependencies = [
  "num-traits",
  "rdkafka",
  "regex",
+ "serde",
  "serde_json",
  "sha3",
  "streamling-retry",
