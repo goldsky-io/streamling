@@ -119,6 +119,85 @@ fn strip_high_precision_decimals(node: &mut Json) {
     }
 }
 
+/// Fails when `writer` declares a wide decimal (precision > 76) at a scale other than the one
+/// `target` declares at the same path. Such decimals are stripped before arrow-avro resolves the
+/// schemas and are then read at the target's scale, so a drifted writer would shift every value
+/// by a power of ten. Narrow decimals keep their logicalType and arrow-avro resolves them itself.
+/// Paths follow Avro resolution: record fields by name or reader alias, array items, map values,
+/// every pairing of union branches.
+fn check_wide_decimal_scales(
+    writer: &Json,
+    target: &Json,
+    path: &str,
+) -> std::result::Result<(), String> {
+    let branches = |node: &Json| -> Vec<Json> {
+        match node {
+            Json::Array(variants) => variants.clone(),
+            other => vec![other.clone()],
+        }
+    };
+    // `{"type": <schema>}` wraps a schema without adding anything to resolve.
+    let unwrap = |node: &Json| -> Json {
+        let mut node = node.clone();
+        while let Some(inner) = node.get("type").filter(|t| !t.is_string()).cloned() {
+            node = inner;
+        }
+        node
+    };
+    let decimal = |node: &Json| -> Option<(u64, i64)> {
+        (node.get("logicalType")?.as_str()? == "decimal").then_some((
+            node.get("precision")?.as_u64()?,
+            node.get("scale").and_then(Json::as_i64).unwrap_or(0),
+        ))
+    };
+    for w in branches(&unwrap(writer)) {
+        for t in branches(&unwrap(target)) {
+            let (w, t) = (unwrap(&w), unwrap(&t));
+            if let (Some((wp, ws)), Some((tp, ts))) = (decimal(&w), decimal(&t)) {
+                if ws != ts && wp.max(tp) > DECIMAL256_MAX_PRECISION {
+                    return Err(format!(
+                        "column '{path}' is written at decimal scale {ws}, but this source reads it at scale {ts}; register the change as a new field instead of changing the scale"
+                    ));
+                }
+                continue;
+            }
+            let kind = |n: &Json| n.get("type").and_then(Json::as_str).map(str::to_string);
+            match (kind(&w).as_deref(), kind(&t).as_deref()) {
+                (Some("array"), Some("array")) => {
+                    check_wide_decimal_scales(&w["items"], &t["items"], &format!("{path}[]"))?
+                }
+                (Some("map"), Some("map")) => {
+                    check_wide_decimal_scales(&w["values"], &t["values"], &format!("{path}{{}}"))?
+                }
+                (Some("record"), Some("record")) => {
+                    let fields = |n: &Json| n["fields"].as_array().cloned().unwrap_or_default();
+                    for wf in fields(&w) {
+                        let Some(name) = wf["name"].as_str() else {
+                            continue;
+                        };
+                        let matches = |tf: &Json| {
+                            tf["name"].as_str() == Some(name)
+                                || tf["aliases"]
+                                    .as_array()
+                                    .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(name)))
+                        };
+                        if let Some(tf) = fields(&t).into_iter().find(matches) {
+                            let child = if path.is_empty() {
+                                name.to_string()
+                            } else {
+                                format!("{path}.{name}")
+                            };
+                            check_wide_decimal_scales(&wf["type"], &tf["type"], &child)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Batch coercion: arrow-avro's batch -> streamling's target Arrow schema.
 // ---------------------------------------------------------------------------
@@ -549,6 +628,10 @@ pub struct ConfluentAvroDecoder {
     store: SchemaStore,
     reader_schema_json: Option<String>,
     target_schema: Option<SchemaRef>,
+    /// The Avro schema `target_schema` was derived from (the reader, else the first writer),
+    /// before wide decimals were stripped: every writer's wide-decimal scales are checked against
+    /// it (see [`check_wide_decimal_scales`]).
+    target_avro: Option<Json>,
     /// When a writer schema's root is a `["null", record]`-style union (the Debezium/Confluent
     /// convention), arrow-avro can't build a decoder for the union root, so we register the
     /// unwrapped record and strip the leading union-branch varint from each body. This maps each
@@ -669,6 +752,7 @@ impl ConfluentAvroDecoder {
             store: SchemaStore::new_with_type(FingerprintAlgorithm::Id),
             reader_schema_json: None,
             target_schema: None,
+            target_avro: None,
             union_record_indices: HashMap::new(),
             active_writer_id: None,
             pending: Vec::new(),
@@ -707,6 +791,10 @@ impl ConfluentAvroDecoder {
         self.reader_full_name = record_full_name(&record_json);
         self.reader_schema_json = Some(record_json);
         self.target_schema = Some(convert_avro_schema_to_arrow(reader.clone()));
+        self.target_avro = Some(
+            serde_json::from_str(&reader_json)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+        );
         self.decoder = None;
         Ok(self)
     }
@@ -715,10 +803,17 @@ impl ConfluentAvroDecoder {
     /// If no target schema has been established yet, it is derived from this writer schema.
     pub fn register_writer_schema(&mut self, id: u32, writer_json: &str) -> Result<()> {
         let (record_json, union_idx) = prepare_arrow_avro_schema(writer_json)?;
-        if self.target_schema.is_none() {
-            let parsed = ApacheAvroSchema::parse_str(writer_json)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            self.target_schema = Some(convert_avro_schema_to_arrow(parsed));
+        let writer: Json = serde_json::from_str(writer_json)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        match &self.target_avro {
+            Some(target) => check_wide_decimal_scales(&writer, target, "")
+                .map_err(|e| DataFusionError::Plan(format!("Avro writer schema {id}: {e}")))?,
+            None => {
+                let parsed = ApacheAvroSchema::parse_str(writer_json)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                self.target_schema = Some(convert_avro_schema_to_arrow(parsed));
+                self.target_avro = Some(writer);
+            }
         }
         // If this writer's top-level record name differs from the reader's, remember it so the
         // reader schema can claim it as an alias when the decoder is (re)built — otherwise
@@ -1169,6 +1264,45 @@ mod tests {
         f.extend_from_slice(&id.to_be_bytes());
         f.extend_from_slice(body);
         f
+    }
+
+    // A wide decimal is decoded at the target's scale (its logicalType is stripped before
+    // arrow-avro sees it), so a writer whose scale differs would shift every value by a power of
+    // ten. Registration must refuse it, at any depth, with or without a reader schema.
+    #[test]
+    fn wide_decimal_scale_drift_is_refused_at_registration() {
+        let schema = |scale: u32| {
+            format!(
+                r#"{{"type":"record","name":"R","fields":[{{"name":"m","type":{{"type":"map","values":{{"type":"array","items":["null",{{"type":"bytes","logicalType":"decimal","precision":78,"scale":{scale}}}]}}}}}}]}}"#
+            )
+        };
+        let reader = AvroWriterSchema::parse_str(&schema(2)).unwrap();
+        let mut with_reader = ConfluentAvroDecoder::new()
+            .with_reader_schema(&reader)
+            .unwrap();
+        with_reader.register_writer_schema(1, &schema(2)).unwrap();
+        let err = with_reader
+            .register_writer_schema(2, &schema(0))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("m{}[]") && err.contains("scale 0") && err.contains("scale 2"),
+            "{err}"
+        );
+
+        let mut writer_only = ConfluentAvroDecoder::new();
+        writer_only.register_writer_schema(1, &schema(2)).unwrap();
+        assert!(writer_only.register_writer_schema(2, &schema(0)).is_err());
+
+        // Narrow decimals resolve inside arrow-avro, which checks them itself.
+        let narrow = |scale: u32| {
+            format!(
+                r#"{{"type":"record","name":"R","fields":[{{"name":"d","type":{{"type":"bytes","logicalType":"decimal","precision":20,"scale":{scale}}}}}]}}"#
+            )
+        };
+        let mut narrow_only = ConfluentAvroDecoder::new();
+        narrow_only.register_writer_schema(1, &narrow(2)).unwrap();
+        narrow_only.register_writer_schema(2, &narrow(0)).unwrap();
     }
 
     #[test]

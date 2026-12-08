@@ -754,62 +754,76 @@ fn nested_decimal_arb_column(
     positional_reader_layout(&field, &array).map_err(DataFusionError::from)
 }
 
-/// The character a backslash escape in a quoted ClickHouse identifier
-/// stands for, `chars` positioned after the backslash: `\b \f \n \r \t
-/// \0 \a \v`, `\xHH`, and any other character for itself (ClickHouse's
-/// `parseComplexEscapeSequence`). `None` for a truncated or invalid escape,
-/// and for `\xHH` above `7F`, a raw byte this `String` cannot hold.
-fn clickhouse_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<char> {
-    Some(match chars.next()? {
+/// Appends what a backslash escape in a quoted ClickHouse identifier
+/// stands for, `chars` positioned after the backslash, as ClickHouse 24.8's
+/// `parseComplexEscapeSequence` decodes it: `\xHH` is that byte, `\N` is
+/// nothing, `\a \b \e \f \n \r \t \v \0` are control characters, `\\ \' \"
+/// \` \/ \=` are the character, and any other escape keeps its backslash.
+/// `None` for a truncated or invalid escape, and for `\xHH` above `7F`, half
+/// of a UTF-8 sequence that this `String` cannot hold.
+fn clickhouse_escape(chars: &mut std::str::Chars<'_>, out: &mut String) -> Option<()> {
+    let decoded = match chars.next()? {
+        'x' => {
+            let hex: String = [chars.next()?, chars.next()?].iter().collect();
+            char::from(u8::from_str_radix(&hex, 16).ok().filter(u8::is_ascii)?)
+        }
+        'N' => return Some(()),
+        'a' => '\u{7}',
         'b' => '\u{8}',
+        'e' => '\u{1b}',
         'f' => '\u{c}',
         'n' => '\n',
         'r' => '\r',
         't' => '\t',
-        '0' => '\0',
-        'a' => '\u{7}',
         'v' => '\u{b}',
-        'x' => {
-            let hex: String = [chars.next()?, chars.next()?].iter().collect();
-            // A byte above 0x7F is half of a UTF-8 sequence, not a character.
-            char::from(u8::from_str_radix(&hex, 16).ok().filter(u8::is_ascii)?)
+        '0' => '\0',
+        other => {
+            if !matches!(other, '\\' | '\'' | '"' | '`' | '/' | '=') {
+                out.push('\\');
+            }
+            other
         }
-        other => other,
-    })
+    };
+    out.push(decoded);
+    Some(())
+}
+
+/// Reads a ClickHouse quoted name, `chars` positioned after the opening
+/// `quote`, through the closing one: a doubled quote is one quote and a
+/// backslash starts an escape (see [`clickhouse_escape`]). `None` when the
+/// name is not closed or holds an invalid escape.
+fn clickhouse_quoted(chars: &mut std::str::Chars<'_>, quote: char) -> Option<String> {
+    let mut name = String::new();
+    loop {
+        match chars.next()? {
+            '\\' => clickhouse_escape(chars, &mut name)?,
+            c if c == quote && chars.as_str().starts_with(quote) => {
+                chars.next();
+                name.push(quote);
+            }
+            c if c == quote => return Some(name),
+            c => name.push(c),
+        }
+    }
 }
 
 /// `[database.]table` of a ClickHouse table reference as ClickHouse parses
-/// it: each part bare, or quoted in backticks or double quotes (a doubled
-/// quote is one quote, a backslash starts an escape, see
-/// [`clickhouse_escape`]). `None` for any other shape.
+/// it: each part bare, or quoted in backticks or double quotes (see
+/// [`clickhouse_quoted`]). `None` for any other shape.
 fn clickhouse_table_reference(reference: &str) -> Option<(Option<String>, String)> {
-    let mut chars = reference.trim().chars().peekable();
+    let mut chars = reference.trim().chars();
     let mut parts = Vec::new();
     loop {
-        let part = match *chars.peek()? {
+        let part = match chars.as_str().chars().next()? {
             quote @ ('`' | '"') => {
                 chars.next();
-                let mut part = String::new();
-                loop {
-                    match chars.next()? {
-                        '\\' => part.push(clickhouse_escape(&mut chars)?),
-                        c if c == quote && chars.peek() == Some(&quote) => {
-                            chars.next();
-                            part.push(quote);
-                        }
-                        c if c == quote => break,
-                        c => part.push(c),
-                    }
-                }
-                part
+                clickhouse_quoted(&mut chars, quote)?
             }
             _ => {
-                let mut part = String::new();
-                while let Some(&c) = chars.peek().filter(|&&c| c != '.') {
-                    part.push(c);
-                    chars.next();
-                }
-                part.trim().to_string()
+                let rest = chars.as_str();
+                let end = rest.find('.').unwrap_or(rest.len());
+                chars = rest[end..].chars();
+                rest[..end].trim().to_string()
             }
         };
         parts.push(part);
@@ -1063,33 +1077,18 @@ fn nested_leaf_mismatch(
 /// that is not a bare identifier); `None` for an unnamed element (`Type`).
 fn split_tuple_element(element: &str) -> Option<(String, &str)> {
     let element = element.trim();
-    let mut chars = element.char_indices().peekable();
-    let (name, rest_at) = match chars.peek()?.1 {
-        quote @ ('`' | '"') => {
-            chars.next();
-            let mut name = String::new();
-            loop {
-                match chars.next()? {
-                    (_, '\\') => name.push(chars.next()?.1),
-                    (_, c) if c == quote && chars.peek().map(|&(_, n)| n) == Some(quote) => {
-                        chars.next();
-                        name.push(quote);
-                    }
-                    (i, c) if c == quote => break (name, i + c.len_utf8()),
-                    (_, c) => name.push(c),
-                }
-            }
-        }
+    let mut chars = element.chars();
+    let (name, ty) = match chars.next()? {
+        quote @ ('`' | '"') => (clickhouse_quoted(&mut chars, quote)?, chars.as_str()),
         _ => {
-            let end = element.find(char::is_whitespace)?;
-            let name = &element[..end];
+            let (name, ty) = element.split_once(char::is_whitespace)?;
             if name.contains('(') {
                 return None;
             }
-            (name.to_string(), end)
+            (name.to_string(), ty)
         }
     };
-    let ty = element[rest_at..].trim();
+    let ty = ty.trim();
     (!ty.is_empty()).then_some((name, ty))
 }
 
@@ -1106,7 +1105,8 @@ fn peel_clickhouse_wrappers(ch_type: &str) -> &str {
 }
 
 /// The top-level, comma-separated arguments of `ch_type` when it is
-/// `constructor(...)`, trimmed; `None` for any other type.
+/// `constructor(...)`, trimmed; `None` for any other type. Commas and
+/// parentheses inside a string literal or a quoted name do not count.
 fn clickhouse_type_args<'a>(ch_type: &'a str, constructor: &str) -> Option<Vec<&'a str>> {
     let inner = ch_type
         .trim()
@@ -1115,17 +1115,30 @@ fn clickhouse_type_args<'a>(ch_type: &'a str, constructor: &str) -> Option<Vec<&
         .strip_prefix('(')?
         .strip_suffix(')')?;
     let mut args = Vec::new();
-    let (mut depth, mut quoted, mut start) = (0_i32, false, 0);
-    for (i, c) in inner.char_indices() {
-        match c {
-            '\'' => quoted = !quoted,
-            '(' if !quoted => depth += 1,
-            ')' if !quoted => depth -= 1,
-            ',' if !quoted && depth == 0 => {
+    let (mut depth, mut quote, mut start) = (0_i32, None, 0);
+    let mut chars = inner.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match (quote, c) {
+            // An escape or a doubled quote leaves the quoted text open.
+            (Some(_), '\\') => {
+                chars.next();
+            }
+            (Some(q), c) if c == q => {
+                if inner[i + 1..].starts_with(q) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            }
+            (Some(_), _) => {}
+            (None, '\'' | '`' | '"') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth -= 1,
+            (None, ',') if depth == 0 => {
                 args.push(inner[start..i].trim());
                 start = i + 1;
             }
-            _ => {}
+            (None, _) => {}
         }
     }
     args.push(inner[start..].trim());
@@ -9504,6 +9517,37 @@ mod nested_decimal_arb_tests {
             .to_string();
         assert!(err.contains("`wide.item.amt`"), "{err}");
         assert!(err.contains("`Float64`"), "{err}");
+
+        // A quoted element name may hold the separators of the type grammar.
+        let item = Arc::new(Field::new(
+            "item",
+            DataType::Struct(
+                vec![Arc::new(
+                    DecimalArbType::field("amount,usd", 100, 18, true).unwrap(),
+                )]
+                .into(),
+            ),
+            true,
+        ));
+        let input = Schema::new(vec![Field::new("wide", DataType::List(item), true)]);
+        let wire = ClickHouseClient::normalize_sink_schema(
+            &nested_decimal_arb_schema_for_clickhouse(&input, Some(&directives)).unwrap(),
+            None,
+        );
+        let check = |ty: &str| {
+            check_nested_leaves_against_table(
+                &wire,
+                &nested_decimal_arb_column_names(&input),
+                Some(&[("wide".to_string(), ty.to_string())]),
+            )
+        };
+        check("Array(Tuple(`amount,usd` String))").unwrap();
+        check(r#"Array(Tuple("amount,usd" Nullable(String)))"#).unwrap();
+        assert!(check("Array(Tuple(`amount,usd` Float64))").is_err());
+        assert_eq!(
+            clickhouse_type_args(r"Tuple(`a\`,)` String, `b``,` Int8)", "Tuple"),
+            Some(vec![r"`a\`,)` String", "`b``,` Int8"])
+        );
     }
 
     /// ClickHouse quotes a tuple element name that is not a bare identifier;
@@ -9590,6 +9634,10 @@ mod nested_decimal_arb_tests {
             Some((None, "events\treplay".to_string()))
         );
         assert_eq!(parts(r"`a\x41\n\\`"), Some((None, "aA\n\\".to_string())));
+        assert_eq!(parts(r"`a\%b`"), Some((None, r"a\%b".to_string())));
+        assert_eq!(parts(r"`a\Nb`"), Some((None, "ab".to_string())));
+        assert_eq!(parts(r"`a\eb`"), Some((None, "a\u{1b}b".to_string())));
+        assert_eq!(parts(r"`a\éb`"), Some((None, r"a\éb".to_string())));
         assert_eq!(parts(r"`a\xZZ`"), None);
         assert_eq!(parts(r"`a\xC3`"), None);
         assert_eq!(parts("a.b.c"), None);

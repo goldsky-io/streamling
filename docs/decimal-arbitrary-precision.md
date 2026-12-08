@@ -247,7 +247,10 @@ pipeline against this list before upgrading.
   text.
 - ClickHouse tables: `UInt256` / `Int256` columns receive the same 32
   little-endian bytes; existing tables need no DDL change.
-- The Avro *source*: `decimal(p, s)` fields decode as before.
+- The Avro *source*: `decimal(p, s)` fields decode as before, except that
+  a writer schema that declares a `p > 76` decimal at a different scale
+  than the reader schema (or, without one, the first writer schema) is
+  refused instead of being read at the wrong scale.
 - Plain-operator SQL (`a + b`, comparisons, `CAST(… AS TEXT)`,
   `CAST(… AS DECIMAL(78, 0))`).
 - Pipeline state checkpoints (source offsets).
