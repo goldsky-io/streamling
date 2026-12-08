@@ -83,6 +83,10 @@ impl JsonStringFunc {
             .first()
             .map(|f| f.metadata().clone())
             .unwrap_or_default();
+        let column = args
+            .arg_fields
+            .first()
+            .map_or("argument", |f| f.name().as_str());
         let field = Field::new("v", array.data_type().clone(), true).with_metadata(metadata);
         let schema = Arc::new(Schema::new(vec![field]));
         let converter = FromArrowToJsonConverter::new().with_compact_decimals(compact_decimals);
@@ -97,6 +101,7 @@ impl JsonStringFunc {
             }
             let json_obj = String::from_utf8(row_bytes.clone())
                 .map_err(|e| streamling_user_err!("Invalid UTF8 in JSON: {}", e))?;
+            reject_repeated_keys(&json_obj, column)?;
             let v: serde_json::Value = serde_json::from_str(&json_obj)
                 .map_err(|e| streamling_user_err!("Failed to parse JSON: {}", e))?;
             let Some(value) = v.get("v") else {
@@ -107,6 +112,89 @@ impl JsonStringFunc {
 
         Ok(ColumnarValue::Array(Arc::new(builder.finish())))
     }
+}
+
+/// Fails on a JSON object in `row` (one `{"v": ..}` row of the converter)
+/// that repeats a key: an Arrow map may, but a JSON object read back (and a
+/// Postgres JSONB value) keeps only the last value, so writing it would drop
+/// the others without an error. The error names `column` and the key's path.
+fn reject_repeated_keys(row: &str, column: &str) -> Result<()> {
+    use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
+
+    struct Check(String);
+    impl<'de> DeserializeSeed<'de> for Check {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(
+            self,
+            d: D,
+        ) -> std::result::Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Check {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON value")
+        }
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E>(self, _: &str) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E>(self) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+            let mut i = 0;
+            while seq
+                .next_element_seed(Check(format!("{}[{i}]", self.0)))?
+                .is_some()
+            {
+                i += 1;
+            }
+            Ok(())
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+            let mut seen = std::collections::HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let path = format!("{}.{key}", self.0);
+                if !seen.contains(&key) {
+                    seen.insert(key);
+                } else {
+                    // Object path and key, split by a unit separator.
+                    return Err(A::Error::custom(format!("{}\u{1f}{key}", self.0)));
+                }
+                map.next_value_seed(Check(path))?;
+            }
+            Ok(())
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(row);
+    Check(String::new()).deserialize(&mut de).map_err(|e| {
+        let message = e.to_string();
+        let Some((path, key)) = message.split_once('\u{1f}') else {
+            return streamling_err!("unreadable JSON row from the converter: {message}").into();
+        };
+        let key = key.split(" at line").next().unwrap_or(key);
+        // The converter wraps the value as `{"v": ..}`: drop that step.
+        let path = path.strip_prefix(".v").unwrap_or(path);
+        streamling_user_err!(
+            "`{column}{path}` repeats key \"{key}\" in one row; a JSON object holds one \
+             value per key, so the earlier values would be lost"
+        )
+        .into()
+    })
 }
 
 impl ScalarUDFImpl for JsonStringFunc {

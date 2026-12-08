@@ -986,16 +986,13 @@ fn nested_leaf_mismatch(
             let Some(elements) = clickhouse_type_args(ch_type, "Tuple") else {
                 return report();
             };
-            let named: Vec<(&str, &str)> = elements
+            let named: Vec<(String, &str)> = elements
                 .iter()
-                .filter_map(|e| {
-                    let (name, ty) = e.split_once(char::is_whitespace)?;
-                    (!name.contains('(')).then(|| (name.trim_matches('`'), ty.trim()))
-                })
+                .filter_map(|e| split_tuple_element(e))
                 .collect();
             children.iter().enumerate().find_map(|(i, c)| {
                 let ty = if named.len() == elements.len() {
-                    named.iter().find(|(n, _)| *n == c.name()).map(|(_, t)| *t)
+                    named.iter().find(|(n, _)| n == c.name()).map(|(_, t)| *t)
                 } else {
                     elements.get(i).copied()
                 };
@@ -1025,6 +1022,41 @@ fn nested_leaf_mismatch(
         }
         _ => report(),
     }
+}
+
+/// `(name, type)` of a named tuple element (`name Type`, the name bare or
+/// quoted in backticks or double quotes, which ClickHouse uses for a name
+/// that is not a bare identifier); `None` for an unnamed element (`Type`).
+fn split_tuple_element(element: &str) -> Option<(String, &str)> {
+    let element = element.trim();
+    let mut chars = element.char_indices().peekable();
+    let (name, rest_at) = match chars.peek()?.1 {
+        quote @ ('`' | '"') => {
+            chars.next();
+            let mut name = String::new();
+            loop {
+                match chars.next()? {
+                    (_, '\\') => name.push(chars.next()?.1),
+                    (_, c) if c == quote && chars.peek().map(|&(_, n)| n) == Some(quote) => {
+                        chars.next();
+                        name.push(quote);
+                    }
+                    (i, c) if c == quote => break (name, i + c.len_utf8()),
+                    (_, c) => name.push(c),
+                }
+            }
+        }
+        _ => {
+            let end = element.find(char::is_whitespace)?;
+            let name = &element[..end];
+            if name.contains('(') {
+                return None;
+            }
+            (name.to_string(), end)
+        }
+    };
+    let ty = element[rest_at..].trim();
+    (!ty.is_empty()).then_some((name, ty))
 }
 
 /// `ch_type` without its `Nullable(...)` / `LowCardinality(...)` wrappers.
@@ -9398,6 +9430,45 @@ mod nested_decimal_arb_tests {
             .to_string();
         assert!(err.contains("traces"), "{err}");
         check_nested_leaves_against_table(&schema, &[], None).unwrap();
+    }
+
+    /// ClickHouse quotes a tuple element name that is not a bare identifier;
+    /// the element's name and type split outside the quotes.
+    #[test]
+    fn quoted_tuple_element_names_pair_with_struct_fields() {
+        let item = Arc::new(Field::new(
+            "item",
+            DataType::Struct(vec![hinted("amount usd", NativeIntKind::U256)].into()),
+            true,
+        ));
+        let input = Schema::new(vec![Field::new("t", DataType::List(item), true)]);
+        let columns = nested_decimal_arb_column_names(&input);
+        let wire = ClickHouseClient::normalize_sink_schema(
+            &nested_decimal_arb_schema_for_clickhouse(&input, None).unwrap(),
+            None,
+        );
+        let check = |ty: &str| {
+            check_nested_leaves_against_table(
+                &wire,
+                &columns,
+                Some(&[("t".to_string(), ty.to_string())]),
+            )
+        };
+        check("Array(Tuple(`amount usd` UInt256))").unwrap();
+        check("Array(Tuple(`amount usd` Nullable(UInt256)))").unwrap();
+        let err = check("Array(Tuple(`amount usd` Int256))")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`t.item.amount usd`"), "{err}");
+        assert_eq!(
+            split_tuple_element("`a``b c` Nullable(Int64)"),
+            Some(("a`b c".to_string(), "Nullable(Int64)"))
+        );
+        assert_eq!(split_tuple_element("Nullable(Int64)"), None);
+        assert_eq!(
+            split_tuple_element("id DateTime64(3, 'UTC')"),
+            Some(("id".to_string(), "DateTime64(3, 'UTC')"))
+        );
     }
 
     /// Column names come back verbatim, so a quoted column whose name ends in

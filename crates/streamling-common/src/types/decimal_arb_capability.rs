@@ -570,6 +570,25 @@ pub fn validate_pipeline_decimal_arb(
                 continue;
             }
             let nested = i >= top_level;
+            // The Postgres projection converts plain decimal_arb columns
+            // only; an encoded one would reach the binder as it is.
+            if !nested
+                && kind == ConnectorKind::Postgres
+                && crate::formats::decimal_arb_text::is_encoded_decimal_arb_field(field)
+            {
+                errors.push(config_load_error(
+                    &path,
+                    kind,
+                    precision,
+                    scale,
+                    &format!(
+                        "Postgres writes plain decimal_arb columns only; this column is \
+                         encoded as {}. Decode it in a transform.",
+                        field.data_type()
+                    ),
+                ));
+                continue;
+            }
             if nested && kind == ConnectorKind::Postgres {
                 // Postgres JSON-encodes only these top-level layouts
                 // (`postgres/projection.rs`); a column of any other layout is
@@ -1356,6 +1375,34 @@ mod tests {
         for field in accepted {
             let schema = Schema::new(vec![field]);
             assert!(validate_pipeline_decimal_arb(&schema, ConnectorKind::Postgres, &[]).is_ok());
+        }
+    }
+
+    #[test]
+    fn postgres_rejects_top_level_encoded_decimal_arb() {
+        use std::sync::Arc;
+        // The Postgres projection converts plain decimal_arb columns only; a
+        // dictionary- or run-end-encoded one reached the binder as it was,
+        // which rejects it on the first non-null value.
+        let meta = DecimalArbType::field("amt", 30, 2, true)
+            .unwrap()
+            .metadata()
+            .clone();
+        for dt in [
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::LargeBinary)),
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                Arc::new(DecimalArbType::field("values", 30, 2, true).unwrap()),
+            ),
+        ] {
+            let field = Field::new("amt", dt.clone(), true).with_metadata(meta.clone());
+            let errs = validate_pipeline_decimal_arb(
+                &Schema::new(vec![field]),
+                ConnectorKind::Postgres,
+                &[],
+            )
+            .expect_err(&format!("{dt} accepted"));
+            assert!(format!("{errs}").contains("encoded"), "{errs}");
         }
     }
 

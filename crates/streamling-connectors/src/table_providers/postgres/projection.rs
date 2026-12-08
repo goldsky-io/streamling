@@ -152,4 +152,55 @@ mod tests {
         assert_eq!(text.value(0), format!("[\"{wide_digits}\"]"));
         assert_eq!(text.value(1), "[]");
     }
+
+    /// A JSON object, and so JSONB, holds one value per key; an Arrow map
+    /// may repeat a key. Keeping the last value would drop the others
+    /// without an error, so the projection fails and names the map.
+    #[tokio::test]
+    async fn repeated_map_keys_fail_instead_of_dropping_values() {
+        use arrow::array::{MapArray, StructArray};
+        let value = Arc::new(DecimalArbType::field("value", 1200, 0, true).unwrap());
+        let mut builder = DecimalArbArrayBuilder::with_capacity(2, "value", 1200, 0).unwrap();
+        builder.append_str("1").unwrap();
+        builder.append_str("2").unwrap();
+        let (raw, _, _) = builder.finish().into_inner();
+        let kv = vec![
+            Arc::new(Field::new("key", DataType::Utf8, false)),
+            Arc::clone(&value),
+        ];
+        let entries = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(kv.clone().into()),
+            false,
+        ));
+        let map = MapArray::try_new(
+            Arc::clone(&entries),
+            OffsetBuffer::new(vec![0, 2].into()),
+            StructArray::try_new(
+                kv.into(),
+                vec![Arc::new(StringArray::from(vec!["a", "a"])), Arc::new(raw)],
+                None,
+            )
+            .unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "m",
+            DataType::Map(entries, false),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(map)]).unwrap();
+        let ctx = SessionContext::new();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(&schema), None).unwrap();
+        let plan = build_projection_for_postgres(&ctx.state(), input, &schema, false).unwrap();
+        let err = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("\"a\""), "{err}");
+        assert!(err.contains("`m`"), "{err}");
+    }
 }
