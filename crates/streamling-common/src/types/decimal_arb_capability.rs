@@ -260,7 +260,7 @@ pub fn capability_for_decimal_arb(
 /// - **Postgres**: a top-level Struct / List / LargeList / FixedSizeList / Map
 ///   column is written as JSONB text, where a nested leaf is a decimal string
 ///   of any precision, so `NUMERIC`'s precision cap does not apply to it. The
-///   validator applies that cap to leaves under any other top-level layout.
+///   validator rejects leaves under any other top-level layout.
 pub fn capability_for_nested_decimal_arb(
     kind: ConnectorKind,
     precision: u32,
@@ -569,35 +569,39 @@ pub fn validate_pipeline_decimal_arb(
                 ));
                 continue;
             }
-            // Postgres JSON-encodes only these top-level layouts
-            // (`postgres/projection.rs`); a leaf under any other reaches
-            // NUMERIC, whose cap then applies.
-            let nested = i >= top_level
-                && (!matches!(kind, ConnectorKind::Postgres)
-                    || matches!(
-                        field.data_type(),
-                        arrow_schema::DataType::Struct(_)
-                            | arrow_schema::DataType::List(_)
-                            | arrow_schema::DataType::LargeList(_)
-                            | arrow_schema::DataType::FixedSizeList(_, _)
-                            | arrow_schema::DataType::Map(_, _)
-                    ));
-            if nested
-                && kind == ConnectorKind::Postgres
-                && let Some(map_path) = map_with_non_string_keys(field.data_type(), field.name())
-            {
-                errors.push(config_load_error(
-                    &path,
-                    kind,
-                    precision,
-                    scale,
-                    &format!(
-                        "the column is written as JSONB, but map `{map_path}` has non-string \
+            let nested = i >= top_level;
+            if nested && kind == ConnectorKind::Postgres {
+                // Postgres JSON-encodes only these top-level layouts
+                // (`postgres/projection.rs`); a column of any other layout is
+                // bound as it is, which no Postgres type accepts.
+                let jsonb = matches!(
+                    field.data_type(),
+                    arrow_schema::DataType::Struct(_)
+                        | arrow_schema::DataType::List(_)
+                        | arrow_schema::DataType::LargeList(_)
+                        | arrow_schema::DataType::FixedSizeList(_, _)
+                        | arrow_schema::DataType::Map(_, _)
+                );
+                let reason = if !jsonb {
+                    Some(format!(
+                        "Postgres writes only Struct, List, LargeList, FixedSizeList and Map \
+                         columns holding decimal_arb, as JSONB; this column is {}. Cast it to \
+                         one of those layouts in a transform.",
+                        field.data_type()
+                    ))
+                } else {
+                    map_with_non_string_keys(field.data_type(), field.name()).map(|map_path| {
+                        format!(
+                            "the column is written as JSONB, but map `{map_path}` has non-string \
                              keys, which JSON cannot encode. Cast its keys to strings in a \
                              transform."
-                    ),
-                ));
-                continue;
+                        )
+                    })
+                };
+                if let Some(reason) = reason {
+                    errors.push(config_load_error(&path, kind, precision, scale, &reason));
+                    continue;
+                }
             }
             let capability = if nested {
                 capability_for_nested_decimal_arb(kind, precision, scale, coerce_to_string, hint)
@@ -1314,12 +1318,12 @@ mod tests {
     }
 
     #[test]
-    fn postgres_caps_nested_leaves_outside_the_jsonb_layouts() {
+    fn postgres_rejects_nested_leaves_outside_the_jsonb_layouts() {
         use std::sync::Arc;
         // Postgres JSON-encodes only top-level Struct / List / LargeList /
-        // FixedSizeList / Map columns; a leaf under any other layout reaches
-        // NUMERIC, so its cap applies at config load, not on every batch.
-        let leaf = || Arc::new(DecimalArbType::field("amt", 1200, 0, true).unwrap());
+        // FixedSizeList / Map columns; a column of any other layout is bound
+        // as it is, which no Postgres type accepts, whatever the precision.
+        let leaf = || Arc::new(DecimalArbType::field("amt", 30, 2, true).unwrap());
         let list = || DataType::List(leaf());
         let rejected = [
             Field::new("c", DataType::ListView(leaf()), true),
@@ -1341,10 +1345,9 @@ mod tests {
         for field in rejected {
             let dt = field.data_type().clone();
             let schema = Schema::new(vec![field]);
-            assert!(
-                validate_pipeline_decimal_arb(&schema, ConnectorKind::Postgres, &[]).is_err(),
-                "{dt} accepted"
-            );
+            let errs = validate_pipeline_decimal_arb(&schema, ConnectorKind::Postgres, &[])
+                .expect_err(&format!("{dt} accepted"));
+            assert!(format!("{errs}").contains("JSONB"), "{errs}");
         }
         let accepted = [
             Field::new("c", list(), true),

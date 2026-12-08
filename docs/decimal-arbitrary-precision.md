@@ -157,8 +157,7 @@ The sink converts only columns that the destination table contains.
 Nested range errors name the leaf path without an element index.
 
 Postgres writes nested decimals as exact strings inside JSONB for top-level Struct, List, LargeList, FixedSizeList, and Map columns.
-Other top-level layouts keep the NUMERIC precision limit of 1,000 digits.
-Postgres rejects wider leaves in those layouts at startup.
+Postgres rejects nested decimals under any other top-level layout at startup, and under a map whose keys are not strings.
 
 Kafka Avro writes dictionary columns with nullable schemas because dictionary values can be null even when their Arrow field is non-nullable.
 The encoder returns cast errors with column paths instead of panicking.
