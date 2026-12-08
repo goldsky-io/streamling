@@ -14,7 +14,6 @@ too_many_arguments = "allow"
 # Internal dependencies
 streamling-core = { workspace = true }
 streamling-config = { workspace = true }
-streamling-plugin = { workspace = true }
 streamling-state = { workspace = true }
 
 # Core DataFusion ecosystem

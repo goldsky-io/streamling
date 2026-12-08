@@ -31,11 +31,19 @@ use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use streamling_config::ExternalHttpHandlerConfig;
 use streamling_plugin::egress_guard::{EgressGuard, find_refusal};
 use tracing::{debug, warn};
 
 use crate::telemetry::recorder::get_metrics_recorder;
 use crate::telemetry::task_wait::TaskWaitMeter;
+
+/// The guard configured for external HTTP handlers, if enabled.
+pub fn egress_guard_from_config(config: &ExternalHttpHandlerConfig) -> Option<EgressGuard> {
+    config
+        .block_private_destinations
+        .then(|| EgressGuard::new(&config.allowed_private_hosts))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 pub struct ExternalHandlerConfig {
@@ -874,6 +882,23 @@ mod tests {
 
     const DEFAULT_TRIGGER_MAX_COUNT: u32 = 2000;
     const DEFAULT_OPERATOR_TIMEOUT_SEC: u32 = 300;
+
+    #[test]
+    fn egress_guard_from_config_is_disabled_by_default() {
+        let mut config = ExternalHttpHandlerConfig {
+            trigger_max_count: 1,
+            operator_timeout_sec: 1,
+            buffer_size: 1,
+            block_private_destinations: false,
+            allowed_private_hosts: vec!["a.example".to_string()],
+        };
+        assert_eq!(egress_guard_from_config(&config), None);
+        config.block_private_destinations = true;
+        assert_eq!(
+            egress_guard_from_config(&config),
+            Some(EgressGuard::new(["a.example"]))
+        );
+    }
 
     #[test]
     fn test_apply_schema_overrides() {
