@@ -748,6 +748,56 @@ fn nested_decimal_arb_column(
     positional_reader_layout(&field, &array).map_err(DataFusionError::from)
 }
 
+/// `[database.]table` of a ClickHouse table reference as ClickHouse parses
+/// it: each part bare, or quoted in backticks or double quotes (a backslash
+/// escapes the next character, a doubled quote is one quote). `None` for any
+/// other shape.
+fn clickhouse_table_reference(reference: &str) -> Option<(Option<String>, String)> {
+    let mut chars = reference.trim().chars().peekable();
+    let mut parts = Vec::new();
+    loop {
+        let part = match *chars.peek()? {
+            quote @ ('`' | '"') => {
+                chars.next();
+                let mut part = String::new();
+                loop {
+                    match chars.next()? {
+                        '\\' => part.push(chars.next()?),
+                        c if c == quote && chars.peek() == Some(&quote) => {
+                            chars.next();
+                            part.push(quote);
+                        }
+                        c if c == quote => break,
+                        c => part.push(c),
+                    }
+                }
+                part
+            }
+            _ => {
+                let mut part = String::new();
+                while let Some(&c) = chars.peek().filter(|&&c| c != '.') {
+                    part.push(c);
+                    chars.next();
+                }
+                part.trim().to_string()
+            }
+        };
+        parts.push(part);
+        match chars.next() {
+            None => break,
+            Some('.') => continue,
+            Some(_) => return None,
+        }
+    }
+    match <[String; 2]>::try_from(parts) {
+        Ok([database, table]) => Some((Some(database), table)),
+        Err(parts) => match <[String; 1]>::try_from(parts) {
+            Ok([table]) => Some((None, table)),
+            Err(_) => None,
+        },
+    }
+}
+
 /// Reject a nested `UInt256` / `Int256` leaf of the sink's wire schema
 /// (`wire`, see [`nested_decimal_arb_schema_for_clickhouse`]) whose column in
 /// the live table (`live`: name and ClickHouse type) declares any other type
@@ -3162,15 +3212,31 @@ impl ClickHouseClient {
         })
     }
 
-    /// List the columns of a live table: name and ClickHouse type, in table
-    /// order. `DESCRIBE TABLE` resolves `table_name` exactly as the sink's
-    /// `INSERT INTO` does (a quoted ``db.`trace-events` `` included), and it
-    /// lists MATERIALIZED and ALIAS columns, which `SELECT *` omits.
+    /// List the columns of a live table from `system.columns`: name and
+    /// ClickHouse type (canonical spelling), in table order. `table_name` is
+    /// the SQL reference the sink's `INSERT INTO` uses; its database and
+    /// table are unquoted first (see [`clickhouse_table_reference`]), since
+    /// `system.columns` stores them unquoted. `system.columns` checks access
+    /// per column, so a reader granted only some columns still lists them.
     pub async fn fetch_table_columns(
         &self,
         table_name: &str,
     ) -> streamling_core::error::Result<Vec<(String, String)>> {
-        let query = format!("DESCRIBE TABLE {table_name} FORMAT TabSeparated");
+        let (database, table) = clickhouse_table_reference(table_name).ok_or_else(|| {
+            streamling_core::streamling_err!(
+                "cannot parse ClickHouse table reference '{table_name}' as [database.]table"
+            )
+        })?;
+        let literal = |v: &str| format!("'{}'", v.replace('\\', "\\\\").replace('\'', "\\'"));
+        let database_expr = database
+            .as_deref()
+            .map_or_else(|| "currentDatabase()".to_string(), literal);
+        let query = format!(
+            "SELECT name, type FROM system.columns WHERE database = {} AND table = {} \
+             ORDER BY position FORMAT TabSeparated",
+            database_expr,
+            literal(&table)
+        );
         let response_result = self.send_query(reqwest::Method::GET, &query).await;
         let bytes = self
             .process_http_response(response_result, &query, "table columns")
@@ -3186,8 +3252,8 @@ impl ClickHouseClient {
                 body.lines().next().unwrap_or_default()
             ));
         }
-        // TabSeparated escapes tabs inside a value, so the first two fields
-        // are the name and the type (the rest: default, comment, codec, TTL).
+        // TabSeparated escapes tabs inside a value, so the first tab
+        // separates name from type.
         Ok(body
             .lines()
             .filter_map(|l| {
@@ -9209,6 +9275,29 @@ mod nested_decimal_arb_tests {
             None,
         );
         check_nested_native_ints_against_table(&bare, None).unwrap_err();
+    }
+
+    /// The column listing looks a table up by its database and name as
+    /// stored, so a quoted reference is unquoted the way ClickHouse parses it.
+    #[test]
+    fn table_references_split_into_unquoted_database_and_table() {
+        let parts = |r: &str| clickhouse_table_reference(r);
+        assert_eq!(parts("events"), Some((None, "events".to_string())));
+        assert_eq!(
+            parts("analytics.events"),
+            Some((Some("analytics".to_string()), "events".to_string()))
+        );
+        assert_eq!(
+            parts("analytics.`trace-events`"),
+            Some((Some("analytics".to_string()), "trace-events".to_string()))
+        );
+        assert_eq!(
+            parts(r#"`a.b`."c""d""#),
+            Some((Some("a.b".to_string()), r#"c"d"#.to_string()))
+        );
+        assert_eq!(parts(r"`x\`y`"), Some((None, "x`y".to_string())));
+        assert_eq!(parts("a.b.c"), None);
+        assert_eq!(parts("`open"), None);
     }
 
     /// ClickHouse 24.8's Arrow input reads `LIST` and `LARGE_LIST` only, so
