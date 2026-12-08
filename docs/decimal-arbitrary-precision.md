@@ -155,7 +155,7 @@ For wider leaves, set `coerce_to: string` on the containing column in `STREAMLIN
 The directive converts every nested decimal leaf in that column to a String.
 The sink converts only columns that the destination table contains.
 Nested range errors name the leaf path without an element index.
-The sink checks each nested UInt256 or Int256 leaf against the live table's type at that leaf and fails before the first insert on a mismatch.
+The sink checks each nested UInt256, Int256 and decimal leaf against the live table's type at that leaf and fails before the first insert when the table would not store it exactly: a different native int, a decimal with a smaller scale or fewer integer digits, or a shape it cannot match.
 A null struct writes its non-decimal fields as null too, and a FixedSizeList column is sent as a list.
 
 Postgres writes nested decimals as exact strings inside JSONB for top-level Struct, List, LargeList, FixedSizeList, and Map columns.

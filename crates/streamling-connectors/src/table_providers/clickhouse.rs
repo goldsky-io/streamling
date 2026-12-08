@@ -798,48 +798,82 @@ fn clickhouse_table_reference(reference: &str) -> Option<(Option<String>, String
     }
 }
 
-/// Reject a nested `UInt256` / `Int256` leaf of the sink's wire schema
-/// (`wire`, see [`nested_decimal_arb_schema_for_clickhouse`]) whose column in
-/// the live table (`live`: name and ClickHouse type) declares any other type
-/// at that leaf. ClickHouse reads the leaf's 32 little-endian bytes as the
-/// destination type, so a mismatch (a table created earlier, a
-/// `schema_override`) stores different numbers without an error. `live` is
-/// `None` when the listing failed or came back empty: unverified, so a
-/// column holding a nested native-int leaf is refused (retriable) rather than
-/// written blind; a schema without one is unaffected.
-fn check_nested_native_ints_against_table(
+/// `(name, type)` rows of a `system.columns` listing in `JSONEachRow`,
+/// names verbatim (a quoted column may begin or end with spaces). Any other
+/// line, such as an exception ClickHouse sent with HTTP 200, is an error.
+fn parse_column_listing(body: &str) -> streamling_core::error::Result<Vec<(String, String)>> {
+    #[derive(serde::Deserialize)]
+    struct Column {
+        name: String,
+        r#type: String,
+    }
+    body.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str::<Column>(l)
+                .map(|c| (c.name, c.r#type))
+                .map_err(|e| {
+                    streamling_core::streamling_err!(
+                        "unreadable ClickHouse column listing row {l:?}: {e}"
+                    )
+                })
+        })
+        .collect()
+}
+
+/// Names of the columns of `input` (the sink's input schema) that hold
+/// nested decimal_arb leaves: the columns [`check_nested_leaves_against_table`]
+/// checks.
+fn nested_decimal_arb_column_names(input: &Schema) -> Vec<String> {
+    input
+        .fields()
+        .iter()
+        .filter(|f| has_nested_decimal_arb(f))
+        .map(|f| f.name().clone())
+        .collect()
+}
+
+/// Reject a nested leaf of the sink's wire schema (`wire`, see
+/// [`nested_decimal_arb_schema_for_clickhouse`]) in one of `columns` whose
+/// type in the live table (`live`: name and ClickHouse type) would not store
+/// it exactly (see [`nested_leaf_mismatch`]). ClickHouse reads a native
+/// int's 32 bytes as the destination type and casts a decimal to the
+/// destination's scale, so a mismatch (a table created earlier, a
+/// `schema_override`) stores other numbers without an error. `live` is
+/// `None` when the listing failed or came back empty: nothing is verified,
+/// so any of `columns` is refused (retriable) rather than written blind.
+fn check_nested_leaves_against_table(
     wire: &Schema,
+    columns: &[String],
     live: Option<&[(String, String)]>,
 ) -> Result<()> {
+    let checked = wire.fields().iter().filter(|f| columns.contains(f.name()));
     let Some(live) = live.filter(|l| !l.is_empty()) else {
-        return match wire.fields().iter().find(|f| has_native_int_leaf(f)) {
+        return match checked.into_iter().next() {
             Some(field) => Err(DataFusionError::from(
                 streamling_core::streamling_retriable_err!(
                     "cannot verify the ClickHouse type of column `{}`, which holds nested \
-                     UInt256/Int256 values: the column listing failed or came back empty",
+                     decimal_arb values: the column listing failed or came back empty",
                     field.name()
                 ),
             )),
             None => Ok(()),
         };
     };
-    for field in wire.fields() {
+    for field in checked {
         let Some((_, ch_type)) = live.iter().find(|(name, _)| name == field.name()) else {
             continue;
         };
-        if let Some((path, expected, found)) =
-            native_int_leaf_mismatch(field, ch_type, field.name())
-        {
+        if let Some((path, expected, found)) = nested_leaf_mismatch(field, ch_type, field.name()) {
             return Err(DataFusionError::from(
                 streamling_core::streamling_user_err!(
                     "ClickHouse column `{}` declares `{}` at `{}`, where the sink writes `{}`; \
-                 ClickHouse would read the bytes as `{}`. Recreate the column with that \
-                 leaf as `{}`, or change the leaf's native_int_kind upstream.",
+                     ClickHouse would not store those values exactly. Recreate the column \
+                     with `{}` at that path.",
                     field.name(),
                     found,
                     path,
                     expected,
-                    found,
                     expected,
                 ),
             ));
@@ -848,78 +882,148 @@ fn check_nested_native_ints_against_table(
     Ok(())
 }
 
-/// Is wire field `field`, or anything below it, a native-int
-/// (`FixedSizeBinary(32)` hinted) leaf? A top-level decimal_arb column is
-/// still `LargeBinary` here, so only nested leaves match.
-fn has_native_int_leaf(field: &arrow::datatypes::Field) -> bool {
+/// Whether ClickHouse type `ch_type` stores leaf `wire` exactly: `None` for
+/// a leaf that is not checked (anything but a native int or a decimal). A
+/// `UInt256` / `Int256` leaf needs the same native int; a `Decimal(p, s)`
+/// leaf needs a decimal with at least its scale and its integer digits.
+fn leaf_fits(wire: &arrow::datatypes::Field, ch_type: &str) -> Option<bool> {
     use arrow::datatypes::DataType;
     use streamling_core::types::decimal_arb::DecimalArbType;
-    match field.data_type() {
+    match wire.data_type() {
         DataType::FixedSizeBinary(32) => {
-            DecimalArbType::native_int_kind_from_field_metadata(field.metadata()).is_some()
+            let kind = DecimalArbType::native_int_kind_from_field_metadata(wire.metadata())?;
+            Some(native_int_kind_from_clickhouse_type(ch_type) == Some(kind))
         }
-        DataType::List(c) | DataType::LargeList(c) | DataType::Map(c, _) => has_native_int_leaf(c),
-        DataType::Struct(children) => children.iter().any(|c| has_native_int_leaf(c)),
-        _ => false,
+        DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => {
+            let (p, s) = (u32::from(*p), i64::from(*s));
+            Some(clickhouse_decimal(ch_type).is_some_and(|(cp, cs)| {
+                i64::from(cs) >= s && i64::from(cp) - i64::from(cs) >= i64::from(p) - s
+            }))
+        }
+        _ => None,
     }
 }
 
-/// The first native-int leaf of `wire` (as the sink writes it) whose type in
-/// `ch_type` (the live column's ClickHouse type) is not the same native int:
-/// its path, the type the sink declares for it and the type found there. Containers pair
-/// up as `Array` ↔ list, `Tuple` ↔ struct (by element name, else position)
-/// and `Map` ↔ map; a shape that does not pair up is left to ClickHouse,
-/// which rejects the insert itself.
-fn native_int_leaf_mismatch(
+/// `(precision, scale)` of a ClickHouse decimal type: `Decimal(P, S)` or
+/// `Decimal32/64/128/256(S)`.
+fn clickhouse_decimal(ch_type: &str) -> Option<(u32, u32)> {
+    if let Some(args) = clickhouse_type_args(ch_type, "Decimal") {
+        return match args.as_slice() {
+            [p, s] => Some((p.parse().ok()?, s.parse().ok()?)),
+            [p] => Some((p.parse().ok()?, 0)),
+            _ => None,
+        };
+    }
+    [
+        ("Decimal32", 9),
+        ("Decimal64", 18),
+        ("Decimal128", 38),
+        ("Decimal256", 76),
+    ]
+    .into_iter()
+    .find_map(
+        |(name, p)| match clickhouse_type_args(ch_type, name)?.as_slice() {
+            [s] => Some((p, s.parse().ok()?)),
+            _ => None,
+        },
+    )
+}
+
+/// Is `field`, or anything below it, a leaf [`leaf_fits`] checks?
+fn has_checked_leaf(field: &arrow::datatypes::Field) -> bool {
+    use arrow::datatypes::DataType;
+    leaf_fits(field, "").is_some()
+        || match field.data_type() {
+            DataType::List(c) | DataType::LargeList(c) | DataType::Map(c, _) => has_checked_leaf(c),
+            DataType::Struct(children) => children.iter().any(|c| has_checked_leaf(c)),
+            _ => false,
+        }
+}
+
+/// The first checked leaf of `wire` (as the sink writes it) that `ch_type`
+/// (the live column's ClickHouse type) would not store exactly: its path,
+/// the type the sink declares there and the type found there. Containers
+/// pair up as `Array` ↔ list, `Tuple` ↔ struct (a named tuple by element
+/// name, an unnamed one by position), `Nested(..)` ↔ list of structs and
+/// `Map` ↔ map. Where the shapes do not pair up above a checked leaf, the
+/// leaf is unverified and reported at the container.
+fn nested_leaf_mismatch(
     wire: &arrow::datatypes::Field,
     ch_type: &str,
     path: &str,
 ) -> Option<(String, String, String)> {
     use arrow::datatypes::DataType;
-    use streamling_core::types::decimal_arb::DecimalArbType;
 
     let ch_type = peel_clickhouse_wrappers(ch_type);
+    let report = || {
+        let expected = ClickHouseClient::arrow_field_to_clickhouse(wire);
+        Some((
+            path.to_string(),
+            peel_clickhouse_wrappers(&expected).to_string(),
+            ch_type.to_string(),
+        ))
+    };
+    if let Some(fits) = leaf_fits(wire, ch_type) {
+        return if fits { None } else { report() };
+    }
+    if !has_checked_leaf(wire) {
+        return None;
+    }
     let child = |f: &arrow::datatypes::Field, ch: &str| {
-        native_int_leaf_mismatch(f, ch, &format!("{path}.{}", f.name()))
+        nested_leaf_mismatch(f, ch, &format!("{path}.{}", f.name()))
     };
     match wire.data_type() {
-        DataType::FixedSizeBinary(32) => {
-            let kind = DecimalArbType::native_int_kind_from_field_metadata(wire.metadata())?;
-            (native_int_kind_from_clickhouse_type(ch_type) != Some(kind)).then(|| {
-                let expected = ClickHouseClient::arrow_field_to_clickhouse(wire);
-                (
-                    path.to_string(),
-                    peel_clickhouse_wrappers(&expected).to_string(),
-                    ch_type.to_string(),
-                )
-            })
-        }
         DataType::List(item) | DataType::LargeList(item) => {
-            match clickhouse_type_args(ch_type, "Array")?.as_slice() {
-                [inner] => child(item, inner),
-                _ => None,
+            if let Some(columns) = clickhouse_type_args(ch_type, "Nested") {
+                return child(item, &format!("Tuple({})", columns.join(", ")));
+            }
+            match clickhouse_type_args(ch_type, "Array").as_deref() {
+                Some([inner]) => child(item, inner),
+                _ => report(),
             }
         }
         DataType::Struct(children) => {
-            let elements = clickhouse_type_args(ch_type, "Tuple")?;
-            children.iter().enumerate().find_map(|(i, c)| {
-                let named = elements.iter().find_map(|e| {
+            let Some(elements) = clickhouse_type_args(ch_type, "Tuple") else {
+                return report();
+            };
+            let named: Vec<(&str, &str)> = elements
+                .iter()
+                .filter_map(|e| {
                     let (name, ty) = e.split_once(char::is_whitespace)?;
-                    (name.trim_matches('`') == c.name()).then_some(ty)
-                });
-                child(c, named.or_else(|| elements.get(i).copied())?)
+                    (!name.contains('(')).then(|| (name.trim_matches('`'), ty.trim()))
+                })
+                .collect();
+            children.iter().enumerate().find_map(|(i, c)| {
+                let ty = if named.len() == elements.len() {
+                    named.iter().find(|(n, _)| *n == c.name()).map(|(_, t)| *t)
+                } else {
+                    elements.get(i).copied()
+                };
+                match ty {
+                    Some(ty) => child(c, ty),
+                    None if has_checked_leaf(c) => Some((
+                        format!("{path}.{}", c.name()),
+                        {
+                            let e = ClickHouseClient::arrow_field_to_clickhouse(c);
+                            peel_clickhouse_wrappers(&e).to_string()
+                        },
+                        ch_type.to_string(),
+                    )),
+                    None => None,
+                }
             })
         }
         DataType::Map(entries, _) => {
-            let DataType::Struct(kv) = entries.data_type() else {
-                return None;
+            let args = clickhouse_type_args(ch_type, "Map");
+            let (DataType::Struct(kv), Some([key, value])) = (entries.data_type(), args.as_deref())
+            else {
+                return report();
             };
-            let args = clickhouse_type_args(ch_type, "Map")?;
-            kv.iter().zip(args).find_map(|(f, ch)| {
-                native_int_leaf_mismatch(f, ch, &format!("{path}.{}.{}", entries.name(), f.name()))
+            kv.iter().zip([key, value]).find_map(|(f, ch)| {
+                nested_leaf_mismatch(f, ch, &format!("{path}.{}.{}", entries.name(), f.name()))
             })
         }
-        _ => None,
+        _ => report(),
     }
 }
 
@@ -1590,6 +1694,8 @@ impl TableProvider for ClickHouseTableProvider {
         // ..))` and the like) are converted per batch in `write_all`; the sink
         // schema — and so the auto-created table — declares the converted
         // types.
+        let nested_decimal_arb_columns =
+            nested_decimal_arb_column_names(projection_exec.schema().as_ref());
         let input_schema = nested_decimal_arb_schema_for_clickhouse(
             projection_exec.schema().as_ref(),
             self.client.creds.columns.as_deref(),
@@ -1610,6 +1716,7 @@ impl TableProvider for ClickHouseTableProvider {
             append_only_mode: sink_params.append_only_mode,
             version_column_name: sink_params.version_column_name.clone(),
             schema_override: sink_params.schema_override.clone(),
+            nested_decimal_arb_columns,
             table_created: tokio::sync::OnceCell::new(),
             records_processed: std::sync::atomic::AtomicU64::new(0),
         });
@@ -1706,6 +1813,9 @@ pub struct ClickHouseSinkExec {
     append_only_mode: bool,
     version_column_name: Option<String>,
     schema_override: Option<std::collections::HashMap<String, String>>,
+    /// Input columns holding nested decimal_arb leaves, checked against
+    /// the live table before the first insert.
+    nested_decimal_arb_columns: Vec<String>,
     /// One CREATE TABLE across `ParallelSinkExec`'s concurrent per-partition
     /// `write_all` calls: concurrent `CREATE TABLE IF NOT EXISTS` on replicated
     /// ClickHouse can fail with "Table already exists".
@@ -1765,8 +1875,9 @@ impl DataSink for ClickHouseSinkExec {
         // ClickHouse and every INSERT naming them fails. `_gs_op` is kept —
         // the CDC split below needs it, and it is stripped before INSERT.
         let live_columns = client.fetch_table_columns(&self.table_name).await;
-        check_nested_native_ints_against_table(
+        check_nested_leaves_against_table(
             &self.schema,
+            &self.nested_decimal_arb_columns,
             live_columns.as_ref().ok().map(Vec::as_slice),
         )?;
         let normalized_schema = match live_columns {
@@ -3233,7 +3344,7 @@ impl ClickHouseClient {
             .map_or_else(|| "currentDatabase()".to_string(), literal);
         let query = format!(
             "SELECT name, type FROM system.columns WHERE database = {} AND table = {} \
-             ORDER BY position FORMAT TabSeparated",
+             ORDER BY position FORMAT JSONEachRow",
             database_expr,
             literal(&table)
         );
@@ -3241,29 +3352,10 @@ impl ClickHouseClient {
         let bytes = self
             .process_http_response(response_result, &query, "table columns")
             .await?;
-        let body = String::from_utf8_lossy(&bytes);
         // ClickHouse can return HTTP 200 with an exception in the body (the
-        // same quirk check_ddl_response guards against); parsing those lines
-        // as column names would drop every real column downstream.
-        if CLICKHOUSE_ERROR_RE.is_match(&body) {
-            return Err(streamling_core::streamling_err!(
-                "ClickHouse returned an error body while listing columns of '{}': {}",
-                table_name,
-                body.lines().next().unwrap_or_default()
-            ));
-        }
-        // TabSeparated escapes tabs inside a value, so the first tab
-        // separates name from type.
-        Ok(body
-            .lines()
-            .filter_map(|l| {
-                let mut fields = l.split('\t');
-                let name = fields.next()?;
-                let ty = fields.next()?;
-                Some((name.trim().to_string(), ty.trim().to_string()))
-            })
-            .filter(|(name, _)| !name.is_empty())
-            .collect())
+        // same quirk check_ddl_response guards against); such a line is not a
+        // JSON row, so parsing fails instead of dropping every real column.
+        parse_column_listing(&String::from_utf8_lossy(&bytes))
     }
 
     pub fn fetch_schema(
@@ -9184,12 +9276,14 @@ mod nested_decimal_arb_tests {
         assert_eq!(converted.schema().field(1), batch.schema().field(1));
     }
 
-    /// ClickHouse reads a native-int leaf's bytes as the destination column
-    /// declares them, so a UInt256 leaf written into an `Int256` slot would
-    /// turn `2^256 - 1` into `-1` without an error; the live table is checked
-    /// before any batch is sent.
+    /// ClickHouse reads a native-int leaf's bytes as the destination type and
+    /// casts a decimal to the destination's scale, so a leaf whose live type
+    /// differs would store other numbers without an error (`2^256 - 1` as
+    /// `-1` in an `Int256` slot, `1.23` as `1.2` in `Decimal(20, 1)`). Each
+    /// nested leaf is checked against the live table before any batch is
+    /// sent; a leaf that cannot be matched to a live type is refused too.
     #[test]
-    fn nested_native_int_leaves_must_match_the_live_table() {
+    fn nested_leaves_must_match_the_live_table() {
         let value = hinted("value", NativeIntKind::U256);
         let trace = Arc::new(Field::new(
             "item",
@@ -9204,77 +9298,126 @@ mod nested_decimal_arb_tests {
             ),
             false,
         ));
+        let amount = Arc::new(DecimalArbType::field("item", 20, 2, true).unwrap());
+        let input = Schema::new(vec![
+            Field::new("traces", DataType::List(trace), false),
+            Field::new("balances", DataType::Map(entries, false), true),
+            Field::new("amounts", DataType::List(amount), true),
+            Field::new(
+                "plain",
+                DataType::List(Arc::new(Field::new(
+                    "item",
+                    DataType::Decimal128(10, 2),
+                    true,
+                ))),
+                true,
+            ),
+        ]);
+        let columns = nested_decimal_arb_column_names(&input);
+        assert_eq!(columns, ["traces", "balances", "amounts"]);
         let schema = ClickHouseClient::normalize_sink_schema(
-            &nested_decimal_arb_schema_for_clickhouse(
-                &Schema::new(vec![
-                    Field::new("traces", DataType::List(trace), false),
-                    Field::new("balances", DataType::Map(entries, false), true),
-                ]),
-                None,
-            )
-            .unwrap(),
+            &nested_decimal_arb_schema_for_clickhouse(&input, None).unwrap(),
             None,
         );
-        let live = |traces: &str, balances: &str| {
-            vec![
-                ("traces".to_string(), traces.to_string()),
-                ("balances".to_string(), balances.to_string()),
-            ]
+        let good = [
+            "Array(Tuple(id Nullable(Int64), value Nullable(UInt256)))",
+            "Map(String, Nullable(Int256))",
+            "Array(Nullable(Decimal(20, 2)))",
+            // Not a decimal_arb column: its type is the table's business.
+            "Array(Float64)",
+        ];
+        let live = |types: [&str; 4]| {
+            ["traces", "balances", "amounts", "plain"]
+                .into_iter()
+                .zip(types)
+                .map(|(n, t)| (n.to_string(), t.to_string()))
+                .collect::<Vec<_>>()
         };
+        let check = |types: [&str; 4]| {
+            check_nested_leaves_against_table(&schema, &columns, Some(&live(types)))
+        };
+        check(good).unwrap();
+        let mut wider = good;
+        wider[2] = "Array(Decimal(24, 4))";
+        wider[0] = "Nested(id Nullable(Int64), value UInt256)";
+        check(wider).unwrap();
 
-        check_nested_native_ints_against_table(
-            &schema,
-            Some(&live(
-                "Array(Tuple(id Nullable(Int64), value Nullable(UInt256)))",
-                "Map(String, Nullable(Int256))",
-            )),
-        )
-        .unwrap();
-        for (traces, balances, leaf, found) in [
+        for (column, live_type, leaf, found) in [
             (
+                0,
                 "Array(Tuple(id Nullable(Int64), value Nullable(Int256)))",
-                "Map(String, Nullable(Int256))",
                 "traces.item.value",
                 "`Int256`",
             ),
             (
-                "Array(Tuple(id Nullable(Int64), value Nullable(UInt256)))",
+                0,
+                "Nested(id Nullable(Int64), value Int256)",
+                "traces.item.value",
+                "`Int256`",
+            ),
+            (
+                0,
+                "Array(Tuple(id Nullable(Int64), other UInt256))",
+                "traces.item.value",
+                "`Tuple(id Nullable(Int64), other UInt256)`",
+            ),
+            (0, "String", "traces", "`String`"),
+            (
+                1,
                 "Map(String, Decimal(76, 0))",
                 "balances.entries.value",
                 "`Decimal(76, 0)`",
             ),
+            (
+                2,
+                "Array(Decimal(20, 1))",
+                "amounts.item",
+                "`Decimal(20, 1)`",
+            ),
+            (
+                2,
+                "Array(Decimal(20, 4))",
+                "amounts.item",
+                "`Decimal(20, 4)`",
+            ),
+            (2, "Array(Float64)", "amounts.item", "`Float64`"),
         ] {
-            let err =
-                check_nested_native_ints_against_table(&schema, Some(&live(traces, balances)))
-                    .unwrap_err()
-                    .to_string();
-            assert!(err.contains(leaf), "{err}");
-            assert!(err.contains(found), "{err}");
+            let mut types = good;
+            types[column] = live_type;
+            let err = check(types).unwrap_err().to_string();
+            assert!(err.contains(&format!("`{leaf}`")), "{live_type}: {err}");
+            assert!(err.contains(found), "{live_type}: {err}");
         }
         // A column the table lacks is never written, so it is not checked.
         let only_other = [("other".to_string(), "Int64".to_string())];
-        check_nested_native_ints_against_table(&schema, Some(&only_other)).unwrap();
+        check_nested_leaves_against_table(&schema, &columns, Some(&only_other)).unwrap();
         // An unverified listing (lookup failed, or came back empty) must not
-        // let native-int bytes through; a schema without them still writes.
-        let err = check_nested_native_ints_against_table(&schema, None)
+        // let a nested decimal_arb column through; other columns still write.
+        let err = check_nested_leaves_against_table(&schema, &columns, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("traces"), "{err}");
-        let plain = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
-        check_nested_native_ints_against_table(&plain, None).unwrap();
-        let bare = ClickHouseClient::normalize_sink_schema(
-            &nested_decimal_arb_schema_for_clickhouse(
-                &Schema::new(vec![Field::new(
-                    "signed",
-                    DataType::List(hinted("item", NativeIntKind::I256)),
-                    true,
-                )]),
-                None,
-            )
-            .unwrap(),
-            None,
+        check_nested_leaves_against_table(&schema, &[], None).unwrap();
+    }
+
+    /// Column names come back verbatim, so a quoted column whose name ends in
+    /// a space still matches the input column it receives.
+    #[test]
+    fn column_listing_keeps_names_verbatim() {
+        let body = concat!(
+            r#"{"name":"id","type":"Int64"}"#,
+            "\n",
+            r#"{"name":"memo ","type":"Tuple(a UInt256)"}"#,
+            "\n"
         );
-        check_nested_native_ints_against_table(&bare, None).unwrap_err();
+        assert_eq!(
+            parse_column_listing(body).unwrap(),
+            [
+                ("id".to_string(), "Int64".to_string()),
+                ("memo ".to_string(), "Tuple(a UInt256)".to_string())
+            ]
+        );
+        assert!(parse_column_listing("id\tInt64").is_err());
     }
 
     /// The column listing looks a table up by its database and name as
