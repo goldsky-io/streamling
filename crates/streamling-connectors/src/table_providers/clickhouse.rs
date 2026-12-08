@@ -3162,24 +3162,15 @@ impl ClickHouseClient {
         })
     }
 
-    /// List the columns of a live table from `system.columns`: name and
-    /// ClickHouse type, in table order.
-    /// Async (unlike `fetch_schema`, which uses `block_on` internally and
-    /// must not be called from async contexts like `write_all`).
+    /// List the columns of a live table: name and ClickHouse type, in table
+    /// order. `DESCRIBE TABLE` resolves `table_name` exactly as the sink's
+    /// `INSERT INTO` does (a quoted ``db.`trace-events` `` included), and it
+    /// lists MATERIALIZED and ALIAS columns, which `SELECT *` omits.
     pub async fn fetch_table_columns(
         &self,
         table_name: &str,
     ) -> streamling_core::error::Result<Vec<(String, String)>> {
-        let (database_expr, bare_table) = match table_name.split_once('.') {
-            Some((db, tbl)) => (format!("'{}'", db.replace('\'', "''")), tbl),
-            None => ("currentDatabase()".to_string(), table_name),
-        };
-        let query = format!(
-            "SELECT name, type FROM system.columns WHERE database = {} AND table = '{}' \
-             ORDER BY position FORMAT TabSeparated",
-            database_expr,
-            bare_table.replace('\'', "''")
-        );
+        let query = format!("DESCRIBE TABLE {table_name} FORMAT TabSeparated");
         let response_result = self.send_query(reqwest::Method::GET, &query).await;
         let bytes = self
             .process_http_response(response_result, &query, "table columns")
@@ -3195,12 +3186,14 @@ impl ClickHouseClient {
                 body.lines().next().unwrap_or_default()
             ));
         }
-        // TabSeparated escapes tabs inside a value, so the first tab
-        // separates name from type.
+        // TabSeparated escapes tabs inside a value, so the first two fields
+        // are the name and the type (the rest: default, comment, codec, TTL).
         Ok(body
             .lines()
             .filter_map(|l| {
-                let (name, ty) = l.split_once('\t')?;
+                let mut fields = l.split('\t');
+                let name = fields.next()?;
+                let ty = fields.next()?;
                 Some((name.trim().to_string(), ty.trim().to_string()))
             })
             .filter(|(name, _)| !name.is_empty())

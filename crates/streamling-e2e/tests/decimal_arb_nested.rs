@@ -417,6 +417,10 @@ const ARRAY_STRUCT_WIDE_FRACTION_SCHEMA: &str = r#"{
 }"#;
 
 fn array_to_clickhouse_yaml(ctx: &TestContext, transforms: &str, from: &str) -> String {
+    clickhouse_yaml(ctx, transforms, from, "nested_items")
+}
+
+fn clickhouse_yaml(ctx: &TestContext, transforms: &str, from: &str, table: &str) -> String {
     format!(
         r#"
 sources:
@@ -430,7 +434,7 @@ sinks:
   out:
     type: clickhouse
     from: {from}
-    table: nested_items
+    table: '{table}'
     primary_key: id
 "#,
         input = ctx.kafka_topic,
@@ -552,6 +556,53 @@ async fn array_of_wide_decimal_arb_to_clickhouse_with_coerce_to_string() {
             .unwrap();
         assert_eq!(value, format!("[{expected}]"), "{name}");
     }
+}
+
+/// A quoted table name reaches ClickHouse as SQL in both the INSERT and the
+/// column listing the sink checks nested UInt256 / Int256 leaves against, so
+/// a matching destination is written.
+#[tokio::test]
+async fn nested_native_int_into_a_quoted_table_name() {
+    init_tracing();
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .unwrap();
+    let schema = r#"{
+        "type": "record", "name": "R",
+        "fields": [
+            {"name": "id", "type": "long"},
+            {"name": "unsigned_max", "type": {"type": "bytes", "logicalType": "decimal", "precision": 78, "scale": 0}}
+        ]
+    }"#;
+    let rec = Value::Record(vec![
+        ("id".to_string(), Value::Long(1)),
+        ("unsigned_max".to_string(), decimal_val(U256_MAX)),
+    ]);
+    ctx.kafka.produce_avro_value(schema, rec).await.unwrap();
+    let transforms = r#"
+  nested:
+    type: sql
+    primary_key: id
+    sql: SELECT id, make_array(unsigned_max) AS native FROM src
+"#;
+    let yaml = clickhouse_yaml(&ctx, transforms, "nested", "`trace-events`");
+
+    let output = ctx
+        .run_pipeline_raw(&yaml, base_opts().record_limit(1))
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "nested UInt256 into a quoted table name must load.\nstdout:\n{}\nstderr:\n{}",
+        output.stdout,
+        output.stderr,
+    );
+    let clickhouse = ctx.clickhouse.as_ref().unwrap();
+    let value: String = clickhouse
+        .query_one("SELECT toString(native) FROM `trace-events`")
+        .await
+        .unwrap();
+    assert_eq!(value, format!("[{U256_MAX}]"));
 }
 
 /// The same shape without the directive: a 100-digit fractional leaf fits no
