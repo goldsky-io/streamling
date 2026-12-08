@@ -1049,6 +1049,10 @@ pub struct AppConfig {
     pub record_batch_interval_ms: u64,
     pub record_batch_size: u32,
     pub internal_buffer_size: u32,
+    /// Bytes a sink or transform batch may hold once view and dictionary values
+    /// are copied out; a batch flushes at this size even below its `batch_size`.
+    /// Override with `STREAMLING__MAX_BATCH_BYTES`.
+    pub max_batch_bytes: u32,
     // Note: only used for integration tests
     // Some supported sinks will stop polling after this many records have been processed
     pub num_records_before_stop: Option<u64>,
@@ -1217,6 +1221,13 @@ impl AppConfig {
             .validate()
             .context("invalid state backend configuration")?;
         app_config.clickhouse_sink.parsed_batch_flush_interval()?;
+        // Arrow `Utf8`/`Binary`/`List` offsets are `i32`: a larger merged batch overflows them.
+        anyhow::ensure!(
+            (1..i32::MAX as u32).contains(&app_config.max_batch_bytes),
+            "max_batch_bytes must be between 1 and {}, got {}",
+            i32::MAX - 1,
+            app_config.max_batch_bytes
+        );
         Ok(app_config.apply_env_overrides())
     }
 
@@ -1660,6 +1671,39 @@ mod tests {
         let rendered = format!("{err:#}");
         assert!(
             rendered.contains("batch_flush_interval") && rendered.contains("1 fortnight"),
+            "the error must name the field and the offending value, got: {rendered}"
+        );
+    }
+
+    /// Above `i32::MAX` a merged batch overflows Arrow's i32 offsets at flush.
+    #[test]
+    fn rejects_max_batch_bytes_past_i32_offsets_at_load() {
+        let _guard = env_guard();
+
+        let name = "STREAMLING__MAX_BATCH_BYTES";
+        let previous = std::env::var(name).ok();
+
+        // SAFETY: we hold ENV_LOCK, serializing all env-var mutation in this test module.
+        unsafe {
+            std::env::set_var(name, "2147483648");
+        }
+
+        let result = std::panic::catch_unwind(AppConfig::load);
+
+        // SAFETY: see above.
+        unsafe {
+            match previous {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
+
+        let err = result
+            .expect("test body panicked")
+            .expect_err("a max_batch_bytes past i32::MAX must fail the load");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("max_batch_bytes") && rendered.contains("2147483648"),
             "the error must name the field and the offending value, got: {rendered}"
         );
     }

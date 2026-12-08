@@ -11,6 +11,9 @@ record_batch_size: "1000"
 # num_records_before_stop: 1
 # the number of in-flight record batches in internal channels
 internal_buffer_size: "10"
+# bytes a sink or transform batch may hold once materialized; it flushes at this
+# size even below its batch_size. Must stay under 2 GiB (i32 Arrow offsets).
+max_batch_bytes: "67108864"
 checkpoint_interval_sec: "5"
 # an epoch whose acks miss this deadline stops blocking new epochs; late acks still finalize it
 checkpoint_timeout_sec: "300"

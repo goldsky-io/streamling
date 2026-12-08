@@ -322,6 +322,7 @@ serialization. It's implemented as a custom DataFusion Table Provider (`TablePro
 - **Message Processing**:
   - Converts Avro- or JSON-encoded messages to Arrow `RecordBatch`es.
     - The size of the batches is controlled by the `record_batch_size` and `record_batch_interval_ms` parameters.
+    - A sink or transform that rebatches also flushes a batch at `max_batch_bytes` (`STREAMLING__MAX_BATCH_BYTES`, default 64 MiB, must stay under 2 GiB), counted with string and binary values copied out per row, so wide rows cannot grow a batch without bound below its `batch_size`.
   - Adds operation type column (`_gs_op`) to track INSERT/UPDATE/DELETE operations (see `Upsert Semantics` section
     below). The operation type is determined by the `dbz.op` header value.
   - Tombstone records (null/empty payloads, e.g. CDC deletes-as-tombstones) are **not supported** in any format

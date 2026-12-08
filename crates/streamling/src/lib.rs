@@ -1201,7 +1201,8 @@ impl Streamling {
             app_config.internal_buffer_size,
             dynamic_table_registry.clone(),
             max_declared_parallelism,
-        )?;
+        )?
+        .with_max_batch_bytes(app_config.max_batch_bytes as usize);
 
         let pk_registry = PrimaryKeyRegistry::new(app_config.enforce_primary_keys);
 
