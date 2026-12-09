@@ -5,7 +5,7 @@ use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::datasource::TableProvider;
 use datafusion::datasource::{ViewTable, provider_as_source};
 use datafusion::logical_expr::{Extension, LogicalPlan, LogicalPlanBuilder, dml::InsertOp};
-use datafusion::physical_plan::{collect, displayable};
+use datafusion::physical_plan::{ExecutionPlan, displayable, execute_stream};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -77,6 +77,21 @@ use streamling_core::side_output::SupportsSideOutputs;
 use streamling_core::sql_parse::extract_table_references_from_sql;
 use streamling_core::telemetry::recorder::{get_metrics_recorder, initialize_metrics_recorder};
 use streamling_state::{StateBackendFactories, StateOperatorBackendFactory};
+
+/// Drive a root physical plan to completion, dropping each emitted batch
+/// immediately rather than accumulating the entire stream into a `Vec` like
+/// `datafusion::physical_plan::collect`.
+async fn drain_physical_plan(
+    plan: Arc<dyn ExecutionPlan>,
+    task_ctx: Arc<datafusion::execution::TaskContext>,
+) -> datafusion::common::Result<()> {
+    use futures::StreamExt as _;
+    let mut stream = execute_stream(plan, task_ctx)?;
+    while let Some(batch) = stream.next().await {
+        batch?;
+    }
+    Ok(())
+}
 
 /// Represents the source of a primary key definition
 #[derive(Debug, Clone, PartialEq)]
@@ -3194,7 +3209,7 @@ impl Streamling {
             );
             let checkpoint_control = checkpoint_control.clone();
             let sink_future = async move {
-                let result = collect(physical_plan, task_ctx).await;
+                let result = drain_physical_plan(physical_plan, task_ctx).await;
                 match &result {
                     Ok(_) => {
                         // The sink has SUCCESSFULLY drained its input and
@@ -5900,5 +5915,181 @@ mod source_build_tests {
             message.contains("some_table"),
             "expected the blocking-pool source, first in name order, got: {message}"
         );
+    }
+}
+
+#[cfg(test)]
+mod drain_physical_plan_tests {
+    use super::*;
+
+    /// `drain_physical_plan` must drop each yielded `RecordBatch` immediately
+    /// rather than buffering the entire stream in a `Vec` like `collect()`, and
+    /// must still surface mid-stream errors.
+    #[tokio::test]
+    async fn drain_physical_plan_drops_batches_without_retaining_them() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+        use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
+        use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use datafusion::physical_plan::{
+            DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct TrackingExec {
+            schema: SchemaRef,
+            cache: Arc<PlanProperties>,
+            live_batches: Arc<AtomicUsize>,
+            peak_live: Arc<AtomicUsize>,
+            retained_after_yield: Arc<AtomicBool>,
+            fail_on_third: bool,
+        }
+
+        impl DisplayAs for TrackingExec {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter,
+            ) -> std::fmt::Result {
+                write!(f, "TrackingExec")
+            }
+        }
+
+        impl ExecutionPlan for TrackingExec {
+            fn name(&self) -> &'static str {
+                "TrackingExec"
+            }
+
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.cache
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![]
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+
+            fn execute(
+                &self,
+                _partition: usize,
+                _context: Arc<TaskContext>,
+            ) -> datafusion::common::Result<SendableRecordBatchStream> {
+                let schema = Arc::clone(&self.schema);
+                let live = Arc::clone(&self.live_batches);
+                let peak = Arc::clone(&self.peak_live);
+                let retained_after_yield = Arc::clone(&self.retained_after_yield);
+                let fail_on_third = self.fail_on_third;
+
+                struct State {
+                    i: i64,
+                    prev: Option<std::sync::Weak<Int64Array>>,
+                    done: bool,
+                }
+
+                let stream = futures::stream::unfold(
+                    State {
+                        i: 0,
+                        prev: None,
+                        done: false,
+                    },
+                    move |mut state| {
+                        let schema = Arc::clone(&schema);
+                        let live = Arc::clone(&live);
+                        let peak = Arc::clone(&peak);
+                        let retained_after_yield = Arc::clone(&retained_after_yield);
+                        async move {
+                            if state.done {
+                                return None;
+                            }
+                            if let Some(prev) = state.prev.take() {
+                                if prev.strong_count() > 0 {
+                                    retained_after_yield.store(true, Ordering::SeqCst);
+                                } else {
+                                    live.fetch_sub(1, Ordering::SeqCst);
+                                }
+                            }
+                            if state.i >= 10 {
+                                return None;
+                            }
+                            if fail_on_third && state.i == 2 {
+                                state.done = true;
+                                return Some((
+                                    Err(datafusion::common::DataFusionError::Execution(
+                                        "boom on batch 2".to_string(),
+                                    )),
+                                    state,
+                                ));
+                            }
+                            let arr = Arc::new(Int64Array::from(vec![state.i; 64]));
+                            state.prev = Some(Arc::downgrade(&arr));
+                            let cur = live.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(cur, Ordering::SeqCst);
+                            let batch =
+                                RecordBatch::try_new(schema, vec![arr as ArrayRef]).unwrap();
+                            state.i += 1;
+                            Some((Ok(batch), state))
+                        }
+                    },
+                );
+
+                Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    Arc::clone(&self.schema),
+                    stream,
+                )))
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let cache = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&schema)),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+
+        let peak_live = Arc::new(AtomicUsize::new(0));
+        let retained_after_yield = Arc::new(AtomicBool::new(false));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(TrackingExec {
+            schema: Arc::clone(&schema),
+            cache: Arc::clone(&cache),
+            live_batches: Arc::new(AtomicUsize::new(0)),
+            peak_live: Arc::clone(&peak_live),
+            retained_after_yield: Arc::clone(&retained_after_yield),
+            fail_on_third: false,
+        });
+        let ctx = datafusion::prelude::SessionContext::new();
+        drain_physical_plan(plan, ctx.task_ctx()).await.unwrap();
+        assert!(
+            !retained_after_yield.load(Ordering::SeqCst),
+            "previous batch must be dropped before the next batch is pulled"
+        );
+        assert_eq!(
+            peak_live.load(Ordering::SeqCst),
+            1,
+            "at most 1 batch should be live at a time while draining"
+        );
+
+        let failing_plan: Arc<dyn ExecutionPlan> = Arc::new(TrackingExec {
+            schema,
+            cache,
+            live_batches: Arc::new(AtomicUsize::new(0)),
+            peak_live: Arc::new(AtomicUsize::new(0)),
+            retained_after_yield: Arc::new(AtomicBool::new(false)),
+            fail_on_third: true,
+        });
+        let err = drain_physical_plan(failing_plan, ctx.task_ctx())
+            .await
+            .expect_err("mid-stream error must propagate");
+        assert!(err.to_string().contains("boom on batch 2"), "{err}");
     }
 }

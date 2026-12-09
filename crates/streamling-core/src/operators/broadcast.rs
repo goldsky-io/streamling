@@ -39,12 +39,57 @@ use crate::checkpoints::checkpoint_management::{
 use crate::operators::LastMarker;
 use crate::operators::parallel_sink::ParallelSinkExec;
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
+use futures::StreamExt as _;
+use futures::stream::FuturesUnordered;
 use std::fmt;
 use std::fmt::Debug;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tracing::debug;
+
+/// Owns a `MultiSinkExec` execution's spawned sink writer tasks and
+/// per-partition `BroadcastStream`s so every exit path — fail-fast error,
+/// early stream drop, unpolled stream drop, or mid-setup `execute_input_stream`
+/// failure — aborts sibling writers BEFORE poisoning broadcasts.
+///
+/// The ordering is essential: poisoning broadcasts first would let a racing
+/// sibling task observe channel teardown before it is cancelled.
+struct MultiSinkHandles {
+    sink_tasks: JoinSet<(usize, Result<()>)>,
+    broadcast_streams: Vec<Arc<BroadcastStream>>,
+    disarmed: bool,
+}
+
+impl MultiSinkHandles {
+    fn new(input_partitions: usize) -> Self {
+        Self {
+            sink_tasks: JoinSet::new(),
+            broadcast_streams: Vec::with_capacity(input_partitions),
+            disarmed: false,
+        }
+    }
+
+    fn abort_all(&mut self) {
+        self.sink_tasks.abort_all();
+        for bs in &self.broadcast_streams {
+            bs.abort();
+        }
+        self.disarmed = true;
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for MultiSinkHandles {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.abort_all();
+        }
+    }
+}
 
 /// Leaf `ExecutionPlan` that yields a pre-existing `SendableRecordBatchStream`.
 ///
@@ -613,6 +658,9 @@ impl ExecutionPlan for MultiSinkExec {
         if partition != 0 {
             return internal_err!("MultiSinkExec can only be called on partition 0!");
         }
+        if self.sinks.is_empty() {
+            return internal_err!("MultiSinkExec requires at least one sink");
+        }
 
         let input_partitions = self.input.output_partitioning().partition_count();
         let total_sinks = self.sinks.len();
@@ -629,20 +677,19 @@ impl ExecutionPlan for MultiSinkExec {
             register_sink_streams(sink_name, input_partitions);
         }
 
-        // Per-(sink, partition) writer tasks tracked in a JoinSet so we can:
-        // 1. Fail fast if any writer errors or panics while the upstream stream
-        //    is still open (unbounded streaming pipelines would otherwise keep
-        //    pulling `out` forever while checkpoints hang on the dead sink).
-        // 2. Drain every remaining writer once upstream ends (bounded runs and
-        //    graceful shutdown drains), so sibling sinks finish flushing their
-        //    rebatched tails before the plan completes.
-        let mut sink_tasks: JoinSet<(usize, Result<()>)> = JoinSet::new();
+        // Per-(sink, partition) writer tasks and per-partition broadcasts live
+        // inside `MultiSinkHandles` (created before the loop) so that:
+        // 1. Fail-fast aborts sibling writers BEFORE poisoning broadcasts on
+        //    any mid-stream sink failure, sink panic, or upstream error.
+        // 2. Bounded runs and shutdown drains finish joining sibling writers
+        //    so rebatched tails flush cleanly before surfacing any error.
+        // 3. Dropping the stream early (even before its first poll) or failing
+        //    mid-setup aborts spawned tasks and poisons broadcasts on Drop.
+        let mut handles = MultiSinkHandles::new(input_partitions);
         let mut task_meta: std::collections::HashMap<tokio::task::Id, (usize, String)> =
             std::collections::HashMap::with_capacity(total_sinks * input_partitions);
-        let mut broadcast_streams: Vec<Arc<BroadcastStream>> = Vec::with_capacity(input_partitions);
         let input_boundedness = self.input.boundedness();
 
-        let mut output_consumers = Vec::with_capacity(input_partitions);
         for input_partition in 0..input_partitions {
             let data = execute_input_stream(
                 Arc::clone(&self.input),
@@ -680,11 +727,11 @@ impl ExecutionPlan for MultiSinkExec {
                 let stagger_total = total_sinks * input_partitions;
 
                 // Sanctioned: structured concurrency — every task lives in
-                // `sink_tasks`, is polled while the stream is active, and is
-                // joined on EOF or aborted on mid-stream error / stream drop.
+                // `handles.sink_tasks`, is polled while the stream is active,
+                // and is joined on EOF or aborted on mid-stream error / drop.
                 let sink_name_for_meta = sink_name.clone();
                 #[allow(clippy::disallowed_methods)]
-                let abort_handle = sink_tasks.spawn(async move {
+                let abort_handle = handles.sink_tasks.spawn(async move {
                     let data_sink_exec = sink
                         .downcast_ref::<ParallelSinkExec>()
                         .expect("MultiSinkExec: sink must be a ParallelSinkExec");
@@ -793,16 +840,18 @@ impl ExecutionPlan for MultiSinkExec {
                 task_meta.insert(abort_handle.id(), (input_partition, sink_name_for_meta));
             }
 
-            // The passthrough output is not a sink; opt out of blocked-send
-            // attribution with an empty downstream id.
-            output_consumers.push(broadcast_stream.add_consumer(String::new()));
-
-            // Start broadcasting after all consumers (sinks + output) are registered
+            // Start broadcasting after all sink consumers are registered.
+            // `MultiSinkExec` is a terminal plan root: it does not attach a
+            // passthrough consumer or re-emit input `RecordBatch`es.
             broadcast_stream.start(data, &self.scope);
-            broadcast_streams.push(broadcast_stream);
+            handles.broadcast_streams.push(broadcast_stream);
         }
 
-        // Race the passthrough output against sink writer completion:
+        // Race per-partition upstream error signals (zero batches, zero
+        // per-batch allocations) against sink writer completion:
+        // - If upstream errors, wake immediately even when every sink channel
+        //   is full, abort writers BEFORE poisoning broadcasts, and surface
+        //   the original upstream error directly.
         // - While upstream is still producing, any sink failure or panic aborts
         //   sibling writers FIRST and poisons every broadcast channel (`abort`)
         //   so no sibling can observe a clean EOF and emit a bogus checkpoint
@@ -814,33 +863,58 @@ impl ExecutionPlan for MultiSinkExec {
         //   flushing their rebatched tails without losing data.
         let schema = self.schema();
         let shutdown = crate::shutdown::subscribe();
+        let mut upstream_errors: FuturesUnordered<_> = handles
+            .broadcast_streams
+            .iter()
+            .map(|bs| {
+                let bs = Arc::clone(bs);
+                async move { bs.wait_upstream_error().await }
+            })
+            .collect();
+
         let output = async_stream::stream! {
-            let mut out = futures::stream::select_all(output_consumers);
+            let mut handles = handles;
             let mut first_error: Option<datafusion::error::DataFusionError> = None;
 
-            loop {
+            while !handles.sink_tasks.is_empty() {
                 tokio::select! {
-                    item = futures::StreamExt::next(&mut out) => {
-                        match item {
-                            Some(Ok(batch)) => yield Ok(batch),
-                            Some(Err(e)) => {
-                                sink_tasks.abort_all();
-                                for bs in &broadcast_streams {
-                                    bs.abort();
-                                }
-                                yield Err(e);
-                                return;
-                            }
-                            None => break,
+                    biased;
+                    res = upstream_errors.next(), if !upstream_errors.is_empty() => {
+                        if let Some(Some(err)) = res {
+                            tracing::warn!(
+                                "MultiSinkExec: upstream stream failed; failing fast: {}",
+                                err
+                            );
+                            handles.abort_all();
+                            yield Err(first_error.take().unwrap_or(err));
+                            return;
                         }
                     }
-                    joined = sink_tasks.join_next(), if !sink_tasks.is_empty() => {
+                    joined = handles.sink_tasks.join_next() => {
                         if let Some(res) = joined
                             && let Some((failed_partition, e)) = extract_sink_error(res, &task_meta)
                         {
-                            let all_eof = broadcast_streams.iter().all(|bs| bs.is_eof());
+                            // A sink may finish with an upstream error before
+                            // the `upstream_errors` arm is polled again on a
+                            // multi-threaded runtime. Check the partition's
+                            // broadcast directly so upstream errors are never
+                            // misattributed to a sink or held in `drain_siblings`.
+                            if let Some(upstream_err) = failed_partition
+                                .and_then(|p| handles.broadcast_streams.get(p))
+                                .and_then(|bs| bs.upstream_error())
+                            {
+                                tracing::warn!(
+                                    "MultiSinkExec: upstream stream failed; failing fast: {}",
+                                    upstream_err
+                                );
+                                handles.abort_all();
+                                yield Err(first_error.take().unwrap_or(upstream_err));
+                                return;
+                            }
+
+                            let all_eof = handles.broadcast_streams.iter().all(|bs| bs.is_eof());
                             let partition_at_eof = failed_partition
-                                .and_then(|p| broadcast_streams.get(p))
+                                .and_then(|p| handles.broadcast_streams.get(p))
                                 .is_some_and(|bs| bs.is_eof());
                             let shutting_down = *shutdown.borrow();
                             let drain_siblings = shutting_down
@@ -861,14 +935,8 @@ impl ExecutionPlan for MultiSinkExec {
                                     "MultiSinkExec: sink writer failed while stream active; failing fast: {}",
                                     e
                                 );
-                                // Abort sibling writers BEFORE poisoning broadcasts
-                                // so a sibling racing on another worker thread can
-                                // never see clean `None` and emit a bogus ack.
-                                sink_tasks.abort_all();
-                                for bs in &broadcast_streams {
-                                    bs.abort();
-                                }
-                                yield Err(e);
+                                handles.abort_all();
+                                yield Err(first_error.take().unwrap_or(e));
                                 return;
                             }
                         }
@@ -876,14 +944,7 @@ impl ExecutionPlan for MultiSinkExec {
                 }
             }
 
-            while let Some(res) = sink_tasks.join_next().await {
-                if let Some((_, e)) = extract_sink_error(res, &task_meta) {
-                    tracing::warn!("MultiSinkExec: sink writer failed: {}", e);
-                    if first_error.is_none() {
-                        first_error = Some(e);
-                    }
-                }
-            }
+            handles.disarm();
             if let Some(e) = first_error {
                 yield Err(e);
             }
@@ -1900,5 +1961,275 @@ mod tests {
             item.is_err(),
             "aborted consumer must yield Err, never clean EOF"
         );
+    }
+
+    /// Regression: `MultiSinkExec` is a terminal plan root and must NOT pass
+    /// input `RecordBatch`es through its output stream. Re-emitting every input
+    /// batch caused `datafusion::physical_plan::collect` to accumulate every
+    /// batch ever processed in RAM until OOM.
+    #[tokio::test]
+    async fn multi_sink_does_not_reemit_input_batches() {
+        let (input, schema) = two_partition_input();
+        let (exec, collectors) =
+            multi_sink_over(input, schema, &["no_reemit_sink_a", "no_reemit_sink_b"]);
+
+        let ctx = SessionContext::new();
+        let output = datafusion::physical_plan::collect(Arc::new(exec), ctx.task_ctx())
+            .await
+            .unwrap();
+
+        assert!(
+            output.is_empty(),
+            "terminal MultiSinkExec must not re-emit input batches (got {} batch(es))",
+            output.len()
+        );
+        for collector in &collectors {
+            assert_eq!(collector.sorted_ids(), vec![1, 2, 3, 4, 5]);
+        }
+    }
+
+    /// `MultiSinkExec::execute` must reject an empty sink list rather than
+    /// starting broadcasts with no consumers.
+    #[test]
+    fn execute_rejects_empty_sinks() {
+        let (input, _schema) = two_partition_input();
+        let exec = MultiSinkExec::new(
+            input,
+            vec![],
+            vec![],
+            vec![],
+            10,
+            None,
+            crate::shutdown::ComponentScope::detached("test"),
+        );
+        let ctx = SessionContext::new();
+        let err = exec
+            .execute(0, ctx.task_ctx())
+            .err()
+            .expect("empty sink list must be rejected at execute time");
+        assert!(
+            err.to_string().contains("at least one sink"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Regression: when every sink channel is full and blocked (e.g.,
+    /// `ClickHouseSink` retrying until shutdown) and upstream yields an error,
+    /// `MultiSinkExec` must fail fast via the broadcast upstream-error signal
+    /// instead of deadlocking, and must surface the original upstream error
+    /// directly without blaming a sink.
+    #[tokio::test]
+    async fn upstream_error_fails_fast_even_when_all_sinks_are_blocked() {
+        #[derive(Debug)]
+        struct BlockedSink {
+            schema: SchemaRef,
+        }
+
+        #[async_trait]
+        impl datafusion::datasource::sink::DataSink for BlockedSink {
+            fn schema(&self) -> &SchemaRef {
+                &self.schema
+            }
+
+            async fn write_all(
+                &self,
+                _data: SendableRecordBatchStream,
+                _context: &Arc<TaskContext>,
+            ) -> Result<u64> {
+                // Never polls `_data`, leaving the capacity-1 broadcast channel full.
+                std::future::pending::<Result<u64>>().await
+            }
+        }
+
+        impl DisplayAs for BlockedSink {
+            fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+                write!(f, "BlockedSink")
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))])
+            .unwrap();
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            schema.clone(),
+            async_stream::stream! {
+                yield Ok(batch);
+                yield Err(DataFusionError::Execution("upstream source exploded".to_string()));
+            },
+        ));
+        let input: Arc<dyn ExecutionPlan> = Arc::new(StreamSourcePlan::new(schema.clone(), stream));
+        let sink: Arc<dyn ExecutionPlan> = Arc::new(ParallelSinkExec::new(
+            Arc::clone(&input),
+            Arc::new(BlockedSink {
+                schema: schema.clone(),
+            }),
+            "blocked_sink".to_string(),
+        ));
+        let exec = MultiSinkExec::new(
+            input,
+            vec![sink],
+            vec!["blocked_sink".to_string()],
+            vec![RebatchConfig::default()],
+            1, // capacity 1 so the first Ok batch fills the channel completely
+            None,
+            crate::shutdown::ComponentScope::detached("test"),
+        );
+
+        let ctx = SessionContext::new();
+        let mut out = exec.execute(0, ctx.task_ctx()).unwrap();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(item) = futures::StreamExt::next(&mut out).await {
+                item?;
+            }
+            Ok::<(), DataFusionError>(())
+        })
+        .await
+        .expect("upstream error must not deadlock when all sinks are blocked")
+        .expect_err("upstream error must surface");
+
+        let msg = err.to_string();
+        assert!(msg.contains("upstream source exploded"), "got: {msg}");
+        assert!(
+            !msg.contains("Sink write_all failed"),
+            "upstream error must not be misattributed to a sink: {msg}"
+        );
+    }
+
+    /// Regression: when upstream yields `Some(Err(e))` followed by `None` on an
+    /// unbounded stream while a sibling sink is still busy, `MultiSinkExec`
+    /// must fail fast instead of seeing `eof = true` and waiting for siblings
+    /// to drain.
+    #[tokio::test]
+    async fn upstream_error_does_not_fall_into_drain_siblings() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))])
+            .unwrap();
+        let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            schema.clone(),
+            async_stream::stream! {
+                yield Ok(batch);
+                yield Err(DataFusionError::Execution("transform failed".to_string()));
+            },
+        ));
+        let input: Arc<dyn ExecutionPlan> = Arc::new(StreamSourcePlan::new(schema.clone(), stream));
+        let slow_sink = Arc::new(DelayedTailFlushSink {
+            schema: schema.clone(),
+            delay: std::time::Duration::from_secs(30),
+            flushed_rows: std::sync::atomic::AtomicU64::new(0),
+        });
+        let fast_sink = Arc::new(CollectingSink::new(schema.clone()));
+
+        let exec = MultiSinkExec::new(
+            Arc::clone(&input),
+            vec![
+                Arc::new(ParallelSinkExec::new(
+                    Arc::clone(&input),
+                    slow_sink,
+                    "slow_sibling".to_string(),
+                )),
+                Arc::new(ParallelSinkExec::new(
+                    Arc::clone(&input),
+                    fast_sink,
+                    "fast_sibling".to_string(),
+                )),
+            ],
+            vec!["slow_sibling".to_string(), "fast_sibling".to_string()],
+            vec![RebatchConfig::default(), RebatchConfig::default()],
+            10,
+            None,
+            crate::shutdown::ComponentScope::detached("test"),
+        );
+
+        let ctx = SessionContext::new();
+        let mut out = exec.execute(0, ctx.task_ctx()).unwrap();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(item) = futures::StreamExt::next(&mut out).await {
+                item?;
+            }
+            Ok::<(), DataFusionError>(())
+        })
+        .await
+        .expect("upstream error must fail fast, not wait 30s for slow sibling drain")
+        .expect_err("upstream error must surface");
+        assert!(err.to_string().contains("transform failed"), "{err}");
+    }
+
+    /// Dropping a `MultiSinkExec` stream before completion — including before
+    /// its first poll — must abort spawned sink tasks via `MultiSinkHandles`.
+    #[tokio::test]
+    async fn dropping_unpolled_multi_sink_stream_aborts_sink_tasks() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started = Arc::new(tokio::sync::Notify::new());
+
+        struct DropGuard(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        #[derive(Debug)]
+        struct GuardedWaitingSink {
+            schema: SchemaRef,
+            dropped: Arc<std::sync::atomic::AtomicBool>,
+            started: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait]
+        impl datafusion::datasource::sink::DataSink for GuardedWaitingSink {
+            fn schema(&self) -> &SchemaRef {
+                &self.schema
+            }
+
+            async fn write_all(
+                &self,
+                _data: SendableRecordBatchStream,
+                _context: &Arc<TaskContext>,
+            ) -> Result<u64> {
+                let _guard = DropGuard(Arc::clone(&self.dropped));
+                self.started.notify_one();
+                std::future::pending::<Result<u64>>().await
+            }
+        }
+
+        impl DisplayAs for GuardedWaitingSink {
+            fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+                write!(f, "GuardedWaitingSink")
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let input = unbounded_one_batch_input(schema.clone());
+        let exec = MultiSinkExec::new(
+            Arc::clone(&input),
+            vec![Arc::new(ParallelSinkExec::new(
+                Arc::clone(&input),
+                Arc::new(GuardedWaitingSink {
+                    schema: schema.clone(),
+                    dropped: Arc::clone(&dropped),
+                    started: Arc::clone(&started),
+                }),
+                "guarded_sink".to_string(),
+            ))],
+            vec!["guarded_sink".to_string()],
+            vec![RebatchConfig::default()],
+            4,
+            None,
+            crate::shutdown::ComponentScope::detached("test"),
+        );
+
+        let ctx = SessionContext::new();
+        let stream = exec.execute(0, ctx.task_ctx()).unwrap();
+        started.notified().await;
+        // Drop without ever polling `stream`.
+        drop(stream);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("dropping unpolled MultiSinkExec stream must abort spawned sink tasks");
     }
 }
