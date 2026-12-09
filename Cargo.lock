@@ -7115,7 +7115,7 @@ dependencies = [
 
 [[package]]
 name = "streamling-plugin"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "abi_stable",
  "arrow",
@@ -7126,6 +7126,7 @@ dependencies = [
  "datafusion",
  "datafusion-ffi",
  "futures",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "streamling-common",

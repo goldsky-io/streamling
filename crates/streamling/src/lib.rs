@@ -29,8 +29,9 @@ use streamling_core::error::{Result, ResultExt};
 use streamling_core::node_context::{NodeContext, TopologyNodeType, init_node_registry};
 use streamling_core::operators::broadcast::{MultiSinkEntry, MultiSinkLogicalNode};
 use streamling_core::operators::checkpointable::CheckpointableNode;
-use streamling_core::operators::egress_guard::EgressGuard;
-use streamling_core::operators::external_handlers::{ExternalHandlerConfig, ExternalHandlerNode};
+use streamling_core::operators::external_handlers::{
+    ExternalHandlerConfig, ExternalHandlerNode, egress_guard_from_config,
+};
 use streamling_core::operators::wasm_runner::WasmRunnerNode;
 use streamling_core::session::{SessionManager, SubqueryHandling};
 use streamling_core::topology::PipelineTopology;
@@ -1968,7 +1969,7 @@ impl Streamling {
                         schema_override: schema_override.clone(),
                         buffer_size: config.buffer_size,
                         metric_metadata_id: metric_key(&application_id, reference_name.as_str()),
-                        egress_guard: EgressGuard::from_config(&config),
+                        egress_guard: egress_guard_from_config(&config),
                     };
 
                     // Resolved before the node is built because the exchange

@@ -1,6 +1,6 @@
 //! Refuses HTTP destinations that are, or resolve to, private or internal
-//! addresses, for clients that send to user-supplied URLs (webhook sinks and
-//! HTTP handler transforms).
+//! addresses, for clients that send to user-supplied URLs (webhook sinks, HTTP
+//! handler transforms, and plugin UDFs).
 //!
 //! Hostnames are vetted by a DNS resolver installed on the client, so the
 //! addresses that are checked are the same ones that get dialed (no window for
@@ -15,7 +15,6 @@ use std::error::Error;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use streamling_config::ExternalHttpHandlerConfig;
 
 /// Same limit as reqwest's default redirect policy.
 const MAX_REDIRECTS: usize = 10;
@@ -40,13 +39,6 @@ impl EgressGuard {
                 .map(|host| normalize_host(host.as_ref()))
                 .collect(),
         }
-    }
-
-    /// The guard configured for external HTTP handlers, if enabled.
-    pub fn from_config(config: &ExternalHttpHandlerConfig) -> Option<Self> {
-        config
-            .block_private_destinations
-            .then(|| Self::new(&config.allowed_private_hosts))
     }
 
     fn is_allowed(&self, host: &str) -> bool {
@@ -83,6 +75,29 @@ impl EgressGuard {
 
     /// Installs the vetting resolver and redirect policy on `builder`, and
     /// disables proxies, which would otherwise resolve the destination instead.
+    ///
+    /// The connector skips the resolver for IP-literal hosts, so this alone
+    /// does not refuse a private IP literal in the URL a request starts from:
+    /// call [`Self::check_url`] on every initial URL as well. Redirect targets
+    /// are covered by the installed policy.
+    ///
+    /// ```no_run
+    /// # async fn send(url: &str) -> Result<(), Box<dyn std::error::Error>> {
+    /// use streamling_plugin::egress_guard::{EgressGuard, find_refusal};
+    ///
+    /// let guard = EgressGuard::new(Vec::<String>::new());
+    /// let client = guard.install(reqwest::Client::builder()).build()?;
+    ///
+    /// guard.check_url(url)?;
+    /// if let Err(err) = client.get(url).send().await {
+    ///     if let Some(refusal) = find_refusal(&err) {
+    ///         return Err(refusal.clone().into());
+    ///     }
+    ///     return Err(err.into());
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn install(&self, builder: ClientBuilder) -> ClientBuilder {
         let guard = Arc::new(self.clone());
         let redirect_guard = Arc::clone(&guard);
@@ -307,23 +322,6 @@ mod tests {
         assert!(guard.check_url("http://10.0.0.5/").is_ok());
         assert!(guard.check_url("http://[::1]:8080/").is_ok());
         assert!(guard.check_url("http://10.0.0.6/").is_err());
-    }
-
-    #[test]
-    fn from_config_is_disabled_by_default() {
-        let mut config = ExternalHttpHandlerConfig {
-            trigger_max_count: 1,
-            operator_timeout_sec: 1,
-            buffer_size: 1,
-            block_private_destinations: false,
-            allowed_private_hosts: vec!["a.example".to_string()],
-        };
-        assert_eq!(EgressGuard::from_config(&config), None);
-        config.block_private_destinations = true;
-        assert_eq!(
-            EgressGuard::from_config(&config),
-            Some(EgressGuard::new(["a.example"]))
-        );
     }
 
     #[tokio::test]

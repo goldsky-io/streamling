@@ -22,9 +22,8 @@ use streamling_config::ExternalHttpHandlerConfig;
 use streamling_core::checkpoints::checkpoint_management::{
     extract_checkpoint_messages, now_ms, process_checkpoint_acks,
 };
-use streamling_core::operators::egress_guard::EgressGuard;
 use streamling_core::operators::external_handlers::{
-    ExternalHandlerClient, ExternalHandlerExecutionOutcome,
+    ExternalHandlerClient, ExternalHandlerExecutionOutcome, egress_guard_from_config,
 };
 use streamling_core::operators::wrapping::WrappingDataSink;
 use streamling_core::telemetry::arrow_bytes::batch_data_bytes;
@@ -74,7 +73,7 @@ impl HttpSink {
             skip_on_error,
             false,
             Some(metric_metadata_id.clone()),
-            EgressGuard::from_config(&config),
+            egress_guard_from_config(&config),
         )?
         .with_compact_decimals(compact_decimals);
         Ok(Self {
