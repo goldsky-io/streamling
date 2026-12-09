@@ -5,6 +5,7 @@ pub mod arrow_bytes;
 pub mod r#async;
 mod dispatch;
 pub mod ffi;
+pub mod logical_rows;
 pub mod shutdown;
 
 use crate::api::PluginStateBackendFactory;

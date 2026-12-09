@@ -1,4 +1,5 @@
 use crate::telemetry::arrow_bytes::batch_data_bytes;
+use crate::telemetry::logical_rows::logical_event_count;
 use crate::telemetry::types::{
     MetricData, RowCountMeasurementType, create_count_with_value, create_gauge_with_value,
     create_time_from_duration,
@@ -753,7 +754,17 @@ impl MetricsRecorder {
         }
         let metric_metadata = metric_metadata.unwrap();
         let metric_metadata_tags = metric_metadata_tags.unwrap();
-        let batch_count = batch.num_rows();
+        // Packed block/slot datasets (`edge.evm.full_block`, `ethereum_traces_source`,
+        // `solana_source`, `hypercore.full_block`, `edge.tron.full_block`) pack hundreds
+        // to thousands of events inside one Arrow row. Count inner events on source input
+        // (`turbo_input_rows`) while keeping `OutputRowCount` at raw Arrow rows so
+        // downstream transforms and per-block Edge RPC credits keep exact batch counts.
+        let batch_count = match measurement_type {
+            RowCountMeasurementType::SourceInputRowCount => logical_event_count(batch),
+            RowCountMeasurementType::OutputRowCount | RowCountMeasurementType::InputRowCount => {
+                batch.num_rows()
+            }
+        };
         let mut all_metric_data: Vec<MetricData> = Vec::new();
         match measurement_type {
             RowCountMeasurementType::OutputRowCount => {
@@ -3211,6 +3222,91 @@ mod tests {
                     "{name}"
                 );
             }
+        }
+
+        /// Packed block batches count nested inner events on `SourceInputRowCount`
+        /// (`input_rows` / `input_rows_delta`), while `OutputRowCount` stays at raw
+        /// Arrow rows so downstream transform input counts and per-block Edge RPC
+        /// credits are not inflated.
+        #[test]
+        fn source_input_counts_logical_events_for_packed_block_batches() {
+            use datafusion::arrow::array::{ListArray, StringArray, StructArray, UInt64Array};
+            use datafusion::arrow::buffer::OffsetBuffer;
+            use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema};
+            use std::sync::Arc;
+
+            let trace_fields = Fields::from(vec![Field::new("id", DataType::Utf8, false)]);
+            let traces_values = StructArray::new(
+                trace_fields.clone(),
+                vec![Arc::new(StringArray::from(vec!["t0", "t1", "t2", "t3"]))],
+                None,
+            );
+            let traces_col = Arc::new(ListArray::new(
+                Arc::new(Field::new(
+                    "item",
+                    DataType::Struct(trace_fields.clone()),
+                    true,
+                )),
+                OffsetBuffer::new(vec![0i32, 3, 4].into()),
+                Arc::new(traces_values),
+                None,
+            ));
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("block_number", DataType::UInt64, false),
+                Field::new(
+                    "traces",
+                    DataType::List(Arc::new(Field::new(
+                        "item",
+                        DataType::Struct(trace_fields),
+                        true,
+                    ))),
+                    true,
+                ),
+            ]));
+            let packed_batch = RecordBatch::try_new(
+                schema,
+                vec![Arc::new(UInt64Array::from(vec![100, 101])), traces_col],
+            )
+            .unwrap();
+
+            let (recorder, provider, exporter) = recorder_with_nodes(&[
+                (
+                    "src",
+                    TopologyNodeType::Source,
+                    "ethereum_traces_source",
+                    &["xform"],
+                ),
+                ("xform", TopologyNodeType::Transform, "sql", &[]),
+            ]);
+            recorder.record_execution_plan_metrics(
+                "src",
+                &packed_batch,
+                RowCountMeasurementType::SourceInputRowCount,
+                None,
+            );
+            recorder.record_execution_plan_metrics(
+                "src",
+                &packed_batch,
+                RowCountMeasurementType::OutputRowCount,
+                None,
+            );
+
+            // 2 blocks + 4 nested traces = 6 logical input events
+            assert_eq!(exported_sum(&provider, &exporter, "input_rows", "src"), 6);
+            assert_eq!(
+                exported_sum(&provider, &exporter, "input_rows_delta", "src"),
+                6
+            );
+            // Source output & downstream transform input remain 2 raw Arrow rows (blocks)
+            assert_eq!(exported_sum(&provider, &exporter, "output_rows", "src"), 2);
+            assert_eq!(
+                exported_sum(&provider, &exporter, "output_rows_delta", "src"),
+                2
+            );
+            assert_eq!(
+                exported_sum(&provider, &exporter, "input_rows_delta", "xform"),
+                2
+            );
         }
 
         /// A source that drops rows before its wrapper sees them (ClickHouse version dedup)
