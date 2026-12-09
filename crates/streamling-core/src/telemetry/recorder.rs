@@ -449,10 +449,14 @@ impl MetricsRecorder {
     /// Records a confirmed sink write of `delivered_rows` rows of `batch`: `output_rows`,
     /// `output_rows_delta` and `output_bytes_delta`. Call it only after the destination
     /// confirmed the write.
+    ///
+    /// Packed block/slot batches count inner logical events (scaled proportionally on
+    /// partial delivery) so flat and packed datasets bill at parity on `turbo_entity_count`.
     pub fn record_sink_write(&self, batch: &RecordBatch, delivered_rows: u64, metadata_id: &str) {
-        self.record_sink_delivery(
+        self.record_sink_delivery_with_logical_rows(
             delivered_rows,
             batch.num_rows() as u64,
+            logical_event_count(batch) as u64,
             batch_data_bytes(batch),
             metadata_id,
         );
@@ -468,7 +472,34 @@ impl MetricsRecorder {
         batch_bytes: Result<usize, ArrowError>,
         metadata_id: &str,
     ) {
-        self.record_output_rows_count(delivered_rows, metadata_id);
+        self.record_sink_delivery_with_logical_rows(
+            delivered_rows,
+            batch_rows,
+            batch_rows,
+            batch_bytes,
+            metadata_id,
+        );
+    }
+
+    /// [`Self::record_sink_delivery`] carrying a pre-computed `batch_logical_rows`
+    /// (`logical_event_count(&batch)`). A partial delivery scales both logical rows and
+    /// bytes by `delivered_rows / batch_rows`.
+    pub fn record_sink_delivery_with_logical_rows(
+        &self,
+        delivered_rows: u64,
+        batch_rows: u64,
+        batch_logical_rows: u64,
+        batch_bytes: Result<usize, ArrowError>,
+        metadata_id: &str,
+    ) {
+        let delivered_logical_rows = if delivered_rows == 0 {
+            0
+        } else if batch_rows == 0 || delivered_rows >= batch_rows {
+            batch_logical_rows
+        } else {
+            (batch_logical_rows as u128 * delivered_rows as u128 / batch_rows as u128) as u64
+        };
+        self.record_output_rows_count(delivered_logical_rows, metadata_id);
         let batch_bytes = match batch_bytes {
             Ok(bytes) => bytes as u64,
             Err(e) => {
@@ -3386,6 +3417,65 @@ mod tests {
                         "{name} of {id}"
                     );
                 }
+            }
+        }
+
+        #[test]
+        fn sink_write_counts_logical_events_for_packed_block_batches() {
+            use datafusion::arrow::array::{ListArray, StringArray, StructArray, UInt64Array};
+            use datafusion::arrow::buffer::OffsetBuffer;
+            use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema};
+            use std::sync::Arc;
+
+            let trace_fields = Fields::from(vec![Field::new("id", DataType::Utf8, false)]);
+            let traces_values = StructArray::new(
+                trace_fields.clone(),
+                vec![Arc::new(StringArray::from(vec![
+                    "t0", "t1", "t2", "t3", "t4", "t5",
+                ]))],
+                None,
+            );
+            let traces_col = Arc::new(ListArray::new(
+                Arc::new(Field::new(
+                    "item",
+                    DataType::Struct(trace_fields.clone()),
+                    true,
+                )),
+                OffsetBuffer::new(vec![0i32, 3, 6].into()),
+                Arc::new(traces_values),
+                None,
+            ));
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("block_number", DataType::UInt64, false),
+                Field::new(
+                    "traces",
+                    DataType::List(Arc::new(Field::new(
+                        "item",
+                        DataType::Struct(trace_fields),
+                        true,
+                    ))),
+                    true,
+                ),
+            ]));
+            // 2 blocks + 6 traces = 8 logical events.
+            let packed_batch = RecordBatch::try_new(
+                schema,
+                vec![Arc::new(UInt64Array::from(vec![100, 101])), traces_col],
+            )
+            .unwrap();
+
+            let (recorder, provider, exporter) =
+                recorder_with_nodes(&[("snk", TopologyNodeType::Sink, "postgres", &[])]);
+            // Full delivery: 8 logical events.
+            recorder.record_sink_write(&packed_batch, 2, "snk");
+            // Half delivery (1 of 2 blocks): 4 logical events.
+            recorder.record_sink_write(&packed_batch, 1, "snk");
+            for name in ["output_rows", "output_rows_delta"] {
+                assert_eq!(
+                    exported_sum(&provider, &exporter, name, "snk"),
+                    12,
+                    "{name}"
+                );
             }
         }
 
