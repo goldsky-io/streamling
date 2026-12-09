@@ -1413,6 +1413,8 @@ impl DataSink for ClickHouseSinkExec {
             }
 
             let start_at = Instant::now();
+            let batch_logical_rows =
+                streamling_core::telemetry::logical_rows::logical_event_count(&batch) as u64;
             let batch_bytes = batch_data_bytes(&batch);
 
             let normalized_schema_clone = normalized_schema.clone();
@@ -1571,9 +1573,10 @@ impl DataSink for ClickHouseSinkExec {
             );
 
             let num_rows = num_rows as u64;
-            metrics_recorder.record_sink_delivery(
+            metrics_recorder.record_sink_delivery_with_logical_rows(
                 num_rows,
                 num_rows,
+                batch_logical_rows,
                 batch_bytes,
                 &metric_metadata_id,
             );

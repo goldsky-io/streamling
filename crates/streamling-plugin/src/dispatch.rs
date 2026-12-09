@@ -648,7 +648,7 @@ impl SinkPluginDispatcher {
             {
                 Ok(Ok(PluginMsg::NextBatch { data })) => {
                     let batch: RecordBatch = data.into();
-                    let num_rows = batch.num_rows();
+                    let logical_rows = crate::logical_rows::logical_event_count(&batch);
                     let batch_bytes = crate::arrow_bytes::batch_data_bytes(&batch);
                     let plugin_process_batch = std::time::Instant::now();
                     let result = self.sink_plugin.process_batch(batch).await;
@@ -656,7 +656,7 @@ impl SinkPluginDispatcher {
                     match result {
                         Ok(()) => {
                             self.plugin_metrics_recorder
-                                .record_count("output_rows", num_rows as u64);
+                                .record_count("output_rows", logical_rows as u64);
                             match batch_bytes {
                                 Ok(bytes) => self
                                     .plugin_metrics_recorder

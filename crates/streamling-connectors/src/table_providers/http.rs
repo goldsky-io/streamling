@@ -126,10 +126,14 @@ impl DataSink for HttpSink {
 
             let batches_futures =
                 futures::future::join_all(batches.into_iter().map(|item| async {
-                    let data: datafusion::common::Result<(u64, u64, u64, ArrowResult<usize>)> =
+                    let data: datafusion::common::Result<(u64, u64, u64, u64, ArrowResult<usize>)> =
                         match item {
                             Ok(batch) => {
                                 let batch_count = batch.num_rows() as u64;
+                                let batch_logical_rows =
+                                    streamling_core::telemetry::logical_rows::logical_event_count(
+                                        &batch,
+                                    ) as u64;
                                 let batch_bytes = batch_data_bytes(&batch);
                                 if batch_count > 0 {
                                     let start_at = Instant::now();
@@ -144,11 +148,17 @@ impl DataSink for HttpSink {
                                              skipped_rows,
                                              ..
                                          }| {
-                                            (delivered_rows, skipped_rows, batch_count, batch_bytes)
+                                            (
+                                                delivered_rows,
+                                                skipped_rows,
+                                                batch_count,
+                                                batch_logical_rows,
+                                                batch_bytes,
+                                            )
                                         },
                                     )
                                 } else {
-                                    Ok((0, 0, 0, batch_bytes))
+                                    Ok((0, 0, 0, 0, batch_bytes))
                                 }
                             }
                             Err(e) => Err(e),
@@ -160,15 +170,22 @@ impl DataSink for HttpSink {
             let batches = batches_futures.await;
             for item in batches {
                 match item {
-                    Ok((delivered_rows, skipped_rows, batch_rows, batch_bytes)) => {
+                    Ok((
+                        delivered_rows,
+                        skipped_rows,
+                        batch_rows,
+                        batch_logical_rows,
+                        batch_bytes,
+                    )) => {
                         row_count += delivered_rows + skipped_rows;
                         self.rows_received.fetch_add(
                             delivered_rows + skipped_rows,
                             std::sync::atomic::Ordering::SeqCst,
                         );
-                        metrics_recorder.record_sink_delivery(
+                        metrics_recorder.record_sink_delivery_with_logical_rows(
                             delivered_rows,
                             batch_rows,
+                            batch_logical_rows,
                             batch_bytes,
                             self.metric_metadata_id.as_str(),
                         );

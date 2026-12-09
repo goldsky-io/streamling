@@ -164,6 +164,7 @@ struct BatchDelivery {
     metrics_recorder: Arc<MetricsRecorder>,
     metric_metadata_id: String,
     batch_rows: u64,
+    batch_logical_rows: u64,
     batch_bytes: Option<std::result::Result<usize, ArrowError>>,
     delivered: AtomicU64,
 }
@@ -178,6 +179,8 @@ impl BatchDelivery {
             metrics_recorder,
             metric_metadata_id: metric_metadata_id.to_string(),
             batch_rows: batch.num_rows() as u64,
+            batch_logical_rows: streamling_core::telemetry::logical_rows::logical_event_count(batch)
+                as u64,
             batch_bytes: Some(batch_data_bytes(batch)),
             delivered: AtomicU64::new(0),
         })
@@ -187,12 +190,14 @@ impl BatchDelivery {
 impl Drop for BatchDelivery {
     fn drop(&mut self) {
         if let Some(batch_bytes) = self.batch_bytes.take() {
-            self.metrics_recorder.record_sink_delivery(
-                *self.delivered.get_mut(),
-                self.batch_rows,
-                batch_bytes,
-                &self.metric_metadata_id,
-            );
+            self.metrics_recorder
+                .record_sink_delivery_with_logical_rows(
+                    *self.delivered.get_mut(),
+                    self.batch_rows,
+                    self.batch_logical_rows,
+                    batch_bytes,
+                    &self.metric_metadata_id,
+                );
         }
     }
 }
