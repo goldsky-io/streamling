@@ -1,5 +1,7 @@
 # Streamling Checkpoint Protocol — Deep Dive
 
+Status: Accepted
+
 > **Formal spec:** [`checkpointing.allium`](./checkpointing.allium) — the authoritative behavioural specification for the checkpoint protocol. This document is a narrative companion; where they diverge, the Allium spec is canonical.
 
 ## Executive Summary

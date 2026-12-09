@@ -9,31 +9,22 @@ For behavior we want to preserve precisely, we track it in two forms:
 
 ## What is here
 
-### Checkpointing protocol
+### RFCs
 
-Formal spec and narrative deep dive for the checkpointing protocol.
+Design docs live in `rfcs/`, named `NNNN-slug.md`. Each has a status: `Draft`, `Accepted`, or `Rejected`. An RFC backed by a formal spec links to its `.allium` file, which sits in the same directory.
 
-Covers epoch lifecycle, multi-source and multi-sink coordination, back pressure, timeout, failure modes, recovery, and the at-least-once guarantee.
+| RFC | Status | Formal spec | Covers |
+|---|---|---|---|
+| [0001: Checkpointing](rfcs/0001-checkpointing.md) | Accepted | [`checkpointing.allium`](rfcs/checkpointing.allium) | Epoch lifecycle, multi-source and multi-sink coordination, back pressure, timeout, failure modes, recovery, and the at-least-once guarantee. |
+| [0002: Batch accumulator](rfcs/0002-batch-accumulator.md) | Accepted | [`batch-accumulator.allium`](rfcs/batch-accumulator.allium) | Accumulation, flush triggers (size and time), marker preservation through splits, deduplication on split, exact-fill behavior, marker ordering, stream-completion drain, and the sink flush contract. |
+| [0003: Hybrid source state](rfcs/0003-hybrid-source-state.md) | Accepted | [`hybrid-source-state.allium`](rfcs/hybrid-source-state.allium) | The bounded-then-unbounded phase state machine, the three kinds of persisted state, the restore protocol, and seven failure modes. |
+| [0004: Plugin management](rfcs/0004-plugin-management.md) | Draft | none | Declaring plugins by git repository and version, with a manifest, a lockfile, and a `streamling plugin` command. Not implemented. |
 
-- `checkpointing.allium` — formal spec
-- `checkpointing-deep-dive.md` — narrative deep dive
+### Other docs
 
-### Batch accumulator
-
-Formal spec and narrative doc for `BatchAccumulator`'s checkpoint-aware batching behavior.
-
-Covers accumulation, flush triggers (size and time), marker preservation through splits, deduplication on split, exact-fill behavior, marker ordering, stream-completion drain, and the sink flush contract.
-
-- `batch-accumulator.allium` — formal spec
-- `batch-accumulator-checkpointing.md` — narrative doc with diagrams
-
-### Hybrid source state
-
-Formal spec for the hybrid source's phase state machine and restore protocol.
-
-Covers the bounded-then-unbounded phase progression, the three independent kinds of persisted state (hybrid phase, bounded resume cursor, unbounded partition offsets) and their independence on recovery, the restore protocol that disambiguates missing hybrid state between FM1, FM6, and a true first run (recovering to unbounded if offsets are complete, else the highest-indexed bounded phase with persisted state, else phase 0), the state-key uniqueness contract that makes per-phase recovery meaningful, and the WARN / ERROR logging obligations on the read and write paths. Includes seven failure modes with production forensics and the invariants that hold across them.
-
-- `hybrid-source-state.allium` — formal spec
+- `decimal-arbitrary-precision.md`
+- `node-wait-measurement-model.md`
+- `sql-udfs.md`
 
 ## How to keep this up to date
 
@@ -41,7 +32,7 @@ When behavior changes:
 
 1. Update the relevant Allium spec.
 2. Re-run validation with `allium check`.
-3. Update the matching Markdown doc so the narrative stays aligned.
+3. Update the matching RFC so the narrative stays aligned.
 4. If implementation and spec drift apart, use the **Allium distill** skill to capture the drift and refresh the spec from the code.
 5. If there is disagreement, treat the **Allium spec as canonical**.
 

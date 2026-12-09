@@ -658,7 +658,7 @@ impl HybridTableProvider {
 
     /// Best-effort recovery when the hybrid state key is absent.
     ///
-    /// Order, matching docs/hybrid-source-state.allium:
+    /// Order, matching docs/rfcs/hybrid-source-state.allium:
     ///   1. If unbounded offsets are persisted AND cover every configured
     ///      partition, recover directly to the unbounded phase.
     ///   2. Else, scan bounded_sources from highest index to lowest and
@@ -766,7 +766,7 @@ impl HybridTableProvider {
     ///
     /// Caveat: today's keying lets multiple ClickHouse bounded phases
     /// under the same hybrid reference_name overwrite each other's state
-    /// (docs/hybrid-source-state.allium BoundedResumeContract /
+    /// (docs/rfcs/hybrid-source-state.allium BoundedResumeContract /
     /// StateKeyUniqueness; migration tracked as an open question there).
     /// In such topologies "has persisted state" reflects only the last
     /// writer; this probe still returns the highest index that downcasts
