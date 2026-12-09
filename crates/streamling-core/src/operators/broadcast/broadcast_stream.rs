@@ -15,6 +15,7 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::sync::mpsc::{Receiver, Sender, channel, error::TrySendError};
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::telemetry::node_time::NodeTime;
@@ -29,7 +30,10 @@ const SHUTDOWN_STALLED_CONSUMER_WINDOW: tokio::time::Duration =
 #[derive(Clone, Debug)]
 pub struct BroadcastStream {
     inner: Arc<BroadcastState>,
-    stopped: Arc<AtomicBool>,
+    /// Cancelled by `stop()` / `abort()` (only AFTER consumer slots have been
+    /// updated and cleared) so `run_broadcast` wakes immediately out of both
+    /// `source_stream.next()` and full-channel send retries.
+    stop_token: CancellationToken,
     /// Set right before closing consumer channels when `source_stream` returns
     /// `None` (natural upstream EOF, as opposed to an explicit `stop()`).
     eof: Arc<AtomicBool>,
@@ -42,10 +46,22 @@ pub struct BroadcastStream {
     upstream_metadata_id: Option<Arc<str>>,
 }
 
+/// Terminal status of the upstream `source_stream` driven by `run_broadcast`.
+#[derive(Debug)]
+enum UpstreamState {
+    Running,
+    Error(DataFusionError),
+    Ended,
+}
+
 #[derive(Debug)]
 struct BroadcastState {
     schema: SchemaRef,
     consumers: Mutex<Vec<ConsumerSlot>>,
+    /// Broadcasts the upstream stream's terminal state (`Error` or `Ended`) so
+    /// `MultiSinkExec` wakes immediately on upstream errors even when every
+    /// consumer channel is full, and resolves cleanly to `None` on normal EOF.
+    upstream_state_tx: tokio::sync::watch::Sender<UpstreamState>,
 }
 
 /// A registered consumer plus the flag that poisons its stream when the
@@ -68,18 +84,23 @@ enum SendFailure {
     /// The consumer stayed full through the post-shutdown stalled window; at
     /// least one batch was never delivered to it.
     Stalled,
+    /// The broadcast was stopped or aborted while waiting on a full channel.
+    Stopped,
 }
 
 impl BroadcastStream {
     /// Create a new broadcast handle without starting the background task.
     /// Call `start()` after adding all consumers to avoid dropping batches.
     pub fn new(schema: SchemaRef, channel_capacity: usize) -> Self {
+        let (upstream_state_tx, _upstream_state_rx) =
+            tokio::sync::watch::channel(UpstreamState::Running);
         BroadcastStream {
             inner: Arc::new(BroadcastState {
                 schema,
                 consumers: Mutex::new(Vec::new()),
+                upstream_state_tx,
             }),
-            stopped: Arc::new(AtomicBool::new(false)),
+            stop_token: CancellationToken::new(),
             eof: Arc::new(AtomicBool::new(false)),
             channel_capacity,
             upstream_metadata_id: None,
@@ -123,10 +144,14 @@ impl BroadcastStream {
         tx: &Sender<DFResult<RecordBatch>>,
         batch_result: &DFResult<RecordBatch>,
         shutdown: &tokio::sync::watch::Receiver<bool>,
+        stop_token: &CancellationToken,
         stalled_window: tokio::time::Duration,
     ) -> Result<(), SendFailure> {
         let mut full_since: Option<tokio::time::Instant> = None;
         loop {
+            if stop_token.is_cancelled() {
+                return Err(SendFailure::Stopped);
+            }
             let to_send = match batch_result {
                 Ok(batch) => Ok(batch.clone()),
                 Err(e) => Err(Self::clone_df_error(e)),
@@ -135,6 +160,9 @@ impl BroadcastStream {
             match tx.try_send(to_send) {
                 Ok(()) => return Ok(()),
                 Err(TrySendError::Full(_)) => {
+                    if stop_token.is_cancelled() {
+                        return Err(SendFailure::Stopped);
+                    }
                     let since = *full_since.get_or_insert_with(tokio::time::Instant::now);
                     if *shutdown.borrow() && since.elapsed() >= stalled_window {
                         warn!(
@@ -144,7 +172,11 @@ impl BroadcastStream {
                         );
                         return Err(SendFailure::Stalled);
                     }
-                    tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
+                    tokio::select! {
+                        biased;
+                        () = stop_token.cancelled() => return Err(SendFailure::Stopped),
+                        () = tokio::time::sleep(tokio::time::Duration::from_millis(1)) => {}
+                    }
                 }
                 Err(TrySendError::Closed(_)) => {
                     return Err(SendFailure::Closed);
@@ -153,21 +185,87 @@ impl BroadcastStream {
         }
     }
 
+    /// Return the upstream error immediately if `run_broadcast` has already
+    /// observed one, without blocking.
+    pub fn upstream_error(&self) -> Option<DataFusionError> {
+        match &*self.inner.upstream_state_tx.borrow() {
+            UpstreamState::Error(e) => Some(Self::clone_df_error(e)),
+            UpstreamState::Running | UpstreamState::Ended => None,
+        }
+    }
+
+    /// Wait until the upstream `source_stream` terminates.
+    ///
+    /// Returns `Some(err)` immediately when `run_broadcast` observes an
+    /// upstream `Err`, even if every consumer channel is full. Returns `None`
+    /// when `run_broadcast` exits without an upstream error (clean EOF,
+    /// `stop()`, `abort()`, or panic).
+    pub async fn wait_upstream_error(&self) -> Option<DataFusionError> {
+        let mut rx = self.inner.upstream_state_tx.subscribe();
+        loop {
+            match &*rx.borrow_and_update() {
+                UpstreamState::Error(e) => return Some(Self::clone_df_error(e)),
+                UpstreamState::Ended => return None,
+                UpstreamState::Running => {}
+            }
+            if rx.changed().await.is_err() {
+                return None;
+            }
+        }
+    }
+
     /// The task that reads from the single source stream and broadcasts to all active consumers.
     async fn run_broadcast(&self, mut source_stream: SendableRecordBatchStream) {
+        /// Transitions `UpstreamState::Running -> Ended` on every exit path
+        /// (clean EOF, `stop()`, `abort()`, or panic) so waiters on
+        /// `wait_upstream_error` never hang once the driver exits.
+        struct EndGuard<'a>(&'a tokio::sync::watch::Sender<UpstreamState>);
+        impl Drop for EndGuard<'_> {
+            fn drop(&mut self) {
+                self.0.send_if_modified(|state| {
+                    if matches!(state, UpstreamState::Running) {
+                        *state = UpstreamState::Ended;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+        let _end_guard = EndGuard(&self.inner.upstream_state_tx);
+
         // Per-consumer blocked-send time is emitted as `node_wait{state="blocked"}`
         // carrying `id=<producer>` and `downstream_id=<consumer>`. In production
         // `upstream_metadata_id` is always set; consumers with an empty
-        // `downstream_id` (passthrough output, or a fan-out edge the rule couldn't
-        // reach) are not attributed.
+        // `downstream_id` (a fan-out edge the rule couldn't reach) are not attributed.
         let shutdown = crate::shutdown::subscribe();
         loop {
-            if self.stopped.load(Ordering::SeqCst) {
-                break;
-            }
+            let next_item = tokio::select! {
+                biased;
+                () = self.stop_token.cancelled() => break,
+                item = source_stream.next() => item,
+            };
 
-            match source_stream.next().await {
+            match next_item {
                 Some(batch_result) => {
+                    // Publish any upstream error BEFORE fanning out so
+                    // `MultiSinkExec` wakes immediately even when every
+                    // consumer channel is full, and stop after this item
+                    // without polling `None` (which would falsely mark `eof`).
+                    let is_err = if let Err(e) = &batch_result {
+                        self.inner.upstream_state_tx.send_if_modified(|state| {
+                            if matches!(state, UpstreamState::Running) {
+                                *state = UpstreamState::Error(Self::clone_df_error(e));
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        true
+                    } else {
+                        false
+                    };
+
                     // Concurrent retry sends (avoids deadlocks during consumer
                     // startup). The sends race, so each consumer's blocked span is
                     // timed independently and they overlap in wall-clock: the
@@ -183,6 +281,7 @@ impl BroadcastStream {
                             let blocked_time = &slot.blocked_time;
                             let batch_result = &batch_result;
                             let shutdown = &shutdown;
+                            let stop_token = &self.stop_token;
                             async move {
                                 if let Some(blocked_time) = &blocked_time {
                                     blocked_time.open();
@@ -191,6 +290,7 @@ impl BroadcastStream {
                                     &slot.tx,
                                     batch_result,
                                     shutdown,
+                                    stop_token,
                                     SHUTDOWN_STALLED_CONSUMER_WINDOW,
                                 )
                                 .await;
@@ -222,6 +322,10 @@ impl BroadcastStream {
                     for (slot, result) in consumers.iter().zip(results) {
                         match result {
                             Ok(()) => {}
+                            Err(SendFailure::Stopped) => {
+                                // `abort()`/`stop()` already poisoned/cleared
+                                // `consumers` before cancelling `stop_token`.
+                            }
                             Err(SendFailure::Closed) => {
                                 warn!(
                                     "Consumer channel closed, removing from broadcast. If this happens outside of a shutdown, this is a bug."
@@ -241,6 +345,9 @@ impl BroadcastStream {
                         let mut guard = self.inner.consumers.lock().unwrap();
                         guard.retain(|live| !failed.iter().any(|f| f.tx.same_channel(&live.tx)));
                     }
+                    if is_err {
+                        break;
+                    }
                 }
                 None => {
                     self.eof.store(true, Ordering::SeqCst);
@@ -258,13 +365,12 @@ impl BroadcastStream {
     ///
     /// `downstream_id` names the node this consumer feeds, so blocked-send time
     /// on its full channel is attributed to it (multi-sink passes the slow sink's
-    /// reference name). Empty string opts out (passthrough output).
+    /// reference name). Empty string opts out of attribution.
     pub fn add_consumer(&self, downstream_id: String) -> BroadcastConsumer {
         // Each consumer gets its own bounded receiver
         let (tx, rx) = channel(self.channel_capacity);
         let abandoned = Arc::new(AtomicBool::new(false));
-        // Not attributed: no producer id (tests only) or an empty downstream id
-        // (passthrough output).
+        // Not attributed when no producer id (tests only) or empty downstream id.
         let blocked_time = self
             .upstream_metadata_id
             .as_deref()
@@ -343,22 +449,33 @@ impl BroadcastStream {
     /// synchronously see `Poll::Ready(None)`, flush a truncated stream, and ack
     /// checkpoints over undelivered batches.
     pub fn abort(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
-        let mut guard = self.inner.consumers.lock().unwrap();
+        // Poison and clear every registered consumer BEFORE cancelling
+        // `stop_token` so `run_broadcast` cannot observe cancellation and drop
+        // its cloned senders while `abandoned` is still `false`.
+        let mut guard = self
+            .inner
+            .consumers
+            .lock()
+            .expect("broadcast consumers mutex poisoned");
         for slot in guard.iter() {
             slot.abandoned.store(true, Ordering::SeqCst);
         }
         guard.clear();
+        self.stop_token.cancel();
     }
 
     pub fn stop(&self) {
         info!("Stopping broadcast stream...");
 
-        self.stopped.store(true, Ordering::SeqCst);
-
-        // Also drop all consumers immediately
-        let mut guard = self.inner.consumers.lock().unwrap();
+        // Drop all consumers before cancelling `stop_token` so `run_broadcast`
+        // wakes immediately and sees an already-cleared consumer list.
+        let mut guard = self
+            .inner
+            .consumers
+            .lock()
+            .expect("broadcast consumers mutex poisoned");
         guard.clear(); // dropping all senders => each consumer sees a `None` and shuts down
+        self.stop_token.cancel();
     }
 }
 
@@ -429,11 +546,13 @@ mod tests {
         batch_result: &DFResult<RecordBatch>,
     ) -> Result<Duration, SendFailure> {
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let stop_token = CancellationToken::new();
         let start = std::time::Instant::now();
         BroadcastStream::try_send_batch_with_retry_forever(
             tx,
             batch_result,
             &shutdown_rx,
+            &stop_token,
             tokio::time::Duration::from_secs(30),
         )
         .await
@@ -503,6 +622,7 @@ mod tests {
         // Receiver kept alive but never drained: alive-but-stalled.
 
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(true);
+        let stop_token = CancellationToken::new();
         let batch = empty_batch();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -510,6 +630,7 @@ mod tests {
                 &tx,
                 &batch,
                 &shutdown_rx,
+                &stop_token,
                 tokio::time::Duration::from_millis(100),
             ),
         )
@@ -526,6 +647,7 @@ mod tests {
         tx.try_send(empty_batch()).expect("fills the channel");
 
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let stop_token = CancellationToken::new();
         // Free a slot after a while, well past the (irrelevant) window.
         // Test task; not part of any pipeline drain.
         #[allow(clippy::disallowed_methods)]
@@ -543,6 +665,7 @@ mod tests {
                 &tx,
                 &batch,
                 &shutdown_rx,
+                &stop_token,
                 tokio::time::Duration::from_millis(100),
             ),
         )
@@ -976,5 +1099,159 @@ mod tests {
         }
 
         broadcast.stop();
+    }
+
+    /// Upstream errors must wake `wait_upstream_error` immediately even when
+    /// every consumer channel is full, and `run_broadcast` must stop without
+    /// polling `None` or falsely marking `eof = true`.
+    #[tokio::test]
+    async fn run_broadcast_publishes_upstream_error_immediately_and_does_not_mark_eof() {
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+
+        let schema = one_row_batch().schema();
+        let broadcast = BroadcastStream::new(schema.clone(), 1);
+        // Consumer never drains, so its capacity-1 channel fills on batch 1.
+        let _stuck_consumer = broadcast.add_consumer("stuck".to_string());
+
+        let source: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            async_stream::stream! {
+                yield Ok(one_row_batch());
+                yield Err(DataFusionError::Execution("upstream decode error".to_string()));
+            },
+        ));
+        broadcast.start(source, &test_scope());
+
+        let err = tokio::time::timeout(Duration::from_secs(2), broadcast.wait_upstream_error())
+            .await
+            .expect("wait_upstream_error must wake even while consumer channel is full")
+            .expect("upstream error must be published");
+        assert!(err.to_string().contains("upstream decode error"), "{err}");
+
+        // Abort unblocks the full-channel send inside `run_broadcast`.
+        broadcast.abort();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !broadcast.is_eof(),
+            "an upstream error must never set eof = true"
+        );
+    }
+
+    /// Stopping/aborting a broadcast must immediately unblock
+    /// `try_send_batch_with_retry_forever` even when shutdown has not been
+    /// requested and the consumer channel is full.
+    #[tokio::test]
+    async fn stopped_flag_unblocks_full_channel_send() {
+        let (tx, _rx) = channel::<DFResult<RecordBatch>>(1);
+        tx.try_send(empty_batch()).expect("fills the channel");
+
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let stop_token = CancellationToken::new();
+        let token_cancel = stop_token.clone();
+        #[allow(clippy::disallowed_methods)]
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            token_cancel.cancel();
+        });
+
+        let batch = empty_batch();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            BroadcastStream::try_send_batch_with_retry_forever(
+                &tx,
+                &batch,
+                &shutdown_rx,
+                &stop_token,
+                Duration::from_secs(30),
+            ),
+        )
+        .await
+        .expect("stopped broadcast must exit retry loop promptly");
+        assert!(matches!(res, Err(SendFailure::Stopped)));
+    }
+
+    /// On clean EOF, `wait_upstream_error` must resolve promptly to `None`
+    /// rather than hanging forever.
+    #[tokio::test]
+    async fn wait_upstream_error_resolves_to_none_on_clean_eof() {
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+
+        let schema = one_row_batch().schema();
+        let broadcast = BroadcastStream::new(schema.clone(), 2);
+        let mut consumer = broadcast.add_consumer("ok_consumer".to_string());
+
+        let source: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::iter(vec![Ok(one_row_batch())]),
+        ));
+        broadcast.start(source, &test_scope());
+
+        assert!(consumer.next().await.expect("first batch").is_ok());
+        assert!(consumer.next().await.is_none());
+
+        let res = tokio::time::timeout(Duration::from_secs(2), broadcast.wait_upstream_error())
+            .await
+            .expect("wait_upstream_error must resolve on clean EOF");
+        assert!(res.is_none());
+        assert!(broadcast.is_eof());
+    }
+
+    /// Calling `abort()` while `run_broadcast` is parked on an unyielding
+    /// upstream `source_stream.next()` must cancel the driver promptly, drop
+    /// `source_stream`, poison every consumer, and never mark `eof = true`.
+    #[tokio::test]
+    async fn abort_cancels_parked_run_broadcast_and_drops_source_stream() {
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+
+        let source_dropped = Arc::new(AtomicBool::new(false));
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let schema = one_row_batch().schema();
+        let broadcast = BroadcastStream::new(schema.clone(), 1);
+        let mut consumer = broadcast.add_consumer("waiting_consumer".to_string());
+
+        let flag = DropFlag(Arc::clone(&source_dropped));
+        let source: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            async_stream::stream! {
+                let _flag = flag;
+                yield Ok(one_row_batch());
+                std::future::pending::<()>().await;
+            },
+        ));
+        broadcast.start(source, &test_scope());
+
+        // Drain the first batch so `run_broadcast` parks inside `source_stream.next()`.
+        assert!(consumer.next().await.expect("first batch").is_ok());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        broadcast.abort();
+
+        // Driver must exit promptly and drop `source_stream`.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !source_dropped.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("abort() must cancel run_broadcast even while parked on source_stream.next()");
+
+        assert!(!broadcast.is_eof());
+        let tail = consumer
+            .next()
+            .await
+            .expect("aborted consumer must yield error");
+        assert!(tail.is_err(), "aborted consumer must never see clean EOF");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), broadcast.wait_upstream_error())
+                .await
+                .expect("wait_upstream_error must resolve after abort")
+                .is_none()
+        );
     }
 }
