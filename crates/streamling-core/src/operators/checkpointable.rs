@@ -95,17 +95,16 @@ pub struct CheckpointableExtensionPlanner {}
 impl ExtensionPlanner for CheckpointableExtensionPlanner {
     async fn plan_extension(
         &self,
-        planner: &dyn PhysicalPlanner,
+        _planner: &dyn PhysicalPlanner,
         node: &dyn UserDefinedLogicalNode,
         _logical_inputs: &[&LogicalPlan],
-        _physical_inputs: &[Arc<dyn ExecutionPlan>],
+        physical_inputs: &[Arc<dyn ExecutionPlan>],
         session_state: &SessionState,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         Ok(
             if let Some(checkpointable_node) = node.as_any().downcast_ref::<CheckpointableNode>() {
-                let input_physical = planner
-                    .create_physical_plan(&checkpointable_node.input, session_state)
-                    .await?;
+                let input_physical =
+                    crate::operators::planner::planned_input(physical_inputs, session_state)?;
 
                 // `CheckpointableExec` is partition-transparent (N in, N out); it no
                 // longer merges multi-partition inputs. `UNION ALL` outputs are

@@ -182,17 +182,16 @@ pub struct PluginExtensionPlanner {}
 impl ExtensionPlanner for PluginExtensionPlanner {
     async fn plan_extension(
         &self,
-        planner: &dyn PhysicalPlanner,
+        _planner: &dyn PhysicalPlanner,
         node: &dyn UserDefinedLogicalNode,
         _logical_inputs: &[&LogicalPlan],
-        _physical_inputs: &[Arc<dyn ExecutionPlan>],
+        physical_inputs: &[Arc<dyn ExecutionPlan>],
         session_state: &SessionState,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         Ok(
             if let Some(plugin_node) = node.as_any().downcast_ref::<PluginNode>() {
-                let input_physical = planner
-                    .create_physical_plan(&plugin_node.input, session_state)
-                    .await?;
+                let input_physical =
+                    crate::operators::planner::planned_input(physical_inputs, session_state)?;
 
                 let out_arrow_schema: SchemaRef = Arc::new(
                     UserDefinedLogicalNodeCore::schema(plugin_node)
