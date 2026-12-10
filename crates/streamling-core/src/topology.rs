@@ -10,6 +10,7 @@ use serde::de;
 use serde::{Deserialize, Deserializer};
 use streamling_config::{
     ClickHouseCompression, DynamicTableBackendType, GzipCompressionLevel, KafkaCompression,
+    is_loggable_plugin_option,
 };
 use tracing::log::info;
 
@@ -1269,10 +1270,12 @@ impl PipelineTopology {
 }
 
 // Plugin options are opaque to the host: any value may be a credential, and
-// so may a key nested inside one. Only the option names are kept.
+// so may a key nested inside one. Only loggable options keep their values.
 fn redact_plugin_options(options: &mut Option<HashMap<String, serde_yaml::Value>>) {
-    for value in options.iter_mut().flat_map(|o| o.values_mut()) {
-        *value = serde_yaml::Value::String("[REDACTED]".to_string());
+    for (name, value) in options.iter_mut().flatten() {
+        if !is_loggable_plugin_option(name) {
+            *value = serde_yaml::Value::String("[REDACTED]".to_string());
+        }
     }
 }
 
@@ -1659,11 +1662,15 @@ sources:
     options:
       rpc_url: https://user:src-secret@rpc.example.com
       api_key: 987654321
+      start_block: 300000000
+      filter:
+        program_id: filter-program
 transforms:
   xform:
     type: test_transform_plugin
     from: src
     rpc_api_key: xform-secret
+    format: xform-format
     auth:
       headers: [Bearer xform-nested-secret]
 sinks:
@@ -1696,6 +1703,9 @@ sinks:
             "tenants",
         ] {
             assert!(logged.contains(key), "option name {key} missing: {logged}");
+        }
+        for value in ["300000000", "filter-program", "xform-format"] {
+            assert!(logged.contains(value), "loggable {value} missing: {logged}");
         }
     }
 
