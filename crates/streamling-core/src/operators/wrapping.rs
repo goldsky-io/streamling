@@ -1373,10 +1373,10 @@ pub struct WrappingExtensionPlanner {}
 impl ExtensionPlanner for WrappingExtensionPlanner {
     async fn plan_extension(
         &self,
-        planner: &dyn PhysicalPlanner,
+        _planner: &dyn PhysicalPlanner,
         node: &dyn UserDefinedLogicalNode,
         _logical_inputs: &[&LogicalPlan],
-        _physical_inputs: &[Arc<dyn ExecutionPlan>],
+        physical_inputs: &[Arc<dyn ExecutionPlan>],
         session_state: &SessionState,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         Ok(
@@ -1396,9 +1396,8 @@ impl ExtensionPlanner for WrappingExtensionPlanner {
                 }
 
                 // Create the physical plan
-                let input_physical = planner
-                    .create_physical_plan(&wrapping_node.input, session_state)
-                    .await?;
+                let input_physical =
+                    crate::operators::planner::planned_input(physical_inputs, session_state)?;
 
                 let side_outputs = wrapping_node.get_side_outputs();
 
