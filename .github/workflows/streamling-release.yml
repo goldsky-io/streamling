@@ -4,6 +4,7 @@ name: streamling-release
 #   - Builds release-optimized binaries for linux, macOS and Windows.
 #   - Publishes a GitHub release tagged from the `streamling` crate version.
 #   - Publishes every workspace crate to crates.io.
+#   - Publishes @streamling/cli and platform packages to npm.
 #
 # Trigger:
 #   gh workflow run streamling-release.yml --ref main
@@ -407,3 +408,70 @@ jobs:
             fi
             echo "::endgroup::"
           done
+
+  # ==========================================================================
+  # Stage and publish @streamling/cli and platform binary packages to npm.
+  # Supports npm Trusted Publishing (OIDC) by default, or secrets.NPM_TOKEN.
+  # ==========================================================================
+  publish-npm:
+    needs: [version, build-release-linux, build-release-macos, build-release-windows, publish-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Run npm packaging tests
+        run: node --test npm/test/*.test.mjs
+      - name: Download all binary artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-binary-*-*
+          path: release-artifacts/
+      - name: Stage npm packages
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          node npm/scripts/stage-packages.mjs \
+            --version "${VERSION}" \
+            --artifacts-dir release-artifacts \
+            --out-dir "${RUNNER_TEMP}/streamling-npm-stage"
+      - name: Smoke test staged npm CLI
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          out="$(env -u STREAMLING_BINARY_PATH \
+            NODE_PATH="${RUNNER_TEMP}/streamling-npm-stage/packages" \
+            node "${RUNNER_TEMP}/streamling-npm-stage/packages/@streamling/cli/bin/streamling.js" --version)"
+          echo "Smoke test output: ${out}"
+          grep -Fq "${VERSION}" <<<"${out}"
+      - name: Publish packages to npm
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "${VERSION}" == *-* ]]; then
+            tag="next"
+          else
+            tag="latest"
+          fi
+
+          if [[ -n "${NPM_TOKEN}" ]]; then
+            export NODE_AUTH_TOKEN="${NPM_TOKEN}"
+            printf '//registry.npmjs.org/:_authToken=%s\n' "${NODE_AUTH_TOKEN}" > "${HOME}/.npmrc"
+            chmod 600 "${HOME}/.npmrc"
+            node npm/scripts/publish-packages.mjs \
+              --staged-dir "${RUNNER_TEMP}/streamling-npm-stage" \
+              --tag "${tag}"
+          else
+            (cd /tmp && npm install -g "npm@^11.5.1")
+            node npm/scripts/publish-packages.mjs \
+              --staged-dir "${RUNNER_TEMP}/streamling-npm-stage" \
+              --tag "${tag}" \
+              --provenance
+          fi
