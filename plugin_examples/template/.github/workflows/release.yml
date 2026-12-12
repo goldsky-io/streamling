@@ -1,0 +1,17 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  release:
+    uses: goldsky-io/streamling/.github/workflows/plugin-release.yml@v0.5.0
+    with:
+      npm-package: "@acme/streamling-plugin-template"
+    secrets:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}

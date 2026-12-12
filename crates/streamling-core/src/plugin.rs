@@ -14,27 +14,27 @@ pub use preprocessor::build_plugin_preprocessors;
 use crate::app_config::AppConfig;
 use crate::data::COLUMN_NAME_OP;
 use crate::error::Result;
+use crate::session::SessionManager;
 use crate::telemetry::provider::metric_key;
 use crate::telemetry::recorder::merge_metadata_tags;
 use crate::{streamling_err, streamling_user_bail, streamling_user_err};
 use abi_stable::StableAbi;
 use abi_stable::derive_macro_reexports::{NonExhaustive, TD_Opaque};
 use abi_stable::external_types::crossbeam_channel;
-use abi_stable::library::lib_header_from_path;
+use abi_stable::library::{RootModule, lib_header_from_path};
 use abi_stable::std_types::{RDuration, RErr, RNone, ROk, RResult, RSome};
 use abi_stable::traits::{IntoReprC, IntoReprRust};
 use arrow_schema::SchemaRef;
 use async_ffi::{FfiFuture, FutureExt as AsyncFfiFutureExt};
 use futures::FutureExt;
 use lazy_static::lazy_static;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use streamling_plugin::PluginRuntimeConfiguration;
 use streamling_plugin::r#async::{
     PluginAsyncRuntime, PluginAsyncRuntime_TO, PluginAsyncRuntimeObj,
 };
@@ -43,6 +43,9 @@ use streamling_plugin::ffi::PluginMetricsChannel;
 pub use streamling_plugin::{
     PluginChannel, PluginChannelCaps, PluginChannels, PluginLabel, PluginLogging, PluginModuleRef,
     PluginMsg, PluginOptions, PluginStateBackendConfig,
+};
+use streamling_plugin::{
+    PluginRuntimeConfiguration, PluginSideOutputDescriptor, PluginUdfDescriptor,
 };
 use tokio::runtime::Handle;
 use tracing::{error, info, warn};
@@ -210,21 +213,109 @@ impl PluginAsyncRuntime for PluginTokioWrapper {
     }
 }
 
+/// Origin from which a plugin shared library was discovered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginLibraryOrigin {
+    /// Loaded from `plugin.path` (`STREAMLING__PLUGIN__PATH`).
+    Path,
+    /// Loaded from an operator-configured plugin manifest (`plugin.manifest`).
+    Manifest {
+        /// npm package name from the manifest.
+        package: String,
+        /// Exact resolved npm package version from the lockfile.
+        version: String,
+    },
+}
+
+impl PluginLibraryOrigin {
+    fn is_manifest(&self) -> bool {
+        matches!(self, Self::Manifest { .. })
+    }
+}
+
+impl fmt::Display for PluginLibraryOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Path => f.write_str("plugin.path"),
+            Self::Manifest { package, version } => write!(f, "{package}@{version}"),
+        }
+    }
+}
+
+/// A plugin shared library path paired with its discovery origin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginLibrarySpec {
+    /// Filesystem path to the compiled `cdylib` library.
+    pub path: PathBuf,
+    /// Whether this library comes from `plugin.path` or a manifest entry.
+    pub origin: PluginLibraryOrigin,
+}
+
+/// Metadata gathered by inspecting a plugin library without registering it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginLibraryInfo {
+    /// Filesystem path to the inspected `cdylib` library.
+    pub path: PathBuf,
+    /// Discovery origin (`plugin.path` or `<package>@<version>`).
+    pub origin: PluginLibraryOrigin,
+    /// `streamling-plugin` SDK version embedded in the library's `abi_stable` header.
+    pub sdk_version: String,
+    /// `streamling-plugin` SDK version compiled into the host binary.
+    pub host_sdk_version: String,
+    /// True if the library loaded through the frozen four-field compat layout.
+    pub compat_mode: bool,
+    /// Operator plugin IDs exported by the library.
+    pub plugin_ids: Vec<String>,
+    /// SQL UDF names (and aliases) exported by the library.
+    pub udf_names: Vec<String>,
+    /// Side output IDs exported by the library.
+    pub side_output_ids: Vec<String>,
+}
+
+/// Collects every plugin library spec configured under `plugin.path`.
+pub fn plugin_path_library_specs(app_config: &AppConfig) -> Result<Vec<PluginLibrarySpec>> {
+    let Some(ref path) = app_config.plugin.path else {
+        return Ok(Vec::new());
+    };
+    if path.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(plugin_library_paths(Path::new(path))?
+        .into_iter()
+        .map(|library_path| PluginLibrarySpec {
+            path: library_path,
+            origin: PluginLibraryOrigin::Path,
+        })
+        .collect())
+}
+
 /// Loads every plugin library under `plugin.path` and registers them in a
 /// deterministic order: libraries providing `plugin.preprocessor_ids` first,
 /// in that configured order, then the remaining libraries by file name.
 pub fn load_and_initialize_plugins(app_config: &AppConfig) -> Result<()> {
-    let Some(ref path) = app_config.plugin.path else {
+    load_and_initialize_plugins_with_manifest(app_config, &[])
+}
+
+/// Loads libraries from `plugin.path` followed by verified manifest libraries.
+///
+/// Manifest libraries enforce strict non-collision across plugin IDs, SQL UDF
+/// names/aliases (including built-in DataFusion/Streamling functions), and
+/// side output IDs before mutating any global plugin registry.
+pub fn load_and_initialize_plugins_with_manifest(
+    app_config: &AppConfig,
+    manifest_libraries: &[PluginLibrarySpec],
+) -> Result<()> {
+    let mut specs = plugin_path_library_specs(app_config)?;
+    specs.extend(manifest_libraries.iter().cloned());
+
+    if specs.is_empty() {
         info!("No plugin path specified in the configuration, skipping plugin loading.");
-        return Ok(());
-    };
-    if path.is_empty() {
         return Ok(());
     }
 
-    let libraries = plugin_library_paths(Path::new(path))?
+    let libraries = specs
         .iter()
-        .map(|library_path| initialize_plugin_library(library_path, app_config))
+        .map(|spec| initialize_plugin_library(spec, app_config))
         .collect::<Result<Vec<_>>>()?;
 
     let provided_ids: Vec<Vec<String>> = libraries
@@ -240,16 +331,70 @@ pub fn load_and_initialize_plugins(app_config: &AppConfig) -> Result<()> {
         .collect();
     let order = registration_order(&provided_ids, &app_config.plugin.preprocessor_ids);
 
-    let mut libraries: Vec<Option<InitializedPluginLibrary>> =
+    let mut slots: Vec<Option<InitializedPluginLibrary>> =
         libraries.into_iter().map(Some).collect();
-    for index in order {
-        let library = libraries[index]
-            .take()
-            .expect("registration_order yields each library index exactly once");
+    let ordered_libraries: Vec<InitializedPluginLibrary> = order
+        .into_iter()
+        .map(|index| {
+            slots[index]
+                .take()
+                .expect("registration_order yields each library index exactly once")
+        })
+        .collect();
+
+    let candidates: Vec<RegistrationCandidate> = ordered_libraries
+        .iter()
+        .map(RegistrationCandidate::from_initialized)
+        .collect();
+    validate_registration_collisions(&candidates, SessionManager::builtin_sql_function_names())?;
+
+    for library in ordered_libraries {
         register_plugin_library(library)?;
     }
 
     Ok(())
+}
+
+/// Inspects a single plugin library without registering it into global state.
+pub fn inspect_plugin_library(
+    spec: &PluginLibrarySpec,
+    app_config: &AppConfig,
+) -> Result<PluginLibraryInfo> {
+    let initialized = initialize_plugin_library(spec, app_config)?;
+    let plugin_ids = initialized
+        .configuration
+        .plugin_ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect();
+    let udf_names = initialized
+        .udf_descriptors
+        .iter()
+        .map(|d| {
+            if d.aliases.is_empty() {
+                d.name.to_string()
+            } else {
+                let aliases: Vec<String> = d.aliases.iter().map(|a| a.to_string()).collect();
+                format!("{} (aliases: {})", d.name, aliases.join(", "))
+            }
+        })
+        .collect();
+    let side_output_ids = initialized
+        .side_output_descriptors
+        .iter()
+        .map(|d| d.id.to_string())
+        .collect();
+
+    Ok(PluginLibraryInfo {
+        path: initialized.path,
+        origin: initialized.origin,
+        sdk_version: initialized.sdk_version,
+        host_sdk_version: initialized.host_sdk_version,
+        compat_mode: initialized.compat_mode,
+        plugin_ids,
+        udf_names,
+        side_output_ids,
+    })
 }
 
 /// Resolves `path` to plugin library files: the file itself, or every file
@@ -300,6 +445,13 @@ fn registration_order(provided_ids: &[Vec<String>], preprocessor_ids: &[String])
     order
 }
 
+struct LoadedPluginModule {
+    module: PluginModuleRef,
+    sdk_version: String,
+    host_sdk_version: String,
+    compat_mode: bool,
+}
+
 /// Load the root module from a plugin library, tolerating libraries built
 /// against an older SDK whose `PluginModule` has fewer (suffix) fields.
 ///
@@ -313,23 +465,61 @@ fn registration_order(provided_ids: &[Vec<String>], preprocessor_ids: &[String])
 /// skipped is sound — every suffix accessor past the library's own recorded
 /// field count returns `None` via abi_stable's runtime field guard, which is
 /// exactly the degraded-but-bounded path the call sites already handle.
-fn load_plugin_module(plugin_path: &Path) -> Result<PluginModuleRef> {
-    let header = lib_header_from_path(plugin_path)
-        .map_err(|e| streamling_err!("Unable to read plugin library {:?}: {}", plugin_path, e))?;
+fn load_plugin_module(
+    plugin_path: &Path,
+    origin: &PluginLibraryOrigin,
+) -> Result<LoadedPluginModule> {
+    let host_sdk_version = PluginModuleRef::VERSION_STRINGS
+        .version
+        .as_str()
+        .to_string();
+    let header = lib_header_from_path(plugin_path).map_err(|e| {
+        if origin.is_manifest() {
+            streamling_user_err!(
+                "Unable to read manifest plugin '{}' from {:?} (host expects streamling-plugin {}): {}",
+                origin,
+                plugin_path,
+                host_sdk_version,
+                e
+            )
+        } else {
+            streamling_err!("Unable to read plugin library {:?}: {}", plugin_path, e)
+        }
+    })?;
+    let sdk_version = header.version_strings().version.as_str().to_string();
 
     match header.init_root_module::<PluginModuleRef>() {
-        Ok(module) => Ok(module),
+        Ok(module) => Ok(LoadedPluginModule {
+            module,
+            sdk_version,
+            host_sdk_version,
+            compat_mode: false,
+        }),
         Err(primary_err) => {
             header
                 .init_root_module::<streamling_plugin::compat::PluginModuleRef>()
                 .map_err(|compat_err| {
-                    streamling_err!(
-                        "Unable to load plugin from {:?}: not a compatible plugin module \
-                         (current-ABI check: {}; frozen-ABI check: {})",
-                        plugin_path,
-                        primary_err,
-                        compat_err
-                    )
+                    if origin.is_manifest() {
+                        streamling_user_err!(
+                            "Unable to load manifest plugin '{}' from {:?} \
+                             (built against streamling-plugin {}, host expects {}): \
+                             not a compatible plugin module (current-ABI check: {}; frozen-ABI check: {})",
+                            origin,
+                            plugin_path,
+                            sdk_version,
+                            host_sdk_version,
+                            primary_err,
+                            compat_err
+                        )
+                    } else {
+                        streamling_err!(
+                            "Unable to load plugin from {:?}: not a compatible plugin module \
+                             (current-ABI check: {}; frozen-ABI check: {})",
+                            plugin_path,
+                            primary_err,
+                            compat_err
+                        )
+                    }
                 })?;
 
             info!(
@@ -342,52 +532,242 @@ fn load_plugin_module(plugin_path: &Path) -> Result<PluginModuleRef> {
             // against the frozen four-field layout, which is a prefix of the
             // primary layout; suffix-field access is guarded at runtime by
             // the library's own recorded field count.
-            unsafe { header.init_root_module_with_unchecked_layout::<PluginModuleRef>() }.map_err(
-                |e| {
+            let module = unsafe {
+                header.init_root_module_with_unchecked_layout::<PluginModuleRef>()
+            }
+            .map_err(|e| {
+                if origin.is_manifest() {
+                    streamling_user_err!(
+                        "Unable to load manifest plugin '{}' from {:?} in compatibility mode \
+                             (built against streamling-plugin {}, host expects {}): {}",
+                        origin,
+                        plugin_path,
+                        sdk_version,
+                        host_sdk_version,
+                        e
+                    )
+                } else {
                     streamling_err!(
                         "Unable to load plugin from {:?} in compatibility mode: {}",
                         plugin_path,
                         e
                     )
-                },
-            )
+                }
+            })?;
+
+            Ok(LoadedPluginModule {
+                module,
+                sdk_version,
+                host_sdk_version,
+                compat_mode: true,
+            })
         }
     }
 }
 
-/// A plugin library whose `init` has run but whose ids are not yet registered.
+/// A plugin library whose `init` has run and whose exported descriptors were
+/// extracted, before validating collisions or mutating global registries.
 struct InitializedPluginLibrary {
+    origin: PluginLibraryOrigin,
     path: PathBuf,
+    sdk_version: String,
+    host_sdk_version: String,
+    compat_mode: bool,
     module: Arc<PluginModuleRef>,
     configuration: PluginRuntimeConfiguration,
+    udf_descriptors: Vec<PluginUdfDescriptor>,
+    side_output_descriptors: Vec<PluginSideOutputDescriptor>,
 }
 
 fn initialize_plugin_library(
-    path: &Path,
+    spec: &PluginLibrarySpec,
     app_config: &AppConfig,
 ) -> Result<InitializedPluginLibrary> {
-    info!("Loading plugin from: {:?}", path);
-    initialize_plugin_module(load_plugin_module(path)?, app_config, path)
+    info!("Loading plugin ({}) from: {:?}", spec.origin, spec.path);
+    let loaded = load_plugin_module(&spec.path, &spec.origin)?;
+    let mut initialized = initialize_plugin_module(loaded.module, app_config, &spec.path)?;
+    initialized.origin = spec.origin.clone();
+    initialized.sdk_version = loaded.sdk_version;
+    initialized.host_sdk_version = loaded.host_sdk_version;
+    initialized.compat_mode = loaded.compat_mode;
+    Ok(initialized)
 }
 
-/// Runs a loaded module's `init`. `path` names the module in logs.
+/// Runs a loaded module's `init` and collects exported UDF/side-output descriptors.
 fn initialize_plugin_module(
     module: PluginModuleRef,
     app_config: &AppConfig,
     path: &Path,
 ) -> Result<InitializedPluginLibrary> {
     let module = Arc::new(module);
+    let host_sdk_version = PluginModuleRef::VERSION_STRINGS
+        .version
+        .as_str()
+        .to_string();
 
     let init_fn = module.init();
     let configuration = init_fn(create_logging(app_config))
         .into_rust()
         .map_err(|e| streamling_err!("Plugin initialization failed: {:?}", e))?;
 
+    let udf_descriptors = match module.udf_descriptors() {
+        Some(udf_descriptors_fn) => match udf_descriptors_fn() {
+            ROk(descriptors) => descriptors.into_iter().collect(),
+            RErr(e) => {
+                streamling_user_bail!("Failed to load UDF descriptors from {:?}: {:?}", path, e);
+            }
+        },
+        None => Vec::new(),
+    };
+
+    let side_output_descriptors = match module.side_output_descriptors() {
+        Some(side_output_descriptors_fn) => match side_output_descriptors_fn() {
+            ROk(descriptors) => descriptors.into_iter().collect(),
+            RErr(e) => {
+                streamling_user_bail!(
+                    "Failed to load side output descriptors from {:?}: {:?}",
+                    path,
+                    e
+                );
+            }
+        },
+        None => Vec::new(),
+    };
+
     Ok(InitializedPluginLibrary {
+        origin: PluginLibraryOrigin::Path,
         path: path.to_path_buf(),
+        sdk_version: host_sdk_version.clone(),
+        host_sdk_version,
+        compat_mode: false,
         module,
         configuration,
+        udf_descriptors,
+        side_output_descriptors,
     })
+}
+
+/// Lightweight summary of a library's exported identifiers for collision checking.
+#[derive(Clone, Debug)]
+struct RegistrationCandidate {
+    origin: PluginLibraryOrigin,
+    path: PathBuf,
+    plugin_ids: Vec<String>,
+    /// Each entry is `(udf_name, aliases)`.
+    udfs: Vec<(String, Vec<String>)>,
+    side_output_ids: Vec<String>,
+}
+
+impl RegistrationCandidate {
+    fn from_initialized(lib: &InitializedPluginLibrary) -> Self {
+        Self {
+            origin: lib.origin.clone(),
+            path: lib.path.clone(),
+            plugin_ids: lib
+                .configuration
+                .plugin_ids
+                .iter()
+                .map(|id| id.to_string())
+                .collect(),
+            udfs: lib
+                .udf_descriptors
+                .iter()
+                .map(|d| {
+                    (
+                        d.name.to_string(),
+                        d.aliases.iter().map(|a| a.to_string()).collect(),
+                    )
+                })
+                .collect(),
+            side_output_ids: lib
+                .side_output_descriptors
+                .iter()
+                .map(|d| d.id.to_string())
+                .collect(),
+        }
+    }
+}
+
+fn format_candidate_source(candidate: &RegistrationCandidate) -> String {
+    format!("{} ({})", candidate.origin, candidate.path.display())
+}
+
+/// Validates that no manifest library collides on plugin IDs, SQL UDF
+/// names/aliases (including built-in DataFusion/Streamling SQL functions), or
+/// side output IDs. Collisions strictly between `plugin.path` libraries stay
+/// last-registered-wins for backward compatibility.
+fn validate_registration_collisions(
+    candidates: &[RegistrationCandidate],
+    builtin_udfs: &HashSet<String>,
+) -> Result<()> {
+    let mut plugin_owners: HashMap<&str, usize> = HashMap::new();
+    let mut side_output_owners: HashMap<&str, usize> = HashMap::new();
+    // Maps lowercased UDF name/alias -> (candidate_idx, udf_idx, display_name).
+    let mut udf_owners: HashMap<String, (usize, usize, String)> = HashMap::new();
+
+    for (idx, candidate) in candidates.iter().enumerate() {
+        for plugin_id in &candidate.plugin_ids {
+            if let Some(&prev_idx) = plugin_owners.get(plugin_id.as_str())
+                && prev_idx != idx
+                && (candidates[prev_idx].origin.is_manifest() || candidate.origin.is_manifest())
+            {
+                streamling_user_bail!(
+                    "Plugin id '{}' collides between {} and {}",
+                    plugin_id,
+                    format_candidate_source(&candidates[prev_idx]),
+                    format_candidate_source(candidate)
+                );
+            }
+            plugin_owners.insert(plugin_id.as_str(), idx);
+        }
+
+        for (udf_idx, (udf_name, aliases)) in candidate.udfs.iter().enumerate() {
+            let names =
+                std::iter::once(udf_name.as_str()).chain(aliases.iter().map(String::as_str));
+            for display_name in names {
+                let key = display_name.to_ascii_lowercase();
+                if candidate.origin.is_manifest() && builtin_udfs.contains(&key) {
+                    streamling_user_bail!(
+                        "Plugin UDF '{}' from {} collides with a built-in SQL function",
+                        display_name,
+                        format_candidate_source(candidate)
+                    );
+                }
+                if let Some((prev_idx, prev_udf_idx, _)) = udf_owners.get(&key) {
+                    let is_same_udf = *prev_idx == idx && *prev_udf_idx == udf_idx;
+                    if !is_same_udf
+                        && (candidates[*prev_idx].origin.is_manifest()
+                            || candidate.origin.is_manifest())
+                    {
+                        streamling_user_bail!(
+                            "Plugin UDF '{}' collides between {} and {}",
+                            display_name,
+                            format_candidate_source(&candidates[*prev_idx]),
+                            format_candidate_source(candidate)
+                        );
+                    }
+                }
+                udf_owners.insert(key, (idx, udf_idx, display_name.to_string()));
+            }
+        }
+
+        for side_output_id in &candidate.side_output_ids {
+            if let Some(&prev_idx) = side_output_owners.get(side_output_id.as_str())
+                && prev_idx != idx
+                && (candidates[prev_idx].origin.is_manifest() || candidate.origin.is_manifest())
+            {
+                streamling_user_bail!(
+                    "Side output id '{}' collides between {} and {}",
+                    side_output_id,
+                    format_candidate_source(&candidates[prev_idx]),
+                    format_candidate_source(candidate)
+                );
+            }
+            side_output_owners.insert(side_output_id.as_str(), idx);
+        }
+    }
+
+    Ok(())
 }
 
 fn register_plugin_library(library: InitializedPluginLibrary) -> Result<()> {
@@ -395,6 +775,9 @@ fn register_plugin_library(library: InitializedPluginLibrary) -> Result<()> {
         path,
         module: plugin_module,
         configuration: plugin_runtime_configuration,
+        udf_descriptors,
+        side_output_descriptors,
+        ..
     } = library;
 
     {
@@ -436,42 +819,22 @@ fn register_plugin_library(library: InitializedPluginLibrary) -> Result<()> {
         ),
     }
 
-    // Load UDF descriptors if the plugin provides them
-    if let Some(udf_descriptors_fn) = plugin_module.udf_descriptors() {
-        match udf_descriptors_fn() {
-            ROk(descriptors) => {
-                info!(
-                    "Loaded {} UDF(s) from plugin: {:?}",
-                    descriptors.len(),
-                    path
-                );
-                udf::store_plugin_udfs(descriptors);
-            }
-            RErr(e) => {
-                streamling_user_bail!("Failed to load UDF descriptors from {:?}: {:?}", path, e);
-            }
-        }
+    if !udf_descriptors.is_empty() {
+        info!(
+            "Loaded {} UDF(s) from plugin: {:?}",
+            udf_descriptors.len(),
+            path
+        );
+        udf::store_plugin_udfs(udf_descriptors);
     }
 
-    // Load side output descriptors if the plugin provides them
-    if let Some(side_output_descriptors_fn) = plugin_module.side_output_descriptors() {
-        match side_output_descriptors_fn() {
-            ROk(descriptors) => {
-                info!(
-                    "Loaded {} side output(s) from plugin: {:?}",
-                    descriptors.len(),
-                    path
-                );
-                side_output::store_plugin_side_outputs(descriptors);
-            }
-            RErr(e) => {
-                streamling_user_bail!(
-                    "Failed to load side output descriptors from {:?}: {:?}",
-                    path,
-                    e
-                );
-            }
-        }
+    if !side_output_descriptors.is_empty() {
+        info!(
+            "Loaded {} side output(s) from plugin: {:?}",
+            side_output_descriptors.len(),
+            path
+        );
+        side_output::store_plugin_side_outputs(side_output_descriptors);
     }
 
     Ok(())
@@ -1382,6 +1745,204 @@ mod tests {
             ),
             (8, 8, 16),
             "an explicit metrics cap must win"
+        );
+    }
+
+    fn candidate(
+        origin: PluginLibraryOrigin,
+        path: &str,
+        plugin_ids: &[&str],
+        udfs: &[(&str, &[&str])],
+        side_output_ids: &[&str],
+    ) -> RegistrationCandidate {
+        RegistrationCandidate {
+            origin,
+            path: PathBuf::from(path),
+            plugin_ids: plugin_ids.iter().map(|s| (*s).to_string()).collect(),
+            udfs: udfs
+                .iter()
+                .map(|(n, aliases)| {
+                    (
+                        (*n).to_string(),
+                        aliases.iter().map(|a| (*a).to_string()).collect(),
+                    )
+                })
+                .collect(),
+            side_output_ids: side_output_ids.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    fn manifest_origin(pkg: &str, ver: &str) -> PluginLibraryOrigin {
+        PluginLibraryOrigin::Manifest {
+            package: pkg.to_string(),
+            version: ver.to_string(),
+        }
+    }
+
+    #[test]
+    fn collision_allows_duplicate_ids_between_path_libraries() {
+        let builtins = HashSet::new();
+        let candidates = vec![
+            candidate(
+                PluginLibraryOrigin::Path,
+                "/opt/plugins/libbundle.so",
+                &["shared.sink"],
+                &[("my_udf", &["my_alias"])],
+                &["dlq"],
+            ),
+            candidate(
+                PluginLibraryOrigin::Path,
+                "/opt/plugins/liboverride.so",
+                &["shared.sink"],
+                &[("my_udf", &["my_alias"])],
+                &["dlq"],
+            ),
+        ];
+        validate_registration_collisions(&candidates, &builtins)
+            .expect("path-to-path duplicates must stay last-wins");
+    }
+
+    #[test]
+    fn collision_rejects_manifest_plugin_id_conflicts_in_all_directions() {
+        let builtins = HashSet::new();
+        for (a, b) in [
+            (
+                candidate(
+                    PluginLibraryOrigin::Path,
+                    "/opt/plugins/liba.so",
+                    &["dup.id"],
+                    &[],
+                    &[],
+                ),
+                candidate(
+                    manifest_origin("@acme/foo", "1.0.0"),
+                    "/cache/libb.so",
+                    &["dup.id"],
+                    &[],
+                    &[],
+                ),
+            ),
+            (
+                candidate(
+                    manifest_origin("@acme/foo", "1.0.0"),
+                    "/cache/liba.so",
+                    &["dup.id"],
+                    &[],
+                    &[],
+                ),
+                candidate(
+                    PluginLibraryOrigin::Path,
+                    "/opt/plugins/libb.so",
+                    &["dup.id"],
+                    &[],
+                    &[],
+                ),
+            ),
+            (
+                candidate(
+                    manifest_origin("@acme/foo", "1.0.0"),
+                    "/cache/liba.so",
+                    &["dup.id"],
+                    &[],
+                    &[],
+                ),
+                candidate(
+                    manifest_origin("@acme/bar", "2.0.0"),
+                    "/cache/libb.so",
+                    &["dup.id"],
+                    &[],
+                    &[],
+                ),
+            ),
+        ] {
+            let err = validate_registration_collisions(&[a, b], &builtins)
+                .expect_err("manifest plugin id collision must fail");
+            assert!(!err.is_internal());
+            assert!(err.to_string().contains("dup.id"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn collision_rejects_manifest_udf_matching_builtin_or_other_plugin() {
+        let builtins = SessionManager::builtin_sql_function_names();
+
+        // Collides with DataFusion built-in (case-insensitive) via primary name.
+        let builtin_primary = vec![candidate(
+            manifest_origin("@acme/udf", "1.0.0"),
+            "/cache/libudf.so",
+            &[],
+            &[("LOWER", &[])],
+            &[],
+        )];
+        let err = validate_registration_collisions(&builtin_primary, builtins)
+            .expect_err("built-in UDF override must fail");
+        assert!(err.to_string().contains("LOWER"), "got: {err}");
+
+        // Collides with DataFusion built-in via alias (`mean` is alias of `avg`).
+        let builtin_alias = vec![candidate(
+            manifest_origin("@acme/udf", "1.0.0"),
+            "/cache/libudf.so",
+            &[],
+            &[("custom_avg", &["Mean"])],
+            &[],
+        )];
+        let err = validate_registration_collisions(&builtin_alias, builtins)
+            .expect_err("built-in alias override must fail");
+        assert!(err.to_string().contains("Mean"), "got: {err}");
+
+        // Collides across two libraries (case-insensitive alias vs primary name).
+        let cross_plugin = vec![
+            candidate(
+                PluginLibraryOrigin::Path,
+                "/opt/liba.so",
+                &[],
+                &[("Eth_Decode", &["decode_log"])],
+                &[],
+            ),
+            candidate(
+                manifest_origin("@acme/udf", "1.0.0"),
+                "/cache/libb.so",
+                &[],
+                &[("other_fn", &["DECODE_LOG"])],
+                &[],
+            ),
+        ];
+        let err = validate_registration_collisions(&cross_plugin, builtins)
+            .expect_err("cross-plugin UDF alias collision must fail");
+        assert!(err.to_string().contains("DECODE_LOG"), "got: {err}");
+    }
+
+    #[test]
+    fn collision_rejects_manifest_side_output_conflict() {
+        let builtins = HashSet::new();
+        let candidates = vec![
+            candidate(
+                manifest_origin("@acme/so1", "1.0.0"),
+                "/cache/lib1.so",
+                &[],
+                &[],
+                &["audit_sink"],
+            ),
+            candidate(
+                manifest_origin("@acme/so2", "1.0.0"),
+                "/cache/lib2.so",
+                &[],
+                &[],
+                &["audit_sink"],
+            ),
+        ];
+        let err = validate_registration_collisions(&candidates, &builtins)
+            .expect_err("manifest side output collision must fail");
+        assert!(err.to_string().contains("audit_sink"), "got: {err}");
+    }
+
+    #[test]
+    fn plugin_path_library_specs_returns_empty_when_unset() {
+        let app_config = AppConfig::load().expect("embedded config must load");
+        assert!(
+            plugin_path_library_specs(&app_config)
+                .expect("empty path must succeed")
+                .is_empty()
         );
     }
 }

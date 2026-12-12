@@ -895,6 +895,25 @@ pub struct WasmScriptConfig {
 #[derive(Deserialize, Clone)]
 pub struct PluginConfig {
     pub path: Option<String>,
+    /// Optional path to a plugin manifest (`streamling-plugins.yaml`) loaded
+    /// in addition to `plugin.path`. Runtime manifest loading is opt-in and
+    /// requires this field (or `STREAMLING__PLUGIN__MANIFEST`) to be set.
+    #[serde(default)]
+    pub manifest: Option<String>,
+    /// Directory where npm-distributed plugin libraries are cached.
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+    /// When `true`, download and verify missing locked manifest plugins at
+    /// startup instead of failing.
+    #[serde(default)]
+    pub auto_install: bool,
+    /// Optional glob allowlist for manifest package names (`None` = unrestricted,
+    /// `Some(vec![])` = deny all manifest plugins).
+    #[serde(default, deserialize_with = "deserialize_optional_string_list")]
+    pub allowed_sources: Option<Vec<String>>,
+    /// Default npm registry URL override for plugin resolution.
+    #[serde(default)]
+    pub registry: Option<String>,
     #[serde(default = "default_plugin_channel_capacity")]
     pub channel_capacity: u32,
     #[serde(default, deserialize_with = "deserialize_string_list")]
@@ -921,6 +940,11 @@ impl std::fmt::Debug for PluginConfig {
         }
         f.debug_struct("PluginConfig")
             .field("path", &self.path)
+            .field("manifest", &self.manifest)
+            .field("cache_dir", &self.cache_dir)
+            .field("auto_install", &self.auto_install)
+            .field("allowed_sources", &self.allowed_sources)
+            .field("registry", &self.registry)
             .field("channel_capacity", &self.channel_capacity)
             .field("preprocessor_ids", &self.preprocessor_ids)
             .field(
@@ -940,6 +964,13 @@ fn default_plugin_channel_capacity() -> u32 {
     50
 }
 
+fn split_comma_list(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
 /// Accepts either a YAML/JSON list of strings or a single comma-separated string.
 /// Env vars are always strings, so a comma separator is the natural encoding for a list
 /// (e.g. `STREAMLING__PLUGIN__PREPROCESSOR_IDS="a,b,c"`).
@@ -956,11 +987,30 @@ where
 
     match StringOrList::deserialize(deserializer)? {
         StringOrList::List(list) => Ok(list),
-        StringOrList::String(s) => Ok(s
-            .split(',')
-            .map(|item| item.trim().to_string())
-            .filter(|item| !item.is_empty())
-            .collect()),
+        StringOrList::String(s) => Ok(split_comma_list(&s)),
+    }
+}
+
+/// Accepts omitted/`null` (`None`), an empty list/`""` (`Some(vec![])`), or a
+/// list / comma-separated string (`Some(items)`).
+fn deserialize_optional_string_list<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(SerdeDeserialize)]
+    #[serde(untagged)]
+    enum ListOrString {
+        List(Vec<String>),
+        String(String),
+        Null,
+    }
+
+    match Option::<ListOrString>::deserialize(deserializer)? {
+        None | Some(ListOrString::Null) => Ok(None),
+        Some(ListOrString::List(list)) => Ok(Some(list)),
+        Some(ListOrString::String(s)) => Ok(Some(split_comma_list(&s))),
     }
 }
 
@@ -1520,6 +1570,11 @@ mod tests {
     fn plugin_config_debug_shows_option_names_but_not_values() {
         let config = PluginConfig {
             path: None,
+            manifest: None,
+            cache_dir: None,
+            auto_install: false,
+            allowed_sources: None,
+            registry: None,
             channel_capacity: 50,
             preprocessor_ids: vec!["enricher".to_string()],
             preprocessor_options: HashMap::from([(
@@ -1819,6 +1874,89 @@ mod tests {
         let yaml = "preprocessor_ids: \"\"\nchannel_capacity: 10\n";
         let plugin: PluginConfig = serde_yaml::from_str(yaml).unwrap();
         assert!(plugin.preprocessor_ids.is_empty());
+    }
+
+    #[test]
+    fn deserialize_optional_string_list_distinguishes_unset_empty_and_populated() {
+        let omitted: PluginConfig = serde_yaml::from_str("{}\n").unwrap();
+        assert_eq!(omitted.allowed_sources, None);
+
+        let null_val: PluginConfig = serde_yaml::from_str("allowed_sources: null\n").unwrap();
+        assert_eq!(null_val.allowed_sources, None);
+
+        let empty_list: PluginConfig = serde_yaml::from_str("allowed_sources: []\n").unwrap();
+        assert_eq!(empty_list.allowed_sources, Some(Vec::new()));
+
+        let empty_str: PluginConfig = serde_yaml::from_str("allowed_sources: \"\"\n").unwrap();
+        assert_eq!(empty_str.allowed_sources, Some(Vec::new()));
+
+        let comma_str: PluginConfig =
+            serde_yaml::from_str("allowed_sources: \"@streamling/*, @acme/foo\"\n").unwrap();
+        assert_eq!(
+            comma_str.allowed_sources,
+            Some(vec!["@streamling/*".to_string(), "@acme/foo".to_string()])
+        );
+
+        let yaml_list: PluginConfig =
+            serde_yaml::from_str("allowed_sources:\n  - \"@streamling/*\"\n  - \"foo\"\n").unwrap();
+        assert_eq!(
+            yaml_list.allowed_sources,
+            Some(vec!["@streamling/*".to_string(), "foo".to_string()])
+        );
+    }
+
+    #[test]
+    fn plugin_manifest_fields_are_env_overridable() {
+        let _guard = env_guard();
+
+        let vars = [
+            ("STREAMLING__PLUGIN__MANIFEST", "./custom-plugins.yaml"),
+            ("STREAMLING__PLUGIN__CACHE_DIR", "/var/cache/plugins"),
+            ("STREAMLING__PLUGIN__AUTO_INSTALL", "true"),
+            ("STREAMLING__PLUGIN__ALLOWED_SOURCES", ""),
+            ("STREAMLING__PLUGIN__REGISTRY", "https://npm.example.org"),
+        ];
+        let previous: Vec<_> = vars
+            .iter()
+            .map(|(k, _)| (*k, std::env::var(k).ok()))
+            .collect();
+
+        // SAFETY: we hold ENV_LOCK, serializing all env-var mutation in this test module.
+        unsafe {
+            for (k, v) in vars {
+                std::env::set_var(k, v);
+            }
+        }
+
+        let result = std::panic::catch_unwind(|| {
+            AppConfig::load().expect("embedded defaults plus env overrides must load")
+        });
+
+        // SAFETY: see above.
+        unsafe {
+            for (k, prev) in previous {
+                match prev {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+
+        let config = result.expect("test body panicked");
+        assert_eq!(
+            config.plugin.manifest.as_deref(),
+            Some("./custom-plugins.yaml")
+        );
+        assert_eq!(
+            config.plugin.cache_dir.as_deref(),
+            Some("/var/cache/plugins")
+        );
+        assert!(config.plugin.auto_install);
+        assert_eq!(config.plugin.allowed_sources, Some(Vec::new()));
+        assert_eq!(
+            config.plugin.registry.as_deref(),
+            Some("https://npm.example.org")
+        );
     }
 
     fn clickhouse_yaml(extra: &str) -> String {

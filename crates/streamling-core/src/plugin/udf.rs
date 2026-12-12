@@ -27,7 +27,7 @@ struct StoredUdfDescriptor {
     ) -> RResult<SafeArrowColumn, RString>,
 }
 
-pub fn store_plugin_udfs(descriptors: RVec<PluginUdfDescriptor>) {
+pub fn store_plugin_udfs(descriptors: impl IntoIterator<Item = PluginUdfDescriptor>) {
     let mut registry = PLUGIN_UDF_DESCRIPTORS.write().unwrap();
     for descriptor in descriptors {
         let name = descriptor.name.to_string();

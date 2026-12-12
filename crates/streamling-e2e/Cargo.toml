@@ -57,6 +57,11 @@ url = "2"
 urlencoding = "2"
 reqwest = { version = "0.12", features = ["json"] }
 regex = "1"
+flate2 = "1.0"
+tar = "0.4"
+sha2 = "0.10"
+base64 = "0.22.1"
+hex = "0.4"
 
 # HTTP server for webhook tests
 axum = "0.8"

@@ -32,6 +32,16 @@ futures.workspace = true
 serde_yaml.workspace = true
 serde_json.workspace = true
 serde.workspace = true
+reqwest.workspace = true
+flate2.workspace = true
+tar.workspace = true
+sha2.workspace = true
+base64.workspace = true
+hex.workspace = true
+semver.workspace = true
+globset.workspace = true
+tempfile.workspace = true
+url.workspace = true
 
 # Upstream mimalloc v3 sources. We use `default-features = false` because we
 # don't want libmimalloc-sys's own link step; build.rs locates `static.c` via
@@ -45,6 +55,7 @@ libmimalloc-sys = { version = "0.1.49", default-features = false }
 # Test dependencies
 serde.workspace = true
 serde_json.workspace = true
+axum.workspace = true
 # dlsym allocator-identity check in tests/allocator_override.rs.
 libc = "0.2"
 
