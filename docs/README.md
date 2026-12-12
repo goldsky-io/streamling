@@ -19,6 +19,7 @@ Design docs live in `rfcs/`, named `NNNN-slug.md`. Each has a status: `Draft`, `
 | [0002: Batch accumulator](rfcs/0002-batch-accumulator.md) | Accepted | [`batch-accumulator.allium`](rfcs/batch-accumulator.allium) | Accumulation, flush triggers (size and time), marker preservation through splits, deduplication on split, exact-fill behavior, marker ordering, stream-completion drain, and the sink flush contract. |
 | [0003: Hybrid source state](rfcs/0003-hybrid-source-state.md) | Accepted | [`hybrid-source-state.allium`](rfcs/hybrid-source-state.allium) | The bounded-then-unbounded phase state machine, the three kinds of persisted state, the restore protocol, and seven failure modes. |
 | [0004: Plugin management](rfcs/0004-plugin-management.md) | Draft | none | Declaring plugins by git repository and version, with a manifest, a lockfile, and a `streamling plugin` command. Not implemented. |
+| [0005: npm release distribution](rfcs/0005-npm-release-distribution.md) | Accepted | none | Distributing Streamling CLI releases on npm as `@streamling/cli` plus `@streamling/cli-<os>-<arch>` optional dependencies with zero-dependency launcher and automated CI publishing. |
 
 ### Other docs
 
