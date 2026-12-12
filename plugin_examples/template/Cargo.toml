@@ -1,0 +1,21 @@
+[package]
+name = "streamling-plugin-template"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96.0"
+description = "Template Streamling plugin distributed via npm"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[lib]
+name = "streamling_plugin_template"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+streamling-plugin = "0.2.5"
+abi_stable = "0.11.3"
+arrow = "58.3.0"
+arrow-schema = { version = "58.3.0", default-features = false }
+async-trait = "0.1.83"
+tracing = "0.1"

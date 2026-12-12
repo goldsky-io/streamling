@@ -1,0 +1,318 @@
+name: plugin-release
+
+on:
+  workflow_call:
+    inputs:
+      npm-package:
+        description: "Meta npm package name (e.g. @acme/streamling-foo)"
+        required: true
+        type: string
+      package:
+        description: "Cargo package to build (defaults to the single cdylib in the workspace)"
+        required: false
+        default: ""
+        type: string
+      platforms:
+        description: "Comma-separated platforms to build (linux-x64,linux-arm64,darwin-arm64,win32-x64; darwin-x64 is opt-in)"
+        required: false
+        default: "linux-x64,linux-arm64,darwin-arm64,win32-x64"
+        type: string
+      system-packages:
+        description: "Space-separated extra apt packages for Linux builds (e.g. protobuf-compiler)"
+        required: false
+        default: ""
+        type: string
+      streamling-version:
+        description: "Streamling CLI release tag used for the pre-publish plugin load check"
+        required: false
+        default: "v0.5.0"
+        type: string
+      registry-url:
+        description: "Target npm registry URL"
+        required: false
+        default: "https://registry.npmjs.org"
+        type: string
+    secrets:
+      NPM_TOKEN:
+        description: "Optional npm publish token (falls back to OIDC Trusted Publishing when omitted)"
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    outputs:
+      cargo_package: ${{ steps.meta.outputs.cargo_package }}
+      crate_lib: ${{ steps.meta.outputs.crate_lib }}
+      version: ${{ steps.meta.outputs.version }}
+      sdk_version: ${{ steps.meta.outputs.sdk_version }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Configure Rust toolchain
+        uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.96.1
+        with:
+          toolchain: 1.96.1
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Validate tag, package metadata, and build matrix
+        id: meta
+        env:
+          INPUT_NPM_PACKAGE: ${{ inputs.npm-package }}
+          INPUT_CARGO_PACKAGE: ${{ inputs.package }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+          INPUT_REGISTRY_URL: ${{ inputs.registry-url }}
+        run: |
+          set -euo pipefail
+          metadata_json="$(cargo metadata --format-version 1 --locked)"
+          node -e '
+            const fs = require("fs");
+            const meta = JSON.parse(process.argv[1]);
+            const requestedPkg = process.env.INPUT_CARGO_PACKAGE.trim();
+            const workspaceSet = new Set(meta.workspace_members);
+            const workspacePkgs = meta.packages.filter(p => workspaceSet.has(p.id));
+            const cdylibPkgs = workspacePkgs.filter(p =>
+              p.targets.some(t => t.kind.includes("cdylib"))
+            );
+            let pkg;
+            if (requestedPkg) {
+              pkg = workspacePkgs.find(p => p.name === requestedPkg);
+              if (!pkg) throw new Error(`Cargo package "${requestedPkg}" not found in workspace`);
+              if (!pkg.targets.some(t => t.kind.includes("cdylib"))) {
+                throw new Error(`Cargo package "${requestedPkg}" has no cdylib target`);
+              }
+            } else if (cdylibPkgs.length === 1) {
+              pkg = cdylibPkgs[0];
+            } else {
+              throw new Error(`Expected exactly 1 cdylib package when inputs.package is unset, found ${cdylibPkgs.length}`);
+            }
+
+            const target = pkg.targets.find(t => t.kind.includes("cdylib"));
+            const gitRef = process.env.GITHUB_REF || "";
+            if (!gitRef.startsWith("refs/tags/v")) {
+              throw new Error(`plugin-release must run on a v* tag (got "${gitRef}")`);
+            }
+            const tagVersion = gitRef.slice("refs/tags/v".length);
+            if (tagVersion !== pkg.version) {
+              throw new Error(`Git tag v${tagVersion} does not match Cargo version ${pkg.version}`);
+            }
+
+            const sdkPkg = meta.packages.find(p => p.name === "streamling-plugin");
+            const sdkVersion = sdkPkg ? sdkPkg.version : "unknown";
+
+            const runnerMap = {
+              "linux-x64":    { platform: "linux-x64",    runner: "ubuntu-22.04",     npm_os: "linux",  npm_cpu: "x64",   libc: "glibc", lib: `lib${target.name}.so` },
+              "linux-arm64":  { platform: "linux-arm64",  runner: "ubuntu-22.04-arm", npm_os: "linux",  npm_cpu: "arm64", libc: "glibc", lib: `lib${target.name}.so` },
+              "darwin-x64":   { platform: "darwin-x64",   runner: "macos-15-intel",   npm_os: "darwin", npm_cpu: "x64",   libc: "",      lib: `lib${target.name}.dylib` },
+              "darwin-arm64": { platform: "darwin-arm64", runner: "macos-15",         npm_os: "darwin", npm_cpu: "arm64", libc: "",      lib: `lib${target.name}.dylib` },
+              "win32-x64":    { platform: "win32-x64",    runner: "windows-latest",   npm_os: "win32",  npm_cpu: "x64",   libc: "",      lib: `${target.name}.dll` },
+            };
+
+            const include = process.env.INPUT_PLATFORMS
+              .split(",")
+              .map(s => s.trim())
+              .filter(Boolean)
+              .map(p => {
+                if (!runnerMap[p]) throw new Error(`Unsupported platform "${p}"`);
+                return runnerMap[p];
+              });
+            if (include.length === 0) throw new Error("At least one platform must be selected");
+
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, `cargo_package=${pkg.name}\n`);
+            fs.appendFileSync(out, `crate_lib=${target.name}\n`);
+            fs.appendFileSync(out, `version=${pkg.version}\n`);
+            fs.appendFileSync(out, `sdk_version=${sdkVersion}\n`);
+            fs.appendFileSync(out, `matrix=${JSON.stringify(include)}\n`);
+          ' "$metadata_json"
+
+          registry="${INPUT_REGISTRY_URL%/}"
+          encoded_pkg="${INPUT_NPM_PACKAGE//\//%2F}"
+          version="$(grep '^version=' "$GITHUB_OUTPUT" | cut -d= -f2-)"
+          if curl -fsS "${registry}/${encoded_pkg}" -o /tmp/packument.json 2>/dev/null; then
+            if node -e 'const d=JSON.parse(require("fs").readFileSync("/tmp/packument.json","utf8")); process.exit(d.versions && d.versions[process.argv[1]] ? 0 : 1)' "$version"; then
+              echo "::error::${INPUT_NPM_PACKAGE}@${version} is already published on ${registry}." >&2
+              exit 1
+            fi
+          fi
+
+  build:
+    needs: [prepare]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Configure Rust toolchain
+        uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.96.1
+        with:
+          toolchain: 1.96.1
+      - name: Setup rust cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: "plugin-${{ matrix.platform }}"
+      - name: Install extra Linux system packages
+        if: matrix.npm_os == 'linux' && inputs.system-packages != ''
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ inputs.system-packages }}
+      - name: Build release cdylib
+        shell: bash
+        run: cargo build --release --locked -p "${{ needs.prepare.outputs.cargo_package }}"
+      - name: Upload built library
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: plugin-lib-${{ matrix.platform }}
+          path: target/release/${{ matrix.lib }}
+          retention-days: 1
+          if-no-files-found: error
+
+  verify-and-publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          registry-url: ${{ inputs.registry-url }}
+      - name: Download built plugin libraries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: plugin-lib-*
+          path: dist/artifacts
+      - name: Stage npm packages
+        env:
+          INPUT_NPM_PACKAGE: ${{ inputs.npm-package }}
+          INPUT_VERSION: ${{ needs.prepare.outputs.version }}
+          INPUT_SDK_VERSION: ${{ needs.prepare.outputs.sdk_version }}
+          INPUT_MATRIX: ${{ needs.prepare.outputs.matrix }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const pkgName = process.env.INPUT_NPM_PACKAGE;
+            const version = process.env.INPUT_VERSION;
+            const sdkVersion = process.env.INPUT_SDK_VERSION;
+            const matrix = JSON.parse(process.env.INPUT_MATRIX);
+            const optionalDeps = {};
+            fs.mkdirSync("dist/npm/platforms", { recursive: true });
+            fs.mkdirSync("dist/npm/meta", { recursive: true });
+            fs.mkdirSync("dist/npm/tarballs", { recursive: true });
+
+            for (const entry of matrix) {
+              const platPkg = `${pkgName}-${entry.platform}`;
+              optionalDeps[platPkg] = version;
+              const src = path.join("dist/artifacts", `plugin-lib-${entry.platform}`, entry.lib);
+              if (!fs.existsSync(src)) {
+                throw new Error(`Missing artifact ${src}`);
+              }
+              const dir = path.join("dist/npm/platforms", entry.platform);
+              fs.mkdirSync(path.join(dir, "lib"), { recursive: true });
+              const dst = path.join(dir, "lib", entry.lib);
+              fs.copyFileSync(src, dst);
+              fs.chmodSync(dst, 0o755);
+              const manifest = {
+                name: platPkg,
+                version,
+                os: [entry.npm_os],
+                cpu: [entry.npm_cpu],
+                files: ["lib/"],
+                streamling: { sdkVersion },
+              };
+              if (entry.libc) manifest.libc = [entry.libc];
+              fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify(manifest, null, 2) + "\n");
+            }
+
+            const metaManifest = {
+              name: pkgName,
+              version,
+              optionalDependencies: optionalDeps,
+              streamling: { sdkVersion },
+            };
+            fs.writeFileSync("dist/npm/meta/package.json", JSON.stringify(metaManifest, null, 2) + "\n");
+            if (fs.existsSync("README.md")) fs.copyFileSync("README.md", "dist/npm/meta/README.md");
+          '
+      - name: Verify tarballs and Linux library load before publishing
+        env:
+          INPUT_MATRIX: ${{ needs.prepare.outputs.matrix }}
+          STREAMLING_VERSION: ${{ inputs.streamling-version }}
+        run: |
+          set -euo pipefail
+          for dir in dist/npm/platforms/*; do
+            npm pack "$dir" --pack-destination dist/npm/tarballs
+          done
+          npm pack dist/npm/meta --pack-destination dist/npm/tarballs
+          for tgz in dist/npm/tarballs/*.tgz; do
+            echo "Contents of $tgz:"
+            tar -tzf "$tgz"
+          done
+
+          if [[ -d dist/npm/platforms/linux-x64/lib ]]; then
+            curl -fsSL -o /tmp/streamling.tar.gz \
+              "https://github.com/goldsky-io/streamling/releases/download/${STREAMLING_VERSION}/streamling-linux-x86_64.tar.gz"
+            tar -xzf /tmp/streamling.tar.gz -C /tmp
+            chmod +x /tmp/streamling
+            STREAMLING__PLUGIN__PATH="$(pwd)/dist/npm/platforms/linux-x64/lib" /tmp/streamling plugin list
+          fi
+      - name: Publish platform packages first, wait for propagation, then publish meta-package
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          INPUT_NPM_PACKAGE: ${{ inputs.npm-package }}
+          INPUT_VERSION: ${{ needs.prepare.outputs.version }}
+          INPUT_MATRIX: ${{ needs.prepare.outputs.matrix }}
+          INPUT_REGISTRY_URL: ${{ inputs.registry-url }}
+        run: |
+          set -euo pipefail
+          publish_args=(--access public --registry "$INPUT_REGISTRY_URL")
+          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
+            # npm >= 11.5.1 is required for OIDC Trusted Publishing.
+            npm install -g npm@^11.5.1
+            publish_args+=(--provenance)
+          fi
+
+          for dir in dist/npm/platforms/*; do
+            npm publish "$dir" "${publish_args[@]}"
+          done
+
+          node -e '
+            const registry = process.env.INPUT_REGISTRY_URL.replace(/\/+$/, "");
+            const pkgName = process.env.INPUT_NPM_PACKAGE;
+            const version = process.env.INPUT_VERSION;
+            const matrix = JSON.parse(process.env.INPUT_MATRIX);
+            const deadline = Date.now() + 120_000;
+            async function waitPkg(name) {
+              const url = `${registry}/${name.replace("/", "%2F")}`;
+              while (Date.now() < deadline) {
+                try {
+                  const res = await fetch(url);
+                  if (res.ok) {
+                    const data = await res.json();
+                    if (data.versions && data.versions[version]) return;
+                  }
+                } catch {}
+                await new Promise(r => setTimeout(r, 2000));
+              }
+              throw new Error(`Timed out waiting for ${name}@${version} on ${registry}`);
+            }
+            (async () => {
+              for (const entry of matrix) {
+                await waitPkg(`${pkgName}-${entry.platform}`);
+              }
+            })().catch(err => { console.error(err); process.exit(1); });
+          '
+
+          npm publish dist/npm/meta "${publish_args[@]}"

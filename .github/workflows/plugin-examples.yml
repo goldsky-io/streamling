@@ -4,6 +4,8 @@ on:
   push:
     paths:
       - "plugin_examples/**"
+      - "crates/streamling-plugin/**"
+      - "crates/streamling-plugin-derive/**"
       - ".github/workflows/plugin-examples.yml"
   workflow_dispatch:
 
@@ -51,3 +53,21 @@ jobs:
       - name: Build low_level example
         working-directory: plugin_examples/low_level
         run: cargo build --locked
+
+      - name: Setup Node.js for template packaging
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Install just for template packaging
+        uses: taiki-e/install-action@1ed6d7be6168f6c9046541087ff549b6bc581fdf # v2
+        with:
+          tool: just
+
+      - name: Build, test, and package template example against in-repo SDK
+        working-directory: plugin_examples/template
+        env:
+          PATCH_STREAMLING_PLUGIN_PATH: "../../crates/streamling-plugin"
+        run: |
+          cargo test --config 'patch.crates-io.streamling-plugin.path="../../crates/streamling-plugin"'
+          just package

@@ -1,0 +1,93 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+# Replace with your published npm package name before releasing.
+npm_package := env_var_or_default("NPM_PACKAGE", "@acme/streamling-plugin-template")
+
+default:
+    @just --list
+
+build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    args=()
+    if [[ -n "${PATCH_STREAMLING_PLUGIN_PATH:-}" ]]; then
+      args=(--config "patch.crates-io.streamling-plugin.path=\"${PATCH_STREAMLING_PLUGIN_PATH}\"")
+    fi
+    cargo build "${args[@]}"
+
+test:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    args=()
+    if [[ -n "${PATCH_STREAMLING_PLUGIN_PATH:-}" ]]; then
+      args=(--config "patch.crates-io.streamling-plugin.path=\"${PATCH_STREAMLING_PLUGIN_PATH}\"")
+    fi
+    cargo test "${args[@]}"
+
+lint:
+    cargo fmt --check
+    cargo clippy --all-targets -- -D warnings
+
+run PIPELINE: build
+    STREAMLING__PLUGIN__PATH="$(pwd)/target/debug" streamling {{PIPELINE}}
+
+package:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    args=()
+    if [[ -n "${PATCH_STREAMLING_PLUGIN_PATH:-}" ]]; then
+      args=(--config "patch.crates-io.streamling-plugin.path=\"${PATCH_STREAMLING_PLUGIN_PATH}\"")
+    fi
+    cargo build --release "${args[@]}"
+    version="$(cargo metadata --no-deps --format-version 1 | node -e 'const fs=require("fs"); const d=JSON.parse(fs.readFileSync(0,"utf8")); console.log(d.packages[0].version)')"
+    crate_lib="$(cargo metadata --no-deps --format-version 1 | node -e 'const fs=require("fs"); const d=JSON.parse(fs.readFileSync(0,"utf8")); const t=d.packages[0].targets.find(t=>t.kind.includes("cdylib")); console.log(t.name)')"
+    os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+    arch="$(uname -m)"
+    case "${os}-${arch}" in
+      linux-x86_64)   npm_os=linux;  npm_cpu=x64;   libc=glibc; lib="lib${crate_lib}.so" ;;
+      linux-aarch64)  npm_os=linux;  npm_cpu=arm64; libc=glibc; lib="lib${crate_lib}.so" ;;
+      darwin-x86_64)  npm_os=darwin; npm_cpu=x64;   libc="";    lib="lib${crate_lib}.dylib" ;;
+      darwin-arm64)   npm_os=darwin; npm_cpu=arm64; libc="";    lib="lib${crate_lib}.dylib" ;;
+      *) echo "Unsupported host platform: ${os}-${arch}" >&2; exit 1 ;;
+    esac
+    plat="${npm_os}-${npm_cpu}"
+    plat_pkg="{{npm_package}}-${plat}"
+    rm -rf dist && mkdir -p dist/stage/platform/lib dist/stage/meta dist/tarballs
+    cp "target/release/${lib}" "dist/stage/platform/lib/${lib}"
+    node -e '
+      const fs = require("fs");
+      const platPkg = {
+        name: process.argv[1],
+        version: process.argv[2],
+        os: [process.argv[3]],
+        cpu: [process.argv[4]],
+        files: ["lib/"],
+      };
+      if (process.argv[5]) platPkg.libc = [process.argv[5]];
+      fs.writeFileSync("dist/stage/platform/package.json", JSON.stringify(platPkg, null, 2) + "\n");
+      const metaPkg = {
+        name: process.argv[6],
+        version: process.argv[2],
+        optionalDependencies: { [process.argv[1]]: process.argv[2] },
+      };
+      fs.writeFileSync("dist/stage/meta/package.json", JSON.stringify(metaPkg, null, 2) + "\n");
+    ' "$plat_pkg" "$version" "$npm_os" "$npm_cpu" "$libc" "{{npm_package}}"
+    npm pack ./dist/stage/platform --pack-destination dist/tarballs
+    npm pack ./dist/stage/meta --pack-destination dist/tarballs
+    ls -la dist/tarballs
+
+release:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -n "$(git status --porcelain)" ]]; then
+      echo "Working tree must be clean before tagging a release." >&2
+      exit 1
+    fi
+    version="$(cargo metadata --no-deps --format-version 1 | node -e 'const fs=require("fs"); const d=JSON.parse(fs.readFileSync(0,"utf8")); console.log(d.packages[0].version)')"
+    tag="v${version}"
+    if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+      echo "Tag ${tag} already exists." >&2
+      exit 1
+    fi
+    git tag -a "$tag" -m "Release ${tag}"
+    git push origin "$tag"
