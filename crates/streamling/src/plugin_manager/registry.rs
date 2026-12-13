@@ -3,7 +3,7 @@ use super::manifest::{
     DEFAULT_NPM_REGISTRY, ManifestPluginEntry, VersionMatcher, parse_package_spec,
 };
 use super::platform::{PlatformKey, host_platform};
-use super::store::extract_libraries_from_tgz;
+use super::store::{extract_libraries_from_tgz, locked_asset_for_platform};
 use reqwest::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION};
 use semver::Version;
@@ -92,20 +92,8 @@ impl NpmrcConfig {
     }
 
     /// Selects the effective registry URL for `package`.
-    pub fn effective_registry(
-        &self,
-        package: &str,
-        entry_override: Option<&str>,
-        manifest_override: Option<&str>,
-        config_override: Option<&str>,
-    ) -> String {
-        if let Some(url) = entry_override.map(str::trim).filter(|s| !s.is_empty()) {
-            return normalize_registry_url(url);
-        }
-        if let Some(url) = manifest_override.map(str::trim).filter(|s| !s.is_empty()) {
-            return normalize_registry_url(url);
-        }
-        if let Some(url) = config_override.map(str::trim).filter(|s| !s.is_empty()) {
+    pub fn effective_registry(&self, package: &str, registry_override: Option<&str>) -> String {
+        if let Some(url) = registry_override {
             return normalize_registry_url(url);
         }
         if let Some((scope, _)) = package.split_once('/')
@@ -418,13 +406,20 @@ impl NpmRegistryClient {
         })
     }
 
-    /// Downloads and verifies a locked tarball for `asset`.
+    /// Downloads and verifies a locked platform tarball.
     pub async fn download_locked_tarball(
         &self,
-        asset: &LockedPlatformAsset,
+        locked: &LockedPlugin,
+        platform: PlatformKey,
         manifest_pin: Option<&str>,
-        registry: &str,
+        registry_override: Option<&str>,
     ) -> Result<Vec<u8>> {
+        // A lockfile alone must never determine where registry credentials go.
+        let registry = self
+            .npmrc
+            .effective_registry(&locked.package, registry_override);
+        locked.check_registry(&registry)?;
+        let asset = locked_asset_for_platform(locked, platform)?;
         if let Some(pinned) = manifest_pin
             && pinned != asset.integrity
         {
@@ -436,7 +431,7 @@ impl NpmRegistryClient {
                 asset.version
             );
         }
-        let bytes = self.download_tarball(&asset.tarball, registry).await?;
+        let bytes = self.download_tarball(&asset.tarball, &registry).await?;
         verify_sri_integrity(&bytes, &asset.integrity)?;
         Ok(bytes)
     }
@@ -697,11 +692,11 @@ registry=https://registry.example.org/
 "#,
         );
         assert_eq!(
-            cfg.effective_registry("@acme/plugin-foo", None, None, None),
+            cfg.effective_registry("@acme/plugin-foo", None),
             "https://npm.pkg.github.com"
         );
         assert_eq!(
-            cfg.effective_registry("@other/plugin-bar", None, None, None),
+            cfg.effective_registry("@other/plugin-bar", None),
             "https://registry.example.org"
         );
 

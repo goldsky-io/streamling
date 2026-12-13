@@ -334,26 +334,17 @@ fn normalize_npm_and_branch(branch: &str) -> Result<String> {
         } else {
             tok.strip_prefix('v').unwrap_or(tok).to_string()
         };
-        merged.push(normalize_x_wildcards(&combined));
+        // npm treats bare versions as exact for the components given. Rust's
+        // default caret would also let `1.2` match `1.3.0`.
+        let mut part = normalize_x_wildcards(&combined);
+        if part.as_bytes().first().is_some_and(u8::is_ascii_digit) && !part.contains('*') {
+            part.insert(0, '=');
+        }
+        merged.push(part);
         i += 1;
     }
 
-    // In npm, `1.2.3` inside a compound comparator (e.g. `1.2.3 || 2.0.0`) is exact,
-    // while `semver::VersionReq` parses bare `1.2.3` as `^1.2.3`. Prefix bare 3-part
-    // versions inside range branches with `=` when no operator/wildcard is present.
-    let final_parts: Vec<String> = merged
-        .into_iter()
-        .map(|part| {
-            let has_op = part.starts_with(['^', '~', '>', '<', '=', '*']);
-            if !has_op && !part.contains('*') && Version::parse(&part).is_ok() {
-                format!("={part}")
-            } else {
-                part
-            }
-        })
-        .collect();
-
-    Ok(final_parts.join(", "))
+    Ok(merged.join(", "))
 }
 
 fn normalize_x_wildcards(token: &str) -> String {
@@ -500,6 +491,20 @@ mod tests {
         );
         assert!(parse_package_spec("@streamling/plugin-community@").is_err());
         assert!(parse_package_spec("foo@").is_err());
+    }
+
+    #[test]
+    fn version_matcher_limits_bare_partial_versions_to_the_specified_components() {
+        for spec in ["1.2", "v1.2", "1.2 || 2.0"] {
+            let matcher = VersionMatcher::parse(spec).unwrap();
+            assert!(matcher.matches_version(&Version::new(1, 2, 9)), "{spec}");
+            assert!(!matcher.matches_version(&Version::new(1, 3, 0)), "{spec}");
+        }
+        for spec in ["1", "^1.2"] {
+            let matcher = VersionMatcher::parse(spec).unwrap();
+            assert!(matcher.matches_version(&Version::new(1, 3, 0)), "{spec}");
+            assert!(!matcher.matches_version(&Version::new(2, 0, 0)), "{spec}");
+        }
     }
 
     #[test]

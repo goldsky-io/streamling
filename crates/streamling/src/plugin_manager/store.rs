@@ -62,14 +62,15 @@ pub fn default_cache_dir(configured: Option<&str>) -> Result<PathBuf> {
     )
 }
 
-/// Computes the deterministic directory path for one locked plugin version and
-/// platform inside `cache_dir`.
+/// Computes the cache directory for a locked platform tarball.
 pub fn package_store_dir(
     cache_dir: &Path,
-    package: &str,
-    version: &str,
+    locked: &LockedPlugin,
     platform: PlatformKey,
 ) -> Result<PathBuf> {
+    let package = &locked.package;
+    let version = &locked.version;
+    let asset = locked_asset_for_platform(locked, platform)?;
     validate_npm_package_name(package)?;
     if version.is_empty()
         || version.contains('/')
@@ -89,6 +90,8 @@ pub fn package_store_dir(
     }
     dir.push(version);
     dir.push(platform.as_str());
+    // SRI uses base64, which can contain path separators.
+    dir.push(sha256_hex(asset.integrity.as_bytes()));
     Ok(dir)
 }
 
@@ -221,7 +224,7 @@ pub fn verify_store_libraries(
         );
     }
 
-    let dir = package_store_dir(cache_dir, &locked.package, &locked.version, platform)?;
+    let dir = package_store_dir(cache_dir, locked, platform)?;
     let mut paths = Vec::with_capacity(asset.files.len());
     let mut any_missing = false;
 
@@ -264,7 +267,7 @@ pub fn install_to_store(
     let asset = locked_asset_for_platform(locked, platform)?;
     let libraries = verify_and_extract_locked_libraries(locked, platform, asset, tgz_bytes)?;
 
-    let dest_dir = package_store_dir(cache_dir, &locked.package, &locked.version, platform)?;
+    let dest_dir = package_store_dir(cache_dir, locked, platform)?;
     let dest_parent = dest_dir
         .parent()
         .ok_or_else(|| streamling_user_err!("Invalid store path '{}'", dest_dir.display()))?;
@@ -606,6 +609,25 @@ mod tests {
             verify_store_libraries(cache.path(), &locked, PlatformKey::LinuxX64Glibc).unwrap(),
             StoreCheck::Present(installed.clone())
         );
+
+        // A different tarball with the same package name and version is a cache miss.
+        let mut other = locked.clone();
+        let platform = PlatformKey::LinuxX64Glibc;
+        let asset = other.platforms.get_mut(&platform).unwrap();
+        let other_tgz = build_tgz(&[("package/lib/libfoo.so", b"another build")]);
+        asset.integrity = format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode(Sha512::digest(&other_tgz))
+        );
+        asset
+            .files
+            .insert("libfoo.so".to_string(), sha256_hex(b"another build"));
+        assert_eq!(
+            verify_store_libraries(cache.path(), &other, platform).unwrap(),
+            StoreCheck::Missing
+        );
+        install_to_store(cache.path(), &other, platform, &other_tgz).unwrap();
+        assert_eq!(std::fs::read(&installed[0]).unwrap(), lib_bytes);
 
         // Tamper with installed file -> must error, NOT return Missing!
         std::fs::write(&installed[0], b"corrupted").unwrap();

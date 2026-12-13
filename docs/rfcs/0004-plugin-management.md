@@ -365,8 +365,13 @@ Installed libraries live in a per-user store:
     plugin-community/
       0.3.1/
         linux-x64-glibc/
-          libcommunity_plugins.so
+          <sha256-of-integrity-string>/
+            libcommunity_plugins.so
 ```
+
+The final directory is the lowercase SHA-256 hex digest of the locked tarball's
+SRI string. Two registries serving different builds of the same version can
+share a cache without overwriting each other's libraries.
 
 `plugin.cache_dir` (`STREAMLING__PLUGIN__CACHE_DIR`) moves the store. On Unix,
 it defaults to `$XDG_CACHE_HOME/streamling/plugins` or `$HOME/.cache/streamling/plugins`;
@@ -482,6 +487,12 @@ are plain `plugin.path` libraries.
    `sha256` against `asset.files`, write them into a temporary directory on the
    same filesystem as the store, set executable permissions on Unix, and atomically
    rename into the store (or temp-file + rename into `--target`).
+
+Startup and `install --locked` can use verified cached libraries without the
+build machine's `.npmrc`. Explicit registry settings in the manifest or
+`plugin.registry` still have to match the lockfile. A download also requires
+the effective registry (including `.npmrc` or the npm default) to match the
+locked registry before any credentials are sent.
 
 ### Loading
 

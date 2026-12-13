@@ -104,6 +104,24 @@ pub async fn resolve_manifest_libraries_for_startup_with_npmrc(
     .await
 }
 
+// Explicit registry choices also apply to cached plugins. Build-time .npmrc
+// settings are only needed for resolution and downloads.
+fn registry_override<'a>(
+    entry: &'a ManifestPluginEntry,
+    manifest: &'a PluginManifest,
+    app_config: &'a AppConfig,
+) -> Option<&'a str> {
+    [
+        entry.registry.as_deref(),
+        manifest.registry.as_deref(),
+        app_config.plugin.registry.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|url| !url.is_empty())
+}
+
 async fn resolve_manifest_libraries_inner(
     app_config: &AppConfig,
     manifest_path: &Path,
@@ -136,12 +154,7 @@ async fn resolve_manifest_libraries_inner(
     let mut specs = Vec::new();
 
     for entry in &manifest.plugins {
-        let effective_registry = npmrc.effective_registry(
-            &entry.package,
-            entry.registry.as_deref(),
-            manifest.registry.as_deref(),
-            app_config.plugin.registry.as_deref(),
-        );
+        let registry = registry_override(entry, &manifest, app_config);
         let locked = lockfile.get(&entry.package).ok_or_else(|| {
             streamling_user_err!(
                 "No lockfile entry for '{}' in '{}'; run `streamling plugin install --manifest {}`",
@@ -150,7 +163,7 @@ async fn resolve_manifest_libraries_inner(
                 manifest_path.display()
             )
         })?;
-        locked.satisfies_locked_manifest_entry(entry, &effective_registry)?;
+        locked.satisfies_locked_manifest_entry(entry, registry)?;
 
         let paths = match verify_store_libraries(&cache_dir, locked, host)? {
             StoreCheck::Present(paths) => paths,
@@ -181,10 +194,9 @@ async fn resolve_manifest_libraries_inner(
                         client.as_ref().expect("client just initialized")
                     }
                 };
-                let asset = locked_asset_for_platform(locked, host)?;
                 let pin = entry.integrity.get(&host).map(String::as_str);
                 let tgz = registry_client
-                    .download_locked_tarball(asset, pin, &locked.registry)
+                    .download_locked_tarball(locked, host, pin, registry)
                     .await?;
                 install_to_store(&cache_dir, locked, host, &tgz)?
             }
@@ -244,15 +256,11 @@ async fn run_add(args: AddArgs, app_config: &AppConfig, npmrc: &NpmrcConfig) -> 
             .or_else(|| previous.and_then(|p| p.registry.clone())),
         integrity: previous.map(|p| p.integrity.clone()).unwrap_or_default(),
     };
-    let effective_registry = npmrc.effective_registry(
-        &package,
-        entry.registry.as_deref(),
-        manifest.registry.as_deref(),
-        app_config.plugin.registry.as_deref(),
-    );
+    let effective_registry =
+        npmrc.effective_registry(&package, registry_override(&entry, &manifest, app_config));
     let client = NpmRegistryClient::new(npmrc.clone())?;
     let locked = client.resolve_plugin(&entry, &effective_registry).await?;
-    locked.satisfies_locked_manifest_entry(&entry, &effective_registry)?;
+    locked.satisfies_locked_manifest_entry(&entry, Some(&effective_registry))?;
 
     if matches!(
         VersionMatcher::parse(&entry.version)?,
@@ -268,7 +276,15 @@ async fn run_add(args: AddArgs, app_config: &AppConfig, npmrc: &NpmrcConfig) -> 
 
     let host = host_platform()?;
     let cache_dir = default_cache_dir(app_config.plugin.cache_dir.as_deref())?;
-    ensure_host_installed(&client, &cache_dir, &locked, None, host).await?;
+    ensure_host_installed(
+        &client,
+        &cache_dir,
+        &locked,
+        None,
+        host,
+        Some(&effective_registry),
+    )
+    .await?;
 
     lockfile.upsert(locked.clone());
     manifest.save(&args.manifest)?;
@@ -331,12 +347,7 @@ async fn run_install(args: InstallArgs, app_config: &AppConfig, npmrc: &NpmrcCon
         }
         let lockfile = PluginLockfile::load(&lockfile_path)?;
         for entry in &manifest.plugins {
-            let effective_registry = npmrc.effective_registry(
-                &entry.package,
-                entry.registry.as_deref(),
-                manifest.registry.as_deref(),
-                app_config.plugin.registry.as_deref(),
-            );
+            let registry = registry_override(entry, &manifest, app_config);
             let locked = lockfile.get(&entry.package).ok_or_else(|| {
                 streamling_user_err!(
                     "Lockfile '{}' is missing entry for '{}'",
@@ -344,7 +355,7 @@ async fn run_install(args: InstallArgs, app_config: &AppConfig, npmrc: &NpmrcCon
                     entry.package
                 )
             })?;
-            locked.satisfies_locked_manifest_entry(entry, &effective_registry)?;
+            locked.satisfies_locked_manifest_entry(entry, registry)?;
         }
         lockfile
     } else {
@@ -370,9 +381,7 @@ async fn run_install(args: InstallArgs, app_config: &AppConfig, npmrc: &NpmrcCon
         for entry in &manifest.plugins {
             let effective_registry = npmrc.effective_registry(
                 &entry.package,
-                entry.registry.as_deref(),
-                manifest.registry.as_deref(),
-                app_config.plugin.registry.as_deref(),
+                registry_override(entry, &manifest, app_config),
             );
             let locked = match lockfile.get(&entry.package) {
                 Some(existing)
@@ -393,7 +402,7 @@ async fn run_install(args: InstallArgs, app_config: &AppConfig, npmrc: &NpmrcCon
                 }
                 _ => client.resolve_plugin(entry, &effective_registry).await?,
             };
-            locked.satisfies_locked_manifest_entry(entry, &effective_registry)?;
+            locked.satisfies_locked_manifest_entry(entry, Some(&effective_registry))?;
             locked_asset_for_platform(&locked, host)?;
             lockfile.upsert(locked);
             changed = true;
@@ -410,7 +419,8 @@ async fn run_install(args: InstallArgs, app_config: &AppConfig, npmrc: &NpmrcCon
             .get(&entry.package)
             .expect("lockfile verified above to contain every manifest plugin");
         let pin = entry.integrity.get(&host).map(String::as_str);
-        let paths = ensure_host_installed(&client, &cache_dir, locked, pin, host).await?;
+        let registry = registry_override(entry, &manifest, app_config);
+        let paths = ensure_host_installed(&client, &cache_dir, locked, pin, host, registry).await?;
         if let Some(ref target_dir) = args.target {
             copy_store_libraries_to_target(target_dir, &locked.package, &paths)?;
         }
@@ -478,13 +488,13 @@ async fn ensure_host_installed(
     locked: &LockedPlugin,
     manifest_pin: Option<&str>,
     host: PlatformKey,
+    registry: Option<&str>,
 ) -> Result<Vec<PathBuf>> {
     match verify_store_libraries(cache_dir, locked, host)? {
         StoreCheck::Present(paths) => Ok(paths),
         StoreCheck::Missing => {
-            let asset = locked_asset_for_platform(locked, host)?;
             let tgz = client
-                .download_locked_tarball(asset, manifest_pin, &locked.registry)
+                .download_locked_tarball(locked, host, manifest_pin, registry)
                 .await?;
             install_to_store(cache_dir, locked, host, &tgz)
         }

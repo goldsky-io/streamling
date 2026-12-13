@@ -230,7 +230,9 @@ async fn test_npm_plugin_end_to_end_pipeline_tamper_allowlist_and_auto_install()
     let state_db = work.path().join("state.db");
     let manifest = work.path().join("streamling-plugins.yaml");
 
-    // 1. Add the plugin from the mock npm registry.
+    // 1. Install with a scoped build-time registry, then remove the build secret.
+    let npmrc = work.path().join(".npmrc");
+    std::fs::write(&npmrc, format!("@streamling:registry={registry_url}\n")).unwrap();
     let add_out = run_streamling(
         &streamling_bin,
         work.path(),
@@ -240,8 +242,6 @@ async fn test_npm_plugin_end_to_end_pipeline_tamper_allowlist_and_auto_install()
             "plugin",
             "add",
             "@streamling/plugin-basic@^0.1.0",
-            "--registry",
-            &registry_url,
             "--manifest",
             manifest.to_str().unwrap(),
         ],
@@ -253,6 +253,8 @@ async fn test_npm_plugin_end_to_end_pipeline_tamper_allowlist_and_auto_install()
         "plugin add failed: {}",
         String::from_utf8_lossy(&add_out.stderr)
     );
+
+    std::fs::remove_file(npmrc).unwrap();
 
     // 2. Inspect with `streamling plugin list`.
     let list_out = run_streamling(
@@ -371,19 +373,13 @@ sinks:
     );
 
     // 5. Tampering with the cached library fails before dlopen.
-    let (plat_suffix, _, _, _) = host_npm_platform();
-    let plat_key = match plat_suffix {
-        "linux-x64" => "linux-x64-glibc",
-        "linux-arm64" => "linux-arm64-glibc",
-        other => other,
-    };
-    let cached_lib = cache
-        .path()
-        .join("@streamling")
-        .join("plugin-basic")
-        .join("0.1.0")
-        .join(plat_key)
-        .join(basic_lib.file_name().unwrap());
+    let cached_lib = list_stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("@streamling/plugin-basic@0.1.0 ("))
+        .and_then(|path| path.strip_suffix(')'))
+        .map(PathBuf::from)
+        .expect("plugin list must report the cached library path");
+    assert!(cached_lib.starts_with(cache.path()));
     assert!(cached_lib.exists(), "expected cached lib at {cached_lib:?}");
     std::fs::write(&cached_lib, b"corrupted-library-bytes").unwrap();
 
@@ -446,6 +442,7 @@ sinks:
             ("STREAMLING__CHECKPOINT_INTERVAL_SEC", "1"),
             ("STREAMLING__PLUGIN__MANIFEST", manifest.to_str().unwrap()),
             ("STREAMLING__PLUGIN__AUTO_INSTALL", "true"),
+            ("STREAMLING__PLUGIN__REGISTRY", &registry_url),
         ],
     )
     .await;

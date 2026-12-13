@@ -237,6 +237,56 @@ async fn run_cli(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn locked_install_needs_the_build_registry_only_for_downloads() {
+    let registry = start_mock_registry(b"build-v1", b"build-v2").await;
+    let work = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let npmrc = work.path().join(".npmrc");
+    std::fs::write(&npmrc, format!("@streamling:registry={registry}\n")).unwrap();
+    let add = run_cli(
+        work.path(),
+        cache.path(),
+        &["plugin", "add", "@streamling/plugin-mock"],
+        &[],
+    )
+    .await;
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    std::fs::remove_file(npmrc).unwrap();
+
+    let args = ["plugin", "install", "--locked"];
+    let cached = run_cli(work.path(), cache.path(), &args, &[]).await;
+    assert!(
+        cached.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cached.stderr)
+    );
+
+    // Explicit overrides remain binding even on cache hits.
+    let wrong_registry = run_cli(
+        work.path(),
+        cache.path(),
+        &args,
+        &[(
+            "STREAMLING__PLUGIN__REGISTRY",
+            "https://different.example.org",
+        )],
+    )
+    .await;
+    assert!(!wrong_registry.status.success());
+    assert!(String::from_utf8_lossy(&wrong_registry.stderr).contains("Lockfile registry mismatch"));
+
+    // A lockfile alone cannot choose the destination for a credentialed download.
+    let empty_cache = tempfile::tempdir().unwrap();
+    let missing = run_cli(work.path(), empty_cache.path(), &args, &[]).await;
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Lockfile registry mismatch"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_add_install_locked_target_allowlist_tamper_and_remove() {
     let registry_url = start_mock_registry(b"v1-binary-bytes", b"v2-binary-bytes").await;
     let work = tempfile::tempdir().unwrap();
@@ -331,19 +381,16 @@ async fn cli_add_install_locked_target_allowlist_tamper_and_remove() {
     assert_eq!(lock.plugins[0].version, "0.2.0");
 
     // 3. Tamper with cached library -> `plugin install --locked` must fail.
-    let store_lib = cache
-        .path()
-        .join("@streamling")
-        .join("plugin-mock")
-        .join("0.2.0")
-        .join(host.as_str())
-        .join(
-            lock.plugins[0].platforms[&host]
-                .files
-                .keys()
-                .next()
-                .unwrap(),
-        );
+    let store_lib =
+        streamling::plugin_manager::store::package_store_dir(cache.path(), &lock.plugins[0], host)
+            .unwrap()
+            .join(
+                lock.plugins[0].platforms[&host]
+                    .files
+                    .keys()
+                    .next()
+                    .unwrap(),
+            );
     std::fs::write(&store_lib, b"tampered-bytes").unwrap();
     let tampered = run_cli(
         work.path(),

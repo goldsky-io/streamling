@@ -167,21 +167,28 @@ impl LockedPlugin {
         Ok(true)
     }
 
+    pub(super) fn check_registry(&self, registry: &str) -> Result<()> {
+        if self.registry.trim_end_matches('/') != registry.trim_end_matches('/') {
+            streamling_user_bail!(
+                "Lockfile registry mismatch for '{}': configured '{}', lockfile has '{}'",
+                self.package,
+                registry,
+                self.registry
+            );
+        }
+        Ok(())
+    }
+
     /// Checks whether a locked entry is valid under `--locked` mode (also
     /// allows manifest dist-tags such as `latest` as long as a lock exists and
     /// integrity pins match).
     pub fn satisfies_locked_manifest_entry(
         &self,
         entry: &super::manifest::ManifestPluginEntry,
-        effective_registry: &str,
+        registry_override: Option<&str>,
     ) -> Result<()> {
-        if self.registry.trim_end_matches('/') != effective_registry.trim_end_matches('/') {
-            streamling_user_bail!(
-                "Lockfile registry mismatch for '{}': manifest specifies '{}', lockfile has '{}'",
-                entry.package,
-                effective_registry,
-                self.registry
-            );
+        if let Some(registry) = registry_override {
+            self.check_registry(registry)?;
         }
 
         let matcher = VersionMatcher::parse(&entry.version)?;
