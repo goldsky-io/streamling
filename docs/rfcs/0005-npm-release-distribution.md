@@ -133,6 +133,15 @@ Publishing is off by default. The existing release, crates and container jobs ha
   - Runs independently on npm and release workflow changes.
   - Adds `test-npm-packaging` running `node --test npm/test/*.test.mjs`, exercising staging, `npm pack --dry-run` validation, launcher execution/signal forwarding/error paths, and publish ordering/idempotency against a local mock npm registry.
 
+### Publishing a release that skipped npm
+
+The release workflow refuses to replace an existing GitHub release. If npm was skipped, a maintainer with npm publish access can use the existing release assets on a Linux x64 host.
+
+1. Check out the release tag in a clean directory. Set `GITHUB_REPOSITORY` to the upstream `owner/repo` for package metadata and set `VERSION` to the version without the leading `v`.
+2. Download the five archives with `gh release download "v$VERSION" --pattern 'streamling-*'`. Verify the release and extract each archive into `artifacts/release-binary-<os>-<arch>/` using the artifact names in the package matrix. Each directory should contain only `streamling` or `streamling.exe`.
+3. Run `node npm/scripts/stage-packages.mjs --version "$VERSION" --artifacts-dir artifacts --out-dir stage`. Check that `env -u STREAMLING_BINARY_PATH NODE_PATH="$PWD/stage/packages" node stage/packages/@streamling/cli/bin/streamling.js --version` prints the exact release version.
+4. Authenticate with npm using an authorized publisher account. Run `node npm/scripts/publish-packages.mjs --staged-dir stage --tag "$TAG" --dry-run` with `TAG` set to `latest` for the newest stable release or `next` for the newest prerelease. Use a separate tag for older versions to avoid moving an active tag backwards. After verifying the plan, repeat without `--dry-run`. GitHub Actions OIDC credentials are unavailable in a local shell.
+
 ## Operational Notes & Tradeoffs
 
 ### Binary size
