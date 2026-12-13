@@ -91,6 +91,10 @@ function detectIsMusl(options = {}) {
   }
 }
 
+const GLIBC_REQUIRED =
+  "@streamling/cli prebuilt Linux binaries require glibc (musl/Alpine is unsupported). " +
+  "Use a glibc-based Linux environment, the official container image, build from source (cargo install streamling), or set STREAMLING_BINARY_PATH.";
+
 function resolveBinaryPath(options = {}) {
   const {
     env = process.env,
@@ -133,8 +137,7 @@ function resolveBinaryPath(options = {}) {
   } catch (err) {
     if (muslDetector()) {
       throw new Error(
-        `Unable to locate ${target.packageName}: @streamling/cli prebuilt Linux binaries require glibc (musl/Alpine is unsupported). ` +
-          `Use a glibc-based Linux environment, the official container image, build from source (cargo install streamling), or set STREAMLING_BINARY_PATH.`,
+        `Unable to locate ${target.packageName}: ${GLIBC_REQUIRED}`,
         { cause: err }
       );
     }
@@ -167,6 +170,7 @@ function runCli(argv = process.argv.slice(2), options = {}) {
     resolveBinary = resolveBinaryPath,
     stderr = process.stderr,
     proc = process,
+    muslDetector = () => detectIsMusl({ platform: options.platform }),
   } = options;
 
   let resolved;
@@ -205,7 +209,9 @@ function runCli(argv = process.argv.slice(2), options = {}) {
 
     child.once("error", (err) => {
       cleanupSignals();
-      if (err && err.code === "EACCES") {
+      if (err.code === "ENOENT" && resolved.target && muslDetector()) {
+        stderr.write(`streamling: ${GLIBC_REQUIRED}\n`);
+      } else if (err.code === "EACCES") {
         stderr.write(
           `streamling: permission denied executing ${resolved.binaryPath}. ` +
             `Ensure the binary is executable (chmod +x "${resolved.binaryPath}").\n`

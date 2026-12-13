@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
@@ -25,6 +26,7 @@ const PUBLISH_SCRIPT = path.join(
 
 const {
   detectIsMusl,
+  runCli,
   resolveBinaryPath,
   resolvePlatformPackage,
 } = require("../cli/bin/streamling.js");
@@ -64,6 +66,40 @@ function createMockArtifacts(artifactsDir, keys = ALL_ARTIFACT_TARGETS) {
     fs.writeFileSync(path.join(dir, target.bin), content);
   }
 }
+
+test("staging refuses to erase existing output", () =>
+  withTempDir((tmpDir) => {
+    const artifactsDir = path.join(tmpDir, "artifacts");
+    const outDir = path.join(tmpDir, "staged");
+    createMockArtifacts(artifactsDir);
+    fs.mkdirSync(outDir);
+    const keep = path.join(outDir, "keep");
+    fs.writeFileSync(keep, "existing data");
+    assert.throws(() => stagePackages({ version: "0.5.0", artifactsDir, outDir }), /not empty/);
+    assert.equal(fs.readFileSync(keep, "utf8"), "existing data");
+  }));
+
+test("launcher explains a missing glibc loader even when the package was installed", async () => {
+  for (const override of [false, true]) {
+    let message = "";
+    const result = await runCli([], {
+      env: override ? { STREAMLING_BINARY_PATH: "/custom" } : {},
+      platform: "linux",
+      arch: "x64",
+      resolve: () => "/cli-linux-x64/package.json",
+      existsSync: () => true,
+      muslDetector: () => true,
+      stderr: { write: (text) => { message += text; } },
+      spawnFn: () => {
+        const child = new EventEmitter();
+        queueMicrotask(() => child.emit("error", { code: "ENOENT", message: "ENOENT" }));
+        return child;
+      },
+    });
+    assert.equal(result.code, 1);
+    assert.match(message, override ? /failed to launch .*custom/ : /require glibc/);
+  }
+});
 
 test("stage-packages stages all 5 platforms, metadata, permissions, and passes npm pack --dry-run", () =>
   withTempDir((tmpDir) => {
@@ -471,6 +507,7 @@ test("publish-packages publishes platforms first, polls registry propagation, sk
     createMockArtifacts(artifactsDir);
     stagePackages({ version: "0.5.0", artifactsDir, outDir: stagedDir });
 
+    let integrity = "sha512-mock";
     const publishedVersions = new Map();
     const pendingVisibilityPolls = new Map();
     const npmCallsFile = path.join(tmpDir, "npm-calls.log");
@@ -486,6 +523,7 @@ test("publish-packages publishes platforms first, polls registry propagation, sk
         'const fs = require("node:fs");',
         'const path = require("node:path");',
         "const args = process.argv.slice(2);",
+        'if (args[0] === "pack") { console.log(JSON.stringify([{integrity: "sha512-mock"}])); process.exit(0); }',
         'const pkg = JSON.parse(fs.readFileSync(path.join(process.cwd(), "package.json"), "utf8"));',
         `fs.appendFileSync(${JSON.stringify(
           npmCallsFile
@@ -538,7 +576,7 @@ test("publish-packages publishes platforms first, polls registry propagation, sk
       }
       const versionsObj = {};
       for (const v of vers) {
-        versionsObj[v] = { name: pkgName, version: v };
+        versionsObj[v] = { name: pkgName, version: v, dist: { integrity } };
       }
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify({ name: pkgName, versions: versionsObj }));
@@ -630,6 +668,14 @@ test("publish-packages publishes platforms first, polls registry propagation, sk
         shimEnv
       );
       assert.equal(fs.readFileSync(npmCallsFile, "utf8").trim(), "");
+
+      integrity = "sha512-unexpected";
+      await assert.rejects(
+        runScriptAsync([PUBLISH_SCRIPT, "--staged-dir", stagedDir, "--registry", registryUrl], shimEnv),
+        /integrity mismatch/
+      );
+      assert.equal(fs.readFileSync(npmCallsFile, "utf8").trim(), "");
+      integrity = "sha512-mock";
 
       // Partial retry: reset state cleanly and pre-publish two platform packages.
       publishedVersions.clear();

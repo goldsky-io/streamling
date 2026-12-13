@@ -6,7 +6,6 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 
-export const REPOSITORY_URL = "https://github.com/goldsky-io/streamling";
 export const LICENSE_SPDX = "FSL-1.1-ALv2";
 export const CLI_PACKAGE_NAME = "@streamling/cli";
 
@@ -114,13 +113,14 @@ export function validateSemver(version) {
 }
 
 function commonMetadata() {
+  const repo = process.env.GITHUB_REPOSITORY;
+  const url = `https://github.com/${repo}`;
   return {
     license: LICENSE_SPDX,
-    repository: {
-      type: "git",
-      url: `git+${REPOSITORY_URL}.git`,
-    },
-    homepage: REPOSITORY_URL,
+    ...(repo && {
+      repository: { type: "git", url: `git+${url}.git` },
+      homepage: url,
+    }),
     publishConfig: {
       access: "public",
     },
@@ -152,7 +152,9 @@ export function stagePackages(opts) {
   }
 
   const packagesRoot = path.join(outDir, "packages");
-  fs.rmSync(outDir, { recursive: true, force: true });
+  if (fs.existsSync(outDir) && fs.readdirSync(outDir).length > 0) {
+    throw new Error(`Staging directory is not empty: ${outDir}`);
+  }
   fs.mkdirSync(packagesRoot, { recursive: true });
 
   const stagedPlatforms = [];

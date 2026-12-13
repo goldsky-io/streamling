@@ -2,6 +2,10 @@
 
 Streamling CLI distributed via npm using platform-specific optional dependencies.
 
+## Availability
+
+Use GitHub Releases or Cargo until the release notes confirm that the npm packages are available.
+
 ## Usage
 
 Run directly without global installation:

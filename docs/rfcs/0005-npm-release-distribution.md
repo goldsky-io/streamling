@@ -14,7 +14,7 @@ Streamling releases will be published to the npm registry as `@streamling/cli` u
   - **`@streamling/cli-darwin-arm64`** (`darwin`, `arm64`)
   - **`@streamling/cli-win32-x64`** (`win32`, `x64`)
 
-Users install or run Streamling directly via `npm install -g @streamling/cli`, `npx @streamling/cli`, `pnpm dlx @streamling/cli`, or `bunx @streamling/cli`, and npm downloads only the binary matching their OS, CPU architecture, and C library. No `postinstall` scripts run.
+**Availability depends on registry setup.** Until a release announces verified npm packages, use GitHub Releases or Cargo. After that announcement, users can install or run Streamling via `npm install -g @streamling/cli`, `npx @streamling/cli`, `pnpm dlx @streamling/cli`, or `bunx @streamling/cli`, and npm downloads only the binary matching their OS, CPU architecture, and C library. No `postinstall` scripts run.
 
 ## Motivation
 
@@ -44,7 +44,7 @@ Streamling currently distributes releases via GitHub Release archives, `crates.i
 
 ### 1. Package Matrix
 
-Every release version `<V>` produces six npm packages under the `@streamling` scope:
+Each npm-enabled release version `<V>` produces six npm packages under the `@streamling` scope:
 
 | Package | `os` | `cpu` | `libc` | GitHub artifact source | Packaged binary path |
 |---|---|---|---|---|---|
@@ -58,7 +58,7 @@ Every release version `<V>` produces six npm packages under the `@streamling` sc
 All six packages carry:
 - `"license": "FSL-1.1-ALv2"` alongside the root `LICENSE.txt` file.
 - `"publishConfig": { "access": "public" }`.
-- `"repository"` and `"homepage"` metadata pointing to `https://github.com/goldsky-io/streamling`.
+- Repository and homepage metadata from the publishing workflow’s `GITHUB_REPOSITORY`.
 - `"engines": { "node": ">=18" }` on `@streamling/cli`.
 
 `@streamling/cli` declares exact version pins in `"optionalDependencies"`:
@@ -87,7 +87,7 @@ All six packages carry:
 1. **Explicit override (`STREAMLING_BINARY_PATH`)**: If set and non-empty, the launcher resolves that binary path directly (failing clearly if it does not exist), supporting custom builds, airgapped environments, and smoke testing.
 2. **Platform resolution**: Maps `(process.platform, process.arch)` to the corresponding `@streamling/cli-<os>-<arch>` package and locates `bin/streamling` (`bin/streamling.exe` on `win32`) via `require.resolve("<pkg>/package.json")`.
 3. **Clear diagnostics on unsupported / missing binaries**:
-   - **musl Linux check**: On `linux` when the optional package is missing (because npm skipped installing the `libc: ["glibc"]` package on Alpine/musl), `detectIsMusl()` inspects `process.report?.getReport()?.header?.glibcVersionRuntime` and `/lib/ld-musl-*.so*` and reports an explicit message explaining that npm Linux binaries require `glibc` (recommending a glibc environment, container image, or building from source).
+   - **musl Linux check**: On `linux` when the optional package is missing or the loader fails with `ENOENT`, `detectIsMusl()` inspects `process.report?.getReport()?.header?.glibcVersionRuntime` and `/lib/ld-musl-*.so*` and reports an explicit message explaining that npm Linux binaries require `glibc` (recommending a glibc environment, container image, or building from source).
    - **Missing optional package**: Explains why the platform package could not be resolved (e.g., `--no-optional` or an unsupported `(platform, arch)`), lists supported npm targets, and points users to GitHub Releases or `STREAMLING_BINARY_PATH`.
 4. **Signal forwarding & process semantics**:
    - Spawns the native binary with `stdio: "inherit"` and `windowsHide: false`.
@@ -105,12 +105,19 @@ Two dependency-free Node ESM scripts (`>=18`) manage packaging and registry publ
 
 - **`npm/scripts/publish-packages.mjs`**:
   - Inputs: `--staged-dir <dir>`, `--registry <url>`, `--tag <dist-tag>`, `--provenance`, `--dry-run`, `--wait-timeout-secs <n>`, `--poll-interval-ms <ms>`.
-  - **Idempotent checks**: Before publishing any package, checks `<registry>/<encoded-pkg>` (or `<registry>/<encoded-pkg>/<version>`) so retries after transient failures skip already-published versions cleanly instead of failing with `403`/`EPUBLISHCONFLICT`.
+  - **Idempotent checks**: Before publishing any package, checks `<registry>/<encoded-pkg>` (or `<registry>/<encoded-pkg>/<version>`) and compares an existing version’s `dist.integrity` with `npm pack --dry-run --json`. A retry skips identical packages and fails on a mismatch.
   - **Platform-first ordering**: Publishes all `@streamling/cli-<os>-<arch>` packages first.
   - **Registry propagation wait**: Polls the registry metadata for every published platform package until `<version>` appears in `versions` (bounded by `--wait-timeout-secs`) before publishing `@streamling/cli`. This prevents the race window where a user resolves `@streamling/cli@<V>` before its `optionalDependencies` are visible on registry mirrors.
   - **Meta-package last**: Publishes `@streamling/cli` only after all platform packages are verified present.
 
 ### 4. CI & Release Workflow Integration
+
+Publishing is off by default. The existing release, crates and container jobs have no dependency on npm. To enable publishing, a repository administrator must first complete the following steps.
+
+1. Verify ownership of the `@streamling` npm organization and permission to publish all six packages. Check the names in the package matrix before announcing availability.
+2. For the first publication, configure a short-lived, narrowly scoped `NPM_TOKEN` repository secret with publish access. Select `publish_npm` on the manual release or include `-f publish_npm=true` in the dispatch command.
+3. After the first publication, configure npm Trusted Publishing for **each** package with the GitHub repository and `streamling-release.yml`. Remove the token to use OIDC on subsequent runs.
+4. Each release requires a fresh opt-in. Omit `publish_npm` to skip publishing. For a partial failure, retry the failed job while the original artifacts are available.
 
 - **`.github/workflows/streamling-release.yml`**:
   - Adds a `publish-npm` job after `version`, `build-release-linux`, `build-release-macos`, `build-release-windows`, and `publish-release` succeed (`needs: [version, build-release-linux, build-release-macos, build-release-windows, publish-release]`).
@@ -119,11 +126,11 @@ Two dependency-free Node ESM scripts (`>=18`) manage packaging and registry publ
   - Downloads `release-binary-*-*` artifacts produced by the existing platform build jobs.
   - Derives npm `--tag`: `"latest"` for stable versions, `"next"` for semver prereleases (containing `-`, e.g., `0.5.0-rc.1`).
   - Runs `stage-packages.mjs` across all 5 binaries.
-  - **Pre-publish smoke test**: Sets `NODE_PATH` to the staged `node_modules` directory (linking `@streamling/cli-linux-x64` under `@streamling/`) and executes `node .../cli/bin/streamling.js --version` before any package is pushed to npm.
+  - **Pre-publish smoke test**: Sets `NODE_PATH` to the staged `packages` directory and executes `node .../cli/bin/streamling.js --version` before any package is pushed to npm.
   - **Authentication**: Supports npm Trusted Publishing (OIDC) without long-lived secrets by upgrading `npm` to `^11.5.1` and passing `--provenance` when `NPM_TOKEN` is unset, while automatically falling back to `NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}` when configured.
 
-- **`.github/workflows/streamling.yml`**:
-  - Adds `npm/**` to push path filters and `changes.outputs.npm`.
+- **`.github/workflows/npm-packaging.yml`**
+  - Runs independently on npm and release workflow changes.
   - Adds `test-npm-packaging` running `node --test npm/test/*.test.mjs`, exercising staging, `npm pack --dry-run` validation, launcher execution/signal forwarding/error paths, and publish ordering/idempotency against a local mock npm registry.
 
 ## Operational Notes & Tradeoffs

@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -68,7 +68,7 @@ export function packageMetadataUrl(registry, pkgName) {
   return `${base}/${encodePackageName(pkgName)}`;
 }
 
-export async function checkPackageVersionExists(
+async function publishedVersion(
   registry,
   pkgName,
   version,
@@ -83,7 +83,7 @@ export async function checkPackageVersionExists(
     headers.Authorization = `Bearer ${authToken}`;
   }
 
-  const res = await fetchImpl(url, { headers });
+  const res = await fetchImpl(url, { headers, signal: AbortSignal.timeout(10_000) });
   if (res.status === 404) {
     return false;
   }
@@ -93,12 +93,24 @@ export async function checkPackageVersionExists(
     );
   }
   const doc = await res.json();
-  return Boolean(
-    doc &&
-      doc.versions &&
-      typeof doc.versions === "object" &&
-      Object.prototype.hasOwnProperty.call(doc.versions, version)
-  );
+  return doc.versions?.[version];
+}
+
+async function alreadyPublished(registry, pkg) {
+  const published = await publishedVersion(registry, pkg.name, pkg.version);
+  if (!published) return false;
+
+  // Never link the launcher to a different binary under an existing version.
+  const packed = execFileSync("npm", ["pack", "--json", "--dry-run", "--ignore-scripts"], {
+    cwd: pkg.dir,
+    encoding: "utf8",
+    shell: process.platform === "win32",
+  });
+  const [{ integrity }] = JSON.parse(packed);
+  if (!integrity || integrity !== published.dist?.integrity) {
+    throw new Error(`Registry integrity mismatch for ${pkg.name}@${pkg.version}`);
+  }
+  return true;
 }
 
 export async function waitForPlatformPackages({
@@ -118,7 +130,7 @@ export async function waitForPlatformPackages({
     for (const key of Array.from(pending)) {
       const pkg = byKey.get(key);
       try {
-        const exists = await checkPackageVersionExists(
+        const exists = await publishedVersion(
           registry,
           pkg.name,
           pkg.version,
@@ -183,7 +195,7 @@ export function runNpmPublish(pkg, opts) {
 
 export async function publishPackages(opts, deps = {}) {
   const {
-    checkExists = checkPackageVersionExists,
+    checkExists = alreadyPublished,
     waitForAll = waitForPlatformPackages,
     publishOne = runNpmPublish,
     stdout = process.stdout,
@@ -204,8 +216,7 @@ export async function publishPackages(opts, deps = {}) {
   }
 
   for (const pkg of platformPackages) {
-    const alreadyPublished = await checkExists(opts.registry, pkg.name, pkg.version);
-    if (alreadyPublished) {
+    if (await checkExists(opts.registry, pkg)) {
       stdout.write(`Skipping ${pkg.name}@${pkg.version}: already published.\n`);
       continue;
     }
@@ -225,12 +236,7 @@ export async function publishPackages(opts, deps = {}) {
     });
   }
 
-  const metaAlreadyPublished = await checkExists(
-    opts.registry,
-    metaPackage.name,
-    metaPackage.version
-  );
-  if (metaAlreadyPublished) {
+  if (await checkExists(opts.registry, metaPackage)) {
     stdout.write(
       `Skipping ${metaPackage.name}@${metaPackage.version}: already published.\n`
     );

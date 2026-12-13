@@ -4,7 +4,7 @@ name: streamling-release
 #   - Builds release-optimized binaries for linux, macOS and Windows.
 #   - Publishes a GitHub release tagged from the `streamling` crate version.
 #   - Publishes every workspace crate to crates.io.
-#   - Publishes @streamling/cli and platform packages to npm.
+#   - Optionally publishes npm packages after registry setup (RFC 0005).
 #
 # Trigger:
 #   gh workflow run streamling-release.yml --ref main
@@ -12,6 +12,12 @@ name: streamling-release
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_npm:
+        description: "Publish CLI packages to npm (requires registry setup per RFC 0005)"
+        type: boolean
+        default: false
+        required: false
 
 permissions:
   contents: read
@@ -414,6 +420,7 @@ jobs:
   # Supports npm Trusted Publishing (OIDC) by default, or secrets.NPM_TOKEN.
   # ==========================================================================
   publish-npm:
+    if: inputs.publish_npm
     needs: [version, build-release-linux, build-release-macos, build-release-windows, publish-release]
     runs-on: ubuntu-latest
     permissions:
@@ -448,7 +455,7 @@ jobs:
             NODE_PATH="${RUNNER_TEMP}/streamling-npm-stage/packages" \
             node "${RUNNER_TEMP}/streamling-npm-stage/packages/@streamling/cli/bin/streamling.js" --version)"
           echo "Smoke test output: ${out}"
-          grep -Fq "${VERSION}" <<<"${out}"
+          grep -Fxq "streamling ${VERSION}" <<<"${out}"
       - name: Publish packages to npm
         env:
           VERSION: ${{ needs.version.outputs.version }}
