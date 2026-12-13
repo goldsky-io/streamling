@@ -13,6 +13,7 @@ mod conformance;
 pub mod driver;
 mod horizon;
 pub mod in_memory;
+pub mod list_reduction;
 pub mod plugin;
 pub mod read;
 pub mod side_output;

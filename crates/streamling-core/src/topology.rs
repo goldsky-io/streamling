@@ -549,11 +549,22 @@ pub struct DynamicTableTransform {
     pub telemetry: Option<Telemetry>,
 }
 
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ListReduction {
+    /// Name of the projected list column, replaced by the grouped result.
+    pub column: String,
+    /// A grouped SELECT over the relation `items`.
+    pub sql: String,
+}
+
 /// A primary-keyed table maintained from a stateless SQL query. Other nodes
 /// read its SQL output by name.
 #[derive(Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct TableTransform {
+    /// Reduce each list of structs independently before storing its parent row.
+    pub reduce_list: Option<ListReduction>,
     pub backend_type: TableBackendType,
     /// Comma-separated for composite keys.
     pub primary_key: String,

@@ -114,7 +114,7 @@ fn recovery_identity(topology: &PipelineTopology, app: &AppConfig) -> Result<Opt
                         name
                     );
                 }
-                vec![
+                let mut parts = vec![
                     "table",
                     t.sql.as_str(),
                     t.primary_key.as_str(),
@@ -123,7 +123,11 @@ fn recovery_identity(topology: &PipelineTopology, app: &AppConfig) -> Result<Opt
                         streamling_core::table::VersionRetention::Journal => "journal",
                         streamling_core::table::VersionRetention::Latest => "latest",
                     },
-                ]
+                ];
+                if let Some(reduction) = &t.reduce_list {
+                    parts.extend(["reduce_list", &reduction.column, &reduction.sql]);
+                }
+                parts
             }
             topology::Transform::table_agg(t) => vec!["table_agg", &t.sql],
             topology::Transform::sql(t) => vec!["sql", &t.sql, &t.primary_key],
@@ -1982,6 +1986,12 @@ impl Streamling {
                                 sql.trim()
                             )
                         })?;
+
+                    let sql_plan = if let Some(reduction) = &table.reduce_list {
+                        streamling_core::table::list_reduction::project(sql_plan, reduction).await?
+                    } else {
+                        sql_plan
+                    };
 
                     let pk_metadata_opt = pk_registry.track_primary_key_for_transform_or_sink(
                         &Some(table.primary_key.clone()),

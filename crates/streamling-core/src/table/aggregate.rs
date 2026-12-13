@@ -2,6 +2,8 @@
 //! <key>` over a table's live rows, maintained incrementally and read by
 //! lookups.
 
+mod ordered_sum;
+
 use super::backend::{NamespaceSpec, TableTransaction};
 use super::{Table, TableRegistry, TableStore, fingerprint};
 use crate::data::COLUMN_NAME_OP;
@@ -10,20 +12,17 @@ use crate::{streamling_bail, streamling_err, streamling_user_bail, streamling_us
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, RecordBatch, UInt32Array, UInt64Array, new_empty_array,
 };
-use arrow::compute::{filter, filter_record_batch, is_not_null, take};
+use arrow::compute::{filter, filter_record_batch, take};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt64Type};
-use arrow::row::{RowConverter, Rows, SortField};
 use datafusion::common::tree_node::TreeNode;
-use datafusion::common::{Column, DFSchema, DFSchemaRef, ScalarValue, TableReference};
+use datafusion::common::{Column, DFSchema, ScalarValue, TableReference};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::{Accumulator, Expr, LogicalPlan, Volatility};
-use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::aggregate::{AggregateFunctionExpr, LoweredAggregateBuilder};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
+use streamling_common::grouped::{GroupInputs, GroupedQuery};
 
 /// The aggregate functions whose accumulators retract exactly what they added.
 const SUPPORTED_FUNCTIONS: [&str; 3] = ["count", "sum", "avg"];
@@ -85,16 +84,9 @@ pub(super) struct TableAggregate {
     name: String,
     sql: String,
     metric_metadata_id: String,
-    /// `filter`, `key` and `arguments` read the table's stored schema.
-    filter: Option<Arc<dyn PhysicalExpr>>,
-    key: Arc<dyn PhysicalExpr>,
-    converter: RowConverter,
-    aggregates: Vec<Arc<AggregateFunctionExpr>>,
-    /// Each aggregate's argument expressions.
-    arguments: Vec<Vec<Arc<dyn PhysicalExpr>>>,
-    /// The key, then each aggregate's value: what `projection` reads.
+    query: GroupedQuery,
+    bulk_fresh: bool,
     aggregate_schema: SchemaRef,
-    projection: Vec<Arc<dyn PhysicalExpr>>,
     /// The projection's schema: the output namespace's.
     output_schema: SchemaRef,
     /// The column of `output_schema` that holds the key.
@@ -103,13 +95,6 @@ pub(super) struct TableAggregate {
     state_schema: SchemaRef,
     /// Each aggregate's state columns in `state_schema`.
     state_columns: Vec<Range<usize>>,
-}
-
-/// One side of an update: the rows that count, their encoded keys and each
-/// aggregate's arguments.
-struct GroupInputs {
-    keys: Rows,
-    arguments: Vec<Vec<ArrayRef>>,
 }
 
 impl TableAggregate {
@@ -203,24 +188,14 @@ impl TableAggregate {
             qualifier,
             stored_schema.as_ref(),
         )?);
-        let compile = |expr: &Expr, schema: &DFSchemaRef| -> Result<Arc<dyn PhysicalExpr>> {
-            let expr = Self::simplifier(session_state, schema).simplify(expr.clone())?;
-            Ok(session_state.create_physical_expr(expr, schema)?)
-        };
-        let aggregates = aggregate_exprs
-            .iter()
-            .map(|expr| {
-                let expr = Self::simplifier(session_state, &input_schema).simplify(expr.clone())?;
-                Ok(LoweredAggregateBuilder::new(
-                    &expr,
-                    &input_schema,
-                    stored_schema.as_ref(),
-                    session_state.execution_props(),
-                )
-                .build()?
-                .aggregate)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let query = GroupedQuery::compile(
+            session_state,
+            &input_schema,
+            aggregate,
+            projection,
+            filter_expr,
+        )?;
+        let aggregates = query.functions();
         let aggregate_schema = Arc::clone(aggregate.schema.inner());
         let mut state_fields = vec![
             Field::new(STATE_KEY, key_field.data_type().clone(), false),
@@ -256,29 +231,14 @@ impl TableAggregate {
             }
             state_columns.push(start..state_fields.len());
         }
-        let converter = RowConverter::new(vec![SortField::new(key_field.data_type().clone())])
-            .map_err(|e| {
-                streamling_user_err!("table_agg '{}': unsupported key type: {}", name, e)
-            })?;
         let aggregate = Self {
             name: name.to_string(),
             sql: sql.to_string(),
             metric_metadata_id,
-            filter: filter_expr
-                .map(|expr| compile(expr, &input_schema))
-                .transpose()?,
-            key: compile(&key_expr, &input_schema)?,
-            converter,
-            arguments: aggregates
-                .iter()
-                .map(|aggregate| aggregate.expressions())
-                .collect(),
-            aggregates,
-            projection: projection
-                .expr
-                .iter()
-                .map(|expr| compile(expr, &aggregate.schema))
-                .collect::<Result<_>>()?,
+            bulk_fresh: aggregates.iter().all(|agg| {
+                matches!(agg.fun().name(), "count" | "sum") && agg.groups_accumulator_supported()
+            }),
+            query,
             aggregate_schema,
             output_schema,
             output_key,
@@ -391,17 +351,6 @@ impl TableAggregate {
         Ok(())
     }
 
-    /// Folds what the analyzer leaves for the simplifier, such as `coalesce`,
-    /// which fails if invoked unsimplified.
-    fn simplifier(session_state: &SessionState, schema: &DFSchemaRef) -> ExprSimplifier {
-        ExprSimplifier::new(
-            SimplifyContext::builder()
-                .with_schema(Arc::clone(schema))
-                .with_config_options(Arc::clone(session_state.config_options()))
-                .build(),
-        )
-    }
-
     pub(super) fn name(&self) -> &str {
         &self.name
     }
@@ -478,12 +427,17 @@ impl TableAggregate {
         removed: &RecordBatch,
         added: &RecordBatch,
     ) -> Result<()> {
-        let removed = self.group_inputs(removed)?;
-        let added = self.group_inputs(added)?;
+        let removed = self.query.inputs(removed)?;
+        let added = self.query.inputs(added)?;
         // Each changed group's rows in `removed` and in `added`.
         let mut changes: HashMap<&[u8], [Vec<u32>; 2]> = HashMap::new();
-        for (side, rows) in [&removed, &added].into_iter().enumerate() {
-            for (row, key) in rows.keys.iter().enumerate() {
+        let converter = self.query.converter();
+        let encoded = [
+            converter.convert_columns(std::slice::from_ref(removed.key()))?,
+            converter.convert_columns(std::slice::from_ref(added.key()))?,
+        ];
+        for (side, keys) in encoded.iter().enumerate() {
+            for (row, key) in keys.iter().enumerate() {
                 changes.entry(key.data()).or_default()[side].push(row as u32);
             }
         }
@@ -500,12 +454,13 @@ impl TableAggregate {
         &self,
         transaction: &mut dyn TableTransaction,
         groups: &[(&[u8], [Vec<u32>; 2])],
-        removed: &GroupInputs,
-        added: &GroupInputs,
+        removed: &GroupInputs<'_>,
+        added: &GroupInputs<'_>,
     ) -> Result<()> {
-        let parser = self.converter.parser();
+        let parser = self.query.converter().parser();
         let mut keys = self
-            .converter
+            .query
+            .converter()
             .convert_rows(groups.iter().map(|(key, _)| parser.parse(key)))
             .streamling_context("failed to decode the group keys")?;
         let keys = keys.remove(0);
@@ -516,13 +471,58 @@ impl TableAggregate {
                 &RecordBatch::try_new(key_schema, vec![Arc::clone(&keys)])?,
             )
             .await?;
+        if self.bulk_fresh && removed.key().is_empty() && stored.found.true_count() == 0 {
+            let counts =
+                UInt64Array::from_iter_values(groups.iter().map(|(_, rows)| rows[1].len() as u64));
+            // update_batch consumes the whole input in order. Split reads still
+            // use the sliding path, as this chunk then owns only part of it.
+            if counts.values().iter().sum::<u64>() == added.key().len() as u64 {
+                let mut ids = vec![0; added.key().len()];
+                for (i, (_, rows)) in groups.iter().enumerate() {
+                    for &row in &rows[1] {
+                        ids[row as usize] = i;
+                    }
+                }
+                let mut state = vec![Arc::clone(&keys), Arc::new(counts.clone()) as ArrayRef];
+                let mut values = vec![Arc::clone(&keys)];
+                let results = added.fresh_values(&ids, groups.len())?;
+                for ((agg, args), result) in self
+                    .query
+                    .functions()
+                    .iter()
+                    .zip(added.arguments())
+                    .zip(results)
+                {
+                    state.push(Arc::clone(&result));
+                    values.push(result);
+                    if agg.fun().name() == "sum" {
+                        // The sliding SUM state additionally stores the number
+                        // of non-null inputs, so all-null and zero stay distinct.
+                        let counts = match args[0].nulls() {
+                            None => counts.clone(),
+                            Some(nulls) => {
+                                let mut counts = vec![0; groups.len()];
+                                for (&group, valid) in ids.iter().zip(nulls) {
+                                    counts[group] += u64::from(valid);
+                                }
+                                UInt64Array::from(counts)
+                            }
+                        };
+                        state.push(Arc::new(counts));
+                    }
+                }
+                return self
+                    .write_groups(transaction, state, values, &keys.slice(0, 0), None)
+                    .await;
+            }
+        }
         let stored_rows = stored
             .rows
             .column(STATE_ROWS_INDEX)
             .as_primitive::<UInt64Type>();
 
         let mut values: Vec<Vec<ScalarValue>> =
-            vec![Vec::with_capacity(groups.len()); self.aggregates.len()];
+            vec![Vec::with_capacity(groups.len()); self.query.functions().len()];
         let mut rows = Vec::with_capacity(groups.len());
         let mut states: Vec<Vec<ScalarValue>> = vec![
             Vec::with_capacity(groups.len());
@@ -546,8 +546,8 @@ impl TableAggregate {
             let mut accumulators = self.accumulators(&stored.rows, found.then_some(group))?;
             for ((accumulator, removed_arguments), added_arguments) in accumulators
                 .iter_mut()
-                .zip(&removed.arguments)
-                .zip(&added.arguments)
+                .zip(removed.arguments())
+                .zip(added.arguments())
             {
                 if !added_rows.is_empty() {
                     accumulator.update_batch(&Self::take_rows(added_arguments, &added_rows)?)?;
@@ -595,22 +595,7 @@ impl TableAggregate {
         {
             state_columns.push(Self::to_array(values, field.data_type())?);
         }
-        let state_upserts = RecordBatch::try_new(Arc::clone(&self.state_schema), state_columns)
-            .streamling_with_context(|| {
-                format!("table_agg '{}': invalid group states", self.name)
-            })?;
         let deleted_keys = filter(&keys, &deleted)?;
-        transaction
-            .write(
-                &self.state_namespace(),
-                &state_upserts,
-                &RecordBatch::try_new(
-                    Arc::new(self.state_schema.project(&[0])?),
-                    vec![Arc::clone(&deleted_keys)],
-                )?,
-            )
-            .await?;
-
         let mut columns = vec![keys];
         for (values, field) in values
             .into_iter()
@@ -618,29 +603,50 @@ impl TableAggregate {
         {
             columns.push(Self::to_array(values, field.data_type())?);
         }
-        let aggregated = RecordBatch::try_new(Arc::clone(&self.aggregate_schema), columns)
+        self.write_groups(
+            transaction,
+            state_columns,
+            columns,
+            &deleted_keys,
+            Some(&live),
+        )
+        .await
+    }
+
+    async fn write_groups(
+        &self,
+        transaction: &mut dyn TableTransaction,
+        state_columns: Vec<ArrayRef>,
+        columns: Vec<ArrayRef>,
+        deleted_keys: &ArrayRef,
+        live: Option<&BooleanArray>,
+    ) -> Result<()> {
+        let state_upserts = RecordBatch::try_new(Arc::clone(&self.state_schema), state_columns)
             .streamling_with_context(|| {
-                format!("table_agg '{}': invalid group values", self.name)
+                format!("table_agg '{}': invalid group states", self.name)
             })?;
-        let columns = self
-            .projection
-            .iter()
-            .map(|expr| {
-                expr.evaluate(&aggregated)?
-                    .into_array(aggregated.num_rows())
-            })
-            .collect::<datafusion::common::Result<Vec<_>>>()?;
-        let output = RecordBatch::try_new(Arc::clone(&self.output_schema), columns)
-            .streamling_with_context(|| format!("table_agg '{}': invalid output", self.name))?;
+        transaction
+            .write(
+                &self.state_namespace(),
+                &state_upserts,
+                &RecordBatch::try_new(
+                    Arc::new(self.state_schema.project(&[0])?),
+                    vec![Arc::clone(deleted_keys)],
+                )?,
+            )
+            .await?;
+
+        let output = self.query.project(columns)?;
+        let output = match live {
+            Some(mask) => filter_record_batch(&output, mask)?,
+            None => output,
+        };
         let output_key_schema = Arc::new(self.output_schema.project(&[self.output_key])?);
         transaction
             .write(
                 &self.output_namespace(),
-                &filter_record_batch(&output, &live)?,
-                &RecordBatch::try_new(
-                    output_key_schema,
-                    vec![filter(output.column(self.output_key), &deleted)?],
-                )?,
+                &output,
+                &RecordBatch::try_new(output_key_schema, vec![Arc::clone(deleted_keys)])?,
             )
             .await?;
         Ok(())
@@ -653,11 +659,18 @@ impl TableAggregate {
         stored: &RecordBatch,
         row: Option<usize>,
     ) -> Result<Vec<Box<dyn Accumulator>>> {
-        self.aggregates
+        self.query
+            .functions()
             .iter()
             .zip(&self.state_columns)
             .map(|(aggregate, columns)| {
-                let mut accumulator = aggregate.create_sliding_accumulator()?;
+                let mut accumulator: Box<dyn Accumulator> = if aggregate.fun().name() == "sum"
+                    && *aggregate.field().data_type() == DataType::Float64
+                {
+                    Box::<ordered_sum::OrderedFloatSum>::default()
+                } else {
+                    aggregate.create_sliding_accumulator()?
+                };
                 if let Some(row) = row {
                     let state: Vec<ArrayRef> = stored.columns()[columns.clone()]
                         .iter()
@@ -675,49 +688,6 @@ impl TableAggregate {
             return Ok(new_empty_array(data_type));
         }
         Ok(ScalarValue::iter_to_array(values)?)
-    }
-
-    /// The rows of `batch` that count: those the filter keeps, without a
-    /// NULL key, which lookups can't find. Their keys are encoded as bytes
-    /// for grouping, next to each aggregate's evaluated arguments, in the
-    /// shape `update_batch` and `retract_batch` take.
-    fn group_inputs(&self, batch: &RecordBatch) -> Result<GroupInputs> {
-        let batch = match &self.filter {
-            Some(filter) => {
-                let mask = filter.evaluate(batch)?.into_array(batch.num_rows())?;
-                let mask = mask.as_boolean_opt().ok_or_else(|| {
-                    streamling_err!(
-                        "table_agg '{}': the filter must return booleans, got {}",
-                        self.name,
-                        mask.data_type()
-                    )
-                })?;
-                filter_record_batch(batch, mask)?
-            }
-            None => batch.clone(),
-        };
-        let key = self.key.evaluate(&batch)?.into_array(batch.num_rows())?;
-        let (batch, key) = if key.null_count() > 0 {
-            let keyed = is_not_null(&key)?;
-            (filter_record_batch(&batch, &keyed)?, filter(&key, &keyed)?)
-        } else {
-            (batch, key)
-        };
-        let keys = self
-            .converter
-            .convert_columns(&[key])
-            .streamling_context("failed to encode the group keys")?;
-        let arguments = self
-            .arguments
-            .iter()
-            .map(|arguments| {
-                arguments
-                    .iter()
-                    .map(|argument| argument.evaluate(&batch)?.into_array(batch.num_rows()))
-                    .collect::<datafusion::common::Result<Vec<_>>>()
-            })
-            .collect::<datafusion::common::Result<_>>()?;
-        Ok(GroupInputs { keys, arguments })
     }
 
     fn take_rows(columns: &[ArrayRef], rows: &UInt32Array) -> Result<Vec<ArrayRef>> {
@@ -738,6 +708,8 @@ impl std::fmt::Debug for TableAggregate {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    mod dex_pricing_trial;
     mod recovery_trial;
     use super::*;
     use crate::checkpoints::checkpoint_management::CheckpointEpoch;
@@ -1006,6 +978,24 @@ mod tests {
 
     const SUM_AND_COUNT: &str =
         "SELECT address, sum(amount) AS total, count(*) AS n FROM transfers GROUP BY address";
+
+    #[tokio::test]
+    async fn float_sums_preserve_input_order_across_batches() {
+        let fixture = Fixture::new(Field::new("amount", DataType::Float64, true), None).await;
+        fixture.register(SUM_AND_COUNT).await.unwrap();
+        let values: Vec<_> = std::iter::once(1e16)
+            .chain(std::iter::repeat_n(1.0, 128))
+            .collect();
+        for (offset, chunk) in [(0, &values[..1]), (1, &values[1..])] {
+            let rows: Vec<_> = (offset..offset + chunk.len())
+                .map(|i| (i as i64, Some("a"), None, "i"))
+                .collect();
+            fixture
+                .apply_columns(&rows, Arc::new(Float64Array::from(chunk.to_vec())), &[])
+                .await;
+        }
+        assert_eq!(fixture.floats(&["a"], "total"), [Some(1e16)]);
+    }
 
     #[tokio::test]
     async fn aggregates_the_live_rows_per_key() {
@@ -1672,7 +1662,8 @@ mod tests {
             )
             .unwrap();
 
-            for (function, arguments) in aggregate.aggregates.iter().zip(&aggregate.arguments) {
+            for function in aggregate.query.functions() {
+                let arguments = function.expressions();
                 let case = format!("{} over {data_type}", function.name());
                 let arguments = arguments
                     .iter()
