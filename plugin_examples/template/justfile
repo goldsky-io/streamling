@@ -29,7 +29,14 @@ lint:
     cargo clippy --all-targets -- -D warnings
 
 run PIPELINE: build
-    STREAMLING__PLUGIN__PATH="$(pwd)/target/debug" streamling {{PIPELINE}}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "$(uname -s)" in
+      Linux) lib=libstreamling_plugin_template.so ;;
+      Darwin) lib=libstreamling_plugin_template.dylib ;;
+      *) echo "Unsupported host platform" >&2; exit 1 ;;
+    esac
+    STREAMLING__PLUGIN__PATH="$(pwd)/target/debug/$lib" streamling "{{PIPELINE}}"
 
 package:
     #!/usr/bin/env bash
@@ -83,6 +90,8 @@ release:
       echo "Working tree must be clean before tagging a release." >&2
       exit 1
     fi
+    git ls-files --error-unmatch Cargo.lock >/dev/null
+    cargo metadata --format-version 1 --locked >/dev/null
     version="$(cargo metadata --no-deps --format-version 1 | node -e 'const fs=require("fs"); const d=JSON.parse(fs.readFileSync(0,"utf8")); console.log(d.packages[0].version)')"
     tag="v${version}"
     if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then

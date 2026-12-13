@@ -155,8 +155,10 @@ impl LockedPlugin {
         }
 
         for (platform, expected_pin) in &entry.integrity {
-            if let Some(asset) = self.platforms.get(platform)
-                && asset.integrity != *expected_pin
+            if self
+                .platforms
+                .get(platform)
+                .is_none_or(|asset| asset.integrity != *expected_pin)
             {
                 return Ok(false);
             }
@@ -344,6 +346,28 @@ mod tests {
         assert!(verify_sri_integrity(payload, &sha256_sri).is_ok());
         assert!(verify_sri_integrity(b"tampered", &sha512_sri).is_err());
         assert!(verify_sri_integrity(payload, "sha1-AAAA").is_err());
+    }
+
+    #[test]
+    fn missing_pinned_asset_prevents_lock_reuse() {
+        let locked = LockedPlugin {
+            package: "example".into(),
+            version: "1.0.0".into(),
+            registry: "https://registry.npmjs.org".into(),
+            git_head: None,
+            platforms: BTreeMap::new(),
+        };
+        let entry = super::super::manifest::ManifestPluginEntry {
+            package: locked.package.clone(),
+            version: locked.version.clone(),
+            registry: None,
+            integrity: BTreeMap::from([(PlatformKey::LinuxX64Glibc, "sha512-abc".into())]),
+        };
+        assert!(
+            !locked
+                .satisfies_manifest_entry(&entry, &locked.registry)
+                .unwrap()
+        );
     }
 
     #[test]

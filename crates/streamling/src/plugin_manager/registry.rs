@@ -119,50 +119,30 @@ impl NpmrcConfig {
             .unwrap_or_else(|| DEFAULT_NPM_REGISTRY.to_string())
     }
 
-    /// Resolves an auth token matching `url` from `.npmrc` host-scoped entries,
-    /// falling back to `STREAMLING_NPM_TOKEN` / `NPM_TOKEN` ONLY when `url`
-    /// shares `(scheme, host, port)` with `registry_url`.
+    /// Sends registry credentials only to the registry's exact origin.
+    /// More specific .npmrc path prefixes win over less specific ones.
     pub fn auth_token_for_url(&self, url: &Url, registry_url: Option<&Url>) -> Option<String> {
-        let host = url.host_str()?;
-        let host_with_port = match url.port() {
-            Some(port) => format!("{host}:{port}"),
-            None => host.to_string(),
-        };
-        let url_key = format!("//{}{}", host_with_port, url.path());
-        let url_key_no_port = format!("//{}{}", host, url.path());
-
-        let mut best_match: Option<(usize, &str)> = None;
-        for (prefix, token) in &self.auth_tokens {
-            for candidate in [&url_key, &url_key_no_port] {
-                if candidate == prefix
-                    || candidate
-                        .strip_prefix(prefix.as_str())
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                {
-                    let len = prefix.len();
-                    if best_match.is_none_or(|(best_len, _)| len > best_len) {
-                        best_match = Some((len, token.as_str()));
-                    }
-                }
-            }
+        if !same_origin(url, registry_url?) {
+            return None;
         }
-        if let Some((_, tok)) = best_match {
-            return Some(tok.to_string());
-        }
-
-        if let Some(reg) = registry_url
-            && same_origin(url, reg)
+        let key = &url[url::Position::BeforeHost..url::Position::AfterPath];
+        let url_key = format!("//{key}");
+        if let Some((_, token)) = self
+            .auth_tokens
+            .iter()
+            .filter(|(prefix, _)| {
+                url_key
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+            .max_by_key(|(prefix, _)| prefix.len())
         {
-            for env_name in ["STREAMLING_NPM_TOKEN", "NPM_TOKEN"] {
-                if let Ok(tok) = std::env::var(env_name)
-                    && !tok.trim().is_empty()
-                {
-                    return Some(tok);
-                }
-            }
+            return Some(token.clone());
         }
-
-        None
+        ["STREAMLING_NPM_TOKEN", "NPM_TOKEN"]
+            .into_iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .find(|token| !token.trim().is_empty())
     }
 }
 
@@ -514,12 +494,7 @@ impl NpmRegistryClient {
             );
         }
 
-        let bytes = resp.bytes().await.map_err(|e| {
-            StreamlingError::retriable_with_cause(
-                format!("Failed to read npm packument body for '{package}'"),
-                e,
-            )
-        })?;
+        let bytes = read_bounded(resp, MAX_METADATA_BYTES, "npm metadata").await?;
         let packument: Packument = serde_json::from_slice(&bytes).map_err(|e| {
             streamling_user_err!("Malformed npm packument JSON for '{}': {}", package, e)
         })?;
@@ -564,15 +539,37 @@ impl NpmRegistryClient {
             );
         }
 
-        let bytes = resp.bytes().await.map_err(|e| {
-            StreamlingError::retriable_with_cause(
-                format!("Failed to read tarball body from '{tarball_url}'"),
-                e,
-            )
-        })?;
-
-        Ok(bytes.to_vec())
+        read_bounded(resp, MAX_TARBALL_BYTES, "plugin tarball").await
     }
+}
+
+const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TARBALL_BYTES: usize = 256 * 1024 * 1024;
+
+// Check actual bytes as well as Content-Length for chunked or decoded bodies.
+async fn read_bounded(
+    mut response: reqwest::Response,
+    limit: usize,
+    kind: &str,
+) -> Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
+    {
+        streamling_user_bail!("{kind} exceeds the size limit of {limit} bytes");
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| StreamlingError::retriable_with_cause(format!("Failed to read {kind}"), e))?
+    {
+        if chunk.len() > limit - bytes.len() {
+            streamling_user_bail!("{kind} exceeds the size limit of {limit} bytes");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// Encodes an npm package name for a packument URL (`@scope/pkg` -> `@scope%2Fpkg`).
@@ -588,6 +585,7 @@ pub fn parse_npm_dependency_target(dep_key: &str, dep_val: &str) -> Result<(Stri
         let (pkg, maybe_ver) = parse_package_spec(aliased)?;
         Ok((pkg, maybe_ver.unwrap_or_else(|| "latest".to_string())))
     } else {
+        super::manifest::validate_npm_package_name(dep_key)?;
         Ok((dep_key.to_string(), trimmed.to_string()))
     }
 }
@@ -643,6 +641,13 @@ fn select_packument_version(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn registry_reads_enforce_body_limits() {
+        let response = || reqwest::Response::from(axum::http::Response::new("data"));
+        assert_eq!(read_bounded(response(), 4, "test").await.unwrap(), b"data");
+        assert!(read_bounded(response(), 3, "test").await.is_err());
+    }
+
     #[test]
     fn encodes_scoped_package_names_with_percent2f() {
         assert_eq!(
@@ -666,6 +671,17 @@ mod tests {
             .unwrap(),
             ("@openai/codex".to_string(), "0.1.2-linux-x64".to_string())
         );
+    }
+
+    #[test]
+    fn registry_credentials_stay_on_the_configured_origin() {
+        let mut config = NpmrcConfig::empty();
+        config.merge_str("//npm.example.org/:_authToken=secret");
+        let registry = Url::parse("https://npm.example.org/").unwrap();
+        for base in ["https://npm.example.org:8443", "http://npm.example.org"] {
+            let url = Url::parse(base).unwrap();
+            assert_eq!(config.auth_token_for_url(&url, Some(&registry)), None);
+        }
     }
 
     #[test]

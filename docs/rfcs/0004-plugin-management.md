@@ -11,7 +11,7 @@ References:
 
 * `crates/streamling-core/src/plugin.rs`: the current loader
 * `crates/streamling/src/plugin_manager/`: manifest, lockfile, npm registry client, and local store
-* [streamling-community-plugins](https://github.com/goldsky-io/streamling-community-plugins): community plugin bundle
+* `streamling-community-plugins` community plugin bundle
 
 ## Current Design
 
@@ -201,6 +201,8 @@ builds:
 * Fetches full package metadata (the packument) via `GET <registry>/<encoded-package>`,
   encoding scoped names as `@scope%2Fname`. It never calls `/<pkg>/<version>`
   because `registry.npmjs.org` rejects that endpoint on scoped packages.
+* Rejects registry metadata over 16 MiB, compressed packages over 256 MiB,
+  and unpacked archives over 512 MiB. These limits apply to manifest installs.
 * Reads `./.npmrc` and `~/.npmrc` (when present) for default `registry`,
   per-scope `@scope:registry`, and host-scoped `//<host>/<path>:_authToken`
   with `${ENV_VAR}` expansion, plus `STREAMLING_NPM_TOKEN` / `NPM_TOKEN` as
@@ -295,7 +297,9 @@ The template's `justfile` covers the local loop:
 #### Release Workflow
 
 `.github/workflows/plugin-release.yml` is a reusable workflow. An author's
-release workflow is:
+release workflow must replace `OWNER` and `RELEASE_TAG` with the upstream
+repository owner and a published release containing both this workflow and
+`streamling plugin list`. Commit the plugin's `Cargo.lock` before tagging.
 
 ```yaml
 # .github/workflows/release.yml
@@ -308,15 +312,16 @@ permissions:
   id-token: write   # for npm Trusted Publishing (OIDC)
 jobs:
   release:
-    uses: goldsky-io/streamling/.github/workflows/plugin-release.yml@v0.5.0
+    uses: OWNER/streamling/.github/workflows/plugin-release.yml@RELEASE_TAG
     with:
+      streamling-repository: OWNER/streamling
+      streamling-version: RELEASE_TAG
       npm-package: "@acme/streamling-foo"
 ```
 
 The workflow executes in safe pre-publish order:
 
-1. Check that the tag equals `v<Cargo version>`, and fail if that version is
-   already published on npm.
+1. Check that the tag equals `v<Cargo version>` and read locked Cargo metadata.
 2. Build `cargo build --release --locked` on each target runner (`ubuntu-22.04`
    for Linux x64/arm64 glibc compatibility, macOS arm64/x64, Windows x64).
 3. Stage each platform npm package (`<npm-package>-<platform>`) with `os`,
@@ -328,7 +333,8 @@ The workflow executes in safe pre-publish order:
    becoming installable.
 5. Publish all platform packages first (`npm publish --access public --provenance`
    via OIDC, or `NPM_TOKEN` fallback), poll the registry until every platform
-   package version resolves, and publish the meta-package last.
+   package version resolves, and publish the meta-package last. Retries skip
+   versions only when their registry integrity matches the packed tarball.
 
 Inputs:
 
@@ -338,7 +344,8 @@ Inputs:
 | `package` | auto-detected `cdylib` | Cargo package name to build. |
 | `platforms` | `linux-x64,linux-arm64,darwin-arm64,win32-x64` | Comma-separated platforms (`darwin-x64` opt-in). |
 | `system-packages` | none | Extra apt packages for Linux builds (e.g., `protobuf-compiler`). |
-| `streamling-version` | `v0.5.0` | Streamling CLI release tag used for the pre-publish load check. |
+| `streamling-repository` | required | Repository hosting Streamling releases. |
+| `streamling-version` | required | Streamling CLI release tag used for the pre-publish load check. |
 | `registry-url` | `https://registry.npmjs.org` | Target npm registry. |
 
 ### File Structure

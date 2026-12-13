@@ -10,7 +10,7 @@ use super::store::{
     locked_asset_for_platform, verify_store_libraries,
 };
 use clap::{Args, Subcommand};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use streamling_config::AppConfig;
 use streamling_core::error::Result;
@@ -21,13 +21,6 @@ use streamling_core::{streamling_user_bail, streamling_user_err};
 use tracing::info;
 
 const DEFAULT_MANIFEST_FILENAME: &str = "streamling-plugins.yaml";
-
-/// CLI options for `streamling plugin ...`.
-#[derive(Args, Debug, Clone)]
-pub struct PluginArgs {
-    #[command(subcommand)]
-    pub command: PluginSubcommand,
-}
 
 /// Available `streamling plugin` subcommands.
 #[derive(Subcommand, Debug, Clone)]
@@ -212,9 +205,9 @@ async fn resolve_manifest_libraries_inner(
 }
 
 /// Executes a `streamling plugin` subcommand.
-pub async fn run_plugin_command(args: PluginArgs, app_config: &AppConfig) -> Result<()> {
+pub async fn run_plugin_command(action: PluginSubcommand, app_config: &AppConfig) -> Result<()> {
     let npmrc = NpmrcConfig::load_default_files();
-    match args.command {
+    match action {
         PluginSubcommand::Add(cmd) => run_add(cmd, app_config, &npmrc).await,
         PluginSubcommand::Remove(cmd) => run_remove(cmd),
         PluginSubcommand::Install(cmd) => run_install(cmd, app_config, &npmrc).await,
@@ -240,45 +233,37 @@ async fn run_add(args: AddArgs, app_config: &AppConfig, npmrc: &NpmrcConfig) -> 
         PluginLockfile::default()
     };
 
+    // Re-adding a package must not silently clear an explicit trust pin or
+    // switch a private package back to the default registry.
+    let previous = manifest.plugins.iter().find(|p| p.package == package);
+    let mut entry = ManifestPluginEntry {
+        package: package.clone(),
+        version: maybe_spec.unwrap_or_else(|| "latest".to_string()),
+        registry: args
+            .registry
+            .or_else(|| previous.and_then(|p| p.registry.clone())),
+        integrity: previous.map(|p| p.integrity.clone()).unwrap_or_default(),
+    };
     let effective_registry = npmrc.effective_registry(
         &package,
-        args.registry.as_deref(),
+        entry.registry.as_deref(),
         manifest.registry.as_deref(),
         app_config.plugin.registry.as_deref(),
     );
-
-    let raw_spec = maybe_spec.unwrap_or_else(|| "latest".to_string());
-    let matcher = VersionMatcher::parse(&raw_spec)?;
-    let resolve_entry = ManifestPluginEntry {
-        package: package.clone(),
-        version: raw_spec.clone(),
-        registry: args.registry.clone(),
-        integrity: BTreeMap::new(),
-    };
-
     let client = NpmRegistryClient::new(npmrc.clone())?;
-    let locked = client
-        .resolve_plugin(&resolve_entry, &effective_registry)
-        .await?;
+    let locked = client.resolve_plugin(&entry, &effective_registry).await?;
+    locked.satisfies_locked_manifest_entry(&entry, &effective_registry)?;
 
-    // Dist-tags (such as `@latest` or omitted version) record the resolved exact
-    // version in the manifest; explicit semver ranges (`^0.3.0`) stay as written.
-    let manifest_version = match matcher {
-        VersionMatcher::DistTag(_) => locked.version.clone(),
-        _ => raw_spec,
-    };
-
-    let new_entry = ManifestPluginEntry {
-        package: package.clone(),
-        version: manifest_version,
-        registry: args.registry,
-        integrity: BTreeMap::new(),
-    };
-
+    if matches!(
+        VersionMatcher::parse(&entry.version)?,
+        VersionMatcher::DistTag(_)
+    ) {
+        entry.version = locked.version.clone();
+    }
     if let Some(existing) = manifest.plugins.iter_mut().find(|p| p.package == package) {
-        *existing = new_entry;
+        *existing = entry;
     } else {
-        manifest.plugins.push(new_entry);
+        manifest.plugins.push(entry);
     }
 
     let host = host_platform()?;
@@ -389,15 +374,29 @@ async fn run_install(args: InstallArgs, app_config: &AppConfig, npmrc: &NpmrcCon
                 manifest.registry.as_deref(),
                 app_config.plugin.registry.as_deref(),
             );
-            let reuse_existing = match lockfile.get(&entry.package) {
-                Some(existing) => existing.satisfies_manifest_entry(entry, &effective_registry)?,
-                None => false,
+            let locked = match lockfile.get(&entry.package) {
+                Some(existing)
+                    if existing.satisfies_manifest_entry(entry, &effective_registry)? =>
+                {
+                    if existing.platforms.contains_key(&host) {
+                        continue;
+                    }
+                    // Fill just the missing host at the already selected version.
+                    // Keep other machines' verified assets even for self-contained packages.
+                    let exact = ManifestPluginEntry {
+                        version: existing.version.clone(),
+                        ..entry.clone()
+                    };
+                    let mut resolved = client.resolve_plugin(&exact, &effective_registry).await?;
+                    resolved.platforms.extend(existing.platforms.clone());
+                    resolved
+                }
+                _ => client.resolve_plugin(entry, &effective_registry).await?,
             };
-            if !reuse_existing {
-                let locked = client.resolve_plugin(entry, &effective_registry).await?;
-                lockfile.upsert(locked);
-                changed = true;
-            }
+            locked.satisfies_locked_manifest_entry(entry, &effective_registry)?;
+            locked_asset_for_platform(&locked, host)?;
+            lockfile.upsert(locked);
+            changed = true;
         }
         if changed {
             lockfile.save(&lockfile_path)?;

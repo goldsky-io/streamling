@@ -38,7 +38,7 @@ struct StoredSideOutputDescriptor {
 }
 
 pub fn store_plugin_side_outputs(
-    descriptors: impl IntoIterator<Item = PluginSideOutputDescriptor>,
+    descriptors: abi_stable::std_types::RVec<PluginSideOutputDescriptor>,
 ) {
     let mut registry = PLUGIN_SIDE_OUTPUT_DESCRIPTORS
         .write()

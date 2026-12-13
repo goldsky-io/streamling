@@ -13,7 +13,7 @@ name = "streamling_plugin_template"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-streamling-plugin = "0.2.5"
+streamling-plugin = "0.2.4"
 abi_stable = "0.11.3"
 arrow = "58.3.0"
 arrow-schema = { version = "58.3.0", default-features = false }

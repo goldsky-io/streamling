@@ -6,7 +6,7 @@ use super::platform::PlatformKey;
 use flate2::read::GzDecoder;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use streamling_core::error::Result;
 use streamling_core::{streamling_user_bail, streamling_user_err};
@@ -109,8 +109,10 @@ pub fn extract_libraries_from_tgz(
     platform: PlatformKey,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let ext = platform.library_extension();
-    let gz = GzDecoder::new(tgz_bytes);
+    const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
+    let gz = GzDecoder::new(tgz_bytes).take(MAX_UNPACKED_BYTES);
     let mut archive = Archive::new(gz);
+    let mut remaining = MAX_UNPACKED_BYTES;
 
     let mut libraries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
 
@@ -121,6 +123,11 @@ pub fn extract_libraries_from_tgz(
     for entry_res in entries {
         let mut entry = entry_res
             .map_err(|e| streamling_user_err!("Failed to parse plugin tarball entry: {}", e))?;
+        remaining = remaining.checked_sub(entry.size()).ok_or_else(|| {
+            streamling_user_err!(
+                "Unpacked plugin tarball exceeds the size limit of {MAX_UNPACKED_BYTES} bytes"
+            )
+        })?;
         let entry_path = entry
             .path()
             .map_err(|e| streamling_user_err!("Invalid path in plugin tarball: {}", e))?;
@@ -148,7 +155,7 @@ pub fn extract_libraries_from_tgz(
 
         let entry_display = entry_path.display().to_string();
         let entry_type = entry.header().entry_type();
-        if entry_type != EntryType::Regular && entry_type != EntryType::GNUSparse {
+        if entry_type != EntryType::Regular {
             streamling_user_bail!(
                 "Refusing non-regular library entry '{}' in plugin tarball",
                 entry_display
@@ -171,7 +178,16 @@ pub fn extract_libraries_from_tgz(
                 e
             )
         })?;
+        if buf.len() as u64 != entry.size() {
+            streamling_user_bail!("Truncated library '{filename}' in plugin tarball");
+        }
         libraries.insert(filename, buf);
+    }
+
+    if archive.into_inner().limit() == 0 {
+        streamling_user_bail!(
+            "Unpacked plugin tarball reached the size limit of {MAX_UNPACKED_BYTES} bytes"
+        );
     }
 
     if libraries.is_empty() {
@@ -504,6 +520,19 @@ mod tests {
             builder.finish().unwrap();
         }
         gz.finish().unwrap()
+    }
+
+    #[test]
+    fn extract_rejects_oversized_libraries_before_reading_payloads() {
+        let mut header = tar::Header::new_gnu();
+        header.set_path("package/large.so").unwrap();
+        header.set_size(1024 * 1024 * 1024);
+        header.set_cksum();
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(header.as_bytes()).unwrap();
+        let tgz = gz.finish().unwrap();
+        let err = extract_libraries_from_tgz(&tgz, PlatformKey::LinuxX64Glibc).unwrap_err();
+        assert!(err.to_string().contains("size limit"), "{err}");
     }
 
     #[test]

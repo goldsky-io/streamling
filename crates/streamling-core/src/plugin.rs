@@ -22,7 +22,7 @@ use abi_stable::StableAbi;
 use abi_stable::derive_macro_reexports::{NonExhaustive, TD_Opaque};
 use abi_stable::external_types::crossbeam_channel;
 use abi_stable::library::{RootModule, lib_header_from_path};
-use abi_stable::std_types::{RDuration, RErr, RNone, ROk, RResult, RSome};
+use abi_stable::std_types::{RDuration, RErr, RNone, ROk, RResult, RSome, RVec};
 use abi_stable::traits::{IntoReprC, IntoReprRust};
 use arrow_schema::SchemaRef;
 use async_ffi::{FfiFuture, FutureExt as AsyncFfiFutureExt};
@@ -309,11 +309,13 @@ pub fn load_and_initialize_plugins_with_manifest(
     specs.extend(manifest_libraries.iter().cloned());
 
     if specs.is_empty() {
-        info!("No plugin path specified in the configuration, skipping plugin loading.");
+        if app_config.plugin.path.is_none() {
+            info!("No plugin path specified in the configuration, skipping plugin loading.");
+        }
         return Ok(());
     }
 
-    let libraries = specs
+    let mut libraries = specs
         .iter()
         .map(|spec| initialize_plugin_library(spec, app_config))
         .collect::<Result<Vec<_>>>()?;
@@ -331,24 +333,22 @@ pub fn load_and_initialize_plugins_with_manifest(
         .collect();
     let order = registration_order(&provided_ids, &app_config.plugin.preprocessor_ids);
 
-    let mut slots: Vec<Option<InitializedPluginLibrary>> =
-        libraries.into_iter().map(Some).collect();
-    let ordered_libraries: Vec<InitializedPluginLibrary> = order
-        .into_iter()
-        .map(|index| {
-            slots[index]
-                .take()
-                .expect("registration_order yields each library index exactly once")
-        })
-        .collect();
+    // Path-only loads keep the original callback order. Only a manifest
+    // needs a preview of every library before any registration can occur.
+    if !manifest_libraries.is_empty() {
+        let candidates = libraries
+            .iter_mut()
+            .map(RegistrationCandidate::from_initialized)
+            .collect::<Result<Vec<_>>>()?;
+        let builtins = SessionManager::builtin_sql_function_names()?;
+        validate_registration_collisions(&candidates, &builtins)?;
+    }
 
-    let candidates: Vec<RegistrationCandidate> = ordered_libraries
-        .iter()
-        .map(RegistrationCandidate::from_initialized)
-        .collect();
-    validate_registration_collisions(&candidates, SessionManager::builtin_sql_function_names())?;
-
-    for library in ordered_libraries {
+    let mut libraries: Vec<_> = libraries.into_iter().map(Some).collect();
+    for index in order {
+        let library = libraries[index]
+            .take()
+            .expect("registration_order yields each library index exactly once");
         register_plugin_library(library)?;
     }
 
@@ -367,8 +367,7 @@ pub fn inspect_plugin_library(
         .iter()
         .map(|id| id.to_string())
         .collect();
-    let udf_names = initialized
-        .udf_descriptors
+    let udf_names = load_udfs(&initialized.module, &initialized.path)?
         .iter()
         .map(|d| {
             if d.aliases.is_empty() {
@@ -379,8 +378,7 @@ pub fn inspect_plugin_library(
             }
         })
         .collect();
-    let side_output_ids = initialized
-        .side_output_descriptors
+    let side_output_ids = load_side_outputs(&initialized.module, &initialized.path)?
         .iter()
         .map(|d| d.id.to_string())
         .collect();
@@ -565,8 +563,7 @@ fn load_plugin_module(
     }
 }
 
-/// A plugin library whose `init` has run and whose exported descriptors were
-/// extracted, before validating collisions or mutating global registries.
+/// A library after `init`. Only manifest collision checks preload its descriptors.
 struct InitializedPluginLibrary {
     origin: PluginLibraryOrigin,
     path: PathBuf,
@@ -575,15 +572,18 @@ struct InitializedPluginLibrary {
     compat_mode: bool,
     module: Arc<PluginModuleRef>,
     configuration: PluginRuntimeConfiguration,
-    udf_descriptors: Vec<PluginUdfDescriptor>,
-    side_output_descriptors: Vec<PluginSideOutputDescriptor>,
+    udf_descriptors: Option<RVec<PluginUdfDescriptor>>,
+    side_output_descriptors: Option<RVec<PluginSideOutputDescriptor>>,
 }
 
 fn initialize_plugin_library(
     spec: &PluginLibrarySpec,
     app_config: &AppConfig,
 ) -> Result<InitializedPluginLibrary> {
-    info!("Loading plugin ({}) from: {:?}", spec.origin, spec.path);
+    match &spec.origin {
+        PluginLibraryOrigin::Path => info!("Loading plugin from: {:?}", spec.path),
+        origin => info!("Loading plugin ({origin}) from: {:?}", spec.path),
+    }
     let loaded = load_plugin_module(&spec.path, &spec.origin)?;
     let mut initialized = initialize_plugin_module(loaded.module, app_config, &spec.path)?;
     initialized.origin = spec.origin.clone();
@@ -593,7 +593,7 @@ fn initialize_plugin_library(
     Ok(initialized)
 }
 
-/// Runs a loaded module's `init` and collects exported UDF/side-output descriptors.
+/// Runs a loaded module's `init`.
 fn initialize_plugin_module(
     module: PluginModuleRef,
     app_config: &AppConfig,
@@ -610,30 +610,6 @@ fn initialize_plugin_module(
         .into_rust()
         .map_err(|e| streamling_err!("Plugin initialization failed: {:?}", e))?;
 
-    let udf_descriptors = match module.udf_descriptors() {
-        Some(udf_descriptors_fn) => match udf_descriptors_fn() {
-            ROk(descriptors) => descriptors.into_iter().collect(),
-            RErr(e) => {
-                streamling_user_bail!("Failed to load UDF descriptors from {:?}: {:?}", path, e);
-            }
-        },
-        None => Vec::new(),
-    };
-
-    let side_output_descriptors = match module.side_output_descriptors() {
-        Some(side_output_descriptors_fn) => match side_output_descriptors_fn() {
-            ROk(descriptors) => descriptors.into_iter().collect(),
-            RErr(e) => {
-                streamling_user_bail!(
-                    "Failed to load side output descriptors from {:?}: {:?}",
-                    path,
-                    e
-                );
-            }
-        },
-        None => Vec::new(),
-    };
-
     Ok(InitializedPluginLibrary {
         origin: PluginLibraryOrigin::Path,
         path: path.to_path_buf(),
@@ -642,8 +618,33 @@ fn initialize_plugin_module(
         compat_mode: false,
         module,
         configuration,
-        udf_descriptors,
-        side_output_descriptors,
+        udf_descriptors: None,
+        side_output_descriptors: None,
+    })
+}
+
+fn load_udfs(module: &PluginModuleRef, path: &Path) -> Result<RVec<PluginUdfDescriptor>> {
+    let Some(get) = module.udf_descriptors() else {
+        return Ok(RVec::new());
+    };
+    get().into_rust().map_err(|e| {
+        streamling_user_err!("Failed to load UDF descriptors from {:?}: {:?}", path, e)
+    })
+}
+
+fn load_side_outputs(
+    module: &PluginModuleRef,
+    path: &Path,
+) -> Result<RVec<PluginSideOutputDescriptor>> {
+    let Some(get) = module.side_output_descriptors() else {
+        return Ok(RVec::new());
+    };
+    get().into_rust().map_err(|e| {
+        streamling_user_err!(
+            "Failed to load side output descriptors from {:?}: {:?}",
+            path,
+            e
+        )
     })
 }
 
@@ -659,8 +660,14 @@ struct RegistrationCandidate {
 }
 
 impl RegistrationCandidate {
-    fn from_initialized(lib: &InitializedPluginLibrary) -> Self {
-        Self {
+    fn from_initialized(lib: &mut InitializedPluginLibrary) -> Result<Self> {
+        let udfs = lib
+            .udf_descriptors
+            .insert(load_udfs(&lib.module, &lib.path)?);
+        let side_outputs = lib
+            .side_output_descriptors
+            .insert(load_side_outputs(&lib.module, &lib.path)?);
+        Ok(Self {
             origin: lib.origin.clone(),
             path: lib.path.clone(),
             plugin_ids: lib
@@ -669,8 +676,7 @@ impl RegistrationCandidate {
                 .iter()
                 .map(|id| id.to_string())
                 .collect(),
-            udfs: lib
-                .udf_descriptors
+            udfs: udfs
                 .iter()
                 .map(|d| {
                     (
@@ -679,12 +685,8 @@ impl RegistrationCandidate {
                     )
                 })
                 .collect(),
-            side_output_ids: lib
-                .side_output_descriptors
-                .iter()
-                .map(|d| d.id.to_string())
-                .collect(),
-        }
+            side_output_ids: side_outputs.iter().map(|d| d.id.to_string()).collect(),
+        })
     }
 }
 
@@ -702,8 +704,8 @@ fn validate_registration_collisions(
 ) -> Result<()> {
     let mut plugin_owners: HashMap<&str, usize> = HashMap::new();
     let mut side_output_owners: HashMap<&str, usize> = HashMap::new();
-    // Maps lowercased UDF name/alias -> (candidate_idx, udf_idx, display_name).
-    let mut udf_owners: HashMap<String, (usize, usize, String)> = HashMap::new();
+    // Maps lowercased UDF name/alias -> (candidate_idx, udf_idx).
+    let mut udf_owners: HashMap<String, (usize, usize)> = HashMap::new();
 
     for (idx, candidate) in candidates.iter().enumerate() {
         for plugin_id in &candidate.plugin_ids {
@@ -733,7 +735,7 @@ fn validate_registration_collisions(
                         format_candidate_source(candidate)
                     );
                 }
-                if let Some((prev_idx, prev_udf_idx, _)) = udf_owners.get(&key) {
+                if let Some((prev_idx, prev_udf_idx)) = udf_owners.get(&key) {
                     let is_same_udf = *prev_idx == idx && *prev_udf_idx == udf_idx;
                     if !is_same_udf
                         && (candidates[*prev_idx].origin.is_manifest()
@@ -747,7 +749,7 @@ fn validate_registration_collisions(
                         );
                     }
                 }
-                udf_owners.insert(key, (idx, udf_idx, display_name.to_string()));
+                udf_owners.insert(key, (idx, udf_idx));
             }
         }
 
@@ -819,6 +821,10 @@ fn register_plugin_library(library: InitializedPluginLibrary) -> Result<()> {
         ),
     }
 
+    let udf_descriptors = match udf_descriptors {
+        Some(preloaded) => preloaded,
+        None => load_udfs(&plugin_module, &path)?,
+    };
     if !udf_descriptors.is_empty() {
         info!(
             "Loaded {} UDF(s) from plugin: {:?}",
@@ -828,6 +834,10 @@ fn register_plugin_library(library: InitializedPluginLibrary) -> Result<()> {
         udf::store_plugin_udfs(udf_descriptors);
     }
 
+    let side_output_descriptors = match side_output_descriptors {
+        Some(preloaded) => preloaded,
+        None => load_side_outputs(&plugin_module, &path)?,
+    };
     if !side_output_descriptors.is_empty() {
         info!(
             "Loaded {} side output(s) from plugin: {:?}",
@@ -1477,6 +1487,47 @@ mod tests {
     }
 
     #[test]
+    fn path_plugins_receive_shutdown_signal_before_descriptor_callbacks() {
+        use abi_stable::prefix_type::PrefixTypeTrait;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use streamling_plugin::{PluginInitializationError, PluginModule};
+
+        static READY: AtomicBool = AtomicBool::new(false);
+        static CALLED_AFTER_SIGNAL: AtomicBool = AtomicBool::new(false);
+        extern "C" fn init(
+            _: PluginLogging,
+        ) -> RResult<PluginRuntimeConfiguration, PluginInitializationError> {
+            ROk(PluginRuntimeConfiguration {
+                plugin_ids: RVec::new(),
+                default_channel_caps: Default::default(),
+            })
+        }
+        extern "C" fn signal(_: streamling_plugin::shutdown::ShutdownSignalObj) {
+            READY.store(true, Ordering::SeqCst);
+        }
+        extern "C" fn udfs() -> RResult<RVec<PluginUdfDescriptor>, PluginInitializationError> {
+            CALLED_AFTER_SIGNAL.store(READY.load(Ordering::SeqCst), Ordering::SeqCst);
+            ROk(RVec::new())
+        }
+        let base = test_plugins::get_module();
+        let module = PluginModule {
+            init,
+            create: base.create(),
+            udf_descriptors: udfs,
+            side_output_descriptors: base.side_output_descriptors().unwrap(),
+            set_shutdown_signal: signal,
+            describe_partitioned: base.describe_partitioned().unwrap(),
+            create_partitioned: base.create_partitioned().unwrap(),
+        }
+        .leak_into_prefix();
+        let config = AppConfig::load().unwrap();
+        let library = initialize_plugin_module(module, &config, Path::new("legacy")).unwrap();
+        assert!(!CALLED_AFTER_SIGNAL.load(Ordering::SeqCst));
+        register_plugin_library(library).unwrap();
+        assert!(CALLED_AFTER_SIGNAL.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn registration_order_puts_preprocessor_libraries_first_in_configured_order() {
         let order = registration_order(
             &provided(&[&["sink_a"], &["second_pre"], &["source_b"], &["first_pre"]]),
@@ -1864,7 +1915,7 @@ mod tests {
 
     #[test]
     fn collision_rejects_manifest_udf_matching_builtin_or_other_plugin() {
-        let builtins = SessionManager::builtin_sql_function_names();
+        let builtins = &SessionManager::builtin_sql_function_names().unwrap();
 
         // Collides with DataFusion built-in (case-insensitive) via primary name.
         let builtin_primary = vec![candidate(

@@ -22,10 +22,13 @@ on:
         required: false
         default: ""
         type: string
+      streamling-repository:
+        description: "Repository hosting Streamling CLI releases (owner/repo)"
+        required: true
+        type: string
       streamling-version:
-        description: "Streamling CLI release tag used for the pre-publish plugin load check"
-        required: false
-        default: "v0.5.0"
+        description: "Streamling release tag providing the plugin list command"
+        required: true
         type: string
       registry-url:
         description: "Target npm registry URL"
@@ -39,7 +42,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   prepare:
@@ -66,13 +68,11 @@ jobs:
           INPUT_NPM_PACKAGE: ${{ inputs.npm-package }}
           INPUT_CARGO_PACKAGE: ${{ inputs.package }}
           INPUT_PLATFORMS: ${{ inputs.platforms }}
-          INPUT_REGISTRY_URL: ${{ inputs.registry-url }}
         run: |
           set -euo pipefail
-          metadata_json="$(cargo metadata --format-version 1 --locked)"
-          node -e '
+          cargo metadata --format-version 1 --locked | node -e '
             const fs = require("fs");
-            const meta = JSON.parse(process.argv[1]);
+            const meta = JSON.parse(fs.readFileSync(0, "utf8"));
             const requestedPkg = process.env.INPUT_CARGO_PACKAGE.trim();
             const workspaceSet = new Set(meta.workspace_members);
             const workspacePkgs = meta.packages.filter(p => workspaceSet.has(p.id));
@@ -129,17 +129,7 @@ jobs:
             fs.appendFileSync(out, `version=${pkg.version}\n`);
             fs.appendFileSync(out, `sdk_version=${sdkVersion}\n`);
             fs.appendFileSync(out, `matrix=${JSON.stringify(include)}\n`);
-          ' "$metadata_json"
-
-          registry="${INPUT_REGISTRY_URL%/}"
-          encoded_pkg="${INPUT_NPM_PACKAGE//\//%2F}"
-          version="$(grep '^version=' "$GITHUB_OUTPUT" | cut -d= -f2-)"
-          if curl -fsS "${registry}/${encoded_pkg}" -o /tmp/packument.json 2>/dev/null; then
-            if node -e 'const d=JSON.parse(require("fs").readFileSync("/tmp/packument.json","utf8")); process.exit(d.versions && d.versions[process.argv[1]] ? 0 : 1)' "$version"; then
-              echo "::error::${INPUT_NPM_PACKAGE}@${version} is already published on ${registry}." >&2
-              exit 1
-            fi
-          fi
+          '
 
   build:
     needs: [prepare]
@@ -161,9 +151,12 @@ jobs:
       - name: Install extra Linux system packages
         if: matrix.npm_os == 'linux' && inputs.system-packages != ''
         shell: bash
+        env:
+          SYSTEM_PACKAGES: ${{ inputs.system-packages }}
         run: |
+          read -r -a packages <<< "$SYSTEM_PACKAGES"
           sudo apt-get update
-          sudo apt-get install -y ${{ inputs.system-packages }}
+          sudo apt-get install -y -- "${packages[@]}"
       - name: Build release cdylib
         shell: bash
         run: cargo build --release --locked -p "${{ needs.prepare.outputs.cargo_package }}"
@@ -208,6 +201,7 @@ jobs:
             const version = process.env.INPUT_VERSION;
             const sdkVersion = process.env.INPUT_SDK_VERSION;
             const matrix = JSON.parse(process.env.INPUT_MATRIX);
+            const repository = { type: "git", url: "git+https://github.com/" + process.env.GITHUB_REPOSITORY + ".git" };
             const optionalDeps = {};
             fs.mkdirSync("dist/npm/platforms", { recursive: true });
             fs.mkdirSync("dist/npm/meta", { recursive: true });
@@ -227,6 +221,7 @@ jobs:
               fs.chmodSync(dst, 0o755);
               const manifest = {
                 name: platPkg,
+                repository,
                 version,
                 os: [entry.npm_os],
                 cpu: [entry.npm_cpu],
@@ -239,6 +234,7 @@ jobs:
 
             const metaManifest = {
               name: pkgName,
+              repository,
               version,
               optionalDependencies: optionalDeps,
               streamling: { sdkVersion },
@@ -248,71 +244,81 @@ jobs:
           '
       - name: Verify tarballs and Linux library load before publishing
         env:
-          INPUT_MATRIX: ${{ needs.prepare.outputs.matrix }}
+          STREAMLING_REPOSITORY: ${{ inputs.streamling-repository }}
           STREAMLING_VERSION: ${{ inputs.streamling-version }}
         run: |
           set -euo pipefail
-          for dir in dist/npm/platforms/*; do
-            npm pack "$dir" --pack-destination dist/npm/tarballs
+          for dir in ./dist/npm/platforms/* ./dist/npm/meta; do
+            npm pack "$dir" --ignore-scripts --json --pack-destination dist/npm/tarballs \
+              > "dist/npm/$(basename "$dir").json"
           done
-          npm pack dist/npm/meta --pack-destination dist/npm/tarballs
           for tgz in dist/npm/tarballs/*.tgz; do
-            echo "Contents of $tgz:"
             tar -tzf "$tgz"
           done
 
           if [[ -d dist/npm/platforms/linux-x64/lib ]]; then
             curl -fsSL -o /tmp/streamling.tar.gz \
-              "https://github.com/goldsky-io/streamling/releases/download/${STREAMLING_VERSION}/streamling-linux-x86_64.tar.gz"
-            tar -xzf /tmp/streamling.tar.gz -C /tmp
+              "https://github.com/${STREAMLING_REPOSITORY}/releases/download/${STREAMLING_VERSION}/streamling-linux-x86_64.tar.gz"
+            tar -xzf /tmp/streamling.tar.gz -C /tmp streamling
             chmod +x /tmp/streamling
-            STREAMLING__PLUGIN__PATH="$(pwd)/dist/npm/platforms/linux-x64/lib" /tmp/streamling plugin list
+            lib_dir="$PWD/dist/npm/platforms/linux-x64/lib"
+            cd "$RUNNER_TEMP"
+            STREAMLING__PLUGIN__PATH="$lib_dir" /tmp/streamling plugin list
           fi
       - name: Publish platform packages first, wait for propagation, then publish meta-package
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          INPUT_NPM_PACKAGE: ${{ inputs.npm-package }}
-          INPUT_VERSION: ${{ needs.prepare.outputs.version }}
           INPUT_MATRIX: ${{ needs.prepare.outputs.matrix }}
           INPUT_REGISTRY_URL: ${{ inputs.registry-url }}
         run: |
           set -euo pipefail
-          publish_args=(--access public --registry "$INPUT_REGISTRY_URL")
-          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
-            # npm >= 11.5.1 is required for OIDC Trusted Publishing.
-            npm install -g npm@^11.5.1
-            publish_args+=(--provenance)
+          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
+            (cd /tmp && npm install -g npm@^11.5.1)
           fi
 
-          for dir in dist/npm/platforms/*; do
-            npm publish "$dir" "${publish_args[@]}"
-          done
+          node --input-type=module <<'NODE'
+          import { readFileSync } from "node:fs";
+          import { execFileSync } from "node:child_process";
 
-          node -e '
-            const registry = process.env.INPUT_REGISTRY_URL.replace(/\/+$/, "");
-            const pkgName = process.env.INPUT_NPM_PACKAGE;
-            const version = process.env.INPUT_VERSION;
-            const matrix = JSON.parse(process.env.INPUT_MATRIX);
-            const deadline = Date.now() + 120_000;
-            async function waitPkg(name) {
-              const url = `${registry}/${name.replace("/", "%2F")}`;
-              while (Date.now() < deadline) {
-                try {
-                  const res = await fetch(url);
-                  if (res.ok) {
-                    const data = await res.json();
-                    if (data.versions && data.versions[version]) return;
-                  }
-                } catch {}
-                await new Promise(r => setTimeout(r, 2000));
-              }
-              throw new Error(`Timed out waiting for ${name}@${version} on ${registry}`);
+          const registry = process.env.INPUT_REGISTRY_URL.replace(/\/+$/, "");
+          const token = process.env.NODE_AUTH_TOKEN;
+          const headers = token ? { Authorization: "Bearer " + token } : {};
+          function packed(platform) {
+            const [pkg] = JSON.parse(readFileSync("dist/npm/" + platform + ".json", "utf8"));
+            return pkg;
+          }
+          async function published(pkg) {
+            const url = registry + "/" + pkg.name.replace("/", "%2F");
+            const res = await fetch(url, { headers, signal: AbortSignal.timeout(10000) });
+            if (res.status === 404) return false;
+            if (!res.ok) throw new Error("Registry returned " + res.status + " for " + pkg.id);
+            const version = (await res.json()).versions?.[pkg.version];
+            if (!version) return false;
+            if (!pkg.integrity || version.dist?.integrity !== pkg.integrity) {
+              throw new Error("Registry integrity mismatch for " + pkg.id);
             }
-            (async () => {
-              for (const entry of matrix) {
-                await waitPkg(`${pkgName}-${entry.platform}`);
-              }
-            })().catch(err => { console.error(err); process.exit(1); });
-          '
-
-          npm publish dist/npm/meta "${publish_args[@]}"
+            return true;
+          }
+          async function publish(pkg) {
+            if (await published(pkg)) {
+              console.log("Already published and verified " + pkg.id);
+              return;
+            }
+            const tag = pkg.version.includes("-") ? "next" : "latest";
+            execFileSync("npm", [
+              "publish", "./dist/npm/tarballs/" + pkg.filename, "--ignore-scripts",
+              "--registry", registry, "--access", "public", "--tag", tag,
+              ...(token ? [] : ["--provenance"]),
+            ], { stdio: "inherit" });
+          }
+          const platforms = JSON.parse(process.env.INPUT_MATRIX).map(p => packed(p.platform));
+          for (const pkg of platforms) await publish(pkg);
+          const deadline = Date.now() + 120000;
+          for (const pkg of platforms) {
+            while (!(await published(pkg))) {
+              if (Date.now() >= deadline) throw new Error("Timed out waiting for " + pkg.id);
+              await new Promise(resolve => setTimeout(resolve, 2000));
+            }
+          }
+          await publish(packed("meta"));
+          NODE

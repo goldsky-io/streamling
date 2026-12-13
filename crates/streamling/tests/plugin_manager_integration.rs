@@ -282,6 +282,28 @@ async fn cli_add_install_locked_target_allowlist_tamper_and_remove() {
         &sha256_hex(b"v1-binary-bytes")
     );
 
+    // A partial lock is immutable in locked mode. An unlocked install repairs
+    // the host asset without discarding the other verified platforms.
+    let mut partial = lock.clone();
+    partial.plugins[0].platforms.remove(&host);
+    partial.save(&lock_path).unwrap();
+    let out = run_cli(
+        work.path(),
+        cache.path(),
+        &["plugin", "install", "--locked"],
+        &[],
+    )
+    .await;
+    assert!(!out.status.success());
+    assert_eq!(PluginLockfile::load(&lock_path).unwrap(), partial);
+    let out = run_cli(work.path(), cache.path(), &["plugin", "install"], &[]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(PluginLockfile::load(&lock_path).unwrap(), lock);
+
     // 2. Add without version resolves `latest` (0.2.0) and writes exact version.
     let out = run_cli(
         work.path(),
@@ -445,6 +467,20 @@ async fn cli_add_install_locked_target_allowlist_tamper_and_remove() {
         "got: {}",
         String::from_utf8_lossy(&pin_err.stderr)
     );
+
+    // Re-adding the same package must respect the existing registry and pins.
+    let out = run_cli(
+        work.path(),
+        fresh_cache.path(),
+        &["plugin", "add", "@streamling/plugin-mock"],
+        &[("STREAMLING__PLUGIN__REGISTRY", &registry_url)],
+    )
+    .await;
+    assert!(
+        !out.status.success(),
+        "plugin add silently discarded an integrity pin"
+    );
+    assert_eq!(PluginManifest::load(&manifest_path).unwrap(), bad_manifest);
 
     // 7. Remove plugin clears both manifest and lockfile.
     let removed = run_cli(

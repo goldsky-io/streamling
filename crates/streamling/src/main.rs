@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use std::fs::read_to_string;
 use std::path::Path;
 use std::process::ExitCode;
@@ -7,7 +7,7 @@ use streamling::Streamling;
 use streamling::app_config::AppConfig;
 use streamling::error_format::{format_pretty_error, install_global_panic_hook};
 use streamling::plugin_manager::{
-    PluginArgs, resolve_manifest_libraries_for_startup, run_plugin_command,
+    PluginSubcommand, resolve_manifest_libraries_for_startup, run_plugin_command,
 };
 use streamling::topology::PipelineTopology;
 use streamling::validate::{CapturedLog, LogCaptureLayer, ValidationOutput};
@@ -26,7 +26,7 @@ use initializations::{initialize_live_data_inspect, start_admin_api_server};
 use streamling_common::logging::FlatJsonFormat;
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version, about, disable_help_subcommand = true)]
 struct Cli {
     /// Subcommand (`plugin`).
     #[command(subcommand)]
@@ -40,21 +40,43 @@ struct Cli {
     config: String,
 
     /// Build and validate the pipeline without running it (no data is processed).
-    #[arg(long)]
+    #[arg(long, global = true)]
     dry_run: bool,
 
     /// Validate the pipeline definition (implies --dry-run). Emits JSON results.
-    #[arg(long)]
+    #[arg(long, global = true)]
     validate: bool,
 }
 
 #[derive(Subcommand, Debug, Clone)]
 enum Command {
     /// Manage npm-distributed Streamling plugins.
-    Plugin(PluginArgs),
+    Plugin {
+        #[command(subcommand)]
+        action: Option<PluginSubcommand>,
+    },
 }
 
 impl Cli {
+    // --config is shared and may precede the subcommand, so clap's
+    // args_conflicts_with_subcommands would reject valid invocations too.
+    fn check_args(mut self) -> std::result::Result<Self, clap::Error> {
+        // A lone "plugin" was a valid pipeline filename before subcommands.
+        if matches!(self.command, Some(Command::Plugin { action: None }))
+            && self.pipeline_file.is_none()
+        {
+            self.pipeline_file = Some("plugin".into());
+            self.command = None;
+        }
+        if self.command.is_some() && (self.pipeline_file.is_some() || self.is_dry_run()) {
+            return Err(Self::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "plugin commands cannot be combined with a pipeline file, --dry-run or --validate",
+            ));
+        }
+        Ok(self)
+    }
+
     fn is_dry_run(&self) -> bool {
         self.dry_run || self.validate
     }
@@ -268,7 +290,7 @@ fn emit_validation_json(run_error: Option<&StreamlingError>, logs: &[CapturedLog
 async fn main() -> ExitCode {
     install_global_panic_hook();
 
-    let cli = Cli::parse();
+    let cli = Cli::parse().check_args().unwrap_or_else(|err| err.exit());
     let validate = cli.validate;
     let dry_run = cli.is_dry_run();
 
@@ -283,9 +305,12 @@ async fn main() -> ExitCode {
         }
     };
 
-    if let Some(Command::Plugin(plugin_args)) = cli.command {
+    if let Some(Command::Plugin {
+        action: Some(action),
+    }) = cli.command
+    {
         init_logging_standard(&app_config, "warn");
-        return match run_plugin_command(plugin_args, &app_config).await {
+        return match run_plugin_command(action, &app_config).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(ref e) => {
                 eprintln!("Error: {}", format_pretty_error(e));
@@ -389,6 +414,29 @@ mod tests {
     }
 
     #[test]
+    fn extensionless_pipeline_names_still_work() {
+        for path in ["help", "plugin"] {
+            let cli = Cli::try_parse_from(["streamling", path, "--validate"])
+                .and_then(Cli::check_args)
+                .unwrap();
+            assert_eq!(cli.pipeline_file.as_deref(), Some(path));
+            assert!(cli.command.is_none());
+            assert!(cli.validate);
+        }
+    }
+
+    #[test]
+    fn plugin_commands_never_override_pipeline_or_validation_arguments() {
+        for arg in ["pipeline.yaml", "--dry-run", "--validate"] {
+            assert!(
+                Cli::try_parse_from(["streamling", arg, "plugin", "install"])
+                    .and_then(Cli::check_args)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn plugin_subcommands_parse_cleanly() {
         use super::Command;
         use streamling::plugin_manager::PluginSubcommand;
@@ -406,14 +454,10 @@ mod tests {
         .unwrap();
         assert!(matches!(
             add.command,
-            Some(Command::Plugin(ref p))
-                if matches!(
-                    &p.command,
-                    PluginSubcommand::Add(a)
-                        if a.package == "@streamling/plugin-community@^0.3.0"
-                            && a.registry.as_deref() == Some("https://npm.pkg.github.com")
-                            && a.manifest == std::path::Path::new("custom-plugins.yaml")
-                )
+            Some(Command::Plugin { action: Some(PluginSubcommand::Add(a)) })
+                if a.package == "@streamling/plugin-community@^0.3.0"
+                    && a.registry.as_deref() == Some("https://npm.pkg.github.com")
+                    && a.manifest == std::path::Path::new("custom-plugins.yaml")
         ));
 
         let install = Cli::try_parse_from([
@@ -430,13 +474,9 @@ mod tests {
         assert_eq!(install.config, "prod.yaml");
         assert!(matches!(
             install.command,
-            Some(Command::Plugin(ref p))
-                if matches!(
-                    &p.command,
-                    PluginSubcommand::Install(i)
-                        if i.locked
-                            && i.target.as_deref() == Some(std::path::Path::new("/opt/streamling/plugins"))
-                )
+            Some(Command::Plugin { action: Some(PluginSubcommand::Install(i)) })
+                if i.locked
+                    && i.target.as_deref() == Some(std::path::Path::new("/opt/streamling/plugins"))
         ));
 
         let remove =
@@ -444,14 +484,16 @@ mod tests {
                 .unwrap();
         assert!(matches!(
             remove.command,
-            Some(Command::Plugin(ref p))
-                if matches!(&p.command, PluginSubcommand::Remove(r) if r.package == "@streamling/plugin-foo")
+            Some(Command::Plugin { action: Some(PluginSubcommand::Remove(r)) })
+                if r.package == "@streamling/plugin-foo"
         ));
 
         let list = Cli::try_parse_from(["streamling", "plugin", "list"]).unwrap();
         assert!(matches!(
             list.command,
-            Some(Command::Plugin(ref p)) if matches!(&p.command, PluginSubcommand::List(_))
+            Some(Command::Plugin {
+                action: Some(PluginSubcommand::List(_))
+            })
         ));
     }
 }

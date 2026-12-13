@@ -331,6 +331,27 @@ sinks:
     );
     assert_eq!(written_ids(&out_dir_1, 2), expected_ids(2, 20));
 
+    // A pipeline using only plugin.path ignores the manifest sitting beside it,
+    // even with a deny-all manifest policy and auto-install enabled.
+    let legacy = run_streamling(
+        &streamling_bin,
+        work.path(),
+        cache.path(),
+        &state_db,
+        &[pipeline_1.to_str().unwrap(), "--validate"],
+        &[
+            ("STREAMLING__PLUGIN__PATH", basic_lib.to_str().unwrap()),
+            ("STREAMLING__PLUGIN__ALLOWED_SOURCES", ""),
+            ("STREAMLING__PLUGIN__AUTO_INSTALL", "true"),
+        ],
+    )
+    .await;
+    assert!(
+        legacy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&legacy.stdout)
+    );
+
     // 4. Allowed-sources deny-all blocks startup even when cache is populated.
     let denied_out = run_streamling(
         &streamling_bin,

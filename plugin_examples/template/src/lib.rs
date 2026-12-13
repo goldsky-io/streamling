@@ -94,6 +94,6 @@ mod tests {
 
     #[test]
     fn library_exports_are_linked() {
-        assert_eq!(std::mem::size_of::<LogSink>() > 0, true);
+        let _module = get_module();
     }
 }
