@@ -15,6 +15,9 @@ pub const PLAN: &str = "plan";
 pub const TOTAL_TO_EXECUTE: &str = "total_to_execute";
 /// A Kafka source instance: `subscribe` to its first assignment.
 pub const KAFKA_ASSIGNMENT: &str = "kafka_assignment";
+/// A Kafka source instance: its first assignment to the end of its startup
+/// wait for that assignment.
+pub const KAFKA_ASSIGNMENT_WAIT: &str = "kafka_assignment_wait";
 /// A Kafka source instance: reading its offsets from the state backend.
 pub const KAFKA_STATE_READ: &str = "kafka_state_read";
 /// A Kafka source instance: seeking its assignment to its starting offsets.

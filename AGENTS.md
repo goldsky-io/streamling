@@ -212,11 +212,12 @@ Blocked attribution is stamped by the `DownstreamAttributionRule` physical-optim
 | `plan` | none | source registration starts | every sink's physical plan is built |
 | `total_to_execute` | none | `main` starts | the sink futures start to be driven |
 | `kafka_assignment` | `id` | `subscribe` | the rebalance that first gives the instance a partition |
-| `kafka_state_read` | `id` | state backend read of the assigned partitions' offsets starts | it returns |
+| `kafka_assignment_wait` | `id` | that rebalance | the startup wait for the assignment returns |
+| `kafka_state_read` | `id` | the startup wait for the assignment returns | the state backend read of the assigned partitions' offsets returns |
 | `kafka_seek` | `id` | seek to the state or configured offsets starts | it returns |
 | `first_batch` | `id` | the source's `SourceInput` stream starts | its first batch with rows |
 
-The process phases record once per start, each as it ends (the ones that end before the metrics recorder exists record when it is created), so a start that fails during planning still reports the phases before it. The source phases record once per stream: a source with parallelism N records N observations. A hybrid source records `first_batch` on its own id only.
+The process phases record once per start, each as it ends (the ones that end before the metrics recorder exists record when it is created), so a start that fails during planning still reports the phases before it. The four Kafka phases are contiguous, from `subscribe` to the end of the seek. The source phases record once per stream: a source with parallelism N records N observations. A hybrid source records `first_batch` on its own id only.
 
 ## Key Architecture Concepts
 
