@@ -1281,7 +1281,9 @@ impl KafkaSourceExec {
         topic: &str,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> streamling_core::error::Result<()> {
-        let fetch_timeout_sec = Self::consumer_fetch_timeout_sec();
+        let fetch_timeout = Duration::from_secs(Self::consumer_fetch_timeout_sec());
+        let mut fetch_deadline = Instant::now() + fetch_timeout;
+        let mut stream = consumer.stream();
         loop {
             if let Ok(tpl) = consumer.assignment()
                 && !tpl.elements().is_empty()
@@ -1295,12 +1297,10 @@ impl KafkaSourceExec {
                 ));
             }
 
-            let mut stream = consumer.stream();
+            // The join can finish mid-fetch with no record to wake the stream,
+            // so re-check the assignment without waiting out the fetch.
             tokio::select! {
-                fetched = tokio::time::timeout(
-                    Duration::from_secs(fetch_timeout_sec),
-                    stream.next(),
-                ) => match fetched {
+                fetched = tokio::time::timeout_at(fetch_deadline, stream.next()) => match fetched {
                     Ok(Some(Ok(_message))) => return Ok(()),
                     Ok(Some(Err(e))) => {
                         return Err(streamling_err!(
@@ -1318,10 +1318,12 @@ impl KafkaSourceExec {
                     Err(_) => {
                         debug!(
                             "initial message fetch timed out after {}s (topic: {}), no new records yet; retrying",
-                            fetch_timeout_sec, topic
+                            fetch_timeout.as_secs(), topic
                         );
+                        fetch_deadline = Instant::now() + fetch_timeout;
                     }
                 },
+                _ = sleep(Duration::from_millis(100)) => {}
                 res = shutdown.changed() => {
                     if res.is_err() {
                         // Watch sender dropped (cannot happen for the
@@ -4172,6 +4174,47 @@ mod tests {
         .expect("shutdown must cancel the startup wait promptly");
         let err = result.expect_err("cancelled startup must error");
         assert!(err.to_string().contains("cancelled by shutdown"), "{err}");
+    }
+
+    /// Regression: on an idle topic the startup wait checked the assignment
+    /// only before each fetch, so a group join that finished mid-fetch went
+    /// unseen until the full fetch timeout elapsed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_wait_returns_on_assignment_without_message() {
+        let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock cluster");
+        cluster
+            .create_topic("idle-topic", 1, 1)
+            .expect("mock topic");
+        let mut config = test_kafka_config();
+        config.brokers = cluster.bootstrap_servers();
+        let consumer: StreamConsumer = KafkaCommon::build_client(&config)
+            .set("group.id", "startup-assignment-test")
+            .create()
+            .expect("consumer");
+        consumer.subscribe(&["idle-topic"]).expect("subscribe");
+
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let start = StdInstant::now();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            KafkaSourceExec::wait_for_initial_assignment_or_message_cancellable(
+                &consumer,
+                "idle-topic",
+                shutdown_rx,
+            ),
+        )
+        .await
+        .expect("the wait must return once partitions are assigned, not after the fetch timeout")
+        .expect("an idle topic must not fail startup");
+        assert!(
+            !consumer
+                .assignment()
+                .expect("assignment")
+                .elements()
+                .is_empty(),
+            "returned after {:?} without an assignment",
+            start.elapsed()
+        );
     }
 
     /// Regression: `flush_producer` used to
