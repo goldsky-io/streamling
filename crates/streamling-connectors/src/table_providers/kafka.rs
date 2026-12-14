@@ -1255,6 +1255,34 @@ impl KafkaSourceExec {
         Ok(tpl)
     }
 
+    /// `seek_partitions` that waits out partitions whose fetcher has not
+    /// started yet: `assignment()` reports a partition before its committed
+    /// offset is fetched, and seeking it in that window fails with `__STATE`.
+    async fn seek_partitions_once_started<C: ConsumerContext + 'static>(
+        consumer: &StreamConsumer<C>,
+        topic_partition_list: KafkaTopicPartitionList,
+    ) -> rdkafka::error::KafkaResult<KafkaTopicPartitionList> {
+        let deadline = Instant::now() + Duration::from_secs(CONSUMER_ASSIGNMENT_TIMEOUT_SEC);
+        loop {
+            let result = consumer.seek_partitions(
+                topic_partition_list.clone(),
+                Timeout::After(Duration::from_secs(CONSUMER_SEEK_TIMEOUT_SEC)),
+            )?;
+            let fetcher_not_started = result.elements().iter().any(|tp| {
+                matches!(
+                    tp.error(),
+                    Err(rdkafka::error::KafkaError::OffsetFetch(
+                        rdkafka::types::RDKafkaErrorCode::State
+                    ))
+                )
+            });
+            if !fetcher_not_started || Instant::now() >= deadline {
+                return Ok(result);
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// Triggers the consumer poll loop until we observe either:
     /// - a partition assignment, or
     /// - the first message.
@@ -1972,9 +2000,8 @@ impl ExecutionPlan for KafkaSourceExec {
                     );
                 }
 
-                let seek_result = consumer
-                    // batch seek for performance
-                    .seek_partitions(kafka_topic_partition_list_to_seek.clone(), Timeout::After(Duration::from_secs(CONSUMER_SEEK_TIMEOUT_SEC)))
+                let seek_result = Self::seek_partitions_once_started(&consumer, kafka_topic_partition_list_to_seek.clone())
+                    .await
                     .streamling_with_context(|| format!("failed to seek partitions from state (topic: {})", topic))?;
 
                 trace!("Seek result: {:?}", seek_result);
@@ -2010,8 +2037,8 @@ impl ExecutionPlan for KafkaSourceExec {
                     .set_all_offsets(target_offset)
                     .streamling_with_context(|| format!("failed to set offsets to {:?} (topic: {})", target_offset, topic))?;
 
-                let seek_result = consumer
-                    .seek_partitions(assignment, Timeout::After(Duration::from_secs(CONSUMER_SEEK_TIMEOUT_SEC)))
+                let seek_result = Self::seek_partitions_once_started(&consumer, assignment)
+                    .await
                     .streamling_with_context(|| format!("failed to seek partitions to {:?} (topic: {})", target_offset, topic))?;
 
                 let mut seek_count = 0usize;
@@ -4138,13 +4165,46 @@ mod tests {
         assert!(producer.context().check_error().is_err());
     }
 
+    /// Counts the startup wait's fetch-timeout retry events.
+    struct FetchRetryEvents(Arc<AtomicU64>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for FetchRetryEvents {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct IsRetry(bool);
+            impl tracing::field::Visit for IsRetry {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+                    if field.name() == "message" {
+                        self.0 |= format!("{value:?}").contains("initial message fetch timed out");
+                    }
+                }
+            }
+            let mut is_retry = IsRetry(false);
+            event.record(&mut is_retry);
+            if is_retry.0 {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Regression: the pre-consume startup
     /// wait looped forever with no shutdown observation — a SIGTERM during a
     /// broker outage or stuck rebalance at startup had no effect because the
-    /// consume loop's shutdown handling hadn't been reached yet. The short
-    /// fetch timeout also proves fetch timeouts retry rather than fail startup.
+    /// consume loop's shutdown handling hadn't been reached yet. Shutdown is
+    /// sent only after two fetch timeouts, proving they retry rather than fail
+    /// startup.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn startup_wait_retries_fetch_timeouts_until_shutdown() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let retries = Arc::new(AtomicU64::new(0));
+        // The wait runs on this thread, so a thread-local subscriber sees its events.
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(FetchRetryEvents(retries.clone())),
+        );
+
         // A black-hole "broker": accepts TCP connections and never answers.
         // (A refused port would surface a BrokerTransportFailure on the
         // stream and error out; the hang mode is a broker that just never
@@ -4168,12 +4228,16 @@ mod tests {
         let (tx, rx) = tokio::sync::watch::channel(false);
         // Test-only helper task; the disallowed-methods lint targets production code.
         #[allow(clippy::disallowed_methods)]
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            let _ = tx.send(true);
+        tokio::spawn({
+            let retries = retries.clone();
+            async move {
+                while retries.load(Ordering::Relaxed) < 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let _ = tx.send(true);
+            }
         });
 
-        let start = StdInstant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             KafkaSourceExec::wait_for_initial_assignment_or_message_cancellable(
@@ -4184,14 +4248,10 @@ mod tests {
             ),
         )
         .await
-        .expect("shutdown must cancel the startup wait promptly");
+        .expect("two fetch timeouts must retry, then shutdown must cancel the wait");
         let err = result.expect_err("cancelled startup must error");
         assert!(err.to_string().contains("cancelled by shutdown"), "{err}");
-        assert!(
-            start.elapsed() >= Duration::from_millis(900),
-            "fetch timeouts must not end the wait before shutdown, ended after {:?}",
-            start.elapsed()
-        );
+        assert!(retries.load(Ordering::Relaxed) >= 2);
     }
 
     /// Regression: on an idle topic the startup wait checked the assignment
@@ -4235,6 +4295,58 @@ mod tests {
             "returned after {:?} without an assignment",
             start.elapsed()
         );
+    }
+
+    /// Regression: the startup wait now returns on assignment, which can
+    /// precede the committed-offset fetch that starts each partition's fetcher;
+    /// seeking in that window failed startup with `__STATE`. The broker delay
+    /// holds the offset fetch open past the assignment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_seek_waits_for_fetcher_after_assignment() {
+        let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock cluster");
+        cluster
+            .create_topic("seek-topic", 1, 1)
+            .expect("mock topic");
+        cluster
+            .broker_round_trip_time(1, StdDuration::from_millis(500))
+            .expect("broker delay");
+        let mut config = test_kafka_config();
+        config.brokers = cluster.bootstrap_servers();
+        let consumer: StreamConsumer = KafkaCommon::build_client(&config)
+            .set("group.id", "startup-seek-test")
+            .create()
+            .expect("consumer");
+        consumer.subscribe(&["seek-topic"]).expect("subscribe");
+
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            KafkaSourceExec::wait_for_initial_assignment_or_message_cancellable(
+                &consumer,
+                "seek-topic",
+                Duration::from_secs(60),
+                shutdown_rx,
+            ),
+        )
+        .await
+        .expect("assignment")
+        .expect("startup wait");
+
+        let mut assignment = consumer.assignment().expect("assignment");
+        assignment
+            .set_all_offsets(Offset::Beginning)
+            .expect("set offsets");
+        let seek_result = KafkaSourceExec::seek_partitions_once_started(&consumer, assignment)
+            .await
+            .expect("seek");
+        for tp in seek_result.elements() {
+            assert!(
+                tp.error().is_ok(),
+                "partition {}: {:?}",
+                tp.partition(),
+                tp.error()
+            );
+        }
     }
 
     /// Regression: `flush_producer` used to
