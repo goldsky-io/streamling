@@ -97,6 +97,7 @@ use streamling_core::operators::wrapping::WrappingDataSink;
 use streamling_core::telemetry::arrow_bytes::batch_data_bytes;
 use streamling_core::telemetry::provider::get_reference_name_from_metric_key;
 use streamling_core::telemetry::recorder::{MetricsRecorder, SnapshotGauge, get_metrics_recorder};
+use streamling_core::telemetry::startup;
 use streamling_core::telemetry::task_wait::TaskWaitMeter;
 use streamling_core::topology::Telemetry;
 use tokio::sync::watch;
@@ -1741,6 +1742,7 @@ impl ExecutionPlan for KafkaSourceExec {
                 assignments: self.assignments.clone(),
             },
         ));
+        let subscribed_at = StdInstant::now();
         consumer
             .subscribe(&[&*self.topic])
             .streamling_with_context(|| format!("failed to subscribe to topic '{}'", self.topic))?;
@@ -1936,12 +1938,24 @@ impl ExecutionPlan for KafkaSourceExec {
             // A blocking call to wait for the assignment to finish
             let kafka_topic_partition_list =
                 task_wait.wait_input(Self::wait_for_assignment(&consumer)).await?;
+            metrics_recorder.record_node_startup_phase(
+                startup::KAFKA_ASSIGNMENT,
+                subscribed_at.elapsed(),
+                &metric_metadata_id,
+            );
+            let state_read_at = StdInstant::now();
             let kafka_topic_partition_list_to_seek = Self::find_offsets_in_state_backend(
                 state_backend.clone(),
                 reference_name.clone(),
                 kafka_topic_partition_list,
             ).await;
+            metrics_recorder.record_node_startup_phase(
+                startup::KAFKA_STATE_READ,
+                state_read_at.elapsed(),
+                &metric_metadata_id,
+            );
 
+            let seek_at = StdInstant::now();
             if kafka_topic_partition_list_to_seek.count() > 0 {
                 // One info! summary so the multi-partition case doesn't dump
                 // N info! lines on startup; per-partition targets stay at
@@ -2023,6 +2037,11 @@ impl ExecutionPlan for KafkaSourceExec {
                     seek_count, topic, target_offset
                 );
             }
+            metrics_recorder.record_node_startup_phase(
+                startup::KAFKA_SEEK,
+                seek_at.elapsed(),
+                &metric_metadata_id,
+            );
 
             // now, enter the main loop and start processing messages
             let metrics_recorder = get_metrics_recorder().clone();

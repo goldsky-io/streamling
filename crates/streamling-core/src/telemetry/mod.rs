@@ -3,6 +3,7 @@ pub mod event_time_reader;
 pub mod node_time;
 pub mod provider;
 pub mod recorder;
+pub mod startup;
 pub mod task_wait;
 pub mod types;
 pub mod wake_timed;

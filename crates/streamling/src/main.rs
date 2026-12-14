@@ -2,6 +2,7 @@ use clap::Parser;
 use std::fs::read_to_string;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use streamling::Streamling;
 use streamling::app_config::AppConfig;
 use streamling::error_format::{format_pretty_error, install_global_panic_hook};
@@ -13,6 +14,7 @@ use streamling_core::operators::inspect::LiveDataInspect;
 use streamling_core::plugin::{
     build_plugin_preprocessors, load_and_initialize_plugins, terminate_all_plugins,
 };
+use streamling_core::telemetry::startup::{self, ProcessStartup};
 use tracing::log::warn;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
@@ -122,8 +124,12 @@ async fn run_pipeline(
     pipeline_file: Option<String>,
     app_config: AppConfig,
     dry_run: bool,
+    process_start: Instant,
 ) -> Result<()> {
+    let mut process_startup = ProcessStartup::new(process_start);
+    let plugin_load_at = Instant::now();
     load_and_initialize_plugins(&app_config)?;
+    process_startup.end_phase(startup::PLUGIN_LOAD, plugin_load_at);
 
     let pipeline_definition_location =
         pipeline_file.unwrap_or_else(|| app_config.pipeline_definition_location.clone());
@@ -180,7 +186,7 @@ async fn run_pipeline(
         None
     };
 
-    let streamling = Streamling::new(app_config, pipeline_topology);
+    let streamling = Streamling::new(app_config, pipeline_topology).with_startup(process_startup);
 
     let result = streamling.start_with(dry_run).await;
 
@@ -240,6 +246,7 @@ fn emit_validation_json(run_error: Option<&StreamlingError>, logs: &[CapturedLog
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let process_start = Instant::now();
     install_global_panic_hook();
 
     let cli = Cli::parse();
@@ -264,7 +271,7 @@ async fn main() -> ExitCode {
         None
     };
 
-    let result = run_pipeline(cli.pipeline_file, app_config, dry_run).await;
+    let result = run_pipeline(cli.pipeline_file, app_config, dry_run, process_start).await;
 
     if let Err(ref e) = result {
         tracing::error!(

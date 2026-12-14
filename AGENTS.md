@@ -201,6 +201,23 @@ Because only one of these emitters (wrapper yield→resume, task output send, `B
 
 Blocked attribution is stamped by the `DownstreamAttributionRule` physical-optimizer pass (`optimizer.rs`); scan-sharing producers are suppressed at construction (they are unreachable by the pass).
 
+### Startup phase metric
+
+`streamling_startup_phase_duration_milliseconds` is a histogram of how long each startup phase took, tagged by `phase` (`telemetry/startup.rs`). It uses the shared duration buckets (100ms to 1h).
+
+| `phase` | Labels | From | To |
+|---------|--------|------|----|
+| `plugin_load` | none | `load_and_initialize_plugins` starts | it returns |
+| `build_sources` | none | `build_source_providers` starts | every source provider is built |
+| `plan` | none | source registration starts | every sink's physical plan is built |
+| `total_to_execute` | none | `main` starts | the sink futures start to be driven |
+| `kafka_assignment` | `id` | `subscribe` | the first assignment |
+| `kafka_state_read` | `id` | state backend read of the assigned partitions' offsets starts | it returns |
+| `kafka_seek` | `id` | seek to the state or configured offsets starts | it returns |
+| `first_batch` | `id` | the source's `SourceInput` stream starts | its first batch with rows |
+
+The process phases record once per start, after the metrics recorder exists. The source phases record once per stream: a source with parallelism N records N observations. A hybrid source records `first_batch` on its own id only.
+
 ## Key Architecture Concepts
 
 - **Arrow RecordBatches** flow between operators as the internal data format.
