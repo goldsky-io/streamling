@@ -1266,12 +1266,19 @@ impl KafkaSourceExec {
         topic: &str,
     ) -> streamling_core::error::Result<()> {
         let shutdown = streamling_core::shutdown::subscribe();
-        Self::wait_for_initial_assignment_or_message_cancellable(consumer, topic, shutdown).await
+        let fetch_timeout = Duration::from_secs(Self::consumer_fetch_timeout_sec());
+        Self::wait_for_initial_assignment_or_message_cancellable(
+            consumer,
+            topic,
+            fetch_timeout,
+            shutdown,
+        )
+        .await
     }
 
     /// [`Self::wait_for_initial_assignment_or_message`] with an explicit
-    /// shutdown watch (unit-testable without flipping the process-global
-    /// signal).
+    /// fetch timeout and shutdown watch (unit-testable without the process
+    /// env or flipping the process-global signal).
     ///
     /// A SIGTERM during startup used to be unobservable here: this wait looped
     /// forever (broker unreachable, stuck rebalance, idle topic) and the
@@ -1279,63 +1286,66 @@ impl KafkaSourceExec {
     async fn wait_for_initial_assignment_or_message_cancellable<C: ConsumerContext + 'static>(
         consumer: &StreamConsumer<C>,
         topic: &str,
+        fetch_timeout: Duration,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> streamling_core::error::Result<()> {
-        let fetch_timeout = Duration::from_secs(Self::consumer_fetch_timeout_sec());
-        let mut fetch_deadline = Instant::now() + fetch_timeout;
         let mut stream = consumer.stream();
         loop {
-            if let Ok(tpl) = consumer.assignment()
-                && !tpl.elements().is_empty()
-            {
-                return Ok(());
-            }
-            if *shutdown.borrow() {
-                return Err(streamling_retriable_err!(
-                    "Kafka source startup for topic '{}' cancelled by shutdown",
-                    topic
-                ));
-            }
+            let fetch = tokio::time::timeout(fetch_timeout, stream.next());
+            tokio::pin!(fetch);
+            loop {
+                if let Ok(tpl) = consumer.assignment()
+                    && !tpl.elements().is_empty()
+                {
+                    return Ok(());
+                }
+                if *shutdown.borrow() {
+                    return Err(streamling_retriable_err!(
+                        "Kafka source startup for topic '{}' cancelled by shutdown",
+                        topic
+                    ));
+                }
 
-            // The join can finish mid-fetch with no record to wake the stream,
-            // so re-check the assignment without waiting out the fetch.
-            tokio::select! {
-                fetched = tokio::time::timeout_at(fetch_deadline, stream.next()) => match fetched {
-                    Ok(Some(Ok(_message))) => return Ok(()),
-                    Ok(Some(Err(e))) => {
-                        return Err(streamling_err!(
-                            "fetching initial message from topic '{}': {:?}",
-                            topic,
-                            e
-                        ));
+                // The join can finish mid-fetch with no record to wake the
+                // stream, so re-check the assignment without waiting out the fetch.
+                tokio::select! {
+                    fetched = &mut fetch => match fetched {
+                        Ok(Some(Ok(_message))) => return Ok(()),
+                        Ok(Some(Err(e))) => {
+                            return Err(streamling_err!(
+                                "fetching initial message from topic '{}': {:?}",
+                                topic,
+                                e
+                            ));
+                        }
+                        Ok(None) => {
+                            return Err(streamling_err!(
+                                "Kafka stream ended unexpectedly (topic: {})",
+                                topic
+                            ));
+                        }
+                        Err(_) => {
+                            debug!(
+                                "initial message fetch timed out after {}s (topic: {}), no new records yet; retrying",
+                                fetch_timeout.as_secs(), topic
+                            );
+                            break;
+                        }
+                    },
+                    _ = sleep(Duration::from_millis(100)) => {}
+                    res = shutdown.changed() => {
+                        if res.is_err() {
+                            // Watch sender dropped (cannot happen for the
+                            // process-global signal): treat as shutdown rather
+                            // than spinning on a closed channel.
+                            return Err(streamling_retriable_err!(
+                                "Kafka source startup for topic '{}' cancelled by shutdown",
+                                topic
+                            ));
+                        }
+                        // Flag flipped: loop back — the borrow check at the top
+                        // returns the cancellation error.
                     }
-                    Ok(None) => {
-                        return Err(streamling_err!(
-                            "Kafka stream ended unexpectedly (topic: {})",
-                            topic
-                        ));
-                    }
-                    Err(_) => {
-                        debug!(
-                            "initial message fetch timed out after {}s (topic: {}), no new records yet; retrying",
-                            fetch_timeout.as_secs(), topic
-                        );
-                        fetch_deadline = Instant::now() + fetch_timeout;
-                    }
-                },
-                _ = sleep(Duration::from_millis(100)) => {}
-                res = shutdown.changed() => {
-                    if res.is_err() {
-                        // Watch sender dropped (cannot happen for the
-                        // process-global signal): treat as shutdown rather
-                        // than spinning on a closed channel.
-                        return Err(streamling_retriable_err!(
-                            "Kafka source startup for topic '{}' cancelled by shutdown",
-                            topic
-                        ));
-                    }
-                    // Flag flipped: loop back — the borrow check at the top
-                    // returns the cancellation error.
                 }
             }
         }
@@ -4131,9 +4141,10 @@ mod tests {
     /// Regression: the pre-consume startup
     /// wait looped forever with no shutdown observation — a SIGTERM during a
     /// broker outage or stuck rebalance at startup had no effect because the
-    /// consume loop's shutdown handling hadn't been reached yet.
+    /// consume loop's shutdown handling hadn't been reached yet. The short
+    /// fetch timeout also proves fetch timeouts retry rather than fail startup.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn startup_wait_cancels_on_shutdown() {
+    async fn startup_wait_retries_fetch_timeouts_until_shutdown() {
         // A black-hole "broker": accepts TCP connections and never answers.
         // (A refused port would surface a BrokerTransportFailure on the
         // stream and error out; the hang mode is a broker that just never
@@ -4158,15 +4169,17 @@ mod tests {
         // Test-only helper task; the disallowed-methods lint targets production code.
         #[allow(clippy::disallowed_methods)]
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
             let _ = tx.send(true);
         });
 
+        let start = StdInstant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             KafkaSourceExec::wait_for_initial_assignment_or_message_cancellable(
                 &consumer,
                 "startup-cancel-topic",
+                Duration::from_millis(100),
                 rx,
             ),
         )
@@ -4174,11 +4187,17 @@ mod tests {
         .expect("shutdown must cancel the startup wait promptly");
         let err = result.expect_err("cancelled startup must error");
         assert!(err.to_string().contains("cancelled by shutdown"), "{err}");
+        assert!(
+            start.elapsed() >= Duration::from_millis(900),
+            "fetch timeouts must not end the wait before shutdown, ended after {:?}",
+            start.elapsed()
+        );
     }
 
     /// Regression: on an idle topic the startup wait checked the assignment
     /// only before each fetch, so a group join that finished mid-fetch went
-    /// unseen until the full fetch timeout elapsed.
+    /// unseen until the full fetch timeout elapsed. The maximal fetch timeout
+    /// also proves the configured value cannot overflow the timer.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn startup_wait_returns_on_assignment_without_message() {
         let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock cluster");
@@ -4200,6 +4219,7 @@ mod tests {
             KafkaSourceExec::wait_for_initial_assignment_or_message_cancellable(
                 &consumer,
                 "idle-topic",
+                Duration::from_secs(u64::MAX),
                 shutdown_rx,
             ),
         )
