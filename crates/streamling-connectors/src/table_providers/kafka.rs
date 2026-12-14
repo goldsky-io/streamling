@@ -2090,7 +2090,10 @@ impl ExecutionPlan for KafkaSourceExec {
             };
 
             let shutdown = streamling_core::shutdown::subscribe();
-            if let Err(e) = Self::seek_partitions_once_started(&consumer, partitions_to_seek, &topic, shutdown).await {
+            if let Err(e) = task_wait
+                .wait_input(Self::seek_partitions_once_started(&consumer, partitions_to_seek, &topic, shutdown))
+                .await
+            {
                 if Self::shutdown_requested_during_startup(&shutdown_rx) {
                     Self::stop_before_first_record(consumer, &reference_name, checkpoint_subscriber_id);
                     return Ok(());
