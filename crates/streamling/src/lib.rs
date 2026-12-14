@@ -1267,6 +1267,7 @@ impl Streamling {
             &application_id,
         );
         initialize_metrics_recorder(metric_metadata_mapping);
+        process_startup.attach(get_metrics_recorder());
 
         let scan_sharing_registry = SharedSourceRegistry::new();
         // Shared-scan broadcast drivers spawn through this scope; they end
@@ -3338,7 +3339,6 @@ impl Streamling {
             .collect();
 
         process_startup.end_total();
-        process_startup.record(&get_metrics_recorder());
 
         // Drive to completion. The terminal condition is "all sinks drained"
         // (every source ended its stream, via bounded completion or shutdown).

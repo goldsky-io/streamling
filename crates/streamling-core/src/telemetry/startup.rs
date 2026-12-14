@@ -2,6 +2,7 @@
 //! [`STARTUP_PHASE_DURATION`](crate::telemetry::recorder::STARTUP_PHASE_DURATION).
 
 use crate::telemetry::recorder::MetricsRecorder;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Loading and initializing the plugins.
@@ -21,37 +22,46 @@ pub const KAFKA_SEEK: &str = "kafka_seek";
 /// A source stream: its start to its first batch with rows.
 pub const FIRST_BATCH: &str = "first_batch";
 
-/// The process-wide startup phases, held until the metrics recorder exists:
-/// plugins load before the pipeline's metric metadata is known.
-#[derive(Debug, Clone)]
+/// The process-wide startup phases. Each records as it ends once a recorder is
+/// attached; until then it is held: plugins load before the pipeline's metric
+/// metadata is known.
+#[derive(Clone)]
 pub struct ProcessStartup {
     started_at: Instant,
-    ended: Vec<(&'static str, Duration)>,
+    pending: Vec<(&'static str, Duration)>,
+    recorder: Option<Arc<MetricsRecorder>>,
 }
 
 impl ProcessStartup {
     pub fn new(started_at: Instant) -> Self {
         Self {
             started_at,
-            ended: Vec::new(),
+            pending: Vec::new(),
+            recorder: None,
         }
+    }
+
+    /// Records the phases held so far on `recorder`, and every later one as it
+    /// ends.
+    pub fn attach(&mut self, recorder: Arc<MetricsRecorder>) {
+        for (phase, duration) in self.pending.drain(..) {
+            recorder.record_startup_phase(phase, duration);
+        }
+        self.recorder = Some(recorder);
     }
 
     /// Ends `phase`, which began at `phase_start`.
     pub fn end_phase(&mut self, phase: &'static str, phase_start: Instant) {
-        self.ended.push((phase, phase_start.elapsed()));
+        let duration = phase_start.elapsed();
+        match &self.recorder {
+            Some(recorder) => recorder.record_startup_phase(phase, duration),
+            None => self.pending.push((phase, duration)),
+        }
     }
 
     /// Ends [`TOTAL_TO_EXECUTE`], which began with the process.
     pub fn end_total(&mut self) {
         self.end_phase(TOTAL_TO_EXECUTE, self.started_at);
-    }
-
-    /// Records every phase ended since the last call.
-    pub fn record(&mut self, recorder: &MetricsRecorder) {
-        for (phase, duration) in self.ended.drain(..) {
-            recorder.record_startup_phase(phase, duration);
-        }
     }
 }
 
@@ -66,31 +76,34 @@ mod tests {
     const PROCESS_PHASES: [&str; 4] = [PLUGIN_LOAD, BUILD_SOURCES, PLAN, TOTAL_TO_EXECUTE];
 
     /// Each process phase records one observation under its own `phase` label,
-    /// including one that ended before the recorder was initialized.
+    /// as soon as it ends once a recorder is attached, including one that ended
+    /// before.
     #[test]
     fn each_process_phase_records_once() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let before = PROCESS_PHASES.map(|phase| startup_phase_samples(phase, None));
+        let recorded =
+            |phase: &str, index: usize| startup_phase_samples(phase, None) - before[index];
 
         // A zero duration records nothing; every phase here lasts 5ms.
         let earlier = || Instant::now() - Duration::from_millis(5);
         let mut startup = ProcessStartup::new(earlier());
         startup.end_phase(PLUGIN_LOAD, earlier());
         init_recorder_with_node("startup::process_phases");
-        let recorder = get_metrics_recorder();
-        startup.record(&recorder);
+        assert_eq!(
+            recorded(PLUGIN_LOAD, 0),
+            0,
+            "held until a recorder is attached"
+        );
+        startup.attach(get_metrics_recorder());
+        assert_eq!(recorded(PLUGIN_LOAD, 0), 1);
         startup.end_phase(BUILD_SOURCES, earlier());
+        assert_eq!(recorded(BUILD_SOURCES, 1), 1, "recorded as it ends");
         startup.end_phase(PLAN, earlier());
         startup.end_total();
-        startup.record(&recorder);
-        startup.record(&recorder);
 
-        for (phase, before) in PROCESS_PHASES.iter().zip(before) {
-            assert_eq!(
-                startup_phase_samples(phase, None) - before,
-                1,
-                "phase {phase}"
-            );
+        for (index, phase) in PROCESS_PHASES.iter().enumerate() {
+            assert_eq!(recorded(phase, index), 1, "phase {phase}");
         }
     }
 }

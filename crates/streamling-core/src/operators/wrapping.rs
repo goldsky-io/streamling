@@ -2487,14 +2487,26 @@ mod tests {
                 WrappingExec::new(source_exec, node_id.to_string(), vec![], vec![], None)
                     .with_role(role.clone()),
             );
+            let recorded =
+                || test_support::startup_phase_samples(startup::FIRST_BATCH, Some(node_id));
             let mut stream = wrapping.execute(0, ctx.task_ctx()).unwrap();
+            let empty = stream.next().await.unwrap().expect("batch must be Ok");
+            assert_eq!(empty.num_rows(), 0);
+            assert_eq!(
+                recorded(),
+                0,
+                "{role:?}: an empty batch is not the first batch"
+            );
+            let first = stream.next().await.unwrap().expect("batch must be Ok");
+            assert!(first.num_rows() > 0);
+            assert_eq!(recorded(), expected, "{role:?}: first batch with rows");
             while let Some(batch) = stream.next().await {
                 batch.expect("batch must be Ok");
             }
             assert_eq!(
-                test_support::startup_phase_samples(startup::FIRST_BATCH, Some(node_id)),
+                recorded(),
                 expected,
-                "{role:?}"
+                "{role:?}: later batches record nothing"
             );
         }
     }

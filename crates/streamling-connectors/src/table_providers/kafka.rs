@@ -89,8 +89,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Debug, Formatter};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration as StdDuration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
 use streamling_core::operators::parallel_sink::ParallelSinkExec;
 use streamling_core::operators::wrapping::WrappingDataSink;
@@ -308,11 +308,21 @@ impl PartitionAssignments {
 }
 
 /// Consumer context that records the instance's partition assignment after
-/// every rebalance.
+/// every rebalance, and when it first owned a partition.
 struct AssignmentTrackingContext {
     instance: usize,
     topic: String,
     assignments: PartitionAssignments,
+    first_assigned_at: Arc<OnceLock<StdInstant>>,
+}
+
+impl AssignmentTrackingContext {
+    fn record_assignment(&self, partitions: BTreeSet<i32>) {
+        if !partitions.is_empty() {
+            let _ = self.first_assigned_at.set(StdInstant::now());
+        }
+        self.assignments.set(self.instance, partitions);
+    }
 }
 
 impl ClientContext for AssignmentTrackingContext {}
@@ -322,8 +332,7 @@ impl ConsumerContext for AssignmentTrackingContext {
         // The default `rebalance` has already (un)assigned synchronously, so
         // `assignment()` reflects this rebalance for eager and cooperative alike.
         match base_consumer.assignment() {
-            Ok(assignment) => self.assignments.set(
-                self.instance,
+            Ok(assignment) => self.record_assignment(
                 assignment
                     .elements_for_topic(&self.topic)
                     .iter()
@@ -1730,6 +1739,10 @@ impl ExecutionPlan for KafkaSourceExec {
         // broker hands each a disjoint slice of the topic's Kafka partitions.
         // Checkpoint state is keyed by (topic, kafka partition) and seeks are
         // scoped to this instance's assignment, so instances never collide.
+        // The startup wait sees an assignment only between fetch attempts, so
+        // an idle topic would stretch it to the fetch timeout: stamp it in the
+        // rebalance callback instead.
+        let first_assigned_at = Arc::new(OnceLock::new());
         let consumer = SafeKafkaConsumer::new(Self::create_consumer(
             &self.kafka_config,
             &self.start_at,
@@ -1740,6 +1753,7 @@ impl ExecutionPlan for KafkaSourceExec {
                 instance: partition,
                 topic: self.topic.clone(),
                 assignments: self.assignments.clone(),
+                first_assigned_at: first_assigned_at.clone(),
             },
         ));
         let subscribed_at = StdInstant::now();
@@ -1938,9 +1952,10 @@ impl ExecutionPlan for KafkaSourceExec {
             // A blocking call to wait for the assignment to finish
             let kafka_topic_partition_list =
                 task_wait.wait_input(Self::wait_for_assignment(&consumer)).await?;
+            let assigned_at = first_assigned_at.get().copied().unwrap_or_else(StdInstant::now);
             metrics_recorder.record_node_startup_phase(
                 startup::KAFKA_ASSIGNMENT,
-                subscribed_at.elapsed(),
+                assigned_at.saturating_duration_since(subscribed_at),
                 &metric_metadata_id,
             );
             let state_read_at = StdInstant::now();
@@ -4505,6 +4520,27 @@ mod tests {
         // A rebalance replaces an instance's assignment, it never accumulates.
         assignments.set(0, [1].into());
         assert_eq!(assignments.owned(), [1, 2].into());
+    }
+
+    /// `kafka_assignment` ends when the instance first owns a partition: an
+    /// empty rebalance does not stamp it, and a later one does not move it.
+    #[test]
+    fn first_assignment_is_stamped_once_and_only_when_nonempty() {
+        let context = AssignmentTrackingContext {
+            instance: 0,
+            topic: "t".to_string(),
+            assignments: PartitionAssignments::default(),
+            first_assigned_at: Arc::default(),
+        };
+        context.record_assignment(BTreeSet::new());
+        assert!(context.first_assigned_at.get().is_none());
+
+        context.record_assignment([0].into());
+        let first = *context.first_assigned_at.get().expect("stamped");
+        std::thread::sleep(StdDuration::from_millis(2));
+        context.record_assignment([0, 1].into());
+        assert_eq!(context.first_assigned_at.get(), Some(&first));
+        assert_eq!(context.assignments.owned(), [0, 1].into());
     }
 }
 
