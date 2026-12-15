@@ -7,6 +7,8 @@
 //! `STREAMLING__PLUGIN__MANIFEST`, and verifies tampering detection, allowlist
 //! blocking, and `plugin.auto_install`.
 
+mod common;
+
 use axum::extract::Path as AxumPath;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -23,35 +25,6 @@ use streamling_e2e::{build_basic_example_plugin, init_tracing};
 use tokio::process::Command;
 
 const ID_STRIDE: i64 = 1_000_000;
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .expect("crates/streamling-e2e must sit two levels below the repo root")
-        .to_path_buf()
-}
-
-fn find_streamling_binary() -> PathBuf {
-    if let Ok(path) = std::env::var("E2E_STREAMLING_BIN") {
-        return PathBuf::from(path);
-    }
-    let target = repo_root().join("target");
-    for rel in [
-        "debug/streamling",
-        "release/streamling",
-        "release-optimized/streamling",
-    ] {
-        let candidate = target.join(rel);
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    panic!(
-        "No prebuilt streamling binary found in {} (run `cargo build -p streamling` or set E2E_STREAMLING_BIN)",
-        target.display()
-    );
-}
 
 fn host_npm_platform() -> (
     &'static str,
@@ -221,7 +194,7 @@ fn expected_ids(partitions: i64, rows: i64) -> BTreeSet<i64> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_npm_plugin_end_to_end_pipeline_tamper_allowlist_and_auto_install() {
     init_tracing();
-    let streamling_bin = find_streamling_binary();
+    let streamling_bin = common::find_streamling_binary();
     let basic_lib = build_basic_example_plugin().await;
     let registry_url = serve_basic_plugin_registry(&basic_lib).await;
 
