@@ -1255,6 +1255,109 @@ impl KafkaSourceExec {
         Ok(tpl)
     }
 
+    /// Seeks every listed partition exactly once. A partition still waiting
+    /// for its committed-offset fetch fails the seek with `__STATE` (it is in
+    /// `assignment()` before its fetcher starts), so only those are retried:
+    /// re-seeking a done partition to `Offset::End` would skip what it fetched.
+    async fn seek_partitions_once_started<C: ConsumerContext + 'static>(
+        consumer: &StreamConsumer<C>,
+        topic_partition_list: KafkaTopicPartitionList,
+        topic: &str,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> streamling_core::error::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(CONSUMER_ASSIGNMENT_TIMEOUT_SEC);
+        let mut pending = topic_partition_list;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(streamling_retriable_err!(
+                    "{} partitions of topic '{}' did not start fetching within {}s",
+                    pending.count(),
+                    topic,
+                    CONSUMER_ASSIGNMENT_TIMEOUT_SEC
+                ));
+            }
+            let seek_timeout = remaining.min(Duration::from_secs(CONSUMER_SEEK_TIMEOUT_SEC));
+            pending = Self::seek_started_partitions(consumer, pending, seek_timeout, topic)?;
+            if pending.count() == 0 {
+                return Ok(());
+            }
+            if !*shutdown.borrow() {
+                tokio::select! {
+                    _ = sleep(Duration::from_millis(100)) => continue,
+                    _ = shutdown.changed() => {}
+                }
+            }
+            return Err(streamling_retriable_err!(
+                "Kafka source startup for topic '{}' cancelled by shutdown",
+                topic
+            ));
+        }
+    }
+
+    /// One seek attempt; returns the partitions whose fetcher has not started.
+    fn seek_started_partitions<C: ConsumerContext + 'static>(
+        consumer: &StreamConsumer<C>,
+        topic_partition_list: KafkaTopicPartitionList,
+        timeout: Duration,
+        topic: &str,
+    ) -> streamling_core::error::Result<KafkaTopicPartitionList> {
+        let result = consumer
+            .seek_partitions(topic_partition_list, Timeout::After(timeout))
+            .streamling_with_context(|| format!("failed to seek partitions (topic: {})", topic))?;
+        let mut not_started = KafkaTopicPartitionList::new();
+        for tp in result.elements() {
+            match tp.error() {
+                Ok(()) => debug!(
+                    "Seeked to topic: {}, partition: {}, offset: {:?}",
+                    tp.topic(),
+                    tp.partition(),
+                    tp.offset()
+                ),
+                Err(rdkafka::error::KafkaError::OffsetFetch(
+                    rdkafka::types::RDKafkaErrorCode::State,
+                )) => not_started
+                    .add_partition_offset(tp.topic(), tp.partition(), tp.offset())
+                    .streamling_with_context(|| {
+                        format!("failed to queue seek retry (topic: {})", topic)
+                    })?,
+                Err(e) => {
+                    return Err(streamling_err!(
+                        "failed to seek topic '{}' partition {}: {}",
+                        tp.topic(),
+                        tp.partition(),
+                        e
+                    ));
+                }
+            }
+        }
+        Ok(not_started)
+    }
+
+    /// A shutdown requested while this instance was still starting (e.g. the
+    /// record-limit stop path firing off a sibling instance's records) is a
+    /// graceful stop, not a pipeline failure: this instance consumed nothing,
+    /// so ending its stream empty is exact — there is no tail to lose. Letting
+    /// the cancellation error propagate instead fails the sink future and turns
+    /// a requested drain into exit 1.
+    fn shutdown_requested_during_startup(shutdown_rx: &watch::Receiver<bool>) -> bool {
+        *streamling_core::shutdown::subscribe().borrow() || *shutdown_rx.borrow()
+    }
+
+    fn stop_before_first_record<C: ConsumerContext + 'static>(
+        consumer: SafeKafkaConsumer<C>,
+        reference_name: &str,
+        checkpoint_subscriber_id: streamling_core::checkpoints::channels::SubscriberId,
+    ) {
+        info!(
+            "Kafka source '{}': shutdown requested during startup; stopping before the first record",
+            reference_name
+        );
+        unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, checkpoint_subscriber_id);
+        consumer.unsubscribe();
+        consumer.forget();
+    }
+
     /// Triggers the consumer poll loop until we observe either:
     /// - a partition assignment, or
     /// - the first message.
@@ -1266,12 +1369,19 @@ impl KafkaSourceExec {
         topic: &str,
     ) -> streamling_core::error::Result<()> {
         let shutdown = streamling_core::shutdown::subscribe();
-        Self::wait_for_initial_assignment_or_message_cancellable(consumer, topic, shutdown).await
+        let fetch_timeout = Duration::from_secs(Self::consumer_fetch_timeout_sec());
+        Self::wait_for_initial_assignment_or_message_cancellable(
+            consumer,
+            topic,
+            fetch_timeout,
+            shutdown,
+        )
+        .await
     }
 
     /// [`Self::wait_for_initial_assignment_or_message`] with an explicit
-    /// shutdown watch (unit-testable without flipping the process-global
-    /// signal).
+    /// fetch timeout and shutdown watch (unit-testable without the process
+    /// env or flipping the process-global signal).
     ///
     /// A SIGTERM during startup used to be unobservable here: this wait looped
     /// forever (broker unreachable, stuck rebalance, idle topic) and the
@@ -1279,61 +1389,66 @@ impl KafkaSourceExec {
     async fn wait_for_initial_assignment_or_message_cancellable<C: ConsumerContext + 'static>(
         consumer: &StreamConsumer<C>,
         topic: &str,
+        fetch_timeout: Duration,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> streamling_core::error::Result<()> {
-        let fetch_timeout_sec = Self::consumer_fetch_timeout_sec();
+        let mut stream = consumer.stream();
         loop {
-            if let Ok(tpl) = consumer.assignment()
-                && !tpl.elements().is_empty()
-            {
-                return Ok(());
-            }
-            if *shutdown.borrow() {
-                return Err(streamling_retriable_err!(
-                    "Kafka source startup for topic '{}' cancelled by shutdown",
-                    topic
-                ));
-            }
+            let fetch = tokio::time::timeout(fetch_timeout, stream.next());
+            tokio::pin!(fetch);
+            loop {
+                if let Ok(tpl) = consumer.assignment()
+                    && !tpl.elements().is_empty()
+                {
+                    return Ok(());
+                }
+                if *shutdown.borrow() {
+                    return Err(streamling_retriable_err!(
+                        "Kafka source startup for topic '{}' cancelled by shutdown",
+                        topic
+                    ));
+                }
 
-            let mut stream = consumer.stream();
-            tokio::select! {
-                fetched = tokio::time::timeout(
-                    Duration::from_secs(fetch_timeout_sec),
-                    stream.next(),
-                ) => match fetched {
-                    Ok(Some(Ok(_message))) => return Ok(()),
-                    Ok(Some(Err(e))) => {
-                        return Err(streamling_err!(
-                            "fetching initial message from topic '{}': {:?}",
-                            topic,
-                            e
-                        ));
+                // The join can finish mid-fetch with no record to wake the
+                // stream, so re-check the assignment without waiting out the fetch.
+                tokio::select! {
+                    fetched = &mut fetch => match fetched {
+                        Ok(Some(Ok(_message))) => return Ok(()),
+                        Ok(Some(Err(e))) => {
+                            return Err(streamling_err!(
+                                "fetching initial message from topic '{}': {:?}",
+                                topic,
+                                e
+                            ));
+                        }
+                        Ok(None) => {
+                            return Err(streamling_err!(
+                                "Kafka stream ended unexpectedly (topic: {})",
+                                topic
+                            ));
+                        }
+                        Err(_) => {
+                            debug!(
+                                "initial message fetch timed out after {}s (topic: {}), no new records yet; retrying",
+                                fetch_timeout.as_secs(), topic
+                            );
+                            break;
+                        }
+                    },
+                    _ = sleep(Duration::from_millis(100)) => {}
+                    res = shutdown.changed() => {
+                        if res.is_err() {
+                            // Watch sender dropped (cannot happen for the
+                            // process-global signal): treat as shutdown rather
+                            // than spinning on a closed channel.
+                            return Err(streamling_retriable_err!(
+                                "Kafka source startup for topic '{}' cancelled by shutdown",
+                                topic
+                            ));
+                        }
+                        // Flag flipped: loop back — the borrow check at the top
+                        // returns the cancellation error.
                     }
-                    Ok(None) => {
-                        return Err(streamling_err!(
-                            "Kafka stream ended unexpectedly (topic: {})",
-                            topic
-                        ));
-                    }
-                    Err(_) => {
-                        debug!(
-                            "initial message fetch timed out after {}s (topic: {}), no new records yet; retrying",
-                            fetch_timeout_sec, topic
-                        );
-                    }
-                },
-                res = shutdown.changed() => {
-                    if res.is_err() {
-                        // Watch sender dropped (cannot happen for the
-                        // process-global signal): treat as shutdown rather
-                        // than spinning on a closed channel.
-                        return Err(streamling_retriable_err!(
-                            "Kafka source startup for topic '{}' cancelled by shutdown",
-                            topic
-                        ));
-                    }
-                    // Flag flipped: loop back — the borrow check at the top
-                    // returns the cancellation error.
                 }
             }
         }
@@ -1913,21 +2028,8 @@ impl ExecutionPlan for KafkaSourceExec {
                 .wait_input(Self::wait_for_initial_assignment_or_message(&consumer, &topic))
                 .await
             {
-                // A shutdown requested while this instance was still starting
-                // (e.g. the record-limit stop path firing off a sibling
-                // instance's records) is a graceful stop, not a pipeline
-                // failure: this instance consumed nothing, so ending its
-                // stream empty is exact — there is no tail to lose. Letting
-                // the cancellation error propagate instead fails the sink
-                // future and turns a requested drain into exit 1.
-                if *streamling_core::shutdown::subscribe().borrow() || *shutdown_rx.borrow() {
-                    info!(
-                        "Kafka source '{}': shutdown requested during startup; stopping before first assignment",
-                        reference_name
-                    );
-                    unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, checkpoint_subscriber_id);
-                    consumer.unsubscribe();
-                    consumer.forget();
+                if Self::shutdown_requested_during_startup(&shutdown_rx) {
+                    Self::stop_before_first_record(consumer, &reference_name, checkpoint_subscriber_id);
                     return Ok(());
                 }
                 return Err(e.into());
@@ -1942,7 +2044,7 @@ impl ExecutionPlan for KafkaSourceExec {
                 kafka_topic_partition_list,
             ).await;
 
-            if kafka_topic_partition_list_to_seek.count() > 0 {
+            let partitions_to_seek = if kafka_topic_partition_list_to_seek.count() > 0 {
                 // One info! summary so the multi-partition case doesn't dump
                 // N info! lines on startup; per-partition targets stay at
                 // debug! since this fires once per pipeline lifetime.
@@ -1960,22 +2062,9 @@ impl ExecutionPlan for KafkaSourceExec {
                     );
                 }
 
-                let seek_result = consumer
-                    // batch seek for performance
-                    .seek_partitions(kafka_topic_partition_list_to_seek.clone(), Timeout::After(Duration::from_secs(CONSUMER_SEEK_TIMEOUT_SEC)))
-                    .streamling_with_context(|| format!("failed to seek partitions from state (topic: {})", topic))?;
-
-                trace!("Seek result: {:?}", seek_result);
-
-                for topic_partition in seek_result.elements() {
-                    if topic_partition.error().is_err() {
-                        error!("Failed to seek to partition: {:?}", topic_partition.error());
-                        return Err(streamling_err!("{}", topic_partition.error().unwrap_err()).into());
-                    }
-                }
-
-                // if the seek was successful, we assume the offsets from the state were committed
-                committed_offsets = Some(kafka_topic_partition_list_to_seek);
+                // if the seek succeeds, the offsets from the state were committed
+                committed_offsets = Some(kafka_topic_partition_list_to_seek.clone());
+                kafka_topic_partition_list_to_seek
             } else {
                 // No offsets found in the state backend, so we need to seek to the configured
                 // starting position (earliest/latest) for all assigned partitions
@@ -1997,31 +2086,20 @@ impl ExecutionPlan for KafkaSourceExec {
                 assignment
                     .set_all_offsets(target_offset)
                     .streamling_with_context(|| format!("failed to set offsets to {:?} (topic: {})", target_offset, topic))?;
+                assignment
+            };
 
-                let seek_result = consumer
-                    .seek_partitions(assignment, Timeout::After(Duration::from_secs(CONSUMER_SEEK_TIMEOUT_SEC)))
-                    .streamling_with_context(|| format!("failed to seek partitions to {:?} (topic: {})", target_offset, topic))?;
-
-                let mut seek_count = 0usize;
-                for topic_partition in seek_result.elements() {
-                    if topic_partition.error().is_err() {
-                        error!("Failed to seek to partition: {:?}", topic_partition.error());
-                        return Err(streamling_err!("{}", topic_partition.error().unwrap_err()).into());
-                    }
-                    seek_count += 1;
-                    // Per-partition seek confirmation, kept at debug! since
-                    // this fires once per pipeline lifetime.
-                    debug!(
-                        "Seeked to topic: {}, partition: {}, offset: {:?}",
-                        topic_partition.topic(),
-                        topic_partition.partition(),
-                        topic_partition.offset()
-                    );
+            let shutdown = streamling_core::shutdown::subscribe();
+            if let Err(e) = task_wait
+                .wait_input(Self::seek_partitions_once_started(&consumer, partitions_to_seek, &topic, shutdown))
+                .await
+            {
+                if Self::shutdown_requested_during_startup(&shutdown_rx) {
+                    Self::stop_before_first_record(consumer, &reference_name, checkpoint_subscriber_id);
+                    return Ok(());
                 }
-                debug!(
-                    "Seeked {} partitions of topic '{}' to start_at={:?}",
-                    seek_count, topic, target_offset
-                );
+                error!("{}", e);
+                return Err(e.into());
             }
 
             // now, enter the main loop and start processing messages
@@ -4126,12 +4204,46 @@ mod tests {
         assert!(producer.context().check_error().is_err());
     }
 
+    /// Counts the startup wait's fetch-timeout retry events.
+    struct FetchRetryEvents(Arc<AtomicU64>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for FetchRetryEvents {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct IsRetry(bool);
+            impl tracing::field::Visit for IsRetry {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+                    if field.name() == "message" {
+                        self.0 |= format!("{value:?}").contains("initial message fetch timed out");
+                    }
+                }
+            }
+            let mut is_retry = IsRetry(false);
+            event.record(&mut is_retry);
+            if is_retry.0 {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Regression: the pre-consume startup
     /// wait looped forever with no shutdown observation — a SIGTERM during a
     /// broker outage or stuck rebalance at startup had no effect because the
-    /// consume loop's shutdown handling hadn't been reached yet.
+    /// consume loop's shutdown handling hadn't been reached yet. Shutdown is
+    /// sent only after two fetch timeouts, proving they retry rather than fail
+    /// startup.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn startup_wait_cancels_on_shutdown() {
+    async fn startup_wait_retries_fetch_timeouts_until_shutdown() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let retries = Arc::new(AtomicU64::new(0));
+        // The wait runs on this thread, so a thread-local subscriber sees its events.
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(FetchRetryEvents(retries.clone())),
+        );
+
         // A black-hole "broker": accepts TCP connections and never answers.
         // (A refused port would surface a BrokerTransportFailure on the
         // stream and error out; the hang mode is a broker that just never
@@ -4155,9 +4267,14 @@ mod tests {
         let (tx, rx) = tokio::sync::watch::channel(false);
         // Test-only helper task; the disallowed-methods lint targets production code.
         #[allow(clippy::disallowed_methods)]
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let _ = tx.send(true);
+        tokio::spawn({
+            let retries = retries.clone();
+            async move {
+                while retries.load(Ordering::Relaxed) < 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let _ = tx.send(true);
+            }
         });
 
         let result = tokio::time::timeout(
@@ -4165,12 +4282,201 @@ mod tests {
             KafkaSourceExec::wait_for_initial_assignment_or_message_cancellable(
                 &consumer,
                 "startup-cancel-topic",
+                Duration::from_millis(100),
                 rx,
             ),
         )
         .await
-        .expect("shutdown must cancel the startup wait promptly");
+        .expect("two fetch timeouts must retry, then shutdown must cancel the wait");
         let err = result.expect_err("cancelled startup must error");
+        assert!(err.to_string().contains("cancelled by shutdown"), "{err}");
+        assert!(retries.load(Ordering::Relaxed) >= 2);
+    }
+
+    /// Regression: on an idle topic the startup wait checked the assignment
+    /// only before each fetch, so a group join that finished mid-fetch went
+    /// unseen until the full fetch timeout elapsed. The maximal fetch timeout
+    /// also proves the configured value cannot overflow the timer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_wait_returns_on_assignment_without_message() {
+        let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock cluster");
+        cluster
+            .create_topic("idle-topic", 1, 1)
+            .expect("mock topic");
+        let mut config = test_kafka_config();
+        config.brokers = cluster.bootstrap_servers();
+        let consumer: StreamConsumer = KafkaCommon::build_client(&config)
+            .set("group.id", "startup-assignment-test")
+            .create()
+            .expect("consumer");
+        consumer.subscribe(&["idle-topic"]).expect("subscribe");
+
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let start = StdInstant::now();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            KafkaSourceExec::wait_for_initial_assignment_or_message_cancellable(
+                &consumer,
+                "idle-topic",
+                Duration::from_secs(u64::MAX),
+                shutdown_rx,
+            ),
+        )
+        .await
+        .expect("the wait must return once partitions are assigned, not after the fetch timeout")
+        .expect("an idle topic must not fail startup");
+        assert!(
+            !consumer
+                .assignment()
+                .expect("assignment")
+                .elements()
+                .is_empty(),
+            "returned after {:?} without an assignment",
+            start.elapsed()
+        );
+    }
+
+    /// Regression: the startup wait now returns on assignment, which can
+    /// precede the committed-offset fetch that starts each partition's fetcher;
+    /// seeking in that window failed startup with `__STATE`. The broker delay
+    /// holds the offset fetch open past the assignment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_seek_waits_for_fetcher_after_assignment() {
+        let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock cluster");
+        cluster
+            .create_topic("seek-topic", 1, 1)
+            .expect("mock topic");
+        cluster
+            .broker_round_trip_time(1, StdDuration::from_millis(500))
+            .expect("broker delay");
+        let mut config = test_kafka_config();
+        config.brokers = cluster.bootstrap_servers();
+        let consumer: StreamConsumer = KafkaCommon::build_client(&config)
+            .set("group.id", "startup-seek-test")
+            .create()
+            .expect("consumer");
+        consumer.subscribe(&["seek-topic"]).expect("subscribe");
+
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            KafkaSourceExec::wait_for_initial_assignment_or_message_cancellable(
+                &consumer,
+                "seek-topic",
+                Duration::from_secs(60),
+                shutdown_rx,
+            ),
+        )
+        .await
+        .expect("assignment")
+        .expect("startup wait");
+
+        let mut assignment = consumer.assignment().expect("assignment");
+        assignment
+            .set_all_offsets(Offset::Beginning)
+            .expect("set offsets");
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        KafkaSourceExec::seek_partitions_once_started(
+            &consumer,
+            assignment,
+            "seek-topic",
+            shutdown_rx,
+        )
+        .await
+        .expect("every partition seeks once its fetcher starts");
+    }
+
+    /// A two-partition consumer whose partition 0 starts fetching at once
+    /// (absolute offset) while partition 1 waits on a committed-offset fetch
+    /// that the broker delay holds open.
+    fn consumer_with_one_fetcher_pending(
+        cluster: &rdkafka::mocking::MockCluster<'_, rdkafka::producer::DefaultProducerContext>,
+        group_id: &str,
+    ) -> StreamConsumer {
+        cluster
+            .create_topic("mixed-topic", 2, 1)
+            .expect("mock topic");
+        cluster
+            .broker_round_trip_time(1, StdDuration::from_secs(5))
+            .expect("broker delay");
+        let mut config = test_kafka_config();
+        config.brokers = cluster.bootstrap_servers();
+        let consumer: StreamConsumer = KafkaCommon::build_client(&config)
+            .set("group.id", group_id)
+            .create()
+            .expect("consumer");
+        let mut assignment = KafkaTopicPartitionList::new();
+        assignment
+            .add_partition_offset("mixed-topic", 0, Offset::Offset(0))
+            .expect("partition 0");
+        assignment
+            .add_partition_offset("mixed-topic", 1, Offset::Stored)
+            .expect("partition 1");
+        consumer.assign(&assignment).expect("assign");
+        consumer
+    }
+
+    fn both_partitions_at_end() -> KafkaTopicPartitionList {
+        let mut tpl = KafkaTopicPartitionList::new();
+        tpl.add_partition_offset("mixed-topic", 0, Offset::End)
+            .expect("partition 0");
+        tpl.add_partition_offset("mixed-topic", 1, Offset::End)
+            .expect("partition 1");
+        tpl
+    }
+
+    /// A seek to `Offset::End` is a fresh broker lookup, so re-seeking a
+    /// partition that already seeked would skip records it fetched meanwhile:
+    /// only the partition whose fetcher has not started may be retried.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_seek_retries_only_partitions_not_started() {
+        let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock cluster");
+        let consumer = consumer_with_one_fetcher_pending(&cluster, "seek-subset-test");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let not_started = KafkaSourceExec::seek_started_partitions(
+            &consumer,
+            both_partitions_at_end(),
+            Duration::from_secs(5),
+            "mixed-topic",
+        )
+        .expect("seek attempt");
+        let retried: Vec<(i32, Offset)> = not_started
+            .elements()
+            .iter()
+            .map(|tp| (tp.partition(), tp.offset()))
+            .collect();
+        assert_eq!(retried, vec![(1, Offset::End)]);
+    }
+
+    /// The seek retry runs after the startup wait has seen the assignment, so
+    /// it must observe shutdown itself rather than retry for its whole budget.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_seek_retry_cancels_on_shutdown() {
+        let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock cluster");
+        let consumer = consumer_with_one_fetcher_pending(&cluster, "seek-shutdown-test");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        // Test-only helper task; the disallowed-methods lint targets production code.
+        #[allow(clippy::disallowed_methods)]
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = tx.send(true);
+        });
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            KafkaSourceExec::seek_partitions_once_started(
+                &consumer,
+                both_partitions_at_end(),
+                "mixed-topic",
+                rx,
+            ),
+        )
+        .await
+        .expect("shutdown must cancel the seek retry promptly")
+        .expect_err("cancelled startup must error");
         assert!(err.to_string().contains("cancelled by shutdown"), "{err}");
     }
 
