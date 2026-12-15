@@ -78,6 +78,7 @@ use streamling_core::plugin::{
 use streamling_core::side_output::SupportsSideOutputs;
 use streamling_core::sql_parse::extract_table_references_from_sql;
 use streamling_core::telemetry::recorder::{get_metrics_recorder, initialize_metrics_recorder};
+use streamling_core::telemetry::startup::{self, ProcessStartup};
 use streamling_state::{StateBackendFactories, StateOperatorBackendFactory};
 
 /// Drive a root physical plan to completion, dropping each emitted batch
@@ -797,6 +798,7 @@ pub struct Streamling {
     pub app_config: AppConfig,
     pub pipeline_topology: PipelineTopology,
     side_output_operators: Arc<RwLock<HashMap<String, Arc<dyn SupportsSideOutputs>>>>,
+    startup: ProcessStartup,
 }
 
 /// Per-sink record in the fan-in mapping. Carries the sink's reference name,
@@ -1138,7 +1140,15 @@ impl Streamling {
             app_config,
             pipeline_topology,
             side_output_operators: Arc::new(RwLock::new(HashMap::new())),
+            startup: ProcessStartup::new(std::time::Instant::now()),
         }
+    }
+
+    /// Times `total_to_execute` and the later process phases on `startup`,
+    /// which holds the process start and the phases already ended.
+    pub fn with_startup(mut self, startup: ProcessStartup) -> Self {
+        self.startup = startup;
+        self
     }
 
     /// Register a per-table side-output operator.
@@ -1170,6 +1180,7 @@ impl Streamling {
 
     pub async fn start_with(&self, dry_run: bool) -> Result<()> {
         info!("Starting Streamling...");
+        let mut process_startup = self.startup.clone();
 
         let app_config = self.app_config.clone();
         debug!("Application config: {:?}", app_config);
@@ -1257,6 +1268,7 @@ impl Streamling {
             &application_id,
         );
         initialize_metrics_recorder(metric_metadata_mapping);
+        process_startup.attach(get_metrics_recorder());
 
         let scan_sharing_registry = SharedSourceRegistry::new();
         // Shared-scan broadcast drivers spawn through this scope; they end
@@ -1286,6 +1298,7 @@ impl Streamling {
         // concurrently. Registration below mutates shared state (session
         // catalog, primary-key registry, side outputs) and is cheap, so it
         // stays sequential, in name order.
+        let build_sources_at = std::time::Instant::now();
         let mut prepared_sources = build_source_providers(
             &pipeline_topology_clone,
             &node_contexts,
@@ -1297,6 +1310,8 @@ impl Streamling {
             &checkpoint_control,
         )
         .await?;
+        process_startup.end_phase(startup::BUILD_SOURCES, build_sources_at);
+        let plan_at = std::time::Instant::now();
 
         let mut source_names: Vec<&String> = pipeline_topology_clone.sources.keys().collect();
         source_names.sort();
@@ -3243,6 +3258,7 @@ impl Streamling {
             };
             sink_futures.push(sink_future);
         }
+        process_startup.end_phase(startup::PLAN, plan_at);
 
         // Start checkpoint coordinator only if not in dry_run mode
         if !dry_run {
@@ -3322,6 +3338,8 @@ impl Streamling {
             .into_iter()
             .map(|(plugin_id, fut)| Box::pin(async move { (plugin_id, fut.await) }) as _)
             .collect();
+
+        process_startup.end_total();
 
         // Drive to completion. The terminal condition is "all sinks drained"
         // (every source ended its stream, via bounded completion or shutdown).

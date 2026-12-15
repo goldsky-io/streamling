@@ -22,6 +22,9 @@ const SERVICE_NAME_PREFIX: &str = "streamling";
 pub fn add_service_prefix(metric_name: &str) -> String {
     format!("{}_{}", SERVICE_NAME_PREFIX, metric_name)
 }
+
+/// Histogram of each startup phase's duration, tagged by `phase`.
+pub const STARTUP_PHASE_DURATION: &str = "startup_phase_duration";
 static METRICS_RECORDER_INSTANCE: Lazy<Mutex<Option<Arc<MetricsRecorder>>>> =
     Lazy::new(|| Mutex::new(None));
 
@@ -638,6 +641,33 @@ impl MetricsRecorder {
                 metadata_id, name
             );
         }
+    }
+
+    /// Records the duration of a process-wide startup `phase`, one that belongs
+    /// to no node.
+    pub fn record_startup_phase(&self, phase: &str, duration: Duration) {
+        let tags = HashMap::from([
+            (String::from("phase"), phase.to_string()),
+            (
+                String::from("service_instance_id"),
+                self.service_instance_id.clone(),
+            ),
+        ]);
+        let metric_value = MetricValue::Time {
+            name: STARTUP_PHASE_DURATION.into(),
+            time: create_time_from_duration(duration),
+        };
+        self.record_metric_data(MetricData::new_with_owned_tags(vec![metric_value], tags));
+    }
+
+    /// Records the duration of startup `phase` of node `metadata_id`.
+    pub fn record_node_startup_phase(&self, phase: &str, duration: Duration, metadata_id: &str) {
+        self.record_time_w_tags(
+            STARTUP_PHASE_DURATION,
+            duration,
+            vec![("phase", phase)],
+            metadata_id,
+        );
     }
 
     /// Resolve a [`BoundHistogram`] handle for hot-path emission.
@@ -1442,6 +1472,17 @@ fn build_metrics_recorder(
             )
             .build(),
     );
+    histogram_registry.insert(
+        String::from(STARTUP_PHASE_DURATION),
+        meter
+            .u64_histogram(add_service_prefix(STARTUP_PHASE_DURATION))
+            .with_description(
+                "Duration of each startup phase of the process or of a source, tagged by phase, milliseconds",
+            )
+            .with_unit("ms")
+            .with_boundaries(DURATION_MS_BOUNDARIES.to_vec())
+            .build(),
+    );
     let mut metric_metadata_tags_registry = HashMap::new();
     // caching tags for each metric metadata so that we don't have to compute them everytime metric is recorded
     for (metric_metadata_id, metric_metadata) in metric_metadata_registry.clone() {
@@ -2016,6 +2057,40 @@ pub(crate) mod test_support {
             }
         }
         (sum, count)
+    }
+
+    /// Observations of the `streamling_startup_phase_duration` histogram with
+    /// tag `phase`, on node `id` (`None`: on no node).
+    pub(crate) fn startup_phase_samples(phase: &str, id: Option<&str>) -> u64 {
+        let mut rm = ResourceMetrics::default();
+        harness()
+            .reader
+            .collect(&mut rm)
+            .expect("collect metrics from manual reader");
+        let mut count = 0u64;
+        for scope in rm.scope_metrics() {
+            for metric in scope.metrics() {
+                if metric.name() != "streamling_startup_phase_duration" {
+                    continue;
+                }
+                let AggregatedMetrics::U64(MetricData::Histogram(hist)) = metric.data() else {
+                    continue;
+                };
+                for dp in hist.data_points() {
+                    let phase_ok = dp
+                        .attributes()
+                        .any(|kv| kv.key.as_str() == "phase" && &*kv.value.as_str() == phase);
+                    let dp_id = dp
+                        .attributes()
+                        .find(|kv| kv.key.as_str() == "id")
+                        .map(|kv| kv.value.as_str().into_owned());
+                    if phase_ok && dp_id.as_deref() == id {
+                        count += dp.count();
+                    }
+                }
+            }
+        }
+        count
     }
 }
 

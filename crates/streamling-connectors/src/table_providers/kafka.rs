@@ -89,14 +89,15 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Debug, Formatter};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration as StdDuration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
 use streamling_core::operators::parallel_sink::ParallelSinkExec;
 use streamling_core::operators::wrapping::WrappingDataSink;
 use streamling_core::telemetry::arrow_bytes::batch_data_bytes;
 use streamling_core::telemetry::provider::get_reference_name_from_metric_key;
 use streamling_core::telemetry::recorder::{MetricsRecorder, SnapshotGauge, get_metrics_recorder};
+use streamling_core::telemetry::startup;
 use streamling_core::telemetry::task_wait::TaskWaitMeter;
 use streamling_core::topology::Telemetry;
 use tokio::sync::watch;
@@ -307,11 +308,21 @@ impl PartitionAssignments {
 }
 
 /// Consumer context that records the instance's partition assignment after
-/// every rebalance.
+/// every rebalance, and when it first owned a partition.
 struct AssignmentTrackingContext {
     instance: usize,
     topic: String,
     assignments: PartitionAssignments,
+    first_assigned_at: Arc<OnceLock<StdInstant>>,
+}
+
+impl AssignmentTrackingContext {
+    fn record_assignment(&self, partitions: BTreeSet<i32>) {
+        if !partitions.is_empty() {
+            let _ = self.first_assigned_at.set(StdInstant::now());
+        }
+        self.assignments.set(self.instance, partitions);
+    }
 }
 
 impl ClientContext for AssignmentTrackingContext {}
@@ -321,8 +332,7 @@ impl ConsumerContext for AssignmentTrackingContext {
         // The default `rebalance` has already (un)assigned synchronously, so
         // `assignment()` reflects this rebalance for eager and cooperative alike.
         match base_consumer.assignment() {
-            Ok(assignment) => self.assignments.set(
-                self.instance,
+            Ok(assignment) => self.record_assignment(
                 assignment
                     .elements_for_topic(&self.topic)
                     .iter()
@@ -1493,6 +1503,20 @@ fn block_in_place_if_multi_thread<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// `(kafka_assignment, kafka_assignment_wait)`: `subscribe` to the first
+/// assignment, then the first assignment to `waited_until`. Contiguous, so an
+/// unstamped first assignment leaves the whole span in `kafka_assignment`.
+fn assignment_phases(
+    subscribed_at: StdInstant,
+    first_assigned_at: Option<StdInstant>,
+    waited_until: StdInstant,
+) -> (StdDuration, StdDuration) {
+    let assigned_at = first_assigned_at
+        .unwrap_or(waited_until)
+        .clamp(subscribed_at, waited_until);
+    (assigned_at - subscribed_at, waited_until - assigned_at)
+}
+
 /// Max known lag over an instance's own partitions; `Some(0)` when it owns
 /// none (nothing to consume), `None` when no owned partition's lag is known.
 fn own_max_lag(lags: &BTreeMap<i32, i64>, own: &BTreeSet<i32>) -> Option<i64> {
@@ -1844,6 +1868,9 @@ impl ExecutionPlan for KafkaSourceExec {
         // broker hands each a disjoint slice of the topic's Kafka partitions.
         // Checkpoint state is keyed by (topic, kafka partition) and seeks are
         // scoped to this instance's assignment, so instances never collide.
+        // Stamped in the rebalance callback, not when the startup wait notices
+        // it: the gap between them is `kafka_assignment_wait`.
+        let first_assigned_at = Arc::new(OnceLock::new());
         let consumer = SafeKafkaConsumer::new(Self::create_consumer(
             &self.kafka_config,
             &self.start_at,
@@ -1854,8 +1881,10 @@ impl ExecutionPlan for KafkaSourceExec {
                 instance: partition,
                 topic: self.topic.clone(),
                 assignments: self.assignments.clone(),
+                first_assigned_at: first_assigned_at.clone(),
             },
         ));
+        let subscribed_at = StdInstant::now();
         consumer
             .subscribe(&[&*self.topic])
             .streamling_with_context(|| format!("failed to subscribe to topic '{}'", self.topic))?;
@@ -2038,12 +2067,34 @@ impl ExecutionPlan for KafkaSourceExec {
             // A blocking call to wait for the assignment to finish
             let kafka_topic_partition_list =
                 task_wait.wait_input(Self::wait_for_assignment(&consumer)).await?;
+            let state_read_at = StdInstant::now();
+            let (assignment, assignment_wait) = assignment_phases(
+                subscribed_at,
+                first_assigned_at.get().copied(),
+                state_read_at,
+            );
+            metrics_recorder.record_node_startup_phase(
+                startup::KAFKA_ASSIGNMENT,
+                assignment,
+                &metric_metadata_id,
+            );
+            metrics_recorder.record_node_startup_phase(
+                startup::KAFKA_ASSIGNMENT_WAIT,
+                assignment_wait,
+                &metric_metadata_id,
+            );
             let kafka_topic_partition_list_to_seek = Self::find_offsets_in_state_backend(
                 state_backend.clone(),
                 reference_name.clone(),
                 kafka_topic_partition_list,
             ).await;
+            metrics_recorder.record_node_startup_phase(
+                startup::KAFKA_STATE_READ,
+                state_read_at.elapsed(),
+                &metric_metadata_id,
+            );
 
+            let seek_at = StdInstant::now();
             let partitions_to_seek = if kafka_topic_partition_list_to_seek.count() > 0 {
                 // One info! summary so the multi-partition case doesn't dump
                 // N info! lines on startup; per-partition targets stay at
@@ -2101,6 +2152,11 @@ impl ExecutionPlan for KafkaSourceExec {
                 error!("{}", e);
                 return Err(e.into());
             }
+            metrics_recorder.record_node_startup_phase(
+                startup::KAFKA_SEEK,
+                seek_at.elapsed(),
+                &metric_metadata_id,
+            );
 
             // now, enter the main loop and start processing messages
             let metrics_recorder = get_metrics_recorder().clone();
@@ -4792,6 +4848,48 @@ mod tests {
         // A rebalance replaces an instance's assignment, it never accumulates.
         assignments.set(0, [1].into());
         assert_eq!(assignments.owned(), [1, 2].into());
+    }
+
+    /// `kafka_assignment` ends when the instance first owns a partition: an
+    /// empty rebalance does not stamp it, and a later one does not move it.
+    #[test]
+    fn first_assignment_is_stamped_once_and_only_when_nonempty() {
+        let context = AssignmentTrackingContext {
+            instance: 0,
+            topic: "t".to_string(),
+            assignments: PartitionAssignments::default(),
+            first_assigned_at: Arc::default(),
+        };
+        context.record_assignment(BTreeSet::new());
+        assert!(context.first_assigned_at.get().is_none());
+
+        context.record_assignment([0].into());
+        let first = *context.first_assigned_at.get().expect("stamped");
+        std::thread::sleep(StdDuration::from_millis(2));
+        context.record_assignment([0, 1].into());
+        assert_eq!(context.first_assigned_at.get(), Some(&first));
+        assert_eq!(context.assignments.owned(), [0, 1].into());
+    }
+
+    /// The two assignment phases split `subscribe` to the end of the startup
+    /// wait at the first assignment, with no gap or overlap.
+    #[test]
+    fn assignment_phases_are_contiguous() {
+        let subscribed_at = StdInstant::now();
+        let assigned_at = subscribed_at + StdDuration::from_millis(170);
+        let waited_until = subscribed_at + StdDuration::from_millis(19_760);
+        assert_eq!(
+            assignment_phases(subscribed_at, Some(assigned_at), waited_until),
+            (
+                StdDuration::from_millis(170),
+                StdDuration::from_millis(19_590)
+            )
+        );
+        // Unstamped: the whole span is the assignment, nothing is counted twice.
+        assert_eq!(
+            assignment_phases(subscribed_at, None, waited_until),
+            (StdDuration::from_millis(19_760), StdDuration::ZERO)
+        );
     }
 }
 

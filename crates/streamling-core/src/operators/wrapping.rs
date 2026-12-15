@@ -10,6 +10,7 @@ use crate::side_output::{SourceSideOutput, SupportsSideOutputs};
 use crate::telemetry::EventTimeReader;
 use crate::telemetry::node_time::{BankedCount, NodeTime, OwnWork};
 use crate::telemetry::recorder::{MetricsRecorder, get_metrics_recorder};
+use crate::telemetry::startup;
 use crate::telemetry::task_wait::TaskWaitMeter;
 use crate::telemetry::types::RowCountMeasurementType;
 use crate::telemetry::wake_timed::WakeTimed;
@@ -811,6 +812,11 @@ impl ExecutionPlan for WrappingExec {
                 downstream_id,
             )
         };
+        // A hybrid source's inner phases share its reserved meter; only the
+        // hybrid node's own wrapper times its first batch.
+        let mut first_batch_from = (matches!(role, WrappingRole::SourceInput { .. })
+            && TaskWaitMeter::reserved(&context).is_none())
+        .then(Instant::now);
         let (inner_context, task_wait, blocked_time) = match TaskWaitMeter::reserved(&context) {
             Some(meter) => (context, meter, None),
             None => {
@@ -949,6 +955,13 @@ impl ExecutionPlan for WrappingExec {
 
                 match batch_result {
                     Ok(batch) => {
+                        if batch.num_rows() > 0 && let Some(started) = first_batch_from.take() {
+                            metrics_recorder.record_node_startup_phase(
+                                startup::FIRST_BATCH,
+                                started.elapsed(),
+                                &metric_metadata_id,
+                            );
+                        }
                         if let Some(wrapper_busy) = &wrapper_busy {
                             wrapper_busy.open();
                         }
@@ -2434,6 +2447,66 @@ mod tests {
                 blocked >= 10,
                 expect_blocked,
                 "{role:?} recorded blocked={blocked}ms"
+            );
+        }
+    }
+
+    /// A source's `SourceInput` wrapper records `first_batch` once, at its
+    /// first batch with rows; later batches and other wrappers record none.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // see note on wrapping_exec_emits_starved_when_input_is_slow
+    async fn source_records_first_batch_once() {
+        use crate::telemetry::recorder::test_support;
+
+        let _guard = test_support::TEST_LOCK.lock().unwrap();
+        for (role, node_id, expected) in [
+            (
+                WrappingRole::SourceInput {
+                    input_rows_id: None,
+                },
+                "first_batch_source_input",
+                1,
+            ),
+            (WrappingRole::SourceOutput, "first_batch_source_output", 0),
+            (WrappingRole::Node, "first_batch_node", 0),
+        ] {
+            test_support::init_recorder_with_node(node_id);
+            let mem_table = MemTable::try_new(
+                test_schema(),
+                vec![vec![
+                    RecordBatch::new_empty(test_schema()),
+                    test_batch(),
+                    test_batch(),
+                    test_batch(),
+                ]],
+            )
+            .unwrap();
+            let ctx = SessionContext::new();
+            let source_exec = mem_table.scan(&ctx.state(), None, &[], None).await.unwrap();
+            let wrapping = Arc::new(
+                WrappingExec::new(source_exec, node_id.to_string(), vec![], vec![], None)
+                    .with_role(role.clone()),
+            );
+            let recorded =
+                || test_support::startup_phase_samples(startup::FIRST_BATCH, Some(node_id));
+            let mut stream = wrapping.execute(0, ctx.task_ctx()).unwrap();
+            let empty = stream.next().await.unwrap().expect("batch must be Ok");
+            assert_eq!(empty.num_rows(), 0);
+            assert_eq!(
+                recorded(),
+                0,
+                "{role:?}: an empty batch is not the first batch"
+            );
+            let first = stream.next().await.unwrap().expect("batch must be Ok");
+            assert!(first.num_rows() > 0);
+            assert_eq!(recorded(), expected, "{role:?}: first batch with rows");
+            while let Some(batch) = stream.next().await {
+                batch.expect("batch must be Ok");
+            }
+            assert_eq!(
+                recorded(),
+                expected,
+                "{role:?}: later batches record nothing"
             );
         }
     }
