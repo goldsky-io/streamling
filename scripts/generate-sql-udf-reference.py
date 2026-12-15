@@ -438,7 +438,7 @@ def decimal_aggregates():
     path = SOURCE / "decimal_arb_aggregates.rs"
     text = path.read_text()
     manager = rust_block(SESSION.read_text(), r"^impl SessionManager \{")
-    session = rust_block(manager, r"\bpub fn new\(")
+    session = rust_block(manager, r"\bfn new_inner\(")
     calls = re.findall(r"ctx\.register_udaf\((\w+)::(\w+)\(\)\);", session)
     if len(calls) != session.count("ctx.register_udaf("):
         raise ValueError("Unrecognized decimal_arb aggregate registration")
