@@ -62,6 +62,7 @@ use streamling_core::telemetry::provider::{
 };
 
 pub mod error_format;
+pub mod plugin_manager;
 mod topology_sort;
 pub mod validate;
 use streamling_core::plugin::operator::PluginNode;

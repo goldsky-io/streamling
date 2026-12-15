@@ -25,6 +25,7 @@ use datafusion::physical_expr::{PhysicalExpr, create_physical_expr};
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use datafusion::scalar::ScalarValue;
 use datafusion::sql::sqlparser::ast::ExprWithAlias as SQLExprWithAlias;
+use std::collections::HashSet;
 use std::sync::Arc;
 use streamling_common::functions::decimal_arb_aggregates::{
     DecimalArbArrayAggUdaf, DecimalArbAvgUdaf, DecimalArbExtremeUdaf, DecimalArbSumUdaf,
@@ -140,6 +141,22 @@ impl SessionManager {
         dynamic_table_registry: DynamicTableRegistry,
         max_declared_parallelism: usize,
     ) -> Result<Self> {
+        Self::new_inner(
+            batch_size,
+            internal_buffer_size,
+            dynamic_table_registry,
+            max_declared_parallelism,
+            true,
+        )
+    }
+
+    fn new_inner(
+        batch_size: u64,
+        internal_buffer_size: u32,
+        dynamic_table_registry: DynamicTableRegistry,
+        max_declared_parallelism: usize,
+        include_plugin_udfs: bool,
+    ) -> Result<Self> {
         // DataFusion defaults `target_partitions` to the CPU count. A pipeline
         // that declares more parallelism than that must still get the streams it
         // asked for, or the same YAML would behave differently per machine, so
@@ -253,9 +270,44 @@ impl SessionManager {
         // rule could rewrite the Between/InList node.
         ctx.register_function_rewrite(Arc::new(DecimalArbExprRewrite::new()))?;
 
-        crate::plugin::udf::register_plugin_udfs(&ctx);
+        if include_plugin_udfs {
+            crate::plugin::udf::register_plugin_udfs(&ctx);
+        }
 
         Ok(SessionManager { ctx })
+    }
+
+    /// Returns the set of lowercased DataFusion and Streamling built-in SQL
+    /// function names and aliases (excluding plugin-registered UDFs).
+    pub(crate) fn builtin_sql_function_names() -> Result<HashSet<String>> {
+        let sm = Self::new_inner(1024, 10, DynamicTableRegistry::new(), 1, false)?;
+        let state = sm.ctx.state();
+        let mut names = HashSet::new();
+        for (name, udf) in state.scalar_functions() {
+            names.insert(name.to_ascii_lowercase());
+            for alias in udf.aliases() {
+                names.insert(alias.to_ascii_lowercase());
+            }
+        }
+        for (name, udaf) in state.aggregate_functions() {
+            names.insert(name.to_ascii_lowercase());
+            for alias in udaf.aliases() {
+                names.insert(alias.to_ascii_lowercase());
+            }
+        }
+        for (name, udwf) in state.window_functions() {
+            names.insert(name.to_ascii_lowercase());
+            for alias in udwf.aliases() {
+                names.insert(alias.to_ascii_lowercase());
+            }
+        }
+        for (name, hof) in state.higher_order_functions() {
+            names.insert(name.to_ascii_lowercase());
+            for alias in hof.aliases() {
+                names.insert(alias.to_ascii_lowercase());
+            }
+        }
+        Ok(names)
     }
 
     /// Registers a table with the given name and provider in the default catalog and the default OR custom schema.
@@ -1283,6 +1335,24 @@ mod tests {
                 formatter.value(0).to_string(),
                 expected_val,
                 "wrong result for `{sql}`"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_sql_function_names_includes_builtins_and_streamling_udfs() {
+        let names = SessionManager::builtin_sql_function_names().unwrap();
+        for expected in [
+            "lower",
+            "coalesce",
+            "sum",
+            "mean",
+            "_gs_zip_arrays",
+            "split_index",
+        ] {
+            assert!(
+                names.contains(expected),
+                "expected built-in SQL function `{expected}` to be tracked"
             );
         }
     }

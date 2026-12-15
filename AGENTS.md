@@ -207,7 +207,7 @@ Blocked attribution is stamped by the `DownstreamAttributionRule` physical-optim
 
 | `phase` | Labels | From | To |
 |---------|--------|------|----|
-| `plugin_load` | none | `load_and_initialize_plugins` starts | it returns |
+| `plugin_load` | none | plugin manifest resolution (when `plugin.manifest` is set) starts | `load_and_initialize_plugins_with_manifest` returns |
 | `build_sources` | none | `build_source_providers` starts | every source provider is built |
 | `plan` | none | source registration starts | every sink's physical plan is built |
 | `total_to_execute` | none | `main` starts | the sink futures start to be driven |

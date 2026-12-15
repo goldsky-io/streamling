@@ -66,5 +66,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
-# Tests use the library, so dev-dependencies are minimal
+flate2 = "1.0"
+tar = "0.4"
+sha2 = "0.10"
+base64 = "0.22.1"
 
