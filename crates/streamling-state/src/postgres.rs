@@ -25,7 +25,7 @@ use sqlx::pool::PoolOptions;
 use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::query::Query;
 use sqlx::types::Json;
-use sqlx::{PgPool, Postgres, Row};
+use sqlx::{Connection, PgConnection, PgPool, Postgres, Row};
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,6 +58,35 @@ const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(60);
 
 const IDENTIFIER_PATTERN: &str = r"^[A-Za-z_][A-Za-z0-9_]*$";
 
+/// Pool options shared by every Postgres state pool.
+///
+/// sqlx's `test_before_acquire` ping has no bound of its own: on an idle
+/// connection whose peer died silently it uses the whole `acquire_timeout`,
+/// and the acquire fails with `PoolTimedOut` without trying another
+/// connection. The ping here gets a tenth of the acquire timeout, then the
+/// same acquire opens a fresh connection. A tenth, because one caller pays
+/// the bound once per dead idle connection: a full default pool of 20 costs
+/// it 10 s, inside the 20 s shutdown budget. sqlx's ping on release stays
+/// unbounded: it runs on a spawned task and holds only a pool slot.
+fn pool_options(max_connections: u32, acquire_timeout: Duration) -> PoolOptions<Postgres> {
+    let ping_timeout = acquire_timeout / 10;
+    PoolOptions::default()
+        .max_connections(max_connections)
+        .acquire_timeout(acquire_timeout)
+        .test_before_acquire(false)
+        .before_acquire(move |conn: &mut PgConnection, _meta| {
+            Box::pin(async move {
+                match tokio::time::timeout(ping_timeout, conn.ping()).await {
+                    Ok(result) => result.map(|()| true),
+                    Err(_elapsed) => Err(sqlx::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("ping on idle connection did not return within {ping_timeout:?}"),
+                    ))),
+                }
+            })
+        })
+}
+
 pub struct PostgresStateOperatorBackendFactory {
     pool: Arc<PgPool>,
     state_schema_name: String,
@@ -86,22 +115,20 @@ impl PostgresStateOperatorBackendFactory {
             .map_err(|e| panic!("Invalid table name: {}", e))
             .unwrap();
 
-        let pool_options: PoolOptions<Postgres> = PoolOptions::default()
-            .max_connections(max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS))
-            .min_connections(1)
-            .acquire_timeout(acquire_timeout.unwrap_or(DEFAULT_ACQUIRE_TIMEOUT))
-            .test_before_acquire(true);
-
-        let pool = pool_options
-            .connect(connection_url.as_str())
-            .await
-            .map_err(|e| {
-                StateBackendError::with_source(
-                    StateBackendErrorKind::Connection,
-                    "failed to connect to Postgres",
-                    e,
-                )
-            })?;
+        let pool = pool_options(
+            max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS),
+            acquire_timeout.unwrap_or(DEFAULT_ACQUIRE_TIMEOUT),
+        )
+        .min_connections(1)
+        .connect(connection_url.as_str())
+        .await
+        .map_err(|e| {
+            StateBackendError::with_source(
+                StateBackendErrorKind::Connection,
+                "failed to connect to Postgres",
+                e,
+            )
+        })?;
         let pool = Arc::new(pool);
 
         Self::initialize(
@@ -438,15 +465,32 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    /// Minimal fake PostgreSQL server (same as streamling-core's `pg.rs`
-    /// test helper): completes the startup handshake, then never responds to
-    /// anything else while still reading the client's bytes. This models a
-    /// peer that died silently mid-connection.
-    async fn spawn_silent_postgres() -> (SocketAddr, Arc<AtomicUsize>) {
+    /// Minimal fake PostgreSQL server: completes the startup handshake and
+    /// answers the extended-protocol messages a state statement sends, so a
+    /// write succeeds. Connections numbered up to `silent_through` (1-based
+    /// accept order) keep reading the client's bytes but never reply, which
+    /// models a peer that died silently mid-connection.
+    struct FakePostgres {
+        addr: SocketAddr,
+        connections: Arc<AtomicUsize>,
+        silent_through: Arc<AtomicUsize>,
+    }
+
+    impl FakePostgres {
+        /// Every connection accepted so far stops replying; later ones work.
+        fn silence_open_connections(&self) {
+            self.silent_through
+                .store(self.connections.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+    }
+
+    async fn spawn_fake_postgres(silent_through: usize) -> FakePostgres {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
         let connections = Arc::new(AtomicUsize::new(0));
+        let silent_through = Arc::new(AtomicUsize::new(silent_through));
         let accepted = connections.clone();
+        let silent = silent_through.clone();
 
         // Sanctioned: test-only fake server; dies with the test runtime.
         #[allow(clippy::disallowed_methods)]
@@ -455,7 +499,8 @@ mod tests {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     break;
                 };
-                accepted.fetch_add(1, Ordering::SeqCst);
+                let id = accepted.fetch_add(1, Ordering::SeqCst) + 1;
+                let silent = silent.clone();
 
                 #[allow(clippy::disallowed_methods)]
                 tokio::spawn(async move {
@@ -497,39 +542,136 @@ mod tests {
                         return;
                     }
 
-                    // Handshake complete. Play dead: keep draining client bytes
-                    // so writes succeed, but never send another byte back.
-                    let mut sink_buf = [0u8; 4096];
-                    while socket
-                        .read(&mut sink_buf)
-                        .await
-                        .map(|n| n > 0)
-                        .unwrap_or(false)
-                    {}
+                    // Handshake complete. Read one frontend message at a time
+                    // (type byte, then a length that counts itself).
+                    loop {
+                        let mut header = [0u8; 5];
+                        if socket.read_exact(&mut header).await.is_err() {
+                            return;
+                        }
+                        let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+                        let mut body = vec![0u8; (len as usize).saturating_sub(4)];
+                        if socket.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        if id <= silent.load(Ordering::SeqCst) {
+                            continue;
+                        }
+
+                        let mut reply: Vec<u8> = Vec::new();
+                        match header[0] {
+                            // Parse -> ParseComplete
+                            b'P' => reply.extend([b'1', 0, 0, 0, 4]),
+                            // Describe -> ParameterDescription (text, text, jsonb) + NoData
+                            b'D' => {
+                                reply.extend([b't', 0, 0, 0, 18, 0, 3]);
+                                for oid in [25u32, 25, 3802] {
+                                    reply.extend(oid.to_be_bytes());
+                                }
+                                reply.extend([b'n', 0, 0, 0, 4]);
+                            }
+                            // Bind -> BindComplete
+                            b'B' => reply.extend([b'2', 0, 0, 0, 4]),
+                            // Execute -> CommandComplete
+                            b'E' => {
+                                let tag = b"INSERT 0 1\0";
+                                reply.push(b'C');
+                                reply.extend((4 + tag.len() as u32).to_be_bytes());
+                                reply.extend(tag);
+                            }
+                            // Close -> CloseComplete
+                            b'C' => reply.extend([b'3', 0, 0, 0, 4]),
+                            // Sync -> ReadyForQuery (idle)
+                            b'S' => reply.extend([b'Z', 0, 0, 0, 5, b'I']),
+                            // Terminate
+                            b'X' => return,
+                            _ => {}
+                        }
+                        if socket.write_all(&reply).await.is_err() {
+                            return;
+                        }
+                    }
                 });
             }
         });
 
-        (addr, connections)
+        FakePostgres {
+            addr,
+            connections,
+            silent_through,
+        }
     }
 
-    fn backend_against(addr: SocketAddr, bound: Duration) -> PostgresStateOperatorBackend {
+    /// A server on which every connection is silent after the handshake.
+    async fn spawn_silent_postgres() -> (SocketAddr, Arc<AtomicUsize>) {
+        let server = spawn_fake_postgres(usize::MAX).await;
+        (server.addr, server.connections)
+    }
+
+    fn pool_against(addr: SocketAddr) -> Arc<PgPool> {
         let url = format!(
             "postgres://user@{}:{}/db?sslmode=disable",
             addr.ip(),
             addr.port()
         );
-        let pool = PoolOptions::<Postgres>::new()
-            .max_connections(2)
-            .acquire_timeout(Duration::from_secs(5))
-            .connect_lazy(&url)
-            .expect("lazy pool");
-        PostgresStateOperatorBackend::new(
-            Arc::new(pool),
-            "streamling.state".to_string(),
-            "test_ns",
-            bound,
+        Arc::new(
+            pool_options(2, Duration::from_secs(2))
+                .connect_lazy(&url)
+                .expect("lazy pool"),
         )
+    }
+
+    fn backend_on(pool: Arc<PgPool>, bound: Duration) -> PostgresStateOperatorBackend {
+        PostgresStateOperatorBackend::new(pool, "streamling.state".to_string(), "test_ns", bound)
+    }
+
+    fn backend_against(addr: SocketAddr, bound: Duration) -> PostgresStateOperatorBackend {
+        backend_on(pool_against(addr), bound)
+    }
+
+    /// Reproduces the prod `PoolTimedOut` checkpoint failure: one pooled
+    /// connection dies silently while idle, so the pre-acquire ping on it
+    /// never returns and the acquire spends its whole timeout on that one
+    /// socket. The write must not fail for that: the dead connection is
+    /// discarded and the write lands on a fresh one.
+    #[tokio::test]
+    async fn a_state_write_survives_a_pooled_connection_that_died_while_idle() {
+        let server = spawn_fake_postgres(0).await;
+        let pool = pool_against(server.addr);
+        // Far above the acquire timeout, so the statement bound in `run`
+        // cannot rescue the write: only the bounded ping can.
+        let backend = backend_on(pool.clone(), Duration::from_secs(60));
+        let put = || {
+            StateOperatorBackend::<serde_json::Value>::put(
+                &backend,
+                StateKey::from("k"),
+                serde_json::json!({"v": 1}),
+            )
+        };
+
+        put().await.expect("first write on a healthy connection");
+        assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+
+        // The pool returns a connection on a spawned task; the bug needs it
+        // idle in the pool before it dies.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pool.num_idle() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the connection must return to the pool");
+        server.silence_open_connections();
+
+        tokio::time::timeout(Duration::from_secs(1), put())
+            .await
+            .expect("the dead connection must be discarded well inside the acquire timeout")
+            .expect("a write must survive one dead pooled connection");
+        assert_eq!(
+            server.connections.load(Ordering::SeqCst),
+            2,
+            "the write must land on a fresh physical connection"
+        );
     }
 
     /// Reproduces the 31-minute hang: a state write against a peer that
