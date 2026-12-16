@@ -329,13 +329,30 @@ impl SessionManager {
         &self,
         sql: String,
     ) -> Result<(LogicalPlan, String)> {
+        self.create_supported_logical_plan_with_identifier_case(sql, false)
+            .await
+    }
+
+    /// [`Self::create_supported_logical_plan`] with the SQL transform's
+    /// `preserve_identifier_case` option: when true, unquoted identifiers keep
+    /// their case and resolve case-sensitively, as in Flink SQL. Function names
+    /// are matched case-insensitively either way.
+    pub async fn create_supported_logical_plan_with_identifier_case(
+        &self,
+        sql: String,
+        preserve_identifier_case: bool,
+    ) -> Result<(LogicalPlan, String)> {
         // Pre-process SQL for bigint (casts + binary ops)
         let processed_sql_bigint = preprocess_bigint_sql(&self.ctx, &sql).await?;
-        let logical_plan = self
-            .ctx
-            .state()
-            .create_logical_plan(&processed_sql_bigint)
-            .await?;
+        let mut state = self.ctx.state();
+        if preserve_identifier_case {
+            state
+                .config_mut()
+                .options_mut()
+                .sql_parser
+                .enable_ident_normalization = false;
+        }
+        let logical_plan = state.create_logical_plan(&processed_sql_bigint).await?;
 
         // Ensure _gs_op transparently propagates through SQL projections
         let logical_plan = Self::append_gs_op_to_projection_if_missing(logical_plan);
@@ -573,11 +590,12 @@ impl SessionManager {
                             // Project all existing fields plus a default `_gs_op` column.
                             // Use a default of 'i' (Insert) to keep semantics consistent
                             // with stream ingestion defaults when op is unknown.
+                            // `col(name)` would lowercase an unquoted mixed-case name.
                             let mut exprs = input
                                 .schema()
                                 .fields()
                                 .iter()
-                                .map(|f| col(f.name()))
+                                .map(|f| Expr::Column(Column::from_name(f.name())))
                                 .collect::<Vec<_>>();
                             exprs.push(
                                 lit(ScalarValue::Utf8(Some(
@@ -761,6 +779,112 @@ mod tests {
     use super::*;
     use arrow::array::{Float64Array, Int64Array, RecordBatch};
     use arrow::datatypes::{DataType, Field, Schema};
+
+    mod identifier_case {
+        use super::*;
+        use datafusion::datasource::MemTable;
+
+        fn session() -> SessionManager {
+            let sm = SessionManager::new(8192, 10, DynamicTableRegistry::new(), 1).unwrap();
+            let table = |fields: Vec<Field>| {
+                Arc::new(MemTable::try_new(Arc::new(Schema::new(fields)), vec![vec![]]).unwrap())
+            };
+            sm.register_table(
+                "src",
+                table(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("amount", DataType::Int64, false),
+                    Field::new("blockNumber", DataType::Int64, false),
+                    Field::new(crate::data::COLUMN_NAME_OP, DataType::Utf8, false),
+                ]),
+            )
+            .unwrap();
+            sm.register_table(
+                "no_op",
+                table(vec![Field::new("id", DataType::Int64, false)]),
+            )
+            .unwrap();
+            sm
+        }
+
+        async fn columns(sql: &str, preserve_identifier_case: bool) -> Result<Vec<String>> {
+            let (plan, _) = session()
+                .create_supported_logical_plan_with_identifier_case(
+                    sql.to_string(),
+                    preserve_identifier_case,
+                )
+                .await?;
+            Ok(plan
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect())
+        }
+
+        #[tokio::test]
+        async fn an_unquoted_alias_keeps_its_case_only_with_the_option() {
+            let sql = "SELECT id, CAST(1 AS BIGINT) AS camelCase FROM src";
+            assert_eq!(
+                columns(sql, false).await.unwrap(),
+                ["id", "camelcase", "_gs_op"]
+            );
+            assert_eq!(
+                columns(sql, true).await.unwrap(),
+                ["id", "camelCase", "_gs_op"]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_quoted_alias_keeps_its_case_either_way() {
+            let sql = r#"SELECT id AS "camelCase" FROM src"#;
+            for preserve in [false, true] {
+                assert_eq!(
+                    columns(sql, preserve).await.unwrap(),
+                    ["camelCase", "_gs_op"]
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn column_references_resolve_case_sensitively_with_the_option() {
+            // A lower-case source field resolves as written.
+            assert_eq!(
+                columns("SELECT amount FROM src", true).await.unwrap(),
+                ["amount", "_gs_op"]
+            );
+            // A mixed-case source field needs no quotes, as in Flink SQL.
+            assert_eq!(
+                columns("SELECT blockNumber FROM src", true).await.unwrap(),
+                ["blockNumber", "_gs_op"]
+            );
+            assert!(columns("SELECT blockNumber FROM src", false).await.is_err());
+            // A reference in another case no longer matches, as in Flink SQL.
+            assert_eq!(
+                columns("SELECT Amount FROM src", false).await.unwrap(),
+                ["amount", "_gs_op"]
+            );
+            assert!(columns("SELECT Amount FROM src", true).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn function_names_stay_case_insensitive_with_the_option() {
+            assert_eq!(
+                columns("SELECT UPPER(CAST(id AS VARCHAR)) AS v FROM src", true)
+                    .await
+                    .unwrap(),
+                ["v", "_gs_op"]
+            );
+        }
+
+        /// The `_gs_op` a UNION branch lacks is projected over the branch's
+        /// columns by name, which must keep a mixed-case name.
+        #[tokio::test]
+        async fn a_union_branch_without_gs_op_gets_it_beside_a_mixed_case_column() {
+            let sql = "SELECT id AS camelCase FROM src UNION ALL SELECT id AS camelCase FROM no_op";
+            assert_eq!(columns(sql, true).await.unwrap(), ["camelCase", "_gs_op"]);
+        }
+    }
 
     mod source_filter {
         use super::*;

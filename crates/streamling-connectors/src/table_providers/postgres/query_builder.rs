@@ -607,6 +607,40 @@ mod tests {
         assert!(!query.contains("$1::"));
     }
 
+    /// A Mirror table has `"camelCase"` columns; every statement must quote the
+    /// name as written so Postgres does not fold it to `camelcase`.
+    #[test]
+    fn mixed_case_column_names_are_quoted_as_written() {
+        let columns = vec!["camelCase".to_string(), "blockNumber".to_string()];
+        let pk = vec!["camelCase".to_string()];
+        let update_where = BTreeMap::from([("blockNumber".to_string(), ">".to_string())]);
+        let (upsert, _) = PostgresQueryBuilder::build_upsert_query(
+            "public",
+            "t",
+            &columns,
+            &pk,
+            "update",
+            Some(&update_where),
+            "t",
+        );
+        assert_eq!(
+            upsert,
+            r#"INSERT INTO "public"."t" ("camelCase", "blockNumber") VALUES $VALUES_PLACEHOLDER
+                    ON CONFLICT ("camelCase") DO UPDATE SET "blockNumber" = EXCLUDED."blockNumber" WHERE EXCLUDED."blockNumber" > "t"."blockNumber""#
+        );
+        let delete = PostgresQueryBuilder::build_delete_query(
+            "public",
+            "t",
+            &pk,
+            1,
+            &std::collections::HashMap::new(),
+        );
+        assert_eq!(
+            delete,
+            r#"DELETE FROM "public"."t" WHERE ("camelCase") IN (($1))"#
+        );
+    }
+
     #[test]
     fn native_arrays_cast_list_columns_to_postgres_arrays() {
         use arrow_schema::{Field, Schema};

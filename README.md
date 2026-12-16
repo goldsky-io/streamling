@@ -522,6 +522,10 @@ transforms:
     primary_key: id
 ```
 
+`preserve_identifier_case: true` keeps the case of unquoted identifiers and resolves them case-sensitively, as Flink SQL
+does, for pipelines migrated from Mirror: `SELECT x AS camelCase` outputs `camelCase`, not `camelcase`, and
+`SELECT Amount` no longer finds a column `amount`. Function names stay case-insensitive. Default: `false`.
+
 #### HTTP Handler Transform
 
 The HTTP Handler transform allows sending records to an external HTTP endpoint for processing. The transformed data is

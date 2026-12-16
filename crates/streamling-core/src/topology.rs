@@ -552,6 +552,12 @@ pub struct DynamicTableTransform {
 pub struct SqlTransform {
     pub primary_key: String,
     pub sql: String,
+    /// Keep the case of unquoted identifiers in `sql` and resolve them
+    /// case-sensitively, as Flink SQL does: `SELECT x AS camelCase` outputs
+    /// the column `camelCase`, not `camelcase`. Matches Mirror for migrated
+    /// pipelines. Defaults to false.
+    #[serde(default)]
+    pub preserve_identifier_case: bool,
     /// Width of this transform's output: the rows are hash-partitioned by
     /// `primary_key` into this many streams, letting a narrow source feed wider
     /// downstream compute. Defaults to the input's width.
