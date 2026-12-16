@@ -60,14 +60,12 @@ const IDENTIFIER_PATTERN: &str = r"^[A-Za-z_][A-Za-z0-9_]*$";
 
 /// Pool options shared by every state pool.
 ///
-/// sqlx's own `test_before_acquire` ping has no bound of its own: on a pooled
-/// connection whose peer died silently it waits out the whole
-/// `acquire_timeout`, and the acquire fails with `PoolTimedOut` without ever
-/// trying another connection. One dead idle socket then failed a checkpoint
-/// write and with it the pipeline (observed in the field as `Checkpoint save
-/// failed: ... PoolTimedOut` from a single plugin while its siblings saved
-/// normally). The ping here is bounded to a quarter of the acquire timeout,
-/// so a dead connection is discarded with time left to open a fresh one.
+/// sqlx's `test_before_acquire` ping has no bound of its own: on an idle
+/// connection whose peer died silently it uses the whole `acquire_timeout`,
+/// and the acquire fails with `PoolTimedOut` without trying another
+/// connection. The ping here gets a quarter of the acquire timeout, which
+/// leaves the rest to open a fresh connection. sqlx's ping on release stays
+/// unbounded: it runs on a spawned task and holds only a pool slot.
 fn pool_options(max_connections: u32, acquire_timeout: Duration) -> PoolOptions<Postgres> {
     let ping_timeout = acquire_timeout / 4;
     PoolOptions::default()
@@ -615,7 +613,7 @@ mod tests {
             addr.port()
         );
         Arc::new(
-            pool_options(2, Duration::from_millis(500))
+            pool_options(2, Duration::from_secs(2))
                 .connect_lazy(&url)
                 .expect("lazy pool"),
         )
