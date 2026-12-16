@@ -1,7 +1,10 @@
 use crate::functions::util::{get_array_from_arg, validate_arg_count};
 use crate::types::decimal_arb::{DecimalArbType, DecimalArbValue};
+use crate::utils::timestamp_format::format_timestamp_value;
 use crate::{streamling_err, streamling_user_bail};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringArray};
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::Int64Type;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::common::Result;
@@ -62,46 +65,33 @@ impl ScalarUDFImpl for PgArrayLiteralFunc {
     }
 }
 
-/// One Postgres array literal per row of a list (or list of lists) column.
+/// One Postgres array literal per row of a one-dimensional list column.
 /// Every scalar element is double-quoted, so commas, braces, whitespace, an
 /// empty string and the text `NULL` survive as data. Matches Mirror's
 /// `PostgresRowConverter`: a null row is `{}`, string elements lose NUL
 /// characters, and decimal elements lose fractional trailing zeros.
 pub fn pg_array_literals(list: &dyn Array) -> Result<StringArray> {
-    let rows = render_list(list)?
+    let (values, element, rows) = list_rows(list)
         .ok_or_else(|| streamling_err!("expected a list column, got {:?}", list.data_type()))?;
+    let elements: Vec<Option<String>> = scalar_texts(values.as_ref(), element)?
+        .into_iter()
+        .map(|text| text.map(|text| quote(&text)))
+        .collect();
     Ok(rows
         .into_iter()
-        .map(|row| Some(row.unwrap_or_else(|| "{}".to_string())))
+        .enumerate()
+        .map(|(row, range)| {
+            let items: Vec<&str> = if list.is_valid(row) {
+                elements[range]
+                    .iter()
+                    .map(|element| element.as_deref().unwrap_or("NULL"))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Some(format!("{{{}}}", items.join(",")))
+        })
         .collect())
-}
-
-/// Each row of `array` as `{...}`, or `None` when `array` is not a list.
-fn render_list(array: &dyn Array) -> Result<Option<Vec<Option<String>>>> {
-    let Some((values, element, rows)) = list_rows(array) else {
-        return Ok(None);
-    };
-    let elements = match render_list(values.as_ref())? {
-        Some(nested) => nested,
-        None => scalar_texts(values.as_ref(), element)?
-            .into_iter()
-            .map(|text| text.map(|text| quote(&text)))
-            .collect(),
-    };
-    Ok(Some(
-        rows.into_iter()
-            .enumerate()
-            .map(|(row, range)| {
-                array.is_valid(row).then(|| {
-                    let items: Vec<&str> = elements[range]
-                        .iter()
-                        .map(|element| element.as_deref().unwrap_or("NULL"))
-                        .collect();
-                    format!("{{{}}}", items.join(","))
-                })
-            })
-            .collect(),
-    ))
 }
 
 /// The child values, the element field and each row's range of child indices.
@@ -160,6 +150,19 @@ fn scalar_texts(array: &dyn Array, field: &Field) -> Result<Vec<Option<String>>>
                     .transpose()
             })
             .collect();
+    }
+    if let DataType::Timestamp(unit, _) = array.data_type() {
+        // Arrow's formatter renders a zoned value as local time plus offset,
+        // which a `::timestamp[]` cast drops: write UTC like the scalar path.
+        let values = cast(array, &DataType::Int64)?;
+        let values = values.as_primitive::<Int64Type>();
+        return Ok((0..values.len())
+            .map(|i| {
+                values
+                    .is_valid(i)
+                    .then(|| format_timestamp_value(values.value(i), *unit))
+            })
+            .collect());
     }
     // Arrow renders binary as bare hex; Postgres bytea input wants the `\x` prefix.
     let prefix = match array.data_type() {
@@ -287,24 +290,6 @@ mod tests {
     }
 
     #[test]
-    fn nested_lists_render_as_multidimensional_arrays() {
-        let inner = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
-            Some(vec![Some(1), Some(2)]),
-            Some(vec![Some(3), None]),
-        ]);
-        let outer = ListArray::new(
-            Arc::new(Field::new("item", inner.data_type().clone(), true)),
-            OffsetBuffer::from_lengths([2]),
-            Arc::new(inner),
-            None,
-        );
-        assert_eq!(
-            literals(&outer),
-            vec![Some(r#"{{"1","2"},{"3",NULL}}"#.to_string())]
-        );
-    }
-
-    #[test]
     fn large_and_fixed_size_lists() {
         let values: ArrayRef = Arc::new(BooleanArray::from(vec![
             Some(true),
@@ -403,6 +388,57 @@ mod tests {
             field,
         );
         assert_eq!(literals(&list), vec![Some(r#"{"1.5",NULL}"#.to_string())]);
+    }
+
+    /// `::timestamp[]` drops an offset, so an element must be UTC wall-clock
+    /// text like the scalar path's, whatever the zone and unit.
+    #[test]
+    fn timestamp_elements_are_utc_wall_clock_text() {
+        use datafusion::arrow::array::{
+            TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+            TimestampSecondArray,
+        };
+        let seconds = 1_700_000_000i64;
+        for zone in [Some("+05:00"), Some("-08:00"), Some("UTC"), None] {
+            let arrays: [(ArrayRef, &str); 4] = [
+                (
+                    Arc::new(TimestampSecondArray::from(vec![seconds, -2]).with_timezone_opt(zone)),
+                    r#"{"2023-11-14 22:13:20","1969-12-31 23:59:58"}"#,
+                ),
+                (
+                    Arc::new(
+                        TimestampMillisecondArray::from(vec![seconds * 1_000 + 123, -1_500])
+                            .with_timezone_opt(zone),
+                    ),
+                    r#"{"2023-11-14 22:13:20.123000","1969-12-31 23:59:58.500000"}"#,
+                ),
+                (
+                    Arc::new(
+                        TimestampMicrosecondArray::from(vec![seconds * 1_000_000 + 123_456, -1])
+                            .with_timezone_opt(zone),
+                    ),
+                    r#"{"2023-11-14 22:13:20.123456","1969-12-31 23:59:59.999999"}"#,
+                ),
+                (
+                    Arc::new(
+                        TimestampNanosecondArray::from(vec![
+                            seconds * 1_000_000_000 + 123_456_789,
+                            -1_000,
+                        ])
+                        .with_timezone_opt(zone),
+                    ),
+                    r#"{"2023-11-14 22:13:20.123456","1969-12-31 23:59:59.999999"}"#,
+                ),
+            ];
+            for (values, expected) in arrays {
+                let element = Field::new("item", values.data_type().clone(), true);
+                assert_eq!(
+                    literals(&single_row_list(values, element)),
+                    vec![Some(expected.to_string())],
+                    "{zone:?}"
+                );
+            }
+        }
     }
 
     #[test]

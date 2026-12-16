@@ -97,6 +97,21 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     }
 }
 
+/// Format an Arrow timestamp value (`unit`s since the Unix epoch, UTC) as
+/// PostgreSQL `timestamp` text. The zone of the Arrow type is ignored: the
+/// value is already UTC, and a `timestamp` column drops an offset.
+pub fn format_timestamp_value(value: i64, unit: arrow_schema::TimeUnit) -> String {
+    use arrow_schema::TimeUnit;
+    let per_second: i64 = match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => 1_000,
+        TimeUnit::Microsecond => 1_000_000,
+        TimeUnit::Nanosecond => 1_000_000_000,
+    };
+    let nanos = value.rem_euclid(per_second) * (1_000_000_000 / per_second);
+    format_timestamp(value.div_euclid(per_second), nanos as u32)
+}
+
 /// Format days since Unix epoch to PostgreSQL date format (YYYY-MM-DD)
 pub fn format_date_from_days(days: i32) -> String {
     let seconds = days as i64 * 86400;

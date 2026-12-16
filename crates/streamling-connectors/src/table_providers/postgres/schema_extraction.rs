@@ -1,10 +1,13 @@
 use datafusion::arrow::array::*;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{
+    DataType, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType,
+};
 use datafusion::error::Result;
 use std::sync::Arc;
 use streamling_core::streamling_err;
 
-use crate::table_providers::util::timestamp_format;
+use streamling_core::utils::timestamp_format;
 
 /// Simple hex encoding for binary data (for PostgreSQL BYTEA)
 fn hex_encode(bytes: &[u8]) -> String {
@@ -122,43 +125,19 @@ pub fn extract_value_from_array(array: &Arc<dyn Array>, index: usize) -> Result<
             timestamp_format::format_timestamp(timestamp_seconds, 0)[..10].to_string()
         }
         DataType::Timestamp(unit, _tz) => {
-            // Convert Arrow timestamp to PostgreSQL timestamp string format
-            // Arrow timestamps are stored as integers representing time since Unix epoch
-            let (timestamp_seconds, nanos) = match unit {
-                datafusion::arrow::datatypes::TimeUnit::Second => {
-                    let arr = array
-                        .as_any()
-                        .downcast_ref::<TimestampSecondArray>()
-                        .unwrap();
-                    (arr.value(index), 0)
-                }
-                datafusion::arrow::datatypes::TimeUnit::Millisecond => {
-                    let arr = array
-                        .as_any()
-                        .downcast_ref::<TimestampMillisecondArray>()
-                        .unwrap();
-                    let ms = arr.value(index);
-                    (ms / 1000, ((ms % 1000) * 1_000_000) as u32)
-                }
-                datafusion::arrow::datatypes::TimeUnit::Microsecond => {
-                    let arr = array
-                        .as_any()
-                        .downcast_ref::<TimestampMicrosecondArray>()
-                        .unwrap();
-                    let us = arr.value(index);
-                    (us / 1_000_000, ((us % 1_000_000) * 1000) as u32)
-                }
-                datafusion::arrow::datatypes::TimeUnit::Nanosecond => {
-                    let arr = array
-                        .as_any()
-                        .downcast_ref::<TimestampNanosecondArray>()
-                        .unwrap();
-                    let ns = arr.value(index);
-                    (ns / 1_000_000_000, (ns % 1_000_000_000) as u32)
+            let value = match unit {
+                TimeUnit::Second => array.as_primitive::<TimestampSecondType>().value(index),
+                TimeUnit::Millisecond => array
+                    .as_primitive::<TimestampMillisecondType>()
+                    .value(index),
+                TimeUnit::Microsecond => array
+                    .as_primitive::<TimestampMicrosecondType>()
+                    .value(index),
+                TimeUnit::Nanosecond => {
+                    array.as_primitive::<TimestampNanosecondType>().value(index)
                 }
             };
-
-            timestamp_format::format_timestamp(timestamp_seconds, nanos)
+            timestamp_format::format_timestamp_value(value, *unit)
         }
         // Same rendering as the bind path: the unscaled integer with the
         // decimal point inserted at `scale`. `format!("{}", unscaled)` wrote
@@ -188,7 +167,8 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{
         Array, BinaryArray, BooleanArray, Decimal128Array, FixedSizeBinaryArray, Float64Array,
-        Int64Array, StringArray, TimestampSecondArray, UInt64Array,
+        Int64Array, StringArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray, UInt64Array,
     };
     use std::sync::Arc;
 
@@ -347,6 +327,22 @@ mod tests {
         );
         let result = extract_value_from_array(&array, 0).unwrap();
         assert!(result.is_some());
+    }
+
+    /// Before 1970 a sub-second remainder is negative; it must borrow from
+    /// the seconds, not wrap into a bogus fraction.
+    #[test]
+    fn pre_epoch_sub_second_timestamps_borrow_from_the_seconds() {
+        let ms: Arc<dyn Array> = Arc::new(TimestampMillisecondArray::from(vec![-1_500]));
+        assert_eq!(
+            extract_value_from_array(&ms, 0).unwrap(),
+            Some("1969-12-31 23:59:58.500000".to_string())
+        );
+        let ns: Arc<dyn Array> = Arc::new(TimestampNanosecondArray::from(vec![-1_000]));
+        assert_eq!(
+            extract_value_from_array(&ns, 0).unwrap(),
+            Some("1969-12-31 23:59:59.999999".to_string())
+        );
     }
 
     #[test]
