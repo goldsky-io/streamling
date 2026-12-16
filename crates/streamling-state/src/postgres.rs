@@ -25,7 +25,7 @@ use sqlx::pool::PoolOptions;
 use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::query::Query;
 use sqlx::types::Json;
-use sqlx::{PgPool, Postgres, Row};
+use sqlx::{Connection, PgConnection, PgPool, Postgres, Row};
 use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,6 +58,35 @@ const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(60);
 
 const IDENTIFIER_PATTERN: &str = r"^[A-Za-z_][A-Za-z0-9_]*$";
 
+/// Pool options shared by every state pool.
+///
+/// sqlx's own `test_before_acquire` ping has no bound of its own: on a pooled
+/// connection whose peer died silently it waits out the whole
+/// `acquire_timeout`, and the acquire fails with `PoolTimedOut` without ever
+/// trying another connection. One dead idle socket then failed a checkpoint
+/// write and with it the pipeline (observed in the field as `Checkpoint save
+/// failed: ... PoolTimedOut` from a single plugin while its siblings saved
+/// normally). The ping here is bounded to a quarter of the acquire timeout,
+/// so a dead connection is discarded with time left to open a fresh one.
+fn pool_options(max_connections: u32, acquire_timeout: Duration) -> PoolOptions<Postgres> {
+    let ping_timeout = acquire_timeout / 4;
+    PoolOptions::default()
+        .max_connections(max_connections)
+        .acquire_timeout(acquire_timeout)
+        .test_before_acquire(false)
+        .before_acquire(move |conn: &mut PgConnection, _meta| {
+            Box::pin(async move {
+                match tokio::time::timeout(ping_timeout, conn.ping()).await {
+                    Ok(result) => result.map(|()| true),
+                    Err(_elapsed) => Err(sqlx::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("ping on idle connection did not return within {ping_timeout:?}"),
+                    ))),
+                }
+            })
+        })
+}
+
 pub struct PostgresStateOperatorBackendFactory {
     pool: Arc<PgPool>,
     state_schema_name: String,
@@ -86,22 +115,20 @@ impl PostgresStateOperatorBackendFactory {
             .map_err(|e| panic!("Invalid table name: {}", e))
             .unwrap();
 
-        let pool_options: PoolOptions<Postgres> = PoolOptions::default()
-            .max_connections(max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS))
-            .min_connections(1)
-            .acquire_timeout(acquire_timeout.unwrap_or(DEFAULT_ACQUIRE_TIMEOUT))
-            .test_before_acquire(true);
-
-        let pool = pool_options
-            .connect(connection_url.as_str())
-            .await
-            .map_err(|e| {
-                StateBackendError::with_source(
-                    StateBackendErrorKind::Connection,
-                    "failed to connect to Postgres",
-                    e,
-                )
-            })?;
+        let pool = pool_options(
+            max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS),
+            acquire_timeout.unwrap_or(DEFAULT_ACQUIRE_TIMEOUT),
+        )
+        .min_connections(1)
+        .connect(connection_url.as_str())
+        .await
+        .map_err(|e| {
+            StateBackendError::with_source(
+                StateBackendErrorKind::Connection,
+                "failed to connect to Postgres",
+                e,
+            )
+        })?;
         let pool = Arc::new(pool);
 
         Self::initialize(
@@ -588,9 +615,7 @@ mod tests {
             addr.port()
         );
         Arc::new(
-            PoolOptions::<Postgres>::new()
-                .max_connections(2)
-                .acquire_timeout(Duration::from_millis(500))
+            pool_options(2, Duration::from_millis(500))
                 .connect_lazy(&url)
                 .expect("lazy pool"),
         )
