@@ -524,7 +524,8 @@ transforms:
 
 `preserve_identifier_case: true` keeps the case of unquoted identifiers and resolves them case-sensitively, as Flink SQL
 does, for pipelines migrated from Mirror: `SELECT x AS camelCase` outputs `camelCase`, not `camelcase`, and
-`SELECT Amount` no longer finds a column `amount`. Function names stay case-insensitive. Default: `false`.
+`SELECT Amount` no longer finds a column `amount`. Function names stay case-insensitive. A later transform that reads
+a mixed-case name from an earlier one also needs the option (or quoted names). Default: `false`.
 
 #### HTTP Handler Transform
 
@@ -1521,7 +1522,7 @@ graph-node number as `decimal(100, 18)`, so it is meant for pipelines migrated f
 
 | Sink | `false` (default) | `true` |
 |---|---|---|
-| `postgres` | `NUMERIC(p, s)`, `5.000000000000000000` | `NUMERIC` (new tables), `5`, `1.5`; also for `DECIMAL(p, s)` columns (`Decimal128`/`Decimal256`) |
+| `postgres` | `NUMERIC(p, s)`, `5.000000000000000000` | `NUMERIC` (new tables), `5`, `1.5`; also for `DECIMAL(p, s)` columns (`Decimal128`/`Decimal256`), so a table the sink creates gets plain `NUMERIC` for them too |
 | `webhook`, `kafka` json | `"5.000000000000000000"` | `"5"`, `"1.5"` (still JSON strings) |
 | `clickhouse` | p > 76 rejected without `coerce_to: string` | p > 76 → `Decimal(76, s)`; a value that does not fit fails the batch. `coerce_to: string` columns get `"5"`, `"1.5"` |
 

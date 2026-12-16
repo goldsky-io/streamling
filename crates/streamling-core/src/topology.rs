@@ -554,8 +554,9 @@ pub struct SqlTransform {
     pub sql: String,
     /// Keep the case of unquoted identifiers in `sql` and resolve them
     /// case-sensitively, as Flink SQL does: `SELECT x AS camelCase` outputs
-    /// the column `camelCase`, not `camelcase`. Matches Mirror for migrated
-    /// pipelines. Defaults to false.
+    /// the column `camelCase`, not `camelcase`. A later transform that reads a
+    /// mixed-case name from this one also needs the option (or quoted names).
+    /// Matches Mirror for migrated pipelines. Defaults to false.
     #[serde(default)]
     pub preserve_identifier_case: bool,
     /// Width of this transform's output: the rows are hash-partitioned by
@@ -761,8 +762,9 @@ pub struct PostgresSink {
     pub update_where: Option<std::collections::BTreeMap<String, String>>,
     /// Write `decimal_arb`, `Decimal128` and `Decimal256` values in their
     /// shortest form: no fractional trailing zeros (`5.000` → `5`, `1.500` →
-    /// `1.5`, `0.00` → `0`), into unconstrained `NUMERIC` columns. Matches
-    /// Mirror sinks for migrated pipelines. Defaults to false.
+    /// `1.5`, `0.00` → `0`), into unconstrained `NUMERIC` columns. A table the
+    /// sink creates also gets plain `NUMERIC` for fixed-precision decimals.
+    /// Matches Mirror sinks for migrated pipelines. Defaults to false.
     #[serde(default)]
     pub compact_decimals: bool,
     /// Write a one-dimensional list of scalars as a native Postgres array
