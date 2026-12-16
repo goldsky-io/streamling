@@ -6,8 +6,8 @@ use apache_avro::types::{Record, Value};
 use arrow_schema::{DataType, Field, Fields, TimeUnit};
 use datafusion::arrow::array::cast::AsArray;
 use datafusion::arrow::array::types::{
-    Decimal128Type, Float16Type, Float32Type, Float64Type, Int8Type, Int32Type, Int64Type,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    Date64Type, Decimal128Type, Float16Type, Float32Type, Float64Type, Int8Type, Int32Type,
+    Int64Type, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
     TimestampSecondType, UInt8Type, UInt32Type, UInt64Type,
 };
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch};
@@ -16,7 +16,6 @@ use num_bigint::{BigInt, Sign};
 use regex::Regex;
 use serde_json::json;
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 trait SerializeTarget {
     fn add(&mut self, i: usize, name: &str, value: Value);
@@ -209,16 +208,6 @@ fn get_field_schema<'a>(schema: &'a Schema, name: &str, nullable: bool) -> &'a S
     }
 }
 
-pub fn from_nanos(ts: u128) -> SystemTime {
-    UNIX_EPOCH
-        + Duration::from_secs((ts / 1_000_000_000) as u64)
-        + Duration::from_nanos((ts % 1_000_000_000) as u64)
-}
-
-pub fn to_micros(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH).unwrap().as_micros() as u64
-}
-
 fn sanitize_field(s: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"[^a-zA-Z0-9_.]").unwrap());
@@ -383,7 +372,9 @@ fn serialize_column<T: SerializeTarget>(
         DataType::Timestamp(TimeUnit::Second, _) => write_arrow_value!(
             ArrayRef::as_primitive::<TimestampSecondType>,
             Value::TimestampMillis,
-            |v| v * 1_000
+            |v: i64| v
+                .checked_mul(1_000)
+                .expect("Timestamp(Second) value overflows Avro timestamp-millis")
         ),
 
         DataType::Timestamp(TimeUnit::Millisecond, _) => write_arrow_value!(
@@ -401,16 +392,17 @@ fn serialize_column<T: SerializeTarget>(
         DataType::Timestamp(TimeUnit::Nanosecond, _) => write_arrow_value!(
             ArrayRef::as_primitive::<TimestampNanosecondType>,
             Value::TimestampMicros,
-            |v| to_micros(from_nanos(v as u128)) as i64
+            |v: i64| v.div_euclid(1_000)
         ),
 
         DataType::Date32 => {
             write_arrow_value!(ArrayRef::as_primitive::<Int32Type>, Value::Date, |v| v)
         }
         DataType::Date64 => write_arrow_value!(
-            ArrayRef::as_primitive::<Int64Type>,
+            ArrayRef::as_primitive::<Date64Type>,
             Value::Date,
-            |v| (v / 86400000) as i32
+            |v: i64| i32::try_from(v.div_euclid(86_400_000))
+                .expect("Date64 value overflows Avro date")
         ),
 
         DataType::Binary => {
@@ -921,6 +913,83 @@ mod tests {
         assert_eq!(
             result,
             vec![Record(vec![("ts".to_string(), TimestampMillis(ts_millis))])]
+        );
+    }
+
+    #[test]
+    fn test_pre_1970_timestamps_and_dates() {
+        use apache_avro::types::Value::*;
+        use datafusion::arrow::array::{
+            Date64Array, TimestampMicrosecondArray, TimestampMillisecondArray,
+            TimestampNanosecondArray, TimestampSecondArray,
+        };
+        const S_1900: i64 = -2_208_988_800;
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Timestamp(TimeUnit::Second, None), false),
+            Field::new(
+                "ms",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new(
+                "us",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                false,
+            ),
+            Field::new("ns", DataType::Timestamp(TimeUnit::Nanosecond, None), false),
+            Field::new("d", DataType::Date64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                Arc::new(TimestampSecondArray::from(vec![-1, S_1900, 0])),
+                Arc::new(TimestampMillisecondArray::from(vec![
+                    -1,
+                    S_1900 * 1_000,
+                    -500,
+                ])),
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    -1,
+                    S_1900 * 1_000_000,
+                    -500_000,
+                ])),
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    -1,
+                    S_1900 * 1_000_000_000,
+                    -500_000_000,
+                ])),
+                Arc::new(Date64Array::from(vec![-1, S_1900 * 1_000, -86_400_001])),
+            ],
+        )
+        .unwrap();
+
+        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let result = serialize(&avro_schema, &batch);
+
+        let row = |s, ms, us, ns, d| {
+            Record(vec![
+                ("s".to_string(), TimestampMillis(s)),
+                ("ms".to_string(), TimestampMillis(ms)),
+                ("us".to_string(), TimestampMicros(us)),
+                ("ns".to_string(), TimestampMicros(ns)),
+                ("d".to_string(), Date(d)),
+            ])
+        };
+        assert_eq!(
+            result,
+            vec![
+                // -1 ns floors to -1 us: 1969-12-31 23:59:59.999999.
+                row(-1_000, -1, -1, -1, -1),
+                row(
+                    S_1900 * 1_000,
+                    S_1900 * 1_000,
+                    S_1900 * 1_000_000,
+                    S_1900 * 1_000_000,
+                    -25_567
+                ),
+                row(0, -500, -500_000, -500_000, -2),
+            ]
         );
     }
 
