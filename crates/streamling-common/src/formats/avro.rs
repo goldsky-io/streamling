@@ -34,7 +34,7 @@ impl FromArrowConverter<Value> for FromArrowToAvroConverter {
         }
 
         let avro_schema = to_avro(&self.topic, &self.schema.fields);
-        let payloads = serialize(&avro_schema, batch);
+        let payloads = serialize(&avro_schema, batch)?;
         Ok(payloads)
     }
 }

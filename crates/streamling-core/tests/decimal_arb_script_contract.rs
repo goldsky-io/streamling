@@ -75,7 +75,10 @@ fn assert_avro_decimal_value(output: &RecordBatch, text: &str) {
     expected_columns[output.schema().index_of("amount").unwrap()] = Arc::new(raw);
     let expected = RecordBatch::try_new(output.schema(), expected_columns).unwrap();
     let schema = to_avro("Test", output.schema().fields());
-    assert_eq!(serialize(&schema, output), serialize(&schema, &expected));
+    assert_eq!(
+        serialize(&schema, output).unwrap(),
+        serialize(&schema, &expected).unwrap()
+    );
 }
 #[tokio::test]
 async fn wasm_string_100_roundtrips_to_avro() {
