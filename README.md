@@ -1542,18 +1542,17 @@ created. Default: `false`.
 
 | Column | `false` (default) | `true` |
 |---|---|---|
-| list of a scalar (`List`, `LargeList`, `FixedSizeList`) | `JSONB` | `<element type>[]`, e.g. `TEXT[]`, `BIGINT[]`, `NUMERIC(p, s)[]` |
-| list of lists of a scalar | `JSONB` | `<element type>[][]` |
+| list of a scalar (`List`, `LargeList`, `FixedSizeList`) | `JSONB` | `<element type>[]`, e.g. `TEXT[]`, `BIGINT[]`, `NUMERIC[]` |
 | struct, map, list of structs or maps | `JSONB` | `JSONB` (unchanged) |
+| list of lists | `JSONB` | rejected at plan time |
 
 As in Mirror:
 
 - A null list is written as an empty array `{}`, not `NULL`.
-- Text elements lose NUL characters and decimal elements lose fractional trailing zeros (`1.50` → `1.5`).
+- A decimal element goes into plain `NUMERIC[]` and loses fractional trailing zeros (`1.50` → `1.5`).
+- Text elements lose NUL characters.
 
-The element type follows the same mapping as a top-level column of that type, including `compact_decimals`. Postgres
-requires a multidimensional array to be rectangular: a row whose inner lists differ in length, or hold a null inner
-list, fails the insert.
+Any other element type follows the mapping of a top-level column of that type. Timestamp elements are written as UTC.
 
 ## Plugin System
 

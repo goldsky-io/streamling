@@ -765,12 +765,13 @@ pub struct PostgresSink {
     /// Mirror sinks for migrated pipelines. Defaults to false.
     #[serde(default)]
     pub compact_decimals: bool,
-    /// Write a list (or list of lists) of scalars as a native Postgres array
-    /// (`text[]`, `bigint[]`, ...) instead of `JSONB`. Matches Mirror sinks
-    /// for migrated pipelines. Structs, maps and lists of them stay `JSONB`.
-    /// As in Mirror, a null list is written as an empty array `{}`, and
-    /// elements lose NUL characters (text) and fractional trailing zeros
-    /// (decimals). Defaults to false.
+    /// Write a one-dimensional list of scalars as a native Postgres array
+    /// (`text[]`, `bigint[]`, `numeric[]`, ...) instead of `JSONB`. Matches
+    /// Mirror sinks for migrated pipelines. Structs, maps and lists of them
+    /// stay `JSONB`; a list of lists fails at plan time. As in Mirror, a null
+    /// list is written as an empty array `{}`, decimal elements go into plain
+    /// `numeric[]` without fractional trailing zeros, and text elements lose
+    /// NUL characters. Defaults to false.
     #[serde(default)]
     pub native_arrays: bool,
     /// Number of concurrent write streams into the table, keyed by

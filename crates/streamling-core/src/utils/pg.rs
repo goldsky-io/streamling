@@ -186,7 +186,7 @@ pub struct PgTypeOptions {
 /// This is the single source of truth for Arrow → PostgreSQL type mapping
 pub fn get_postgres_type_info(field: &Field, options: PgTypeOptions) -> PostgresTypeInfo {
     if options.native_arrays
-        && let Some(info) = native_array_type_info(field, options.compact_decimals)
+        && let Some(info) = native_array_type_info(field)
     {
         return info;
     }
@@ -337,35 +337,68 @@ pub fn get_postgres_type_info(field: &Field, options: PgTypeOptions) -> Postgres
     }
 }
 
-/// The Postgres array type of a list (or list of lists) of scalars, as Mirror
+/// The Postgres array type of a one-dimensional list of scalars, as Mirror
 /// creates it: `ARRAY<T>` → `<pg type of T>[]`, with the element mapped like a
-/// top-level column of that type. `None` for any other field, including a
-/// list whose leaf is a struct or a map: those stay `JSONB`.
-pub fn native_array_type_info(field: &Field, compact_decimals: bool) -> Option<PostgresTypeInfo> {
+/// top-level column of that type, except that a decimal element is plain
+/// `NUMERIC` (Mirror's `numeric[]`): a declared scale would pad the trimmed
+/// element text back to it. `None` for any other field: a list of structs or
+/// maps stays `JSONB`, and [`validate_native_arrays`] rejects a list of lists.
+pub fn native_array_type_info(field: &Field) -> Option<PostgresTypeInfo> {
     let (DataType::List(element)
     | DataType::LargeList(element)
     | DataType::FixedSizeList(element, _)) = field.data_type()
     else {
         return None;
     };
-    let element_info = match element.data_type() {
-        DataType::Struct(_) | DataType::Map(_, _) => return None,
-        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _) => {
-            native_array_type_info(element, compact_decimals)?
-        }
-        _ => get_postgres_type_info(
+    if matches!(
+        element.data_type(),
+        DataType::Struct(_)
+            | DataType::Map(_, _)
+            | DataType::List(_)
+            | DataType::LargeList(_)
+            | DataType::FixedSizeList(_, _)
+    ) {
+        return None;
+    }
+    let column_type = format!(
+        "{}[]",
+        get_postgres_type_info(
             element,
             PgTypeOptions {
-                compact_decimals,
+                compact_decimals: true,
                 native_arrays: false,
             },
-        ),
-    };
-    let column_type = format!("{}[]", element_info.column_type);
+        )
+        .column_type
+    );
     Some(PostgresTypeInfo {
         string_cast_sql: Some(column_type.to_lowercase()),
         column_type,
     })
+}
+
+/// `native_arrays` writes one-dimensional arrays only: Postgres rejects a
+/// ragged or null-inner multidimensional literal, which the sink would retry
+/// forever, so a list of lists fails at plan time instead.
+pub fn validate_native_arrays(schema: &Schema, sink_name: &str) -> Result<()> {
+    for field in schema.fields() {
+        if let DataType::List(element)
+        | DataType::LargeList(element)
+        | DataType::FixedSizeList(element, _) = field.data_type()
+            && matches!(
+                element.data_type(),
+                DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _)
+            )
+        {
+            return Err(StreamlingError::user(format!(
+                "postgres sink '{sink_name}': column '{}' is a list of lists, which \
+                 native_arrays does not support; only one-dimensional lists are written \
+                 as Postgres arrays",
+                field.name()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Convert Arrow Field to PostgreSQL type string
@@ -1049,11 +1082,7 @@ mod tests {
                 "TIMESTAMP[]",
                 "timestamp[]",
             ),
-            (
-                DataType::Decimal128(10, 2),
-                "NUMERIC(10, 2)[]",
-                "numeric(10, 2)[]",
-            ),
+            (DataType::Decimal128(10, 2), "NUMERIC[]", "numeric[]"),
             (DataType::UInt64, "NUMERIC(20,0)[]", "numeric(20,0)[]"),
         ];
         for (element, column_type, cast) in cases {
@@ -1070,34 +1099,52 @@ mod tests {
         }
     }
 
+    /// Mirror creates a decimal array as plain `numeric[]`; a `numeric(p, s)[]`
+    /// cast would pad the trimmed element text back to the declared scale.
     #[test]
-    fn native_arrays_map_nested_lists_to_multidimensional_arrays() {
-        let field = list_of(Field::new(
-            "item",
-            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
-            true,
-        ));
-        let info = get_postgres_type_info(&field, native_arrays());
-        assert_eq!(info.column_type, "TEXT[][]");
-        assert_eq!(info.string_cast_sql.as_deref(), Some("text[][]"));
+    fn native_arrays_map_every_decimal_element_to_plain_numeric() {
+        for element in [
+            Field::new("item", DataType::Decimal128(38, 18), true),
+            Field::new("item", DataType::Decimal256(76, 38), true),
+            DecimalArbType::field("item", 100, 18, true).unwrap(),
+        ] {
+            for compact_decimals in [false, true] {
+                let info = get_postgres_type_info(
+                    &list_of(element.clone()),
+                    PgTypeOptions {
+                        compact_decimals,
+                        native_arrays: true,
+                    },
+                );
+                assert_eq!(info.column_type, "NUMERIC[]", "{element:?}");
+                assert_eq!(info.string_cast_sql.as_deref(), Some("numeric[]"));
+            }
+        }
     }
 
     #[test]
-    fn native_arrays_follow_the_decimal_arb_mapping_and_compact_decimals() {
-        let field = list_of(DecimalArbType::field("item", 100, 18, true).unwrap());
-        assert_eq!(
-            get_postgres_type_info(&field, native_arrays()).column_type,
-            "NUMERIC(100, 18)[]"
-        );
-        let compact = get_postgres_type_info(
-            &field,
-            PgTypeOptions {
-                compact_decimals: true,
-                native_arrays: true,
-            },
-        );
-        assert_eq!(compact.column_type, "NUMERIC[]");
-        assert_eq!(compact.string_cast_sql.as_deref(), Some("numeric[]"));
+    fn native_arrays_reject_a_list_of_lists_naming_the_column() {
+        let inner = |data_type: DataType| Field::new("item", data_type, true);
+        let text = Arc::new(inner(DataType::Utf8));
+        for nested in [
+            DataType::List(text.clone()),
+            DataType::LargeList(text.clone()),
+            DataType::FixedSizeList(text, 2),
+            DataType::List(Arc::new(inner(DataType::Struct(
+                vec![Field::new("a", DataType::Int64, true)].into(),
+            )))),
+        ] {
+            let schema = Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("matrix", DataType::List(Arc::new(inner(nested))), true),
+            ]);
+            let err = validate_native_arrays(&schema, "out")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("'matrix'") && err.contains("'out'"), "{err}");
+        }
+        let flat = Schema::new(vec![list_of(Field::new("item", DataType::Utf8, true))]);
+        assert!(validate_native_arrays(&flat, "out").is_ok());
     }
 
     #[test]
@@ -1117,17 +1164,11 @@ mod tests {
             )),
             false,
         );
-        let list_of_list_of_struct = DataType::List(Arc::new(Field::new(
-            "item",
-            DataType::List(Arc::new(Field::new("item", strukt.clone(), true))),
-            true,
-        )));
         for field in [
             Field::new("c", strukt.clone(), true),
             Field::new("c", map.clone(), true),
             list_of(Field::new("item", strukt, true)),
             list_of(Field::new("item", map, true)),
-            Field::new("c", list_of_list_of_struct, true),
         ] {
             let info = get_postgres_type_info(&field, native_arrays());
             assert_eq!(info.column_type, "JSONB", "{:?}", field.data_type());

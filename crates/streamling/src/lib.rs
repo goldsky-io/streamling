@@ -2560,6 +2560,12 @@ impl Streamling {
                     if let Some(uw) = update_where {
                         validate_update_where(uw, &source_schema, &reference_name)?;
                     }
+                    if postgres.native_arrays {
+                        streamling_core::utils::pg::validate_native_arrays(
+                            &source_schema,
+                            &reference_name,
+                        )?;
+                    }
 
                     validate_sink_decimal_arb(
                         &source_schema,

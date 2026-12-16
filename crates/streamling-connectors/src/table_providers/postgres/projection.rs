@@ -37,8 +37,7 @@ pub fn build_projection_for_postgres(
         // then projected to text like any decimal_arb; left alone they bound
         // their raw big-endian bytes into a BYTEA column.
         let is_legacy_wide_int = legacy_wide_int_kind(f).is_some();
-        let is_native_array =
-            type_options.native_arrays && native_array_type_info(f, compact_decimals).is_some();
+        let is_native_array = type_options.native_arrays && native_array_type_info(f).is_some();
         let is_nested_json = matches!(
             f.data_type(),
             datafusion::arrow::datatypes::DataType::Struct(_)

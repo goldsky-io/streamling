@@ -658,8 +658,9 @@ mod tests {
                 )),
                 true,
             ),
+            Field::new("amounts", list(DataType::Decimal128(38, 18)), true),
         ]));
-        let columns: Vec<String> = ["id", "hashes", "logs", "events"]
+        let columns: Vec<String> = ["id", "hashes", "logs", "events", "amounts"]
             .map(String::from)
             .to_vec();
         let pk_columns = vec!["id".to_string()];
@@ -685,7 +686,9 @@ mod tests {
 
         let query = upsert(true);
         assert!(
-            query.contains("($1, $2::text[], $3::bigint[], $4::jsonb)"),
+            // A decimal element is plain `numeric[]`, as Mirror creates it, so
+            // the trimmed element text is not padded back to the scale.
+            query.contains("($1, $2::text[], $3::bigint[], $4::jsonb, $5::numeric[])"),
             "{query}"
         );
         assert!(
@@ -693,7 +696,7 @@ mod tests {
             "{query}"
         );
         assert!(
-            upsert(false).contains("($1, $2::jsonb, $3::jsonb, $4::jsonb)"),
+            upsert(false).contains("($1, $2::jsonb, $3::jsonb, $4::jsonb, $5::jsonb)"),
             "flag off keeps JSONB"
         );
     }
