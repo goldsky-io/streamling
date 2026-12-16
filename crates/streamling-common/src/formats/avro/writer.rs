@@ -7,6 +7,7 @@ use arrow_schema::{DataType, Field, Fields, TimeUnit};
 use datafusion::arrow::array::cast::AsArray;
 use datafusion::arrow::array::types::{
     Decimal128Type, Float16Type, Float32Type, Float64Type, Int8Type, Int32Type, Int64Type,
+    Time32MillisecondType, Time32SecondType, Time64MicrosecondType, Time64NanosecondType,
     TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
     TimestampSecondType, UInt8Type, UInt32Type, UInt64Type,
 };
@@ -130,8 +131,17 @@ fn arrow_to_avro(name: &str, dt: &DataType) -> serde_json::value::Value {
                 "logicalType": "date"
             });
         }
-        DataType::Time64(_) | DataType::Time32(_) => {
-            todo!("time is not supported")
+        DataType::Time32(_) => {
+            return json!({
+                "type": "int",
+                "logicalType": "time-millis"
+            });
+        }
+        DataType::Time64(_) => {
+            return json!({
+                "type": "long",
+                "logicalType": "time-micros"
+            });
         }
         DataType::Duration(_) => todo!("duration is not supported"),
         DataType::Interval(_) => todo!("interval is not supported"),
@@ -402,6 +412,29 @@ fn serialize_column<T: SerializeTarget>(
             ArrayRef::as_primitive::<TimestampNanosecondType>,
             Value::TimestampMicros,
             |v| to_micros(from_nanos(v as u128)) as i64
+        ),
+
+        DataType::Time32(TimeUnit::Second) => write_arrow_value!(
+            ArrayRef::as_primitive::<Time32SecondType>,
+            Value::TimeMillis,
+            |v: i32| v
+                .checked_mul(1_000)
+                .expect("Time32(Second) value overflows Avro time-millis")
+        ),
+        DataType::Time32(TimeUnit::Millisecond) => write_arrow_value!(
+            ArrayRef::as_primitive::<Time32MillisecondType>,
+            Value::TimeMillis,
+            |v| v
+        ),
+        DataType::Time64(TimeUnit::Microsecond) => write_arrow_value!(
+            ArrayRef::as_primitive::<Time64MicrosecondType>,
+            Value::TimeMicros,
+            |v| v
+        ),
+        DataType::Time64(TimeUnit::Nanosecond) => write_arrow_value!(
+            ArrayRef::as_primitive::<Time64NanosecondType>,
+            Value::TimeMicros,
+            |v: i64| v.div_euclid(1_000)
         ),
 
         DataType::Date32 => {
@@ -922,6 +955,63 @@ mod tests {
             result,
             vec![Record(vec![("ts".to_string(), TimestampMillis(ts_millis))])]
         );
+    }
+
+    #[test]
+    fn test_time_serialization_every_unit() {
+        use apache_avro::types::Value::*;
+        use datafusion::arrow::array::{
+            Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+            Time64NanosecondArray,
+        };
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Time32(TimeUnit::Second), false),
+            Field::new("ms", DataType::Time32(TimeUnit::Millisecond), false),
+            Field::new("us", DataType::Time64(TimeUnit::Microsecond), false),
+            Field::new("ns", DataType::Time64(TimeUnit::Nanosecond), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                Arc::new(Time32SecondArray::from(vec![0, 86_399])),
+                Arc::new(Time32MillisecondArray::from(vec![0, 86_399_999])),
+                Arc::new(Time64MicrosecondArray::from(vec![0, 86_399_999_999])),
+                Arc::new(Time64NanosecondArray::from(vec![
+                    None,
+                    Some(86_399_999_999_999),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let result = serialize(&avro_schema, &batch);
+
+        let row = |s, ms, us, ns: Value| {
+            Record(vec![
+                ("s".to_string(), TimeMillis(s)),
+                ("ms".to_string(), TimeMillis(ms)),
+                ("us".to_string(), TimeMicros(us)),
+                ("ns".to_string(), ns),
+            ])
+        };
+        assert_eq!(
+            result,
+            vec![
+                row(0, 0, 0, Union(0, Box::new(Null))),
+                // Nanoseconds are truncated to Avro time-micros.
+                row(
+                    86_399_000,
+                    86_399_999,
+                    86_399_999_999,
+                    Union(1, Box::new(TimeMicros(86_399_999_999)))
+                ),
+            ]
+        );
+        for value in &result {
+            apache_avro::to_avro_datum(&avro_schema, value.clone()).unwrap();
+        }
     }
 
     #[test]
