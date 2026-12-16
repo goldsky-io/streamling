@@ -117,7 +117,7 @@ pub fn extract_value_from_array(array: &Arc<dyn Array>, index: usize) -> Result<
         DataType::Date64 => {
             let arr = array.as_any().downcast_ref::<Date64Array>().unwrap();
             // Date64 represents milliseconds since Unix epoch
-            let timestamp_seconds = arr.value(index) / 1000;
+            let timestamp_seconds = arr.value(index).div_euclid(1000);
             // Extract just the date part
             timestamp_format::format_timestamp(timestamp_seconds, 0)[..10].to_string()
         }
@@ -138,7 +138,10 @@ pub fn extract_value_from_array(array: &Arc<dyn Array>, index: usize) -> Result<
                         .downcast_ref::<TimestampMillisecondArray>()
                         .unwrap();
                     let ms = arr.value(index);
-                    (ms / 1000, ((ms % 1000) * 1_000_000) as u32)
+                    (
+                        ms.div_euclid(1000),
+                        (ms.rem_euclid(1000) * 1_000_000) as u32,
+                    )
                 }
                 datafusion::arrow::datatypes::TimeUnit::Microsecond => {
                     let arr = array
@@ -146,7 +149,10 @@ pub fn extract_value_from_array(array: &Arc<dyn Array>, index: usize) -> Result<
                         .downcast_ref::<TimestampMicrosecondArray>()
                         .unwrap();
                     let us = arr.value(index);
-                    (us / 1_000_000, ((us % 1_000_000) * 1000) as u32)
+                    (
+                        us.div_euclid(1_000_000),
+                        (us.rem_euclid(1_000_000) * 1000) as u32,
+                    )
                 }
                 datafusion::arrow::datatypes::TimeUnit::Nanosecond => {
                     let arr = array
@@ -154,7 +160,10 @@ pub fn extract_value_from_array(array: &Arc<dyn Array>, index: usize) -> Result<
                         .downcast_ref::<TimestampNanosecondArray>()
                         .unwrap();
                     let ns = arr.value(index);
-                    (ns / 1_000_000_000, (ns % 1_000_000_000) as u32)
+                    (
+                        ns.div_euclid(1_000_000_000),
+                        ns.rem_euclid(1_000_000_000) as u32,
+                    )
                 }
             };
 
@@ -322,6 +331,128 @@ mod tests {
         assert!(timestamp_str.chars().nth(10) == Some(' '));
         // This value has fractional seconds, so verify it includes them
         assert!(timestamp_str.contains('.'));
+    }
+
+    fn values(array: Arc<dyn Array>) -> Vec<Option<String>> {
+        (0..array.len())
+            .map(|i| extract_value_from_array(&array, i).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn test_timestamp_before_epoch_every_unit() {
+        use datafusion::arrow::array::{
+            TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        };
+        let s = |v: &str| Some(v.to_string());
+        const S_1900: i64 = -2_208_988_800;
+
+        assert_eq!(
+            values(Arc::new(TimestampSecondArray::from(vec![
+                Some(-1),
+                Some(S_1900),
+                Some(0),
+                Some(1_736_067_304),
+                None
+            ]))),
+            vec![
+                s("1969-12-31 23:59:59"),
+                s("1900-01-01 00:00:00"),
+                s("1970-01-01 00:00:00"),
+                s("2025-01-05 08:55:04"),
+                None
+            ]
+        );
+        assert_eq!(
+            values(Arc::new(TimestampMillisecondArray::from(vec![
+                Some(-1),
+                Some(-500),
+                Some(-1_000),
+                Some(S_1900 * 1_000),
+                Some(0),
+                Some(1_736_067_304_123),
+                None
+            ]))),
+            vec![
+                s("1969-12-31 23:59:59.999000"),
+                s("1969-12-31 23:59:59.500000"),
+                s("1969-12-31 23:59:59"),
+                s("1900-01-01 00:00:00"),
+                s("1970-01-01 00:00:00"),
+                s("2025-01-05 08:55:04.123000"),
+                None
+            ]
+        );
+        assert_eq!(
+            values(Arc::new(TimestampMicrosecondArray::from(vec![
+                Some(-1),
+                Some(-500_000),
+                Some(-1_000_000),
+                Some(S_1900 * 1_000_000),
+                Some(0),
+                Some(1_736_067_304_123_456),
+                None
+            ]))),
+            vec![
+                s("1969-12-31 23:59:59.999999"),
+                s("1969-12-31 23:59:59.500000"),
+                s("1969-12-31 23:59:59"),
+                s("1900-01-01 00:00:00"),
+                s("1970-01-01 00:00:00"),
+                s("2025-01-05 08:55:04.123456"),
+                None
+            ]
+        );
+        let ns = vec![
+            Some(-1),
+            Some(-500_000_000),
+            Some(-1_000_000_000),
+            Some(S_1900 * 1_000_000_000),
+            Some(0),
+            Some(1_736_067_304_123_456_789),
+            None,
+        ];
+        let ns_expected = vec![
+            s("1969-12-31 23:59:59.999999"),
+            s("1969-12-31 23:59:59.500000"),
+            s("1969-12-31 23:59:59"),
+            s("1900-01-01 00:00:00"),
+            s("1970-01-01 00:00:00"),
+            s("2025-01-05 08:55:04.123456"),
+            None,
+        ];
+        assert_eq!(
+            values(Arc::new(TimestampNanosecondArray::from(ns.clone()))),
+            ns_expected
+        );
+        assert_eq!(
+            values(Arc::new(
+                TimestampNanosecondArray::from(ns).with_timezone("UTC")
+            )),
+            ns_expected
+        );
+    }
+
+    #[test]
+    fn test_date64_before_epoch() {
+        use datafusion::arrow::array::Date64Array;
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(
+            values(Arc::new(Date64Array::from(vec![
+                Some(-1),
+                Some(-86_400_000),
+                Some(-86_400_001),
+                Some(0),
+                None
+            ]))),
+            vec![
+                s("1969-12-31"),
+                s("1969-12-31"),
+                s("1969-12-30"),
+                s("1970-01-01"),
+                None
+            ]
+        );
     }
 
     #[test]
