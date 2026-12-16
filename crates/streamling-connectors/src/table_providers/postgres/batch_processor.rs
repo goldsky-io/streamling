@@ -187,6 +187,7 @@ async fn execute_insert_slice(
         &sink_ctx,
         epoch_for_rows,
         context.client_statement_timeout,
+        context.type_options.compact_decimals,
     )
     .await
 }
@@ -233,6 +234,7 @@ async fn execute_delete_slice(
         slice.num_rows(),
         &sink_ctx,
         context.client_statement_timeout,
+        context.type_options.compact_decimals,
     )
     .await
 }

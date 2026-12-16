@@ -66,12 +66,22 @@ mod tests {
         let info = get_postgres_type_info(&field, COMPACT);
         assert_eq!(info.column_type, "NUMERIC");
         assert_eq!(info.string_cast_sql, Some("numeric".to_string()));
-        // Only decimal_arb changes; a native decimal keeps its declared type.
-        let dec128 = Field::new("d", DataType::Decimal128(10, 2), false);
-        assert_eq!(
-            get_postgres_type_info(&dec128, COMPACT).column_type,
-            "NUMERIC(10, 2)"
-        );
+        // Fixed-precision decimals too: a `numeric(p, s)` cast would pad
+        // `1.5` back to `1.50`.
+        for data_type in [DataType::Decimal128(10, 2), DataType::Decimal256(76, 38)] {
+            let field = Field::new("d", data_type.clone(), false);
+            let info = get_postgres_type_info(&field, COMPACT);
+            assert_eq!(info.column_type, "NUMERIC", "{data_type}");
+            assert_eq!(info.string_cast_sql.as_deref(), Some("numeric"));
+            assert_eq!(
+                get_postgres_type_info(&field, PgTypeOptions::default()).string_cast_sql,
+                Some(match data_type {
+                    DataType::Decimal128(..) => "numeric(10,2)".to_string(),
+                    _ => "numeric(76,38)".to_string(),
+                }),
+                "off keeps the declared type"
+            );
+        }
     }
 
     #[test]

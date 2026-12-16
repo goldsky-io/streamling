@@ -174,8 +174,9 @@ pub struct PostgresTypeInfo {
 /// Postgres sink options that change how an Arrow type maps to a column.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PgTypeOptions {
-    /// `compact_decimals`: `decimal_arb` maps to unconstrained `NUMERIC`, as
-    /// a declared scale would pad every value back to it.
+    /// `compact_decimals`: `decimal_arb`, `Decimal128` and `Decimal256` map to
+    /// unconstrained `NUMERIC`, as a declared scale would pad every value back
+    /// to it.
     pub compact_decimals: bool,
     /// `native_arrays`: a list of scalars maps to a Postgres array, not `JSONB`.
     pub native_arrays: bool,
@@ -189,17 +190,24 @@ pub fn get_postgres_type_info(field: &Field, options: PgTypeOptions) -> Postgres
     {
         return info;
     }
+    // A declared scale would pad every value back to it.
+    if options.compact_decimals
+        && (DecimalArbType::precision_scale_from_field(field).is_some()
+            || matches!(
+                field.data_type(),
+                DataType::Decimal128(..) | DataType::Decimal256(..)
+            ))
+    {
+        return PostgresTypeInfo {
+            column_type: "NUMERIC".to_string(),
+            string_cast_sql: Some("numeric".to_string()),
+        };
+    }
     // decimal_arb fields with the
     // `streamling.decimal_arb` extension metadata route to
     // `NUMERIC(p, s)`. Pre-checked before the LargeBinary catch-all so
     // wide-integer columns don't fall through to BYTEA.
     if let Some((precision, scale)) = DecimalArbType::precision_scale_from_field(field) {
-        if options.compact_decimals {
-            return PostgresTypeInfo {
-                column_type: "NUMERIC".to_string(),
-                string_cast_sql: Some("numeric".to_string()),
-            };
-        }
         return PostgresTypeInfo {
             column_type: format!("NUMERIC({}, {})", precision, scale),
             string_cast_sql: Some(format!("numeric({},{})", precision, scale)),

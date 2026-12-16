@@ -759,9 +759,10 @@ pub struct PostgresSink {
     #[serde(default = "default_on_conflict")]
     pub on_conflict: String,
     pub update_where: Option<std::collections::BTreeMap<String, String>>,
-    /// Write decimal values in their shortest form: no fractional trailing
-    /// zeros (`5.000` → `5`, `1.500` → `1.5`). Matches Mirror sinks for
-    /// migrated pipelines. Defaults to false.
+    /// Write `decimal_arb`, `Decimal128` and `Decimal256` values in their
+    /// shortest form: no fractional trailing zeros (`5.000` → `5`, `1.500` →
+    /// `1.5`, `0.00` → `0`), into unconstrained `NUMERIC` columns. Matches
+    /// Mirror sinks for migrated pipelines. Defaults to false.
     #[serde(default)]
     pub compact_decimals: bool,
     /// Write a list (or list of lists) of scalars as a native Postgres array
