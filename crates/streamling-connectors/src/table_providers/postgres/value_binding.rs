@@ -4,7 +4,7 @@ use datafusion::error::Result;
 use std::sync::Arc;
 use streamling_core::streamling_err;
 
-use crate::table_providers::postgres::type_mapping::get_postgres_type_info;
+use crate::table_providers::postgres::type_mapping::{PgTypeOptions, get_postgres_type_info};
 
 /// Helper to determine if a DataType should be bound as string
 /// This uses the type mapping to centralize the decision
@@ -12,7 +12,7 @@ fn should_bind_as_string(data_type: &DataType) -> bool {
     // Create a temporary field to query the type mapping
     // Note: This won't have metadata for U256/I256, but those are transformed to Utf8 anyway
     let field = arrow_schema::Field::new("temp", data_type.clone(), false);
-    get_postgres_type_info(&field, false)
+    get_postgres_type_info(&field, PgTypeOptions::default())
         .string_cast_sql
         .is_some()
 }

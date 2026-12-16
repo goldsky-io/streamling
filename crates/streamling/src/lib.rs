@@ -35,6 +35,7 @@ use streamling_core::operators::external_handlers::{
 use streamling_core::operators::wasm_runner::WasmRunnerNode;
 use streamling_core::session::{SessionManager, SubqueryHandling};
 use streamling_core::topology::PipelineTopology;
+use streamling_core::utils::pg::PgTypeOptions;
 use streamling_core::{streamling_bail, streamling_err, streamling_user_bail, streamling_user_err};
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
@@ -2586,7 +2587,10 @@ impl Streamling {
                         false, // append_only_mode (normal Postgres sink)
                         false, // checkpoint_truncation (disabled for normal sink)
                         postgres.deduplicate,
-                        postgres.compact_decimals,
+                        PgTypeOptions {
+                            compact_decimals: postgres.compact_decimals,
+                            native_arrays: postgres.native_arrays,
+                        },
                         reference_name.clone(),
                         postgres.parallelism,
                         sink_telemetry.clone(),
@@ -2722,7 +2726,7 @@ impl Streamling {
                         true, // append_only_mode (aggregation sink)
                         true, // checkpoint_truncation (enabled for aggregation sink)
                         postgres.deduplicate,
-                        false, // compact_decimals (no such option on the aggregation sink)
+                        PgTypeOptions::default(), // no type options on the aggregation sink
                         reference_name.clone(),
                         postgres.parallelism,
                         sink_telemetry.clone(),

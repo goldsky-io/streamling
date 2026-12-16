@@ -1530,6 +1530,22 @@ Do not turn the option on for an existing `clickhouse` table whose key includes 
 new rows get key text `"5"` where old rows hold `"5.000000000000000000"`, so `ReplacingMergeTree` keeps both and
 deletes miss the old row.
 
+### Native Arrays
+
+`native_arrays: true` on a `postgres` sink writes a list column as a native Postgres array instead of `JSONB`, as
+Mirror sinks do, so a pipeline migrated from Mirror can write into the `text[]` / `bigint[]` columns of the table Mirror
+created. Default: `false`.
+
+| Column | `false` (default) | `true` |
+|---|---|---|
+| list of a scalar (`List`, `LargeList`, `FixedSizeList`) | `JSONB` | `<element type>[]`, e.g. `TEXT[]`, `BIGINT[]`, `NUMERIC(p, s)[]` |
+| list of lists of a scalar | `JSONB` | `<element type>[][]` |
+| struct, map, list of structs or maps | `JSONB` | `JSONB` (unchanged) |
+
+The element type follows the same mapping as a top-level column of that type, including `compact_decimals`. Postgres
+requires a multidimensional array to be rectangular: a row whose inner lists differ in length, or hold a null inner
+list, fails the insert.
+
 ## Plugin System
 
 ### Overview

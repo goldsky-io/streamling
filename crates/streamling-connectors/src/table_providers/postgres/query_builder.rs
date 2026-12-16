@@ -4,7 +4,7 @@ use streamling_core::data::COLUMN_NAME_OP;
 use streamling_core::error::Result;
 use streamling_core::streamling_user_bail;
 
-use crate::table_providers::postgres::type_mapping::get_postgres_type_info;
+use crate::table_providers::postgres::type_mapping::{PgTypeOptions, get_postgres_type_info};
 
 pub const ALLOWED_UPDATE_WHERE_OPS: &[&str] = &["=", ">", ">=", "<", "<=", "!=", "<>"];
 
@@ -46,8 +46,8 @@ impl PostgresQueryBuilder {
     /// Determine if a field needs a SQL cast based on its original Arrow type
     /// Fields that were converted to Utf8 for insertion but need casting back to their PostgreSQL type
     /// Returns Some(String) with the cast type, or None if no cast is needed
-    fn field_needs_sql_cast(field: &Field, compact_decimals: bool) -> Option<String> {
-        get_postgres_type_info(field, compact_decimals).string_cast_sql
+    fn field_needs_sql_cast(field: &Field, type_options: PgTypeOptions) -> Option<String> {
+        get_postgres_type_info(field, type_options).string_cast_sql
     }
 
     /// Build a map of column names to their SQL cast expressions
@@ -55,14 +55,14 @@ impl PostgresQueryBuilder {
     pub fn build_cast_map(
         original_schema: &SchemaRef,
         column_names: &[String],
-        compact_decimals: bool,
+        type_options: PgTypeOptions,
     ) -> std::collections::HashMap<String, Option<String>> {
         original_schema
             .fields()
             .iter()
             .filter(|f| f.name() != COLUMN_NAME_OP && column_names.contains(&f.name().to_string()))
             .map(|f| {
-                let cast_type = Self::field_needs_sql_cast(f, compact_decimals);
+                let cast_type = Self::field_needs_sql_cast(f, type_options);
                 (f.name().to_string(), cast_type)
             })
             .collect()
@@ -228,7 +228,7 @@ impl PostgresQueryBuilder {
         update_where: Option<&BTreeMap<String, String>>,
         target_table: &str,
         checkpoint_epoch: Option<u64>,
-        compact_decimals: bool,
+        type_options: PgTypeOptions,
     ) -> String {
         // If checkpoint_epoch is provided, add _gs_checkpoint_epoch to column list
         let mut column_names_with_epoch = column_names.to_vec();
@@ -248,7 +248,7 @@ impl PostgresQueryBuilder {
 
         // Build cast map from original schema if provided
         let cast_map = if let Some(schema_ref) = original_schema {
-            Self::build_cast_map(schema_ref, column_names, compact_decimals)
+            Self::build_cast_map(schema_ref, column_names, type_options)
         } else {
             std::collections::HashMap::new()
         };
@@ -338,7 +338,7 @@ mod tests {
             Field::new("note", DataType::Utf8, true),
         ]));
         let pk = vec!["id".to_string(), "amount".to_string()];
-        let cast_map = PostgresQueryBuilder::build_cast_map(&schema, &pk, false);
+        let cast_map = PostgresQueryBuilder::build_cast_map(&schema, &pk, PgTypeOptions::default());
         let id_cast = cast_map["id"].clone().expect("UInt64 binds as text");
         let amount_cast = cast_map["amount"]
             .clone()
@@ -359,7 +359,7 @@ mod tests {
         let schema: SchemaRef =
             Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let pk = vec!["id".to_string()];
-        let cast_map = PostgresQueryBuilder::build_cast_map(&schema, &pk, false);
+        let cast_map = PostgresQueryBuilder::build_cast_map(&schema, &pk, PgTypeOptions::default());
         let query = PostgresQueryBuilder::build_delete_query("public", "t", &pk, 1, &cast_map);
         assert_eq!(query, r#"DELETE FROM "public"."t" WHERE ("id") IN (($1))"#);
     }
@@ -471,7 +471,7 @@ mod tests {
             None,
             "test",
             None,
-            false,
+            PgTypeOptions::default(),
         );
 
         assert!(query.contains("($1, $2), ($3, $4)"));
@@ -495,7 +495,8 @@ mod tests {
             "block_slot".to_string(),
             "name".to_string(),
         ];
-        let cast_map = PostgresQueryBuilder::build_cast_map(&schema, &column_names, false);
+        let cast_map =
+            PostgresQueryBuilder::build_cast_map(&schema, &column_names, PgTypeOptions::default());
 
         // block_slot (UInt64) should get numeric(20,0) cast
         assert_eq!(
@@ -520,7 +521,8 @@ mod tests {
         ]));
 
         let column_names = vec!["id".to_string(), "amount".to_string(), "price".to_string()];
-        let cast_map = PostgresQueryBuilder::build_cast_map(&schema, &column_names, false);
+        let cast_map =
+            PostgresQueryBuilder::build_cast_map(&schema, &column_names, PgTypeOptions::default());
 
         // amount (Decimal128(10,2)) should get numeric(10,2) cast
         assert_eq!(
@@ -547,7 +549,8 @@ mod tests {
         ]));
 
         let column_names = vec!["id".to_string(), "value".to_string()];
-        let cast_map = PostgresQueryBuilder::build_cast_map(&schema, &column_names, false);
+        let cast_map =
+            PostgresQueryBuilder::build_cast_map(&schema, &column_names, PgTypeOptions::default());
 
         // value (Decimal256(30,6)) should get numeric(30,6) cast
         assert_eq!(
@@ -592,7 +595,7 @@ mod tests {
             None,
             "test",
             None,
-            false,
+            PgTypeOptions::default(),
         );
 
         // Verify that block_slot gets numeric(20,0) cast
@@ -602,6 +605,63 @@ mod tests {
         // Verify that id (Int64) doesn't get a cast
         assert!(query.contains("$1,"));
         assert!(!query.contains("$1::"));
+    }
+
+    #[test]
+    fn native_arrays_cast_list_columns_to_postgres_arrays() {
+        use arrow_schema::{Field, Schema};
+        use std::sync::Arc;
+
+        let list = |element: DataType| DataType::List(Arc::new(Field::new("item", element, true)));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("hashes", list(DataType::Utf8), true),
+            Field::new("logs", list(DataType::Int64), true),
+            Field::new(
+                "events",
+                list(DataType::Struct(
+                    vec![Field::new("a", DataType::Int64, true)].into(),
+                )),
+                true,
+            ),
+        ]));
+        let columns: Vec<String> = ["id", "hashes", "logs", "events"]
+            .map(String::from)
+            .to_vec();
+        let pk_columns = vec!["id".to_string()];
+        let update_where = BTreeMap::from([("logs".to_string(), "!=".to_string())]);
+        let upsert = |native_arrays| {
+            PostgresQueryBuilder::build_complete_upsert_query(
+                "public",
+                "t",
+                &columns,
+                &pk_columns,
+                1,
+                Some(&schema),
+                "update",
+                Some(&update_where),
+                "t",
+                None,
+                PgTypeOptions {
+                    compact_decimals: false,
+                    native_arrays,
+                },
+            )
+        };
+
+        let query = upsert(true);
+        assert!(
+            query.contains("($1, $2::text[], $3::bigint[], $4::jsonb)"),
+            "{query}"
+        );
+        assert!(
+            query.contains(r#"WHERE EXCLUDED."logs" != "t"."logs""#),
+            "{query}"
+        );
+        assert!(
+            upsert(false).contains("($1, $2::jsonb, $3::jsonb, $4::jsonb)"),
+            "flag off keeps JSONB"
+        );
     }
 
     #[test]
@@ -652,7 +712,7 @@ mod tests {
             None,
             "test",
             None,
-            false,
+            PgTypeOptions::default(),
         );
 
         // Verify that block_timestamp gets timestamp cast
@@ -703,7 +763,7 @@ mod tests {
             None,
             "test",
             None,
-            false,
+            PgTypeOptions::default(),
         );
 
         assert!(query.contains("INSERT INTO"));
@@ -797,7 +857,7 @@ mod tests {
             None,
             "test",
             None,
-            false,
+            PgTypeOptions::default(),
         );
 
         assert!(query_nothing.contains("DO NOTHING"));
@@ -816,7 +876,7 @@ mod tests {
             None,
             "test",
             None,
-            false,
+            PgTypeOptions::default(),
         );
 
         assert!(query_update.contains("DO UPDATE SET"));
@@ -842,7 +902,7 @@ mod tests {
             None,
             "test",
             Some(42),
-            false,
+            PgTypeOptions::default(),
         );
 
         // Verify _gs_checkpoint_epoch is included in column list
@@ -933,7 +993,7 @@ mod tests {
             Some(&update_where),
             "my_table",
             None,
-            false,
+            PgTypeOptions::default(),
         );
 
         assert!(query.contains("DO UPDATE SET"));

@@ -758,6 +758,12 @@ pub struct PostgresSink {
     /// migrated pipelines. Defaults to false.
     #[serde(default)]
     pub compact_decimals: bool,
+    /// Write a list (or list of lists) of scalars as a native Postgres array
+    /// (`text[]`, `bigint[]`, ...) instead of `JSONB`. Matches Mirror sinks
+    /// for migrated pipelines. Structs, maps and lists of them stay `JSONB`.
+    /// Defaults to false.
+    #[serde(default)]
+    pub native_arrays: bool,
     /// Number of concurrent write streams into the table, keyed by
     /// `primary_key` so a key is never written by two streams at once.
     /// Also sizes the connection pool. Defaults to 1.
@@ -1422,6 +1428,16 @@ script: "function process(input) { return input; }"
         // Preserves the historical producer default when YAML omits the field.
         let sink: KafkaSink = serde_yaml::from_str(&kafka_sink_yaml("")).unwrap();
         assert_eq!(sink.compression, KafkaCompression::Lz4);
+    }
+
+    #[test]
+    fn postgres_sink_native_arrays_parses_and_defaults_to_false() {
+        let yaml = "from: src\ntable: t\nschema: public\n";
+        let sink: PostgresSink = serde_yaml::from_str(yaml).unwrap();
+        assert!(!sink.native_arrays);
+        let sink: PostgresSink =
+            serde_yaml::from_str(&format!("{yaml}native_arrays: true\n")).unwrap();
+        assert!(sink.native_arrays);
     }
 
     #[test]

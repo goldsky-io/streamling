@@ -171,18 +171,30 @@ pub struct PostgresTypeInfo {
     pub string_cast_sql: Option<String>,
 }
 
+/// Postgres sink options that change how an Arrow type maps to a column.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PgTypeOptions {
+    /// `compact_decimals`: `decimal_arb` maps to unconstrained `NUMERIC`, as
+    /// a declared scale would pad every value back to it.
+    pub compact_decimals: bool,
+    /// `native_arrays`: a list of scalars maps to a Postgres array, not `JSONB`.
+    pub native_arrays: bool,
+}
+
 /// Get PostgreSQL type information for an Arrow field
 /// This is the single source of truth for Arrow → PostgreSQL type mapping
-///
-/// `compact_decimals` (the sink option) maps `decimal_arb` to unconstrained
-/// `NUMERIC`: a declared scale would pad every value back to it.
-pub fn get_postgres_type_info(field: &Field, compact_decimals: bool) -> PostgresTypeInfo {
+pub fn get_postgres_type_info(field: &Field, options: PgTypeOptions) -> PostgresTypeInfo {
+    if options.native_arrays
+        && let Some(info) = native_array_type_info(field, options.compact_decimals)
+    {
+        return info;
+    }
     // decimal_arb fields with the
     // `streamling.decimal_arb` extension metadata route to
     // `NUMERIC(p, s)`. Pre-checked before the LargeBinary catch-all so
     // wide-integer columns don't fall through to BYTEA.
     if let Some((precision, scale)) = DecimalArbType::precision_scale_from_field(field) {
-        if compact_decimals {
+        if options.compact_decimals {
             return PostgresTypeInfo {
                 column_type: "NUMERIC".to_string(),
                 string_cast_sql: Some("numeric".to_string()),
@@ -317,9 +329,40 @@ pub fn get_postgres_type_info(field: &Field, compact_decimals: bool) -> Postgres
     }
 }
 
+/// The Postgres array type of a list (or list of lists) of scalars, as Mirror
+/// creates it: `ARRAY<T>` → `<pg type of T>[]`, with the element mapped like a
+/// top-level column of that type. `None` for any other field, including a
+/// list whose leaf is a struct or a map: those stay `JSONB`.
+pub fn native_array_type_info(field: &Field, compact_decimals: bool) -> Option<PostgresTypeInfo> {
+    let (DataType::List(element)
+    | DataType::LargeList(element)
+    | DataType::FixedSizeList(element, _)) = field.data_type()
+    else {
+        return None;
+    };
+    let element_info = match element.data_type() {
+        DataType::Struct(_) | DataType::Map(_, _) => return None,
+        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _) => {
+            native_array_type_info(element, compact_decimals)?
+        }
+        _ => get_postgres_type_info(
+            element,
+            PgTypeOptions {
+                compact_decimals,
+                native_arrays: false,
+            },
+        ),
+    };
+    let column_type = format!("{}[]", element_info.column_type);
+    Some(PostgresTypeInfo {
+        string_cast_sql: Some(column_type.to_lowercase()),
+        column_type,
+    })
+}
+
 /// Convert Arrow Field to PostgreSQL type string
 pub fn arrow_field_to_postgres_type(field: &Field) -> String {
-    get_postgres_type_info(field, false).column_type
+    get_postgres_type_info(field, PgTypeOptions::default()).column_type
 }
 
 /// Parse the precision and scale out of a parameterised PostgreSQL `NUMERIC(p, s)`
@@ -498,7 +541,7 @@ pub async fn create_schema_and_table_if_needed(
     primary_key: Option<&String>,
     append_only_mode: bool,
     checkpoint_truncation: bool,
-    compact_decimals: bool,
+    type_options: PgTypeOptions,
 ) -> Result<()> {
     // Create schema if needed
     let schema_sql = format!(r#"CREATE SCHEMA IF NOT EXISTS "{}""#, schema);
@@ -529,7 +572,7 @@ pub async fn create_schema_and_table_if_needed(
                 continue;
             }
         }
-        let col_type = get_postgres_type_info(f, compact_decimals).column_type;
+        let col_type = get_postgres_type_info(f, type_options).column_type;
         cols.push(format!(r#""{}" {}"#, f.name(), col_type));
     }
 
@@ -892,7 +935,7 @@ mod tests {
                     ext.to_string(),
                 )]),
             );
-            let info = get_postgres_type_info(&field, false);
+            let info = get_postgres_type_info(&field, PgTypeOptions::default());
             assert_eq!(info.column_type, "NUMERIC(78, 0)", "{ext}");
             assert_eq!(
                 info.string_cast_sql,
@@ -963,6 +1006,133 @@ mod tests {
             )),
             "JSONB"
         );
+    }
+
+    fn list_of(element: Field) -> Field {
+        Field::new("c", DataType::List(Arc::new(element)), true)
+    }
+
+    fn native_arrays() -> PgTypeOptions {
+        PgTypeOptions {
+            compact_decimals: false,
+            native_arrays: true,
+        }
+    }
+
+    #[test]
+    fn native_arrays_map_scalar_lists_to_postgres_arrays() {
+        let cases = [
+            (DataType::Utf8, "TEXT[]", "text[]"),
+            (DataType::LargeUtf8, "TEXT[]", "text[]"),
+            (DataType::Int64, "BIGINT[]", "bigint[]"),
+            (DataType::Int32, "INTEGER[]", "integer[]"),
+            (DataType::Int16, "SMALLINT[]", "smallint[]"),
+            (DataType::Boolean, "BOOLEAN[]", "boolean[]"),
+            (DataType::Float32, "REAL[]", "real[]"),
+            (
+                DataType::Float64,
+                "DOUBLE PRECISION[]",
+                "double precision[]",
+            ),
+            (DataType::Binary, "BYTEA[]", "bytea[]"),
+            (DataType::Date32, "DATE[]", "date[]"),
+            (
+                DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+                "TIMESTAMP[]",
+                "timestamp[]",
+            ),
+            (
+                DataType::Decimal128(10, 2),
+                "NUMERIC(10, 2)[]",
+                "numeric(10, 2)[]",
+            ),
+            (DataType::UInt64, "NUMERIC(20,0)[]", "numeric(20,0)[]"),
+        ];
+        for (element, column_type, cast) in cases {
+            let item = Field::new("item", element.clone(), true);
+            for field in [
+                list_of(item.clone()),
+                Field::new("c", DataType::LargeList(Arc::new(item.clone())), true),
+                Field::new("c", DataType::FixedSizeList(Arc::new(item), 2), true),
+            ] {
+                let info = get_postgres_type_info(&field, native_arrays());
+                assert_eq!(info.column_type, column_type, "{element:?}");
+                assert_eq!(info.string_cast_sql.as_deref(), Some(cast), "{element:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_arrays_map_nested_lists_to_multidimensional_arrays() {
+        let field = list_of(Field::new(
+            "item",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        ));
+        let info = get_postgres_type_info(&field, native_arrays());
+        assert_eq!(info.column_type, "TEXT[][]");
+        assert_eq!(info.string_cast_sql.as_deref(), Some("text[][]"));
+    }
+
+    #[test]
+    fn native_arrays_follow_the_decimal_arb_mapping_and_compact_decimals() {
+        let field = list_of(DecimalArbType::field("item", 100, 18, true).unwrap());
+        assert_eq!(
+            get_postgres_type_info(&field, native_arrays()).column_type,
+            "NUMERIC(100, 18)[]"
+        );
+        let compact = get_postgres_type_info(
+            &field,
+            PgTypeOptions {
+                compact_decimals: true,
+                native_arrays: true,
+            },
+        );
+        assert_eq!(compact.column_type, "NUMERIC[]");
+        assert_eq!(compact.string_cast_sql.as_deref(), Some("numeric[]"));
+    }
+
+    #[test]
+    fn native_arrays_keep_structs_maps_and_lists_of_them_as_jsonb() {
+        let strukt = DataType::Struct(vec![Field::new("a", DataType::Int64, true)].into());
+        let map = DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(
+                    vec![
+                        Field::new("key", DataType::Utf8, false),
+                        Field::new("value", DataType::Utf8, true),
+                    ]
+                    .into(),
+                ),
+                false,
+            )),
+            false,
+        );
+        let list_of_list_of_struct = DataType::List(Arc::new(Field::new(
+            "item",
+            DataType::List(Arc::new(Field::new("item", strukt.clone(), true))),
+            true,
+        )));
+        for field in [
+            Field::new("c", strukt.clone(), true),
+            Field::new("c", map.clone(), true),
+            list_of(Field::new("item", strukt, true)),
+            list_of(Field::new("item", map, true)),
+            Field::new("c", list_of_list_of_struct, true),
+        ] {
+            let info = get_postgres_type_info(&field, native_arrays());
+            assert_eq!(info.column_type, "JSONB", "{:?}", field.data_type());
+            assert_eq!(info.string_cast_sql.as_deref(), Some("jsonb"));
+        }
+    }
+
+    #[test]
+    fn lists_stay_jsonb_without_native_arrays() {
+        let field = list_of(Field::new("item", DataType::Utf8, true));
+        let info = get_postgres_type_info(&field, PgTypeOptions::default());
+        assert_eq!(info.column_type, "JSONB");
+        assert_eq!(info.string_cast_sql.as_deref(), Some("jsonb"));
     }
 
     // The U256/I256 → NUMERIC(78, 0) tests were deleted along with the
