@@ -1,0 +1,4 @@
+# Reread the sample CSV on every run while experimenting with the SQL.
+# Switch to durable state before using this project for a persistent pipeline.
+state_backend:
+  backend_type: InMemory
