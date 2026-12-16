@@ -1,6 +1,6 @@
 use crate::functions::util::{get_array_from_arg, validate_arg_count};
-use crate::streamling_err;
 use crate::types::decimal_arb::{DecimalArbType, DecimalArbValue};
+use crate::{streamling_err, streamling_user_bail};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
@@ -18,16 +18,18 @@ use std::sync::Arc;
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct PgArrayLiteralFunc {
     signature: Signature,
-    compact_decimals: bool,
+}
+
+impl Default for PgArrayLiteralFunc {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PgArrayLiteralFunc {
-    /// `compact_decimals` renders `decimal_arb` elements without fractional
-    /// trailing zeros, as the sink option does for scalar columns.
-    pub fn new(compact_decimals: bool) -> Self {
+    pub fn new() -> Self {
         Self {
             signature: Signature::new(TypeSignature::Any(1), Volatility::Immutable),
-            compact_decimals,
         }
     }
 }
@@ -46,35 +48,42 @@ impl ScalarUDFImpl for PgArrayLiteralFunc {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<arrow_schema::FieldRef> {
-        let nullable = args.arg_fields.first().is_none_or(|f| f.is_nullable());
-        Ok(Arc::new(Field::new(self.name(), DataType::Utf8, nullable)))
+        if args.arg_fields.len() != 1 {
+            streamling_user_bail!("{} expects exactly 1 argument", self.name());
+        }
+        Ok(Arc::new(Field::new(self.name(), DataType::Utf8, false)))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         validate_arg_count(&args, 1, Some(1), self.name())?;
         let array = get_array_from_arg(&args.args[0])?;
-        let literals = pg_array_literals(array.as_ref(), self.compact_decimals)?;
+        let literals = pg_array_literals(array.as_ref())?;
         Ok(ColumnarValue::Array(Arc::new(literals)))
     }
 }
 
-/// One Postgres array literal per row of a list (or list of lists) column; a
-/// null row stays null. Every scalar element is double-quoted, so commas,
-/// braces, whitespace, an empty string and the text `NULL` survive as data.
-pub fn pg_array_literals(list: &dyn Array, compact_decimals: bool) -> Result<StringArray> {
-    let rows = render_list(list, compact_decimals)?
+/// One Postgres array literal per row of a list (or list of lists) column.
+/// Every scalar element is double-quoted, so commas, braces, whitespace, an
+/// empty string and the text `NULL` survive as data. Matches Mirror's
+/// `PostgresRowConverter`: a null row is `{}`, string elements lose NUL
+/// characters, and decimal elements lose fractional trailing zeros.
+pub fn pg_array_literals(list: &dyn Array) -> Result<StringArray> {
+    let rows = render_list(list)?
         .ok_or_else(|| streamling_err!("expected a list column, got {:?}", list.data_type()))?;
-    Ok(StringArray::from(rows))
+    Ok(rows
+        .into_iter()
+        .map(|row| Some(row.unwrap_or_else(|| "{}".to_string())))
+        .collect())
 }
 
 /// Each row of `array` as `{...}`, or `None` when `array` is not a list.
-fn render_list(array: &dyn Array, compact_decimals: bool) -> Result<Option<Vec<Option<String>>>> {
+fn render_list(array: &dyn Array) -> Result<Option<Vec<Option<String>>>> {
     let Some((values, element, rows)) = list_rows(array) else {
         return Ok(None);
     };
-    let elements = match render_list(values.as_ref(), compact_decimals)? {
+    let elements = match render_list(values.as_ref())? {
         Some(nested) => nested,
-        None => scalar_texts(values.as_ref(), element, compact_decimals)?
+        None => scalar_texts(values.as_ref(), element)?
             .into_iter()
             .map(|text| text.map(|text| quote(&text)))
             .collect(),
@@ -132,11 +141,7 @@ fn list_rows(array: &dyn Array) -> Option<(&ArrayRef, &Field, Vec<Range<usize>>)
 }
 
 /// The Postgres input text of each scalar in `array`.
-fn scalar_texts(
-    array: &dyn Array,
-    field: &Field,
-    compact_decimals: bool,
-) -> Result<Vec<Option<String>>> {
+fn scalar_texts(array: &dyn Array, field: &Field) -> Result<Vec<Option<String>>> {
     if let Some((_, scale)) = DecimalArbType::precision_scale_from_field(field) {
         let binary = array.as_binary_opt::<i64>().ok_or_else(|| {
             streamling_err!(
@@ -150,11 +155,7 @@ fn scalar_texts(
                 bytes
                     .map(|bytes| {
                         let value = DecimalArbValue::from_canonical_bytes_at_scale(bytes, scale)?;
-                        Ok(if compact_decimals {
-                            value.to_compact_string()
-                        } else {
-                            value.to_canonical_string()
-                        })
+                        Ok(value.to_compact_string())
                     })
                     .transpose()
             })
@@ -169,12 +170,18 @@ fn scalar_texts(
         _ => "",
     };
     let formatter = ArrayFormatter::try_new(array, &FormatOptions::default())?;
+    let text = |i: usize| {
+        let text = formatter.value(i).to_string();
+        match array.data_type() {
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => text.replace('\0', ""),
+            DataType::Decimal128(..) | DataType::Decimal256(..) if text.contains('.') => {
+                text.trim_end_matches('0').trim_end_matches('.').to_string()
+            }
+            _ => format!("{prefix}{text}"),
+        }
+    };
     Ok((0..array.len())
-        .map(|i| {
-            array
-                .is_valid(i)
-                .then(|| format!("{prefix}{}", formatter.value(i)))
-        })
+        .map(|i| array.is_valid(i).then(|| text(i)))
         .collect())
 }
 
@@ -202,8 +209,8 @@ mod tests {
     use datafusion::arrow::buffer::OffsetBuffer;
     use datafusion::arrow::datatypes::Int64Type;
 
-    fn literals(list: &dyn Array, compact_decimals: bool) -> Vec<Option<String>> {
-        pg_array_literals(list, compact_decimals)
+    fn literals(list: &dyn Array) -> Vec<Option<String>> {
+        pg_array_literals(list)
             .unwrap()
             .iter()
             .map(|s| s.map(str::to_string))
@@ -229,17 +236,17 @@ mod tests {
     }
 
     #[test]
-    fn null_empty_and_null_element_rows() {
+    fn null_row_is_an_empty_array_like_mirror() {
         let list = ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
             Some(vec![Some(1), Some(-2), None]),
             None,
             Some(vec![]),
         ]);
         assert_eq!(
-            literals(&list, false),
+            literals(&list),
             vec![
                 Some(r#"{"1","-2",NULL}"#.to_string()),
-                None,
+                Some("{}".to_string()),
                 Some("{}".to_string()),
             ]
         );
@@ -258,7 +265,7 @@ mod tests {
             None,
         ])]);
         assert_eq!(
-            literals(&list, false),
+            literals(&list),
             vec![Some(
                 r#"{"a,b","{x}","say \"hi\"","back\\slash","NULL","","  padded  ",NULL}"#
                     .to_string()
@@ -274,8 +281,8 @@ mod tests {
             None,
         ]);
         assert_eq!(
-            literals(&list.slice(1, 2), false),
-            vec![Some(r#"{"a","b"}"#.to_string()), None]
+            literals(&list.slice(1, 2)),
+            vec![Some(r#"{"a","b"}"#.to_string()), Some("{}".to_string())]
         );
     }
 
@@ -292,7 +299,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            literals(&outer, false),
+            literals(&outer),
             vec![Some(r#"{{"1","2"},{"3",NULL}}"#.to_string())]
         );
     }
@@ -313,7 +320,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            literals(&large, false),
+            literals(&large),
             vec![
                 Some(r#"{"true","false",NULL}"#.to_string()),
                 Some(r#"{"true"}"#.to_string()),
@@ -321,7 +328,7 @@ mod tests {
         );
         let fixed = FixedSizeListArray::new(item, 2, values, None);
         assert_eq!(
-            literals(&fixed.slice(1, 1), false),
+            literals(&fixed.slice(1, 1)),
             vec![Some(r#"{NULL,"true"}"#.to_string())]
         );
     }
@@ -342,10 +349,7 @@ mod tests {
             Arc::new(BinaryArray::from(vec![&[0x01u8, 0xab][..]])),
             Field::new("item", DataType::Binary, true),
         );
-        assert_eq!(
-            literals(&bytea, false),
-            vec![Some(r#"{"\\x01ab"}"#.to_string())]
-        );
+        assert_eq!(literals(&bytea), vec![Some(r#"{"\\x01ab"}"#.to_string())]);
 
         let decimal = single_row_list(
             Arc::new(
@@ -356,31 +360,41 @@ mod tests {
             Field::new("item", DataType::Decimal128(10, 2), true),
         );
         assert_eq!(
-            literals(&decimal, false),
+            literals(&decimal),
             vec![Some(r#"{"123.45","-0.05"}"#.to_string())]
+        );
+
+        let strip = single_row_list(
+            Arc::new(
+                Decimal128Array::from(vec![12340i128, 10000, 0, -50])
+                    .with_precision_and_scale(10, 2)
+                    .unwrap(),
+            ),
+            Field::new("item", DataType::Decimal128(10, 2), true),
+        );
+        assert_eq!(
+            literals(&strip),
+            vec![Some(r#"{"123.4","100","0","-0.5"}"#.to_string())]
         );
 
         let float = single_row_list(
             Arc::new(Float64Array::from(vec![1.5, f64::NAN])),
             Field::new("item", DataType::Float64, true),
         );
-        assert_eq!(
-            literals(&float, false),
-            vec![Some(r#"{"1.5","NaN"}"#.to_string())]
-        );
+        assert_eq!(literals(&float), vec![Some(r#"{"1.5","NaN"}"#.to_string())]);
 
         let int = single_row_list(
             Arc::new(Int64Array::from(vec![i64::MIN])),
             Field::new("item", DataType::Int64, true),
         );
         assert_eq!(
-            literals(&int, false),
+            literals(&int),
             vec![Some(r#"{"-9223372036854775808"}"#.to_string())]
         );
     }
 
     #[test]
-    fn decimal_arb_elements_follow_compact_decimals() {
+    fn decimal_arb_elements_drop_fractional_trailing_zeros() {
         let field = DecimalArbType::field("item", 100, 18, true).unwrap();
         let value: DecimalArbValue = "1.5".parse().unwrap();
         let bytes = value.to_canonical_bytes_at_scale(18);
@@ -388,18 +402,17 @@ mod tests {
             Arc::new(LargeBinaryArray::from(vec![Some(bytes.as_slice()), None])),
             field,
         );
-        assert_eq!(
-            literals(&list, false),
-            vec![Some(r#"{"1.500000000000000000",NULL}"#.to_string())]
-        );
-        assert_eq!(
-            literals(&list, true),
-            vec![Some(r#"{"1.5",NULL}"#.to_string())]
-        );
+        assert_eq!(literals(&list), vec![Some(r#"{"1.5",NULL}"#.to_string())]);
+    }
+
+    #[test]
+    fn string_elements_drop_nul_characters() {
+        let list = text_list(vec![Some(vec![Some("a\0b\0"), Some("\0")])]);
+        assert_eq!(literals(&list), vec![Some(r#"{"ab",""}"#.to_string())]);
     }
 
     #[test]
     fn non_list_input_is_an_error() {
-        assert!(pg_array_literals(&Int64Array::from(vec![1]), false).is_err());
+        assert!(pg_array_literals(&Int64Array::from(vec![1])).is_err());
     }
 }

@@ -58,6 +58,18 @@ fn rows() -> Vec<ArrayRow> {
     ]
 }
 
+/// `rows()` as Mirror writes them: a null list becomes `{}`.
+fn written_rows() -> Vec<ArrayRow> {
+    rows()
+        .into_iter()
+        .map(|row| ArrayRow {
+            hashes: row.hashes.or(Some(vec![])),
+            logs: row.logs.or(Some(vec![])),
+            ..row
+        })
+        .collect()
+}
+
 fn opts() -> PipelineOpts {
     PipelineOpts::new()
         .timeout(std::time::Duration::from_secs(60))
@@ -148,7 +160,7 @@ async fn postgres_native_arrays_write_into_mirror_created_table() {
 
     run_sink(&ctx, "mirror_arrays", true).await;
 
-    assert_eq!(read_rows(&ctx, "mirror_arrays").await, rows());
+    assert_eq!(read_rows(&ctx, "mirror_arrays").await, written_rows());
 }
 
 #[tokio::test]
@@ -166,7 +178,7 @@ async fn postgres_native_arrays_create_array_columns() {
             ("logs".to_string(), "bigint[]".to_string()),
         ]
     );
-    assert_eq!(read_rows(&ctx, "native_arrays").await, rows());
+    assert_eq!(read_rows(&ctx, "native_arrays").await, written_rows());
 }
 
 #[tokio::test]

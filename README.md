@@ -1542,6 +1542,11 @@ created. Default: `false`.
 | list of lists of a scalar | `JSONB` | `<element type>[][]` |
 | struct, map, list of structs or maps | `JSONB` | `JSONB` (unchanged) |
 
+As in Mirror:
+
+- A null list is written as an empty array `{}`, not `NULL`.
+- Text elements lose NUL characters and decimal elements lose fractional trailing zeros (`1.50` → `1.5`).
+
 The element type follows the same mapping as a top-level column of that type, including `compact_decimals`. Postgres
 requires a multidimensional array to be rectangular: a row whose inner lists differ in length, or hold a null inner
 list, fails the insert.

@@ -761,7 +761,9 @@ pub struct PostgresSink {
     /// Write a list (or list of lists) of scalars as a native Postgres array
     /// (`text[]`, `bigint[]`, ...) instead of `JSONB`. Matches Mirror sinks
     /// for migrated pipelines. Structs, maps and lists of them stay `JSONB`.
-    /// Defaults to false.
+    /// As in Mirror, a null list is written as an empty array `{}`, and
+    /// elements lose NUL characters (text) and fractional trailing zeros
+    /// (decimals). Defaults to false.
     #[serde(default)]
     pub native_arrays: bool,
     /// Number of concurrent write streams into the table, keyed by
