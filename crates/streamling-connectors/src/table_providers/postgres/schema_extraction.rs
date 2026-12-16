@@ -463,20 +463,21 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(5)).ok()
     }
 
-    /// PostgreSQL `timestamp` covers years 1..=294276 in the text form the
-    /// sink writes; anything else must be a clear error, never a panic, an
-    /// endless loop, or text PostgreSQL rejects forever.
+    /// PostgreSQL `timestamp` covers 4714-11-24 BC..=294276-12-31; anything
+    /// else must be a clear error, never a panic, an endless loop, or text
+    /// PostgreSQL rejects forever.
     #[test]
     fn test_timestamp_outside_postgres_range_is_an_error() {
         use datafusion::arrow::array::{Date32Array, TimestampNanosecondArray};
         const S_YEAR_1: i64 = -62_135_596_800;
         const S_YEAR_294277: i64 = 9_224_318_016_000;
+        const S_4714_11_24_BC: i64 = -2_440_588 * 86_400;
         let cases: Vec<Arc<dyn Array>> = vec![
-            Arc::new(TimestampSecondArray::from(vec![S_YEAR_1 - 1])),
+            Arc::new(TimestampSecondArray::from(vec![S_4714_11_24_BC - 1])),
             Arc::new(TimestampSecondArray::from(vec![S_YEAR_294277])),
             Arc::new(TimestampSecondArray::from(vec![i64::MIN])),
             Arc::new(TimestampSecondArray::from(vec![i64::MAX])),
-            Arc::new(Date32Array::from(vec![-719_163])),
+            Arc::new(Date32Array::from(vec![-2_440_589])),
         ];
         for array in cases {
             let data_type = array.data_type().clone();
@@ -500,7 +501,16 @@ mod tests {
                 Arc::new(TimestampNanosecondArray::from(vec![i64::MIN])),
                 "1677-09-21 00:12:43.145224",
             ),
+            (
+                Arc::new(TimestampSecondArray::from(vec![S_YEAR_1 - 1])),
+                "0001-12-31 23:59:59 BC",
+            ),
+            (
+                Arc::new(TimestampSecondArray::from(vec![S_4714_11_24_BC])),
+                "4714-11-24 00:00:00 BC",
+            ),
             (Arc::new(Date32Array::from(vec![-719_162])), "0001-01-01"),
+            (Arc::new(Date32Array::from(vec![-719_163])), "0001-12-31 BC"),
         ];
         for (array, expected) in in_range {
             assert_eq!(

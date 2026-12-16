@@ -2,9 +2,9 @@ use datafusion::error::Result;
 use streamling_core::streamling_err;
 
 const SECONDS_PER_DAY: i64 = 86_400;
-/// Days from 1970-01-01 to 0001-01-01. PostgreSQL rejects year 0 and needs
-/// a `BC` suffix for earlier years, which this formatter does not write.
-const MIN_DAYS: i64 = -719_162;
+/// Days from 1970-01-01 to 4714-11-24 BC (Julian day 0), the first day of
+/// PostgreSQL's `timestamp` and `date` ranges.
+const MIN_DAYS: i64 = -2_440_588;
 /// Days from 1970-01-01 to 294277-01-01, the first day past PostgreSQL's
 /// `timestamp` range.
 const TIMESTAMP_END_DAYS: i64 = 106_762_940;
@@ -13,16 +13,17 @@ const TIMESTAMP_END_DAYS: i64 = 106_762_940;
 const DATE_END_DAYS: i64 = 2_145_042_906;
 
 /// Format Unix epoch seconds as PostgreSQL `timestamp` text
-/// (`YYYY-MM-DD HH:MM:SS[.ffffff]`). Nanoseconds are truncated to microseconds.
+/// (`YYYY-MM-DD HH:MM:SS[.ffffff][ BC]`). Nanoseconds are truncated to
+/// microseconds.
 pub fn format_timestamp(seconds: i64, nanos: u32) -> Result<String> {
     let days = seconds.div_euclid(SECONDS_PER_DAY);
     if !(MIN_DAYS..TIMESTAMP_END_DAYS).contains(&days) {
         return Err(streamling_err!(
-            "timestamp {seconds} s since 1970-01-01 is outside the PostgreSQL timestamp range 0001-01-01..294276-12-31"
+            "timestamp {seconds} s since 1970-01-01 is outside the PostgreSQL timestamp range 4714-11-24 BC..294276-12-31"
         )
         .into());
     }
-    let (year, month, day) = civil_from_days(days);
+    let date = format_civil_date(days);
     let seconds_in_day = seconds.rem_euclid(SECONDS_PER_DAY);
     let (hours, minutes, secs) = (
         seconds_in_day / 3_600,
@@ -30,23 +31,55 @@ pub fn format_timestamp(seconds: i64, nanos: u32) -> Result<String> {
         seconds_in_day % 60,
     );
     let micros = nanos / 1_000;
-    Ok(if micros > 0 {
-        format!("{year:04}-{month:02}-{day:02} {hours:02}:{minutes:02}:{secs:02}.{micros:06}")
+    let fraction = if micros > 0 {
+        format!(".{micros:06}")
     } else {
-        format!("{year:04}-{month:02}-{day:02} {hours:02}:{minutes:02}:{secs:02}")
-    })
+        String::new()
+    };
+    Ok(format!(
+        "{}-{:02}-{:02} {hours:02}:{minutes:02}:{secs:02}{fraction}{}",
+        date.year, date.month, date.day, date.era
+    ))
 }
 
-/// Format days since Unix epoch as PostgreSQL `date` text (`YYYY-MM-DD`).
+/// Format days since Unix epoch as PostgreSQL `date` text (`YYYY-MM-DD[ BC]`).
 pub fn format_date_from_days(days: i64) -> Result<String> {
     if !(MIN_DAYS..DATE_END_DAYS).contains(&days) {
         return Err(streamling_err!(
-            "date {days} days since 1970-01-01 is outside the PostgreSQL date range 0001-01-01..5874897-12-31"
+            "date {days} days since 1970-01-01 is outside the PostgreSQL date range 4714-11-24 BC..5874897-12-31"
         )
         .into());
     }
+    let date = format_civil_date(days);
+    Ok(format!(
+        "{}-{:02}-{:02}{}",
+        date.year, date.month, date.day, date.era
+    ))
+}
+
+struct CivilDate {
+    /// Zero-padded year as PostgreSQL writes it: always positive, with
+    /// astronomical year 0 as 1 BC.
+    year: String,
+    month: i64,
+    day: i64,
+    /// `" BC"` for astronomical years <= 0, else empty.
+    era: &'static str,
+}
+
+fn format_civil_date(days: i64) -> CivilDate {
     let (year, month, day) = civil_from_days(days);
-    Ok(format!("{year:04}-{month:02}-{day:02}"))
+    let (year, era) = if year <= 0 {
+        (1 - year, " BC")
+    } else {
+        (year, "")
+    };
+    CivilDate {
+        year: format!("{year:04}"),
+        month,
+        day,
+        era,
+    }
 }
 
 /// Proleptic Gregorian date for days since 1970-01-01, from Howard Hinnant's
@@ -92,7 +125,7 @@ mod tests {
     fn test_format_date_from_days() {
         assert_eq!(format_date_from_days(0).unwrap(), "1970-01-01");
         assert_eq!(format_date_from_days(1).unwrap(), "1970-01-02");
-        assert_eq!(format_date_from_days(MIN_DAYS).unwrap(), "0001-01-01");
+        assert_eq!(format_date_from_days(MIN_DAYS).unwrap(), "4714-11-24 BC");
         assert_eq!(
             format_date_from_days(DATE_END_DAYS - 1).unwrap(),
             "5874897-12-31"
@@ -107,7 +140,10 @@ mod tests {
     fn test_format_timestamp_range_edges() {
         let first = MIN_DAYS * SECONDS_PER_DAY;
         let end = TIMESTAMP_END_DAYS * SECONDS_PER_DAY;
-        assert_eq!(format_timestamp(first, 0).unwrap(), "0001-01-01 00:00:00");
+        assert_eq!(
+            format_timestamp(first, 0).unwrap(),
+            "4714-11-24 00:00:00 BC"
+        );
         assert_eq!(
             format_timestamp(end - 1, 999_999_999).unwrap(),
             "294276-12-31 23:59:59.999999"
@@ -118,11 +154,53 @@ mod tests {
         assert!(format_timestamp(i64::MAX, 0).is_err());
     }
 
+    /// PostgreSQL writes astronomical year 0 as 1 BC, -1 as 2 BC, and so on,
+    /// down to 4714-11-24 BC (Julian day 0).
+    #[test]
+    fn test_bc_years() {
+        const DAY_0001_01_01: i64 = -719_162;
+        const DAY_4714_11_24_BC: i64 = -2_440_588;
+        assert_eq!(format_date_from_days(DAY_0001_01_01).unwrap(), "0001-01-01");
+        assert_eq!(
+            format_date_from_days(DAY_0001_01_01 - 1).unwrap(),
+            "0001-12-31 BC"
+        );
+        assert_eq!(format_date_from_days(-719_528).unwrap(), "0001-01-01 BC");
+        assert_eq!(format_date_from_days(-719_529).unwrap(), "0002-12-31 BC");
+        assert_eq!(format_date_from_days(-2_440_550).unwrap(), "4713-01-01 BC");
+        assert_eq!(
+            format_date_from_days(DAY_4714_11_24_BC).unwrap(),
+            "4714-11-24 BC"
+        );
+        assert!(format_date_from_days(DAY_4714_11_24_BC - 1).is_err());
+
+        let year_1 = DAY_0001_01_01 * SECONDS_PER_DAY;
+        assert_eq!(
+            format_timestamp(year_1 - 1, 500_000_000).unwrap(),
+            "0001-12-31 23:59:59.500000 BC"
+        );
+        assert_eq!(
+            format_timestamp(-719_528 * SECONDS_PER_DAY, 0).unwrap(),
+            "0001-01-01 00:00:00 BC"
+        );
+        assert_eq!(
+            format_timestamp(-2_440_550 * SECONDS_PER_DAY, 0).unwrap(),
+            "4713-01-01 00:00:00 BC"
+        );
+        let first = DAY_4714_11_24_BC * SECONDS_PER_DAY;
+        assert_eq!(
+            format_timestamp(first, 0).unwrap(),
+            "4714-11-24 00:00:00 BC"
+        );
+        assert!(format_timestamp(first - 1, 999_999_999).is_err());
+    }
+
     /// The closed-form calculation must write exactly what the previous
-    /// day-by-day loop wrote for every in-range value.
+    /// day-by-day loop wrote for every value from year 1 on. The previous
+    /// loop wrote year 0 and earlier as `0000` and `-001`.
     #[test]
     fn test_matches_previous_formatter_in_range() {
-        let first = MIN_DAYS * SECONDS_PER_DAY;
+        let first = -719_162 * SECONDS_PER_DAY;
         let end = TIMESTAMP_END_DAYS * SECONDS_PER_DAY;
         let mut samples: Vec<i64> = vec![first, -1, 0, 1, end - 1];
         // Every day of 1896..2104: leap and non-leap years, 1900, 2000, 2100.
