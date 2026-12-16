@@ -23,6 +23,7 @@ Design docs live in `rfcs/`, named `NNNN-slug.md`. Each has a status: `Draft`, `
 
 ### Other docs
 
+- [npm publishing and recovery](npm-publishing.md)
 - `decimal-arbitrary-precision.md`
 - `node-wait-measurement-model.md`
 - `sql-udfs.md`

@@ -2,40 +2,36 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual, parseArgs as parseOptions } from "node:util";
+import { CLI_PACKAGE_NAME, PLATFORM_TARGETS, validateSemver } from "./stage-packages.mjs";
 
 const DEFAULT_REGISTRY = "https://registry.npmjs.org";
 
 export function parseArgs(argv) {
+  // A missing option value must never swallow --dry-run or --verify-only.
+  const { values } = parseOptions({
+    args: argv,
+    options: {
+      "staged-dir": { type: "string" },
+      registry: { type: "string" },
+      tag: { type: "string" },
+      provenance: { type: "boolean", default: false },
+      "dry-run": { type: "boolean", default: false },
+      "verify-only": { type: "boolean", default: false },
+      "wait-timeout-secs": { type: "string" },
+      "poll-interval-ms": { type: "string" },
+    },
+  });
   const opts = {
-    stagedDir: "",
-    registry: process.env.NPM_CONFIG_REGISTRY || DEFAULT_REGISTRY,
-    tag: "latest",
-    provenance: false,
-    dryRun: false,
-    waitTimeoutSecs: 120,
-    pollIntervalMs: 2000,
+    stagedDir: values["staged-dir"],
+    registry: values.registry ?? (process.env.NPM_CONFIG_REGISTRY || DEFAULT_REGISTRY),
+    tag: values.tag,
+    verifyOnly: values["verify-only"],
+    provenance: values.provenance,
+    dryRun: values["dry-run"],
+    waitTimeoutSecs: Number(values["wait-timeout-secs"] ?? 120),
+    pollIntervalMs: Number(values["poll-interval-ms"] ?? 2000),
   };
-
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === "--staged-dir") {
-      opts.stagedDir = argv[++i] ?? "";
-    } else if (arg === "--registry") {
-      opts.registry = argv[++i] ?? "";
-    } else if (arg === "--tag") {
-      opts.tag = argv[++i] ?? "";
-    } else if (arg === "--provenance") {
-      opts.provenance = true;
-    } else if (arg === "--dry-run") {
-      opts.dryRun = true;
-    } else if (arg === "--wait-timeout-secs") {
-      opts.waitTimeoutSecs = Number(argv[++i]);
-    } else if (arg === "--poll-interval-ms") {
-      opts.pollIntervalMs = Number(argv[++i]);
-    } else {
-      throw new Error(`Unknown argument: ${arg}`);
-    }
-  }
 
   if (!opts.stagedDir) {
     throw new Error("--staged-dir is required");
@@ -43,7 +39,10 @@ export function parseArgs(argv) {
   if (!opts.registry) {
     throw new Error("--registry must be non-empty");
   }
-  if (!opts.tag) {
+  if (opts.verifyOnly && opts.dryRun) {
+    throw new Error("--verify-only and --dry-run are mutually exclusive");
+  }
+  if (opts.tag === "") {
     throw new Error("--tag must be non-empty");
   }
   if (!Number.isFinite(opts.waitTimeoutSecs) || opts.waitTimeoutSecs < 0) {
@@ -89,17 +88,23 @@ async function publishedVersion(
   }
   if (!res.ok) {
     throw new Error(
-      `Registry check failed for ${pkgName}@${version} (${url}): HTTP ${res.status}`
+      `Registry check failed for ${pkgName}@${version} (${url}): HTTP ${res.status}`,
+      { cause: res }
     );
   }
   const doc = await res.json();
-  return doc.versions?.[version];
+  const metadata = doc.versions?.[version];
+  return metadata && { metadata, tags: doc["dist-tags"] };
 }
 
 async function alreadyPublished(registry, pkg) {
   const published = await publishedVersion(registry, pkg.name, pkg.version);
   if (!published) return false;
+  checkIntegrity(pkg, published.metadata);
+  return true;
+}
 
+function checkIntegrity(pkg, published) {
   // Never link the launcher to a different binary under an existing version.
   const packed = execFileSync("npm", ["pack", "--json", "--dry-run", "--ignore-scripts"], {
     cwd: pkg.dir,
@@ -110,12 +115,52 @@ async function alreadyPublished(registry, pkg) {
   if (!integrity || integrity !== published.dist?.integrity) {
     throw new Error(`Registry integrity mismatch for ${pkg.name}@${pkg.version}`);
   }
-  return true;
 }
 
-export async function waitForPlatformPackages({
+function checkPins(launcher, version) {
+  const pins = Object.fromEntries(PLATFORM_TARGETS.map(t => [t.packageName, version]));
+  if (!isDeepStrictEqual(launcher.optionalDependencies, pins)) {
+    throw new Error(`Invalid optionalDependencies for ${CLI_PACKAGE_NAME}@${version}`);
+  }
+}
+
+// Validate the entire set before the first irreversible write. Partial staging is for tests only.
+function readStage(stagedDir) {
+  const root = path.resolve(stagedDir);
+  const { version, platformPackages, metaPackage } = JSON.parse(
+    fs.readFileSync(path.join(root, "manifest.json"), "utf8")
+  );
+  validateSemver(version);
+  if (!Array.isArray(platformPackages) || platformPackages.length !== PLATFORM_TARGETS.length) {
+    throw new Error("Incomplete platform package set");
+  }
+  function checkPackage(pkg, name, binary) {
+    const dir = path.join(root, "packages", name);
+    if (pkg?.name !== name || pkg.version !== version || pkg.dir !== dir) {
+      throw new Error(`Invalid staged manifest entry for ${name}@${version}`);
+    }
+    const data = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
+    if (data.name !== name || data.version !== version ||
+        !isDeepStrictEqual(data.publishConfig, { access: "public" })) {
+      throw new Error(`Invalid staged package for ${name}@${version}`);
+    }
+    const stat = fs.lstatSync(path.join(dir, "bin", binary));
+    if (!stat.isFile() || stat.size === 0) {
+      throw new Error(`Invalid binary ${binary} for ${name}`);
+    }
+    return data;
+  }
+  for (const { packageName, binaryName } of PLATFORM_TARGETS) {
+    checkPackage(platformPackages.find(p => p.name === packageName), packageName, binaryName);
+  }
+  checkPins(checkPackage(metaPackage, CLI_PACKAGE_NAME, "streamling.js"), version);
+  return { version, platformPackages, metaPackage };
+}
+
+export async function waitForPackages({
   registry,
   packages,
+  tag,
   timeoutMs,
   pollIntervalMs,
   fetchImpl = fetch,
@@ -129,19 +174,25 @@ export async function waitForPlatformPackages({
   while (pending.size > 0) {
     for (const key of Array.from(pending)) {
       const pkg = byKey.get(key);
+      let published;
       try {
-        const exists = await publishedVersion(
-          registry,
-          pkg.name,
-          pkg.version,
-          fetchImpl
-        );
-        if (exists) {
-          pending.delete(key);
+        published = await publishedVersion(registry, pkg.name, pkg.version, fetchImpl);
+      } catch (error) {
+        // Retry transient reads, but surface permission and other permanent client errors.
+        const status = error.cause?.status;
+        if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+          throw error;
         }
-      } catch {
-        // Treat transient registry read errors during propagation wait as still pending.
+        continue;
       }
+      if (!published || published.tags?.[tag] !== pkg.version) continue;
+      const { metadata } = published;
+      if (metadata.name !== pkg.name || metadata.version !== pkg.version) {
+        throw new Error(`Unexpected registry metadata for ${key}`);
+      }
+      checkIntegrity(pkg, metadata);
+      if (pkg.name === CLI_PACKAGE_NAME) checkPins(metadata, pkg.version);
+      pending.delete(key);
     }
 
     if (pending.size === 0) {
@@ -149,7 +200,7 @@ export async function waitForPlatformPackages({
     }
     if (nowImpl() >= deadline) {
       throw new Error(
-        `Timed out waiting ${timeoutMs}ms for published platform packages to become visible on ${registry}: ${Array.from(
+        `Timed out waiting ${timeoutMs}ms for tag ${tag} on ${registry}: ${Array.from(
           pending
         ).join(", ")}`
       );
@@ -161,6 +212,7 @@ export async function waitForPlatformPackages({
 export function runNpmPublish(pkg, opts) {
   const args = [
     "publish",
+    "--ignore-scripts",
     "--access",
     "public",
     "--tag",
@@ -196,53 +248,47 @@ export function runNpmPublish(pkg, opts) {
 export async function publishPackages(opts, deps = {}) {
   const {
     checkExists = alreadyPublished,
-    waitForAll = waitForPlatformPackages,
+    waitForAll = waitForPackages,
     publishOne = runNpmPublish,
     stdout = process.stdout,
   } = deps;
 
-  const manifestPath = path.join(path.resolve(opts.stagedDir), "manifest.json");
-  if (!fs.existsSync(manifestPath)) {
-    throw new Error(`Staged manifest not found: ${manifestPath}`);
-  }
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-  const platformPackages = Array.isArray(manifest.platformPackages)
-    ? manifest.platformPackages
-    : [];
-  const metaPackage = manifest.metaPackage;
-
-  if (platformPackages.length === 0 || !metaPackage) {
-    throw new Error(`Invalid manifest in ${manifestPath}`);
+  const { version, platformPackages, metaPackage } = readStage(opts.stagedDir);
+  const prerelease = version.includes("-");
+  const tag = opts.tag ?? (prerelease ? "next" : "latest");
+  if (prerelease && tag === "latest") {
+    throw new Error("Refusing to publish a prerelease under latest");
   }
 
-  for (const pkg of platformPackages) {
-    if (await checkExists(opts.registry, pkg)) {
-      stdout.write(`Skipping ${pkg.name}@${pkg.version}: already published.\n`);
-      continue;
+  const existing = new Set();
+  if (!opts.verifyOnly) {
+    // An existing version with different contents must stop even a partial retry.
+    for (const pkg of [...platformPackages, metaPackage]) {
+      if (await checkExists(opts.registry, pkg)) existing.add(pkg.name);
     }
-    stdout.write(`Publishing ${pkg.name}@${pkg.version}...\n`);
-    publishOne(pkg, opts);
   }
 
-  if (!opts.dryRun) {
-    stdout.write(
-      `Waiting for ${platformPackages.length} platform packages to propagate on ${opts.registry}...\n`
-    );
-    await waitForAll({
-      registry: opts.registry,
-      packages: platformPackages,
-      timeoutMs: opts.waitTimeoutSecs * 1000,
-      pollIntervalMs: opts.pollIntervalMs,
-    });
-  }
-
-  if (await checkExists(opts.registry, metaPackage)) {
-    stdout.write(
-      `Skipping ${metaPackage.name}@${metaPackage.version}: already published.\n`
-    );
-  } else {
-    stdout.write(`Publishing ${metaPackage.name}@${metaPackage.version}...\n`);
-    publishOne(metaPackage, opts);
+  for (const packages of [platformPackages, [metaPackage]]) {
+    if (!opts.verifyOnly) {
+      for (const pkg of packages) {
+        if (existing.has(pkg.name)) {
+          stdout.write(`Skipping ${pkg.name}@${version}: already published.\n`);
+          continue;
+        }
+        stdout.write(`${opts.dryRun ? "Dry run" : "Publishing"} ${pkg.name}@${version} (${tag})\n`);
+        publishOne(pkg, { ...opts, tag });
+      }
+    }
+    if (!opts.dryRun) {
+      await waitForAll({
+        registry: opts.registry,
+        packages,
+        tag,
+        timeoutMs: opts.waitTimeoutSecs * 1000,
+        pollIntervalMs: opts.pollIntervalMs,
+      });
+      stdout.write(`Verified ${packages.length} package(s) at ${version} (${tag}).\n`);
+    }
   }
 }
 

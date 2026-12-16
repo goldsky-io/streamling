@@ -449,36 +449,21 @@ jobs:
       - name: Smoke test staged npm CLI
         env:
           VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          out="$(env -u STREAMLING_BINARY_PATH \
-            NODE_PATH="${RUNNER_TEMP}/streamling-npm-stage/packages" \
-            node "${RUNNER_TEMP}/streamling-npm-stage/packages/@streamling/cli/bin/streamling.js" --version)"
-          echo "Smoke test output: ${out}"
-          grep -Fxq "streamling ${VERSION}" <<<"${out}"
-      - name: Publish packages to npm
+        run: node npm/scripts/smoke-test.mjs "${RUNNER_TEMP}/streamling-npm-stage" "$VERSION"
+      - name: Publish and verify packages on npm
         env:
-          VERSION: ${{ needs.version.outputs.version }}
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
-          if [[ "${VERSION}" == *-* ]]; then
-            tag="next"
-          else
-            tag="latest"
-          fi
-
           if [[ -n "${NPM_TOKEN}" ]]; then
             export NODE_AUTH_TOKEN="${NPM_TOKEN}"
             printf '//registry.npmjs.org/:_authToken=%s\n' "${NODE_AUTH_TOKEN}" > "${HOME}/.npmrc"
             chmod 600 "${HOME}/.npmrc"
             node npm/scripts/publish-packages.mjs \
-              --staged-dir "${RUNNER_TEMP}/streamling-npm-stage" \
-              --tag "${tag}"
+              --staged-dir "${RUNNER_TEMP}/streamling-npm-stage"
           else
             (cd /tmp && npm install -g "npm@^11.5.1")
             node npm/scripts/publish-packages.mjs \
               --staged-dir "${RUNNER_TEMP}/streamling-npm-stage" \
-              --tag "${tag}" \
               --provenance
           fi

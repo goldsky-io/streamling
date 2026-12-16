@@ -87,6 +87,8 @@ Streamling is a single-node engine. Scale horizontally with Kafka consumer group
 
 Run a local CSV → SQL → print pipeline without any external services.
 
+Once the release notes confirm npm availability, users with Node.js 18+ can install the runtime with `npm install -g @streamling/cli` or try `npx @streamling/cli --help`. See [supported npm platforms](npm/cli/README.md#supported-platforms). Until then, use the installer below.
+
 ```bash
 # Install the runtime on macOS or Linux
 curl -fsSL https://www.streamling.dev/install.sh | bash

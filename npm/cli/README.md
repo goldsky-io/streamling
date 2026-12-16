@@ -21,6 +21,17 @@ npm install -g @streamling/cli
 streamling --help
 ```
 
+Create and run a local example after installing the CLI.
+
+```bash
+streamling init my-demo
+cd my-demo
+streamling pipeline.yaml --validate
+streamling pipeline.yaml
+```
+
+The example prints two transactions with amounts 1500 and 2500. No plugins or external services are required. Use `streamling plugin --help` to explore optional plugins.
+
 ## Supported Platforms
 
 | OS | Architecture | C Library | Platform Package |
