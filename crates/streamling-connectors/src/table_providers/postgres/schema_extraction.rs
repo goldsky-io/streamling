@@ -112,14 +112,12 @@ pub fn extract_value_from_array(array: &Arc<dyn Array>, index: usize) -> Result<
         DataType::Date32 => {
             let arr = array.as_any().downcast_ref::<Date32Array>().unwrap();
             // Date32 represents days since Unix epoch (1970-01-01)
-            timestamp_format::format_date_from_days(arr.value(index))
+            timestamp_format::format_date_from_days(arr.value(index).into())?
         }
         DataType::Date64 => {
             let arr = array.as_any().downcast_ref::<Date64Array>().unwrap();
             // Date64 represents milliseconds since Unix epoch
-            let timestamp_seconds = arr.value(index).div_euclid(1000);
-            // Extract just the date part
-            timestamp_format::format_timestamp(timestamp_seconds, 0)[..10].to_string()
+            timestamp_format::format_date_from_days(arr.value(index).div_euclid(86_400_000))?
         }
         DataType::Timestamp(unit, _tz) => {
             // Convert Arrow timestamp to PostgreSQL timestamp string format
@@ -167,7 +165,7 @@ pub fn extract_value_from_array(array: &Arc<dyn Array>, index: usize) -> Result<
                 }
             };
 
-            timestamp_format::format_timestamp(timestamp_seconds, nanos)
+            timestamp_format::format_timestamp(timestamp_seconds, nanos)?
         }
         // Same rendering as the bind path: the unscaled integer with the
         // decimal point inserted at `scale`. `format!("{}", unscaled)` wrote
@@ -453,6 +451,63 @@ mod tests {
                 None
             ]
         );
+    }
+
+    /// Runs on a thread so a value that makes the formatter loop shows up as
+    /// a failure instead of a hung test run.
+    fn extract_with_timeout(array: Arc<dyn Array>) -> Option<Result<Option<String>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(extract_value_from_array(&array, 0));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).ok()
+    }
+
+    /// PostgreSQL `timestamp` covers years 1..=294276 in the text form the
+    /// sink writes; anything else must be a clear error, never a panic, an
+    /// endless loop, or text PostgreSQL rejects forever.
+    #[test]
+    fn test_timestamp_outside_postgres_range_is_an_error() {
+        use datafusion::arrow::array::{Date32Array, TimestampNanosecondArray};
+        const S_YEAR_1: i64 = -62_135_596_800;
+        const S_YEAR_294277: i64 = 9_224_318_016_000;
+        let cases: Vec<Arc<dyn Array>> = vec![
+            Arc::new(TimestampSecondArray::from(vec![S_YEAR_1 - 1])),
+            Arc::new(TimestampSecondArray::from(vec![S_YEAR_294277])),
+            Arc::new(TimestampSecondArray::from(vec![i64::MIN])),
+            Arc::new(TimestampSecondArray::from(vec![i64::MAX])),
+            Arc::new(Date32Array::from(vec![-719_163])),
+        ];
+        for array in cases {
+            let data_type = array.data_type().clone();
+            let got = extract_with_timeout(array);
+            assert!(
+                matches!(got, Some(Err(_))),
+                "{data_type:?} should be an error, got {got:?}"
+            );
+        }
+
+        let in_range: Vec<(Arc<dyn Array>, &str)> = vec![
+            (
+                Arc::new(TimestampSecondArray::from(vec![S_YEAR_1])),
+                "0001-01-01 00:00:00",
+            ),
+            (
+                Arc::new(TimestampSecondArray::from(vec![S_YEAR_294277 - 1])),
+                "294276-12-31 23:59:59",
+            ),
+            (
+                Arc::new(TimestampNanosecondArray::from(vec![i64::MIN])),
+                "1677-09-21 00:12:43.145224",
+            ),
+            (Arc::new(Date32Array::from(vec![-719_162])), "0001-01-01"),
+        ];
+        for (array, expected) in in_range {
+            assert_eq!(
+                extract_with_timeout(array).map(|r| r.unwrap()),
+                Some(Some(expected.to_string()))
+            );
+        }
     }
 
     #[test]
