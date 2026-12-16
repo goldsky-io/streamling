@@ -337,66 +337,84 @@ pub fn get_postgres_type_info(field: &Field, options: PgTypeOptions) -> Postgres
     }
 }
 
+/// The element field of a `List`, `LargeList` or `FixedSizeList` field.
+fn list_element(data_type: &DataType) -> Option<&Field> {
+    match data_type {
+        DataType::List(element)
+        | DataType::LargeList(element)
+        | DataType::FixedSizeList(element, _) => Some(element),
+        _ => None,
+    }
+}
+
 /// The Postgres array type of a one-dimensional list of scalars, as Mirror
 /// creates it: `ARRAY<T>` → `<pg type of T>[]`, with the element mapped like a
 /// top-level column of that type, except that a decimal element is plain
-/// `NUMERIC` (Mirror's `numeric[]`): a declared scale would pad the trimmed
-/// element text back to it. `None` for any other field: a list of structs or
-/// maps stays `JSONB`, and [`validate_native_arrays`] rejects a list of lists.
+/// `NUMERIC` (Mirror's `numeric[]`), as a declared scale would pad the trimmed
+/// element text back to it, and every binary element is `BYTEA`. `None` for
+/// any other field: a list of structs or maps stays `JSONB`, and
+/// [`validate_native_arrays`] rejects the rest.
 pub fn native_array_type_info(field: &Field) -> Option<PostgresTypeInfo> {
-    let (DataType::List(element)
-    | DataType::LargeList(element)
-    | DataType::FixedSizeList(element, _)) = field.data_type()
-    else {
-        return None;
+    let element = list_element(field.data_type())?;
+    let element_type = match element.data_type() {
+        DataType::Struct(_) | DataType::Map(_, _) => return None,
+        data_type if list_element(data_type).is_some() => return None,
+        DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_)
+            if DecimalArbType::precision_scale_from_field(element).is_none() =>
+        {
+            "BYTEA".to_string()
+        }
+        _ => {
+            get_postgres_type_info(
+                element,
+                PgTypeOptions {
+                    compact_decimals: true,
+                    native_arrays: false,
+                },
+            )
+            .column_type
+        }
     };
-    if matches!(
-        element.data_type(),
-        DataType::Struct(_)
-            | DataType::Map(_, _)
-            | DataType::List(_)
-            | DataType::LargeList(_)
-            | DataType::FixedSizeList(_, _)
-    ) {
-        return None;
-    }
-    let column_type = format!(
-        "{}[]",
-        get_postgres_type_info(
-            element,
-            PgTypeOptions {
-                compact_decimals: true,
-                native_arrays: false,
-            },
-        )
-        .column_type
-    );
+    let column_type = format!("{element_type}[]");
     Some(PostgresTypeInfo {
         string_cast_sql: Some(column_type.to_lowercase()),
         column_type,
     })
 }
 
-/// `native_arrays` writes one-dimensional arrays only: Postgres rejects a
-/// ragged or null-inner multidimensional literal, which the sink would retry
-/// forever, so a list of lists fails at plan time instead.
+/// Lists `native_arrays` cannot write fail at plan time, not at write time:
+/// - a list of lists of scalars, as Postgres rejects a ragged or null-inner
+///   multidimensional literal and the sink would retry forever (a list of
+///   lists of structs or maps stays `JSONB`);
+/// - a list of retired `streamling.u256` / `streamling.i256` elements, which
+///   only a scalar column upgrades to `decimal_arb`.
 pub fn validate_native_arrays(schema: &Schema, sink_name: &str) -> Result<()> {
     for field in schema.fields() {
-        if let DataType::List(element)
-        | DataType::LargeList(element)
-        | DataType::FixedSizeList(element, _) = field.data_type()
-            && matches!(
-                element.data_type(),
-                DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _)
-            )
-        {
-            return Err(StreamlingError::user(format!(
-                "postgres sink '{sink_name}': column '{}' is a list of lists, which \
-                 native_arrays does not support; only one-dimensional lists are written \
-                 as Postgres arrays",
-                field.name()
-            )));
+        let Some(element) = list_element(field.data_type()) else {
+            continue;
+        };
+        let mut leaf = element;
+        while let Some(inner) = list_element(leaf.data_type()) {
+            leaf = inner;
         }
+        let problem = if legacy_wide_int_kind(element).is_some() {
+            "a list of retired u256/i256 values"
+        } else if !std::ptr::eq(leaf, element)
+            && !matches!(leaf.data_type(), DataType::Struct(_) | DataType::Map(_, _))
+        {
+            "a list of lists"
+        } else {
+            continue;
+        };
+        return Err(StreamlingError::user(format!(
+            "postgres sink '{sink_name}': column '{}' is {problem}, which native_arrays \
+             does not support; only one-dimensional lists of scalars, structs or maps \
+             are written",
+            field.name()
+        )));
     }
     Ok(())
 }
@@ -1122,29 +1140,107 @@ mod tests {
         }
     }
 
+    fn strukt_and_map() -> [DataType; 2] {
+        [
+            DataType::Struct(vec![Field::new("a", DataType::Int64, true)].into()),
+            DataType::Map(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(
+                        vec![
+                            Field::new("key", DataType::Utf8, false),
+                            Field::new("value", DataType::Utf8, true),
+                        ]
+                        .into(),
+                    ),
+                    false,
+                )),
+                false,
+            ),
+        ]
+    }
+
+    fn rejection(column: Field) -> String {
+        let schema = Schema::new(vec![Field::new("id", DataType::Int64, false), column]);
+        validate_native_arrays(&schema, "out")
+            .unwrap_err()
+            .to_string()
+    }
+
     #[test]
-    fn native_arrays_reject_a_list_of_lists_naming_the_column() {
+    fn native_arrays_reject_a_list_of_lists_of_scalars_naming_the_column() {
         let inner = |data_type: DataType| Field::new("item", data_type, true);
         let text = Arc::new(inner(DataType::Utf8));
         for nested in [
             DataType::List(text.clone()),
             DataType::LargeList(text.clone()),
-            DataType::FixedSizeList(text, 2),
-            DataType::List(Arc::new(inner(DataType::Struct(
-                vec![Field::new("a", DataType::Int64, true)].into(),
-            )))),
+            DataType::FixedSizeList(text.clone(), 2),
+            DataType::List(Arc::new(inner(DataType::List(text)))),
         ] {
-            let schema = Schema::new(vec![
-                Field::new("id", DataType::Int64, false),
-                Field::new("matrix", DataType::List(Arc::new(inner(nested))), true),
-            ]);
-            let err = validate_native_arrays(&schema, "out")
-                .unwrap_err()
-                .to_string();
+            let err = rejection(Field::new(
+                "matrix",
+                DataType::List(Arc::new(inner(nested))),
+                true,
+            ));
             assert!(err.contains("'matrix'") && err.contains("'out'"), "{err}");
         }
         let flat = Schema::new(vec![list_of(Field::new("item", DataType::Utf8, true))]);
         assert!(validate_native_arrays(&flat, "out").is_ok());
+    }
+
+    /// Structs and maps stay `JSONB` however deep they sit in lists.
+    #[test]
+    fn native_arrays_keep_a_list_of_lists_of_structs_or_maps_as_jsonb() {
+        for leaf in strukt_and_map() {
+            let field = list_of(Field::new(
+                "item",
+                DataType::List(Arc::new(Field::new("item", leaf, true))),
+                true,
+            ));
+            assert!(validate_native_arrays(&Schema::new(vec![field.clone()]), "out").is_ok());
+            assert_eq!(
+                get_postgres_type_info(&field, native_arrays()).column_type,
+                "JSONB"
+            );
+        }
+    }
+
+    /// Every binary element is written as `\x..` text, so it must be `bytea[]`.
+    #[test]
+    fn native_arrays_map_every_binary_element_to_bytea() {
+        for element in [
+            DataType::Binary,
+            DataType::LargeBinary,
+            DataType::BinaryView,
+            DataType::FixedSizeBinary(16),
+        ] {
+            let info = get_postgres_type_info(
+                &list_of(Field::new("item", element.clone(), true)),
+                native_arrays(),
+            );
+            assert_eq!(info.column_type, "BYTEA[]", "{element:?}");
+            assert_eq!(info.string_cast_sql.as_deref(), Some("bytea[]"));
+        }
+    }
+
+    /// A retired u256/i256 element would be cast to `numeric(78,0)[]` but
+    /// written as `\x..` text; only a scalar column is upgraded to decimal_arb.
+    #[test]
+    fn native_arrays_reject_a_legacy_wide_int_element_naming_the_column() {
+        for kind in ["streamling.u256", "streamling.i256"] {
+            let element = Field::new("item", DataType::FixedSizeBinary(32), true).with_metadata(
+                std::collections::HashMap::from([(
+                    "ARROW:extension:name".to_string(),
+                    kind.to_string(),
+                )]),
+            );
+            let err = rejection(Field::new(
+                "balances",
+                DataType::List(Arc::new(element)),
+                true,
+            ));
+            assert!(err.contains("'balances'") && err.contains("'out'"), "{err}");
+        }
     }
 
     #[test]

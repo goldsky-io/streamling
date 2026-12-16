@@ -769,8 +769,9 @@ pub struct PostgresSink {
     pub compact_decimals: bool,
     /// Write a one-dimensional list of scalars as a native Postgres array
     /// (`text[]`, `bigint[]`, `numeric[]`, ...) instead of `JSONB`. Matches
-    /// Mirror sinks for migrated pipelines. Structs, maps and lists of them
-    /// stay `JSONB`; a list of lists fails at plan time. As in Mirror, a null
+    /// Mirror sinks for migrated pipelines. Structs, maps and lists (or lists
+    /// of lists) of them stay `JSONB`; a list of lists of scalars and a list
+    /// of retired u256/i256 values fail at plan time. As in Mirror, a null
     /// list is written as an empty array `{}`, decimal elements go into plain
     /// `numeric[]` without fractional trailing zeros, and text elements lose
     /// NUL characters. Defaults to false.

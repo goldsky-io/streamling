@@ -1544,8 +1544,8 @@ created. Default: `false`.
 | Column | `false` (default) | `true` |
 |---|---|---|
 | list of a scalar (`List`, `LargeList`, `FixedSizeList`) | `JSONB` | `<element type>[]`, e.g. `TEXT[]`, `BIGINT[]`, `NUMERIC[]` |
-| struct, map, list of structs or maps | `JSONB` | `JSONB` (unchanged) |
-| list of lists | `JSONB` | rejected at plan time |
+| struct, map, list (or list of lists) of structs or maps | `JSONB` | `JSONB` (unchanged) |
+| list of lists of a scalar, list of retired `streamling.u256` / `streamling.i256` | `JSONB` | rejected at plan time |
 
 As in Mirror:
 
@@ -1553,7 +1553,8 @@ As in Mirror:
 - A decimal element goes into plain `NUMERIC[]` and loses fractional trailing zeros (`1.50` → `1.5`).
 - Text elements lose NUL characters.
 
-Any other element type follows the mapping of a top-level column of that type. Timestamp elements are written as UTC.
+A binary element goes into `BYTEA[]`. Any other element type follows the mapping of a top-level column of that type.
+Timestamp elements are written as UTC.
 
 ## Plugin System
 
