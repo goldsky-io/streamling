@@ -58,16 +58,18 @@ const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(60);
 
 const IDENTIFIER_PATTERN: &str = r"^[A-Za-z_][A-Za-z0-9_]*$";
 
-/// Pool options shared by every state pool.
+/// Pool options shared by every Postgres state pool.
 ///
 /// sqlx's `test_before_acquire` ping has no bound of its own: on an idle
 /// connection whose peer died silently it uses the whole `acquire_timeout`,
 /// and the acquire fails with `PoolTimedOut` without trying another
-/// connection. The ping here gets a quarter of the acquire timeout, which
-/// leaves the rest to open a fresh connection. sqlx's ping on release stays
+/// connection. The ping here gets a tenth of the acquire timeout, then the
+/// same acquire opens a fresh connection. A tenth, because one caller pays
+/// the bound once per dead idle connection: a full default pool of 20 costs
+/// it 10 s, inside the 20 s shutdown budget. sqlx's ping on release stays
 /// unbounded: it runs on a spawned task and holds only a pool slot.
 fn pool_options(max_connections: u32, acquire_timeout: Duration) -> PoolOptions<Postgres> {
-    let ping_timeout = acquire_timeout / 4;
+    let ping_timeout = acquire_timeout / 10;
     PoolOptions::default()
         .max_connections(max_connections)
         .acquire_timeout(acquire_timeout)
@@ -636,7 +638,9 @@ mod tests {
     async fn a_state_write_survives_a_pooled_connection_that_died_while_idle() {
         let server = spawn_fake_postgres(0).await;
         let pool = pool_against(server.addr);
-        let backend = backend_on(pool.clone(), Duration::from_secs(5));
+        // Far above the acquire timeout, so the statement bound in `run`
+        // cannot rescue the write: only the bounded ping can.
+        let backend = backend_on(pool.clone(), Duration::from_secs(60));
         let put = || {
             StateOperatorBackend::<serde_json::Value>::put(
                 &backend,
@@ -659,8 +663,9 @@ mod tests {
         .expect("the connection must return to the pool");
         server.silence_open_connections();
 
-        put()
+        tokio::time::timeout(Duration::from_secs(1), put())
             .await
+            .expect("the dead connection must be discarded well inside the acquire timeout")
             .expect("a write must survive one dead pooled connection");
         assert_eq!(
             server.connections.load(Ordering::SeqCst),
