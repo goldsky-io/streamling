@@ -160,6 +160,37 @@ pub fn extract_value_from_array(array: &Arc<dyn Array>, index: usize) -> Result<
 
             timestamp_format::format_timestamp(timestamp_seconds, nanos)
         }
+        DataType::Time32(unit) | DataType::Time64(unit) => {
+            use datafusion::arrow::datatypes::{
+                Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
+                Time64NanosecondType, TimeUnit,
+            };
+            let time = match unit {
+                TimeUnit::Second => array
+                    .as_primitive::<Time32SecondType>()
+                    .value_as_time(index),
+                TimeUnit::Millisecond => array
+                    .as_primitive::<Time32MillisecondType>()
+                    .value_as_time(index),
+                TimeUnit::Microsecond => array
+                    .as_primitive::<Time64MicrosecondType>()
+                    .value_as_time(index),
+                TimeUnit::Nanosecond => array
+                    .as_primitive::<Time64NanosecondType>()
+                    .value_as_time(index),
+            }
+            .ok_or_else(|| {
+                streamling_err!(
+                    "{:?} value out of range for PostgreSQL time: {:?}",
+                    array.data_type(),
+                    array.slice(index, 1)
+                )
+            })?;
+            // PostgreSQL `time` keeps microseconds and rounds extra input digits,
+            // which turns 23:59:59.9999995 into 24:00:00. Truncate instead, like
+            // the timestamp branch does.
+            time.format("%H:%M:%S%.6f").to_string()
+        }
         // Same rendering as the bind path: the unscaled integer with the
         // decimal point inserted at `scale`. `format!("{}", unscaled)` wrote
         // `1234` for a `Decimal128(10, 2)` holding 12.34.
@@ -322,6 +353,68 @@ mod tests {
         assert!(timestamp_str.chars().nth(10) == Some(' '));
         // This value has fractional seconds, so verify it includes them
         assert!(timestamp_str.contains('.'));
+    }
+
+    fn time_values(array: Arc<dyn Array>) -> Vec<Option<String>> {
+        (0..array.len())
+            .map(|i| extract_value_from_array(&array, i).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn test_time_extraction_every_unit() {
+        use datafusion::arrow::array::{
+            Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+            Time64NanosecondArray,
+        };
+        let s = |v: &str| Some(v.to_string());
+
+        assert_eq!(
+            time_values(Arc::new(Time32SecondArray::from(vec![
+                Some(0),
+                Some(86_399),
+                None
+            ]))),
+            vec![s("00:00:00.000000"), s("23:59:59.000000"), None]
+        );
+        assert_eq!(
+            time_values(Arc::new(Time32MillisecondArray::from(vec![
+                Some(0),
+                Some(86_399_999),
+                None
+            ]))),
+            vec![s("00:00:00.000000"), s("23:59:59.999000"), None]
+        );
+        assert_eq!(
+            time_values(Arc::new(Time64MicrosecondArray::from(vec![
+                Some(0),
+                Some(86_399_999_999),
+                None
+            ]))),
+            vec![s("00:00:00.000000"), s("23:59:59.999999"), None]
+        );
+        // Sub-microsecond digits are truncated, never rounded up to 24:00:00.
+        assert_eq!(
+            time_values(Arc::new(Time64NanosecondArray::from(vec![
+                Some(0),
+                Some(86_399_999_999_000),
+                Some(86_399_999_999_999),
+                None
+            ]))),
+            vec![
+                s("00:00:00.000000"),
+                s("23:59:59.999999"),
+                s("23:59:59.999999"),
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn test_time_out_of_range_is_an_error() {
+        use datafusion::arrow::array::Time64NanosecondArray;
+        let array: Arc<dyn Array> = Arc::new(Time64NanosecondArray::from(vec![-1]));
+        assert!(extract_value_from_array(&array, 0).is_err());
     }
 
     #[test]
