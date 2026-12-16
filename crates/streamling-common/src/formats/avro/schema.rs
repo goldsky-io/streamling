@@ -320,12 +320,20 @@ fn schema_to_field_with_props(
             false,
             None,
         )?)),
+        // The layout arrow-avro decodes a map into; the value field keeps
+        // its metadata (a decimal_arb value stays one).
         AvroSchema::Map(value_schema) => {
             let value_field =
                 schema_to_field_with_props(&value_schema.types, Some("value"), false, None)?;
-            DataType::Dictionary(
-                Box::new(DataType::Utf8),
-                Box::new(value_field.data_type().clone()),
+            DataType::Map(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(
+                        vec![Field::new("key", DataType::Utf8, false), value_field].into(),
+                    ),
+                    false,
+                )),
+                false,
             )
         }
         AvroSchema::Union(us) => {
@@ -484,8 +492,7 @@ fn default_field_name(dt: &DataType) -> &str {
         DataType::LargeList(_) => "largelist",
         DataType::Struct(_) => "struct",
         DataType::Union(_, _) => "union",
-        DataType::Dictionary(_, _) => "map",
-        DataType::Map(_, _) => unimplemented!("Map support not implemented"),
+        DataType::Dictionary(_, _) | DataType::Map(_, _) => "map",
         DataType::RunEndEncoded(_, _) => {
             unimplemented!("RunEndEncoded support not implemented")
         }

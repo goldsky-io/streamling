@@ -12,7 +12,9 @@ use std::{str::FromStr, sync::Arc};
 use streamling_common::{
     formats::{
         FromArrowConverter, ToArrowConverter,
-        avro::{FromArrowToAvroConverter, arrow_avro::ConfluentAvroDecoder, serialize, to_avro},
+        avro::{
+            FromArrowToAvroConverter, arrow_avro::ConfluentAvroDecoder, serialize, try_to_avro,
+        },
         json::{FromArrowToJsonConverter, JsonToArrowConverter},
     },
     types::decimal_arb::{DecimalArbArrayBuilder, DecimalArbType, DecimalArbValue},
@@ -339,7 +341,7 @@ fn writer_schema_drift_is_detected_or_preserves_number() {
     let target = arb_batch(100, 0, &["1"]);
     let input = arb_batch(100, 2, &["1"]);
     let converter = FromArrowToAvroConverter::new(target.schema(), "BoundV3".into());
-    let schema = to_avro("BoundV3", &target.schema().fields);
+    let schema = try_to_avro("BoundV3", &target.schema().fields).unwrap();
     let encoded = converter.convert_from_batch(&input).unwrap();
     let wire = to_avro_datum(&schema, encoded[0].clone()).unwrap();
     let decoded = from_avro_datum(&schema, &mut wire.as_slice(), None).unwrap();
@@ -373,8 +375,9 @@ fn native_negative_scale_avro_diagnostic() {
             vec![Arc::new(arr)],
         )
         .unwrap();
-        let a = to_avro("NativeScaleV3", &b.schema().fields);
+        let a = try_to_avro("NativeScaleV3", &b.schema().fields).unwrap();
         let results = serialize(&a, &b)
+            .unwrap()
             .into_iter()
             .map(|v| {
                 to_avro_datum(&a, v)
@@ -691,5 +694,96 @@ fn union_root_framing_late_registration_and_large_scales() {
     }
     eprintln!(
         "v3 root-union framing/late writer-registration matrix: {configs} configurations, {records} records, scales through100 and record branches0/1/2"
+    );
+}
+
+/// A string-keyed map of decimal_arb values the Kafka Avro sink publishes
+/// reads back through the Kafka source's decoder as an Arrow map with the
+/// same decimal values.
+#[test]
+fn sink_map_of_decimal_arb_reads_back_through_the_source_decoder() {
+    let u256_max = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+    let value = Arc::new(DecimalArbType::field("value", 78, 0, true).unwrap());
+    let mut b = DecimalArbArrayBuilder::with_capacity(3, "value", 78, 0).unwrap();
+    b.append_str("1").unwrap();
+    b.append_null();
+    b.append_str(u256_max).unwrap();
+    let entries = StructArray::new(
+        vec![
+            Arc::new(Field::new("key", DataType::Utf8, false)),
+            Arc::clone(&value),
+        ]
+        .into(),
+        vec![
+            Arc::new(StringArray::from(vec!["a", "b", "c"])),
+            Arc::new(b.finish().into_inner().0),
+        ],
+        None,
+    );
+    let entry_field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+    let map = MapArray::new(
+        entry_field,
+        OffsetBuffer::from_lengths([2, 1]),
+        entries,
+        None,
+        false,
+    );
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "m",
+        map.data_type().clone(),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(map)]).unwrap();
+
+    let avro = try_to_avro("MapV3", &schema.fields).unwrap();
+    let encoded = FromArrowToAvroConverter::new(Arc::clone(&schema), "MapV3".into())
+        .convert_from_batch(&batch)
+        .unwrap();
+    let mut decoder = ConfluentAvroDecoder::new()
+        .with_reader_schema(&avro)
+        .unwrap();
+    decoder
+        .register_writer_schema(1, &avro.canonical_form())
+        .unwrap();
+    for value in encoded {
+        let frame = frame(1, &avro, value);
+        assert_eq!(decoder.decode(&frame).unwrap(), frame.len());
+    }
+    let read = decoder.flush().unwrap().expect("batch");
+
+    // Avro maps are unordered: compare each row's entries as a sorted set.
+    let read_map = read.column(0).as_map();
+    let DataType::Map(read_entries, _) = read.schema().field(0).data_type().clone() else {
+        panic!("expected a map, got {}", read.schema().field(0).data_type());
+    };
+    let DataType::Struct(kv) = read_entries.data_type() else {
+        unreachable!()
+    };
+    let keys = read_map.keys().as_string::<i32>();
+    let rows: Vec<Vec<(String, Option<String>)>> = read_map
+        .value_offsets()
+        .windows(2)
+        .map(|w| {
+            let mut row: Vec<_> = (w[0] as usize..w[1] as usize)
+                .map(|i| {
+                    (
+                        keys.value(i).to_string(),
+                        number(&kv[1], read_map.values(), i).map(|n| n.to_string()),
+                    )
+                })
+                .collect();
+            row.sort();
+            row
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            vec![
+                ("a".to_string(), Some("1".to_string())),
+                ("b".to_string(), None)
+            ],
+            vec![("c".to_string(), Some(u256_max.to_string()))],
+        ]
     );
 }

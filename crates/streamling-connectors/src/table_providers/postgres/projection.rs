@@ -103,3 +103,104 @@ pub fn build_projection_for_postgres(
         Ok(input)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{ListArray, StringArray};
+    use arrow::buffer::OffsetBuffer;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::prelude::SessionContext;
+    use streamling_core::types::decimal_arb::DecimalArbArrayBuilder;
+
+    /// Nested leaves wider than Postgres NUMERIC's precision cap are still
+    /// written exactly as JSONB strings by the projection.
+    #[tokio::test]
+    async fn nested_decimal_arb_leaves_become_exact_json_values() {
+        let wide_digits = "9".repeat(1200);
+        let wide_leaf = Arc::new(DecimalArbType::field("item", 1200, 0, true).unwrap());
+        let mut builder = DecimalArbArrayBuilder::with_capacity(1, "item", 1200, 0).unwrap();
+        builder.append_str(&wide_digits).unwrap();
+        let (raw, _, _) = builder.finish().into_inner();
+        let wide = ListArray::try_new(
+            Arc::clone(&wide_leaf),
+            OffsetBuffer::new(vec![0, 1, 1].into()),
+            Arc::new(raw),
+            None,
+        )
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "wide",
+            DataType::List(wide_leaf),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(wide)]).unwrap();
+        let ctx = SessionContext::new();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(&schema), None).unwrap();
+        let plan = build_projection_for_postgres(&ctx.state(), input, &schema, false).unwrap();
+        let out = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .unwrap();
+        let text = out[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(text.value(0), format!("[\"{wide_digits}\"]"));
+        assert_eq!(text.value(1), "[]");
+    }
+
+    /// A JSON object, and so JSONB, holds one value per key; an Arrow map
+    /// may repeat a key. Keeping the last value would drop the others
+    /// without an error, so the projection fails and names the map.
+    #[tokio::test]
+    async fn repeated_map_keys_fail_instead_of_dropping_values() {
+        use arrow::array::{MapArray, StructArray};
+        let value = Arc::new(DecimalArbType::field("value", 1200, 0, true).unwrap());
+        let mut builder = DecimalArbArrayBuilder::with_capacity(2, "value", 1200, 0).unwrap();
+        builder.append_str("1").unwrap();
+        builder.append_str("2").unwrap();
+        let (raw, _, _) = builder.finish().into_inner();
+        let kv = vec![
+            Arc::new(Field::new("key", DataType::Utf8, false)),
+            Arc::clone(&value),
+        ];
+        let entries = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(kv.clone().into()),
+            false,
+        ));
+        let map = MapArray::try_new(
+            Arc::clone(&entries),
+            OffsetBuffer::new(vec![0, 2].into()),
+            StructArray::try_new(
+                kv.into(),
+                vec![Arc::new(StringArray::from(vec!["a", "a"])), Arc::new(raw)],
+                None,
+            )
+            .unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "m",
+            DataType::Map(entries, false),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(map)]).unwrap();
+        let ctx = SessionContext::new();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(&schema), None).unwrap();
+        let plan = build_projection_for_postgres(&ctx.state(), input, &schema, false).unwrap();
+        let err = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("\"a\""), "{err}");
+        assert!(err.contains("`m`"), "{err}");
+    }
+}
