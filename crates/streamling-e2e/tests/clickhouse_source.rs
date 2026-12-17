@@ -993,18 +993,7 @@ sinks:
     );
 }
 
-// ============================================================================
-// Scenario: non-prefix projection through a standalone ClickHouse source
-// ============================================================================
-
-/// A transform that selects a strict, REORDERED, non-prefix subset of a
-/// standalone ClickHouse source's columns. DataFusion pushes the projection
-/// into `ClickHouseTableProvider::scan`; the exec must declare and emit exactly
-/// that schema — declaring the full schema fails planning with "Input field
-/// name X does not match with the projection expression Y", and emitting
-/// full-width batches under a projected schema would swap columns.
-#[tokio::test]
-async fn test_clickhouse_source_non_prefix_projection() {
+async fn projection_test_context() -> TestContext {
     init_tracing();
 
     let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
@@ -1017,8 +1006,8 @@ async fn test_clickhouse_source_non_prefix_projection() {
             "CREATE TABLE projection_test (
                 block_number UInt64,
                 id String,
+                owner String,
                 payload String,
-                extra String,
                 is_deleted UInt8
             ) ENGINE = MergeTree()
             ORDER BY (block_number, id)",
@@ -1029,20 +1018,26 @@ async fn test_clickhouse_source_non_prefix_projection() {
     clickhouse
         .execute(
             "INSERT INTO projection_test VALUES
-                (1, 'a', 'payload_a', 'extra_a', 0),
-                (2, 'b', 'payload_b', 'extra_b', 0),
-                (3, 'c', 'payload_c', 'extra_c', 0)",
+                (1, 'a', 'a', 'payload_a', 0),
+                (2, 'b', 'b', 'payload_b', 0),
+                (3, 'c', 'c', 'payload_c', 0)",
         )
         .await
         .expect("Failed to insert source data");
 
-    // `payload` (index 2) then `id` (index 1): not a prefix, not in table order.
+    ctx
+}
+
+/// A non-prefix projection must preserve values under their original ids.
+#[tokio::test]
+async fn test_clickhouse_source_non_prefix_projection() {
+    let ctx = projection_test_context().await;
     let pipeline = r#"
 sources:
   ch_source:
     type: clickhouse
     table_name: projection_test
-    columns: "block_number,id,payload,extra"
+    columns: "block_number,id,owner,payload"
     primary_key: id
 
 transforms:
@@ -1092,10 +1087,64 @@ sinks:
         .get_column_names("projection_results")
         .await
         .expect("failed to read column names");
-    for pruned in ["block_number", "extra"] {
+    for pruned in ["block_number", "owner"] {
         assert!(
             !cols.iter().any(|c| c == pruned),
             "column '{pruned}' should have been pruned by the projection (got columns: {cols:?})"
         );
     }
+}
+
+/// The side output binds owner at index 2. The SQL consumer's projection
+/// [block_number, id, payload] puts another string at that index. Reading
+/// the projected batch would silently insert payloads and drop every row.
+#[tokio::test]
+async fn test_clickhouse_projection_preserves_dynamic_table_membership() {
+    let ctx = projection_test_context().await;
+    let pipeline = r#"
+sources:
+  ch_source:
+    type: clickhouse
+    table_name: projection_test
+    columns: "block_number,id,owner,payload"
+    primary_key: id
+
+transforms:
+  members:
+    type: dynamic_table
+    backend_type: InMemory
+    backend_entity_name: owners
+    sql: "SELECT owner FROM ch_source"
+  matched:
+    type: sql
+    primary_key: id
+    sql: |
+      SELECT id, 'i' AS _gs_op FROM ch_source
+      WHERE block_number > 0 AND payload <> '' AND dynamic_table_check('members', id)
+
+sinks:
+  pg_sink:
+    type: postgres
+    from: matched
+    table: matched_owners
+    schema: public
+    primary_key: id
+    on_conflict: update
+    batch_size: 1
+"#;
+
+    let status = ctx
+        .run_pipeline_with_opts(
+            pipeline,
+            PipelineOpts::new().timeout(std::time::Duration::from_secs(60)),
+        )
+        .await
+        .expect("Streamling execution failed");
+    assert!(status.success(), "pipeline should exit successfully");
+    let ids: Vec<(String,)> = ctx
+        .postgres
+        .query("SELECT id FROM public.matched_owners ORDER BY id")
+        .await
+        .expect("query failed");
+    assert_eq!(ids, [("a".into(),), ("b".into(),), ("c".into(),)]);
 }
