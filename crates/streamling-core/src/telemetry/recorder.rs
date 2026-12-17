@@ -524,30 +524,6 @@ impl MetricsRecorder {
         }
     }
 
-    /// Plain names of the sinks reachable from `metadata_id` through the topology.
-    pub fn downstream_sinks(&self, metadata_id: &str) -> HashSet<String> {
-        let registry = self
-            .metric_metadata_registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut sinks = HashSet::new();
-        let mut seen = HashSet::new();
-        let mut stack = vec![metadata_id];
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            let Some(metadata) = registry.get(id) else {
-                continue;
-            };
-            if metadata.node_context.node_type == TopologyNodeType::Sink {
-                sinks.insert(metadata.node_context.reference_name.clone());
-            }
-            stack.extend(metadata.children_metadata_ids.iter().map(String::as_str));
-        }
-        sinks
-    }
-
     /// Whether `metadata_id` is registered as a SQL transform (`operator_type == "sql"`).
     ///
     /// Takes the metadata-registry lock. The result is static for a node's
@@ -1965,39 +1941,6 @@ pub(crate) mod test_support {
                 },
             );
         }
-        let recorder = build_metrics_recorder(map);
-        *METRICS_RECORDER_INSTANCE
-            .lock()
-            .expect("recorder instance mutex poisoned") = Some(Arc::new(recorder));
-    }
-
-    /// Rebuild the recorder with source nodes that each feed sink `sink`, keyed
-    /// by their plain names.
-    pub(crate) fn init_recorder_with_sources_and_sink(sources: &[&str], sink: &str) {
-        harness();
-        let metadata = |node_type, operator_type, name: &str, children: Vec<String>| {
-            (
-                name.to_string(),
-                PipelineMetricMetadata {
-                    node_context: NodeContext::new(node_type, operator_type, name),
-                    service_instance_id: "test-instance".to_string(),
-                    additional_tags: Default::default(),
-                    children_metadata_ids: children,
-                },
-            )
-        };
-        let mut map: HashMap<_, _> = sources
-            .iter()
-            .map(|source| {
-                metadata(
-                    TopologyNodeType::Source,
-                    "memory",
-                    source,
-                    vec![sink.to_string()],
-                )
-            })
-            .collect();
-        map.extend([metadata(TopologyNodeType::Sink, "memory", sink, vec![])]);
         let recorder = build_metrics_recorder(map);
         *METRICS_RECORDER_INSTANCE
             .lock()

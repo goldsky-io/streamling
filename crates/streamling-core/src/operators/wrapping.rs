@@ -1,5 +1,5 @@
 use crate::checkpoints::checkpoint_management::{
-    CheckpointMessage, extract_checkpoint_messages, now_ms,
+    CheckpointEpoch, CheckpointMessage, extract_checkpoint_messages, now_ms,
 };
 use crate::operators::filter::StreamingFilterExec;
 use crate::operators::inspect::LiveDataInspect;
@@ -8,8 +8,9 @@ use crate::operators::scan_sharing::{BroadcastingExec, SharedSourceHandle, Share
 use crate::session::{get_streamling_config, get_streamling_config_from_session};
 use crate::side_output::{SourceSideOutput, SupportsSideOutputs};
 use crate::telemetry::EventTimeReader;
-use crate::telemetry::delivery;
+use crate::telemetry::delivery::{self, DeliveryStamp, SinkDeliveries};
 use crate::telemetry::node_time::{BankedCount, NodeTime, OwnWork};
+use crate::telemetry::provider::get_reference_name_from_metric_key;
 use crate::telemetry::recorder::{MetricsRecorder, get_metrics_recorder};
 use crate::telemetry::startup;
 use crate::telemetry::task_wait::TaskWaitMeter;
@@ -30,9 +31,11 @@ use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{
     Expr, LogicalPlan, UserDefinedLogicalNode, UserDefinedLogicalNodeCore,
 };
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{Distribution, OrderingRequirements};
 use datafusion::physical_plan::execution_plan::{CardinalityEffect, InvariantLevel};
 use datafusion::physical_plan::metrics::MetricsSet;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, Statistics, execute_input_stream,
@@ -259,11 +262,12 @@ impl WrappingSourceTableProvider {
         suppress_backpressure: bool,
     ) -> Arc<dyn ExecutionPlan> {
         // A bounded scan (hybrid backfill phase, table scan) is not live delivery.
-        if let Some(instrumentation) = &event_time_instrumentation
-            && inner_exec.properties().boundedness.is_unbounded()
-        {
-            delivery::register_source(reference_name, Arc::clone(&instrumentation.watermark_state));
-        }
+        let delivery_stamp = event_time_instrumentation
+            .as_ref()
+            .filter(|_| delivery::enabled() && inner_exec.properties().boundedness.is_unbounded())
+            .map(|instrumentation| {
+                DeliveryStamp::new(reference_name, instrumentation.reader.clone())
+            });
         let below_filter = Self::wrap_below_filter(
             inner_exec,
             reference_name,
@@ -281,8 +285,55 @@ impl WrappingSourceTableProvider {
                 Vec::new(),
                 None,
             )
-            .with_role(WrappingRole::SourceOutput),
+            .with_role(WrappingRole::SourceOutput)
+            .with_delivery_stamp(delivery_stamp),
         )
+    }
+
+    /// `projection` extended with the event-time column when it would leave
+    /// it out, so the source's freshness and delivery stamps can read it, and
+    /// the width of the requested projection to restore on top.
+    fn with_event_time_column(
+        &self,
+        projection: Option<&Vec<usize>>,
+    ) -> (Option<Vec<usize>>, Option<usize>) {
+        let (Some(instrumentation), Some(requested)) =
+            (&self.event_time_instrumentation, projection)
+        else {
+            return (projection.cloned(), None);
+        };
+        let schema = self.inner.schema();
+        match schema.index_of(instrumentation.reader.column_name()) {
+            Ok(index) if !requested.contains(&index) => {
+                let mut extended = requested.clone();
+                extended.push(index);
+                (Some(extended), Some(requested.len()))
+            }
+            _ => (Some(requested.clone()), None),
+        }
+    }
+
+    /// The first `width` columns of `plan`, keeping batch metadata.
+    fn project_prefix(
+        plan: Arc<dyn ExecutionPlan>,
+        width: usize,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let schema = plan.schema();
+        let exprs = schema
+            .fields()
+            .iter()
+            .take(width)
+            .enumerate()
+            .map(|(index, field)| {
+                let column: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
+                    Arc::new(Column::new(field.name(), index));
+                (column, field.name().clone())
+            })
+            .collect::<Vec<_>>();
+        let projection = ProjectionExec::try_new(exprs, plan)?;
+        Ok(Arc::new(
+            StreamingProjectionExec::from_original(projection)?.with_source_owned(),
+        ))
     }
 
     /// The source's `SourceInput` wrapper measures its `node_wait` states, so it
@@ -520,7 +571,11 @@ impl TableProvider for WrappingSourceTableProvider {
             )?))
         } else {
             // No scan sharing - use the old behavior
-            let inner_exec = self.inner.scan(state, projection, filters, limit).await?;
+            let (projection, requested_width) = self.with_event_time_column(projection);
+            let inner_exec = self
+                .inner
+                .scan(state, projection.as_ref(), filters, limit)
+                .await?;
 
             let side_outputs: Vec<Arc<dyn SourceSideOutput>> = self
                 .side_outputs
@@ -530,14 +585,18 @@ impl TableProvider for WrappingSourceTableProvider {
 
             // No scan sharing: single linear downstream — the optimizer rule
             // stamps Edge(downstream_id), so don't suppress here.
-            Ok(Self::wrap_with_side_outputs_before_filter(
+            let wrapped = Self::wrap_with_side_outputs_before_filter(
                 inner_exec,
                 &self.reference_name,
                 side_outputs,
                 self.event_time_instrumentation.clone(),
                 self.input_rows_id.clone(),
                 false,
-            ))
+            );
+            match requested_width {
+                Some(width) => Self::project_prefix(wrapped, width),
+                None => Ok(wrapped),
+            }
         }
     }
 
@@ -608,6 +667,9 @@ pub struct WrappingExec {
     /// reconstruction so per-source watermark state survives DataFusion
     /// optimizer rewrites.
     event_time_instrumentation: Option<EventTimeInstrumentation>,
+    /// A live source's `SourceOutput` wrapper stamps its batches with their
+    /// delivery token.
+    delivery_stamp: Option<DeliveryStamp>,
     role: WrappingRole,
     /// Downstream-attribution role for `node_wait{state="blocked"}`. Defaults to
     /// `Unattributed`; the optimizer rule stamps `Edge`/`FanOutProducer`.
@@ -661,6 +723,7 @@ impl WrappingExec {
             forced_non_null_columns,
             adjusted_schema,
             event_time_instrumentation,
+            delivery_stamp: None,
             role: WrappingRole::Node,
             backpressure_role: BackpressureRole::Unattributed,
         }
@@ -673,6 +736,11 @@ impl WrappingExec {
 
     pub fn role(&self) -> &WrappingRole {
         &self.role
+    }
+
+    pub fn with_delivery_stamp(mut self, delivery_stamp: Option<DeliveryStamp>) -> Self {
+        self.delivery_stamp = delivery_stamp;
+        self
     }
 
     /// The node's `reference_name` (metric_key form `"{app}::{name}"`). The
@@ -781,6 +849,7 @@ impl ExecutionPlan for WrappingExec {
         // Preserve the downstream-attribution role across reconstructions so an
         // optimizer rewrite after the attribution pass cannot drop the stamp.
         rebuilt.backpressure_role = self.backpressure_role.clone();
+        rebuilt.delivery_stamp = self.delivery_stamp.clone();
         Ok(Arc::new(rebuilt))
     }
 
@@ -864,6 +933,7 @@ impl ExecutionPlan for WrappingExec {
         let is_sql_node = metrics_recorder.resolve_is_sql_node(&metric_metadata_id);
         let side_outputs = self.side_outputs.clone();
         let event_time_instrumentation = self.event_time_instrumentation.clone();
+        let delivery_stamp = self.delivery_stamp.clone();
 
         // `node_wait` series of this stream. A task-decoupled inner operator
         // claimed the meter in its `execute`, so the meter reports `starved`
@@ -999,6 +1069,10 @@ impl ExecutionPlan for WrappingExec {
                             }
                         }
                         if role == WrappingRole::SourceOutput {
+                            let batch = match &delivery_stamp {
+                                Some(stamp) => stamp.stamp(batch),
+                                None => batch,
+                            };
                             yield Ok(batch);
                             continue;
                         }
@@ -1157,6 +1231,8 @@ impl DataSink for WrappingDataSink {
         let metrics = self.metrics();
         let metrics_recorder = get_metrics_recorder().clone();
         let event_time_instrumentation = self.event_time_instrumentation.clone();
+        let mut deliveries =
+            SinkDeliveries::new(get_reference_name_from_metric_key(&metric_metadata_id));
 
         let primary_key = self.primary_key.clone();
 
@@ -1195,6 +1271,15 @@ impl DataSink for WrappingDataSink {
                 };
                 match batch_result {
                     Ok(batch) => {
+                        let markers: Vec<CheckpointEpoch> =
+                            extract_checkpoint_messages(batch.schema().metadata())
+                                .into_iter()
+                                .filter_map(|message| match message {
+                                    CheckpointMessage::Marker { epoch, .. } => Some(epoch),
+                                    _ => None,
+                                })
+                                .collect();
+                        let batch = deliveries.observe(batch, &markers);
                         metrics_recorder.record_execution_plan_metrics(
                             metric_metadata_id.as_str(),
                             &batch,
@@ -2026,56 +2111,166 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_unbounded_source_scans_track_delivery_latency() {
-        use crate::telemetry::recorder::test_support;
+    mod delivery_stamps {
+        use super::*;
+        use crate::telemetry::delivery::{Tokens, tokens};
         use datafusion::catalog::streaming::StreamingTable;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{binary, col, lit};
+        use datafusion::physical_plan::filter::FilterExec;
         use datafusion::physical_plan::streaming::PartitionStream;
 
         #[derive(Debug)]
-        struct Live(SchemaRef);
+        struct Live(RecordBatch);
         impl PartitionStream for Live {
             fn schema(&self) -> &SchemaRef {
-                &self.0
+                self.0.schema_ref()
             }
             fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
                 Box::pin(RecordBatchStreamAdapter::new(
-                    self.0.clone(),
-                    futures::stream::empty(),
+                    self.0.schema(),
+                    futures::stream::iter([Ok(self.0.clone())]),
                 ))
             }
         }
 
-        let _guard = test_support::TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        test_support::init_recorder_with_sources_and_sink(
-            &["delivery_live", "delivery_backfill"],
-            "delivery_out",
-        );
-        let telemetry = telemetry_event_time_seconds("block_timestamp");
-        let ctx = SessionContext::new();
-        let state = ctx.state();
-        let scan = |provider: Arc<dyn TableProvider>, name: &str| {
+        /// `id` and `block_timestamp` seconds.
+        fn blocks(seconds: &[i64]) -> RecordBatch {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("block_timestamp", DataType::Int64, true),
+            ]));
+            let ids: Vec<i64> = (0..seconds.len() as i64).collect();
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(Int64Array::from(seconds.to_vec())),
+                ],
+            )
+            .unwrap()
+        }
+
+        fn live_table(batch: RecordBatch) -> Arc<dyn TableProvider> {
+            Arc::new(
+                StreamingTable::try_new(batch.schema(), vec![Arc::new(Live(batch))])
+                    .unwrap()
+                    .with_infinite_table(true),
+            )
+        }
+
+        async fn run(plan: Arc<dyn ExecutionPlan>) -> Vec<RecordBatch> {
+            let ctx = SessionContext::new();
+            datafusion::physical_plan::collect(plan, ctx.task_ctx())
+                .await
+                .unwrap()
+        }
+
+        async fn scan(
+            provider: Arc<dyn TableProvider>,
+            projection: Option<Vec<usize>>,
+        ) -> Arc<dyn ExecutionPlan> {
+            let telemetry = telemetry_event_time_seconds("block_timestamp");
             let wrapped = WrappingSourceTableProvider::new(
                 provider,
-                name.to_string(),
+                "app::blocks".into(),
                 None,
                 Some(&telemetry),
             );
-            futures::executor::block_on(wrapped.scan(&state, None, &[], None)).unwrap();
-        };
+            let ctx = SessionContext::new();
+            wrapped
+                .scan(&ctx.state(), projection.as_ref(), &[], None)
+                .await
+                .unwrap()
+        }
 
-        let schema = test_schema();
-        let live = StreamingTable::try_new(schema.clone(), vec![Arc::new(Live(schema.clone()))])
-            .unwrap()
-            .with_infinite_table(true);
-        scan(Arc::new(live), "delivery_live");
-        let backfill = MemTable::try_new(schema, vec![vec![test_batch()]]).unwrap();
-        scan(Arc::new(backfill), "delivery_backfill");
+        fn delivered(batches: &[RecordBatch]) -> Vec<Option<Tokens>> {
+            batches
+                .iter()
+                .map(|b| tokens(b.schema().metadata()))
+                .collect()
+        }
 
-        assert!(delivery::is_tracked("delivery_live"));
-        assert!(!delivery::is_tracked("delivery_backfill"));
+        #[tokio::test]
+        async fn live_scan_stamps_its_newest_event_time() {
+            let batches = run(scan(live_table(blocks(&[3, 9, 5])), None).await).await;
+            assert_eq!(
+                delivered(&batches),
+                vec![Some(Tokens::from([("app::blocks".to_string(), 9_000)]))]
+            );
+        }
+
+        #[tokio::test]
+        async fn projected_away_event_time_still_stamps() {
+            // `SELECT id FROM blocks`: the scan reads the timestamp for the stamp
+            // and still returns only `id`.
+            let plan = scan(live_table(blocks(&[3, 9, 5])), Some(vec![0])).await;
+            assert_eq!(plan.schema().fields().len(), 1);
+            let batches = run(plan).await;
+            assert_eq!(batches[0].num_columns(), 1);
+            assert_eq!(batches[0].schema().field(0).name(), "id");
+            assert_eq!(
+                delivered(&batches),
+                vec![Some(Tokens::from([("app::blocks".to_string(), 9_000)]))]
+            );
+        }
+
+        #[tokio::test]
+        async fn bounded_scan_stamps_nothing() {
+            let batch = blocks(&[3, 9, 5]);
+            let backfill = MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap();
+            let batches = run(scan(Arc::new(backfill), None).await).await;
+            assert!(delivered(&batches).iter().all(Option::is_none));
+        }
+
+        /// A live scan under a source filter `block_timestamp < max_seconds`.
+        async fn filtered(seconds: &[i64], max_seconds: i64) -> Vec<RecordBatch> {
+            let batch = blocks(seconds);
+            let schema = batch.schema();
+            let ctx = SessionContext::new();
+            let live = live_table(batch)
+                .scan(&ctx.state(), None, &[], None)
+                .await
+                .unwrap();
+            let predicate = binary(
+                col("block_timestamp", &schema).unwrap(),
+                Operator::Lt,
+                lit(max_seconds),
+                &schema,
+            )
+            .unwrap();
+            let filter: Arc<dyn ExecutionPlan> = Arc::new(
+                StreamingFilterExec::from_original(FilterExec::try_new(predicate, live).unwrap())
+                    .unwrap(),
+            );
+            let instrumentation = EventTimeInstrumentation::from_telemetry(Some(
+                &telemetry_event_time_seconds("block_timestamp"),
+            ));
+            run(
+                WrappingSourceTableProvider::wrap_with_side_outputs_before_filter(
+                    filter,
+                    "app::blocks",
+                    Vec::new(),
+                    instrumentation,
+                    None,
+                    false,
+                ),
+            )
+            .await
+        }
+
+        #[tokio::test]
+        async fn source_filter_stamps_only_the_rows_it_keeps() {
+            // The newest row is filtered out: the token is the newest row kept.
+            assert_eq!(
+                delivered(&filtered(&[5, 50, 9], 10).await),
+                vec![Some(Tokens::from([("app::blocks".to_string(), 9_000)]))]
+            );
+            // Every row filtered out: nothing delivered.
+            let batches = filtered(&[5, 50, 9], 1).await;
+            assert!(batches.iter().all(|b| b.num_rows() == 0));
+            assert!(delivered(&batches).iter().all(Option::is_none));
+        }
     }
 
     #[test]

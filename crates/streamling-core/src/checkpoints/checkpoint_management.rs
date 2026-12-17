@@ -1221,8 +1221,6 @@ impl CheckpointCoordinator {
                 };
 
                 record_in_flight_gauge(&epochs, &metrics_recorder);
-                // Before the broadcast, so every row behind a snapshot is ahead of the marker.
-                delivery::snapshot_epoch(&new_epoch);
 
                 info!("Sending checkpoint with epoch: {}", new_epoch.0);
                 match send(
@@ -1762,19 +1760,13 @@ mod tests {
     #[serial]
     #[allow(clippy::await_holding_lock)]
     async fn test_delayed_sink_ack_records_delivery_lag_per_source() {
-        use crate::telemetry::delivery::{DELIVERY_LAG, register_source};
+        use crate::telemetry::delivery::tests::{blocks, stamp};
+        use crate::telemetry::delivery::{DELIVERY_LAG, SinkDeliveries};
         use crate::telemetry::recorder::test_support;
         let _guard = test_support::TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        test_support::init_recorder_with_sources_and_sink(
-            &["coord_fast_src", "coord_slow_src"],
-            "coord_delayed_sink",
-        );
-        let now = now_ms();
-        let watermark = |ms: u64| Arc::new(std::sync::Mutex::new(Some(ms)));
-        register_source("coord_fast_src", watermark(now - 1_000));
-        register_source("coord_slow_src", watermark(now - 60_000));
+        test_support::init_recorder_with_nodes(&["coord_fast_src", "coord_slow_src"]);
 
         let (receiver, subscriber) = subscribe_with_id(CHECKPOINT_COORDINATOR_CHANNEL);
         let mut coordinator = CheckpointCoordinator::with_timeout(300);
@@ -1792,6 +1784,15 @@ mod tests {
         .await
         .unwrap();
         unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, subscriber);
+
+        // The sink receives one batch per source, then the epoch's marker.
+        let now_s = (now_ms() / 1_000) as i64;
+        let mut sink = SinkDeliveries::new("coord_delayed_sink");
+        sink.observe(stamp("coord_fast_src").stamp(blocks(&[now_s - 1])), &[]);
+        sink.observe(
+            stamp("coord_slow_src").stamp(blocks(&[now_s - 60])),
+            std::slice::from_ref(&epoch),
+        );
 
         let samples = |id| test_support::histogram_samples(DELIVERY_LAG, id, "coord_delayed_sink");
         // The sink is still writing: nothing is delivered yet.
