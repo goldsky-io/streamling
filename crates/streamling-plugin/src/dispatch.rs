@@ -7,6 +7,7 @@ use crate::r#async::PluginAsyncRuntimeObj;
 use crate::ffi::SafeArrowArray;
 use crate::{PluginChannels, PluginError, PluginMsg, SinkPlugin};
 use abi_stable::derive_macro_reexports::NonExhaustive;
+use abi_stable::external_types::parking_lot::mutex::RMutex;
 use abi_stable::std_types::RString;
 use arrow::array::RecordBatch;
 use async_ffi::FutureExt;
@@ -334,7 +335,7 @@ impl SourcePluginDispatcher {
         self.source_plugin.initialize().await?;
         let mut beacon = LivenessBeacon::new(&self.channels);
         let host_terminated = Arc::new(AtomicBool::new(false));
-        let control_failure: Arc<std::sync::Mutex<Option<PluginError>>> = Arc::default();
+        let control_failure: Arc<RMutex<Option<PluginError>>> = Arc::new(RMutex::new(None));
 
         loop {
             beacon.beat();
@@ -368,7 +369,7 @@ impl SourcePluginDispatcher {
                                 if let Err(e) = handle_control_messages(&channels, &source_plugin, &runtime, &host_terminated).await {
                                     // The control message is already consumed, so the error is the
                                     // only trace of it; stop sending and let the loop fail.
-                                    *control_failure.lock().unwrap() = Some(e);
+                                    *control_failure.lock() = Some(e);
                                     return false;
                                 }
                                 // Check if plugin is still running
@@ -402,7 +403,7 @@ impl SourcePluginDispatcher {
             // input channel behind it — the host-side control writer would
             // stay blocked and the drain would wedge (same rationale as the
             // sink/transform hook paths above).
-            let failure = control_failure.lock().unwrap().take();
+            let failure = control_failure.lock().take();
             let result = match failure {
                 Some(e) => Err(e),
                 None => {
@@ -1271,9 +1272,12 @@ mod tests {
         );
     }
 
-    /// Endless source whose checkpoint finalizer fails.
+    /// Endless source whose checkpoint finalizer fails, recording whether the
+    /// output channel was full when it ran.
     struct FailingFinalizerSource {
         running: AtomicBool,
+        output: PluginChannel,
+        finalized_on_full_output: AtomicBool,
     }
 
     #[async_trait]
@@ -1308,6 +1312,8 @@ mod tests {
             &self,
             _epoch: crate::api::CheckpointEpoch,
         ) -> Result<(), PluginError> {
+            self.finalized_on_full_output
+                .store(self.output.sender.is_full(), Ordering::SeqCst);
             Err(PluginError::Execution("offset commit failed".to_string()))
         }
     }
@@ -1335,9 +1341,12 @@ mod tests {
         ] {
             channels.input.sender.send(NonExhaustive::new(msg)).unwrap();
         }
-        let plugin: Arc<dyn SourcePlugin> = Arc::new(FailingFinalizerSource {
+        let source = Arc::new(FailingFinalizerSource {
             running: AtomicBool::new(true),
+            output: channels.output.clone(),
+            finalized_on_full_output: AtomicBool::new(false),
         });
+        let plugin: Arc<dyn SourcePlugin> = source.clone();
         let dispatcher = SourcePluginDispatcher::new(channels.clone(), plugin);
         let runtime = DirectTokioProxy::new().into_async_runtime_obj();
         let running = tokio::spawn(async move { dispatcher.start(runtime).await });
@@ -1352,6 +1361,12 @@ mod tests {
         .await
         .expect("the dispatcher must consume the finalizer");
         tokio::time::sleep(Duration::from_millis(100)).await;
+        // Output is full and the host has not read it, so only the batch
+        // send's retry callback can have run the finalizer.
+        assert!(
+            source.finalized_on_full_output.load(Ordering::SeqCst),
+            "the finalizer must run from the full-output retry callback"
+        );
 
         let message = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
