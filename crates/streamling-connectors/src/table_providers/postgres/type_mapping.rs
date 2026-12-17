@@ -146,6 +146,21 @@ mod tests {
     }
 
     #[test]
+    fn test_time_mapping() {
+        use datafusion::arrow::datatypes::TimeUnit;
+        for data_type in [
+            DataType::Time32(TimeUnit::Second),
+            DataType::Time32(TimeUnit::Millisecond),
+            DataType::Time64(TimeUnit::Microsecond),
+            DataType::Time64(TimeUnit::Nanosecond),
+        ] {
+            let info = get_postgres_type_info(&Field::new("t", data_type, true), false);
+            assert_eq!(info.column_type, "TIME");
+            assert_eq!(info.string_cast_sql, Some("time".to_string()));
+        }
+    }
+
+    #[test]
     fn test_string_mapping() {
         let field = Field::new("text", DataType::Utf8, false);
         let info = get_postgres_type_info(&field, PgTypeOptions::default());
