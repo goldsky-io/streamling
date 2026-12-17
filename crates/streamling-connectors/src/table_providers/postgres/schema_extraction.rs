@@ -112,14 +112,12 @@ pub fn extract_value_from_array(array: &Arc<dyn Array>, index: usize) -> Result<
         DataType::Date32 => {
             let arr = array.as_any().downcast_ref::<Date32Array>().unwrap();
             // Date32 represents days since Unix epoch (1970-01-01)
-            timestamp_format::format_date_from_days(arr.value(index))
+            timestamp_format::format_date_from_days(arr.value(index).into())?
         }
         DataType::Date64 => {
             let arr = array.as_any().downcast_ref::<Date64Array>().unwrap();
             // Date64 represents milliseconds since Unix epoch
-            let timestamp_seconds = arr.value(index) / 1000;
-            // Extract just the date part
-            timestamp_format::format_timestamp(timestamp_seconds, 0)[..10].to_string()
+            timestamp_format::format_date_from_days(arr.value(index).div_euclid(86_400_000))?
         }
         DataType::Timestamp(unit, _tz) => {
             // Convert Arrow timestamp to PostgreSQL timestamp string format
@@ -138,7 +136,10 @@ pub fn extract_value_from_array(array: &Arc<dyn Array>, index: usize) -> Result<
                         .downcast_ref::<TimestampMillisecondArray>()
                         .unwrap();
                     let ms = arr.value(index);
-                    (ms / 1000, ((ms % 1000) * 1_000_000) as u32)
+                    (
+                        ms.div_euclid(1000),
+                        (ms.rem_euclid(1000) * 1_000_000) as u32,
+                    )
                 }
                 datafusion::arrow::datatypes::TimeUnit::Microsecond => {
                     let arr = array
@@ -146,7 +147,10 @@ pub fn extract_value_from_array(array: &Arc<dyn Array>, index: usize) -> Result<
                         .downcast_ref::<TimestampMicrosecondArray>()
                         .unwrap();
                     let us = arr.value(index);
-                    (us / 1_000_000, ((us % 1_000_000) * 1000) as u32)
+                    (
+                        us.div_euclid(1_000_000),
+                        (us.rem_euclid(1_000_000) * 1000) as u32,
+                    )
                 }
                 datafusion::arrow::datatypes::TimeUnit::Nanosecond => {
                     let arr = array
@@ -154,11 +158,14 @@ pub fn extract_value_from_array(array: &Arc<dyn Array>, index: usize) -> Result<
                         .downcast_ref::<TimestampNanosecondArray>()
                         .unwrap();
                     let ns = arr.value(index);
-                    (ns / 1_000_000_000, (ns % 1_000_000_000) as u32)
+                    (
+                        ns.div_euclid(1_000_000_000),
+                        ns.rem_euclid(1_000_000_000) as u32,
+                    )
                 }
             };
 
-            timestamp_format::format_timestamp(timestamp_seconds, nanos)
+            timestamp_format::format_timestamp(timestamp_seconds, nanos)?
         }
         DataType::Time32(unit) | DataType::Time64(unit) => {
             use datafusion::arrow::datatypes::{
@@ -370,7 +377,7 @@ mod tests {
         assert!(timestamp_str.contains('.'));
     }
 
-    fn time_values(array: Arc<dyn Array>) -> Vec<Option<String>> {
+    fn values(array: Arc<dyn Array>) -> Vec<Option<String>> {
         (0..array.len())
             .map(|i| extract_value_from_array(&array, i).unwrap())
             .collect()
@@ -385,7 +392,7 @@ mod tests {
         let s = |v: &str| Some(v.to_string());
 
         assert_eq!(
-            time_values(Arc::new(Time32SecondArray::from(vec![
+            values(Arc::new(Time32SecondArray::from(vec![
                 Some(0),
                 Some(86_399),
                 None
@@ -393,7 +400,7 @@ mod tests {
             vec![s("00:00:00.000000"), s("23:59:59.000000"), None]
         );
         assert_eq!(
-            time_values(Arc::new(Time32MillisecondArray::from(vec![
+            values(Arc::new(Time32MillisecondArray::from(vec![
                 Some(0),
                 Some(86_399_999),
                 None
@@ -401,7 +408,7 @@ mod tests {
             vec![s("00:00:00.000000"), s("23:59:59.999000"), None]
         );
         assert_eq!(
-            time_values(Arc::new(Time64MicrosecondArray::from(vec![
+            values(Arc::new(Time64MicrosecondArray::from(vec![
                 Some(0),
                 Some(86_399_999_999),
                 None
@@ -410,7 +417,7 @@ mod tests {
         );
         // Sub-microsecond digits are truncated, never rounded up to 24:00:00.
         assert_eq!(
-            time_values(Arc::new(Time64NanosecondArray::from(vec![
+            values(Arc::new(Time64NanosecondArray::from(vec![
                 Some(0),
                 Some(86_399_999_999_000),
                 Some(86_399_999_999_999),
@@ -441,19 +448,19 @@ mod tests {
         };
         let day = Some("24:00:00.000000".to_string());
         assert_eq!(
-            time_values(Arc::new(Time32SecondArray::from(vec![86_400]))),
+            values(Arc::new(Time32SecondArray::from(vec![86_400]))),
             vec![day.clone()]
         );
         assert_eq!(
-            time_values(Arc::new(Time32MillisecondArray::from(vec![86_400_000]))),
+            values(Arc::new(Time32MillisecondArray::from(vec![86_400_000]))),
             vec![day.clone()]
         );
         assert_eq!(
-            time_values(Arc::new(Time64MicrosecondArray::from(vec![86_400_000_000]))),
+            values(Arc::new(Time64MicrosecondArray::from(vec![86_400_000_000]))),
             vec![day.clone()]
         );
         assert_eq!(
-            time_values(Arc::new(Time64NanosecondArray::from(vec![
+            values(Arc::new(Time64NanosecondArray::from(vec![
                 86_400_000_000_000
             ]))),
             vec![day]
@@ -506,6 +513,189 @@ mod tests {
                     array.data_type()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_timestamp_before_epoch_every_unit() {
+        use datafusion::arrow::array::{
+            TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        };
+        let s = |v: &str| Some(v.to_string());
+        const S_1900: i64 = -2_208_988_800;
+
+        assert_eq!(
+            values(Arc::new(TimestampSecondArray::from(vec![
+                Some(-1),
+                Some(S_1900),
+                Some(0),
+                Some(1_736_067_304),
+                None
+            ]))),
+            vec![
+                s("1969-12-31 23:59:59"),
+                s("1900-01-01 00:00:00"),
+                s("1970-01-01 00:00:00"),
+                s("2025-01-05 08:55:04"),
+                None
+            ]
+        );
+        assert_eq!(
+            values(Arc::new(TimestampMillisecondArray::from(vec![
+                Some(-1),
+                Some(-500),
+                Some(-1_000),
+                Some(S_1900 * 1_000),
+                Some(0),
+                Some(1_736_067_304_123),
+                None
+            ]))),
+            vec![
+                s("1969-12-31 23:59:59.999000"),
+                s("1969-12-31 23:59:59.500000"),
+                s("1969-12-31 23:59:59"),
+                s("1900-01-01 00:00:00"),
+                s("1970-01-01 00:00:00"),
+                s("2025-01-05 08:55:04.123000"),
+                None
+            ]
+        );
+        assert_eq!(
+            values(Arc::new(TimestampMicrosecondArray::from(vec![
+                Some(-1),
+                Some(-500_000),
+                Some(-1_000_000),
+                Some(S_1900 * 1_000_000),
+                Some(0),
+                Some(1_736_067_304_123_456),
+                None
+            ]))),
+            vec![
+                s("1969-12-31 23:59:59.999999"),
+                s("1969-12-31 23:59:59.500000"),
+                s("1969-12-31 23:59:59"),
+                s("1900-01-01 00:00:00"),
+                s("1970-01-01 00:00:00"),
+                s("2025-01-05 08:55:04.123456"),
+                None
+            ]
+        );
+        let ns = vec![
+            Some(-1),
+            Some(-500_000_000),
+            Some(-1_000_000_000),
+            Some(S_1900 * 1_000_000_000),
+            Some(0),
+            Some(1_736_067_304_123_456_789),
+            None,
+        ];
+        let ns_expected = vec![
+            s("1969-12-31 23:59:59.999999"),
+            s("1969-12-31 23:59:59.500000"),
+            s("1969-12-31 23:59:59"),
+            s("1900-01-01 00:00:00"),
+            s("1970-01-01 00:00:00"),
+            s("2025-01-05 08:55:04.123456"),
+            None,
+        ];
+        assert_eq!(
+            values(Arc::new(TimestampNanosecondArray::from(ns.clone()))),
+            ns_expected
+        );
+        assert_eq!(
+            values(Arc::new(
+                TimestampNanosecondArray::from(ns).with_timezone("UTC")
+            )),
+            ns_expected
+        );
+    }
+
+    #[test]
+    fn test_date64_before_epoch() {
+        use datafusion::arrow::array::Date64Array;
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(
+            values(Arc::new(Date64Array::from(vec![
+                Some(-1),
+                Some(-86_400_000),
+                Some(-86_400_001),
+                Some(0),
+                None
+            ]))),
+            vec![
+                s("1969-12-31"),
+                s("1969-12-31"),
+                s("1969-12-30"),
+                s("1970-01-01"),
+                None
+            ]
+        );
+    }
+
+    /// Runs on a thread so a value that makes the formatter loop shows up as
+    /// a failure instead of a hung test run.
+    fn extract_with_timeout(array: Arc<dyn Array>) -> Option<Result<Option<String>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(extract_value_from_array(&array, 0));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).ok()
+    }
+
+    /// PostgreSQL `timestamp` covers 4714-11-24 BC..=294276-12-31; anything
+    /// else must be a clear error, never a panic, an endless loop, or text
+    /// PostgreSQL rejects forever.
+    #[test]
+    fn test_timestamp_outside_postgres_range_is_an_error() {
+        use datafusion::arrow::array::{Date32Array, TimestampNanosecondArray};
+        const S_YEAR_1: i64 = -62_135_596_800;
+        const S_YEAR_294277: i64 = 9_224_318_016_000;
+        const S_4714_11_24_BC: i64 = -2_440_588 * 86_400;
+        let cases: Vec<Arc<dyn Array>> = vec![
+            Arc::new(TimestampSecondArray::from(vec![S_4714_11_24_BC - 1])),
+            Arc::new(TimestampSecondArray::from(vec![S_YEAR_294277])),
+            Arc::new(TimestampSecondArray::from(vec![i64::MIN])),
+            Arc::new(TimestampSecondArray::from(vec![i64::MAX])),
+            Arc::new(Date32Array::from(vec![-2_440_589])),
+        ];
+        for array in cases {
+            let data_type = array.data_type().clone();
+            let got = extract_with_timeout(array);
+            assert!(
+                matches!(got, Some(Err(_))),
+                "{data_type:?} should be an error, got {got:?}"
+            );
+        }
+
+        let in_range: Vec<(Arc<dyn Array>, &str)> = vec![
+            (
+                Arc::new(TimestampSecondArray::from(vec![S_YEAR_1])),
+                "0001-01-01 00:00:00",
+            ),
+            (
+                Arc::new(TimestampSecondArray::from(vec![S_YEAR_294277 - 1])),
+                "294276-12-31 23:59:59",
+            ),
+            (
+                Arc::new(TimestampNanosecondArray::from(vec![i64::MIN])),
+                "1677-09-21 00:12:43.145224",
+            ),
+            (
+                Arc::new(TimestampSecondArray::from(vec![S_YEAR_1 - 1])),
+                "0001-12-31 23:59:59 BC",
+            ),
+            (
+                Arc::new(TimestampSecondArray::from(vec![S_4714_11_24_BC])),
+                "4714-11-24 00:00:00 BC",
+            ),
+            (Arc::new(Date32Array::from(vec![-719_162])), "0001-01-01"),
+            (Arc::new(Date32Array::from(vec![-719_163])), "0001-12-31 BC"),
+        ];
+        for (array, expected) in in_range {
+            assert_eq!(
+                extract_with_timeout(array).map(|r| r.unwrap()),
+                Some(Some(expected.to_string()))
+            );
         }
     }
 

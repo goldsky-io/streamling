@@ -6,18 +6,19 @@ use apache_avro::types::{Record, Value};
 use arrow_schema::{DataType, Field, Fields, TimeUnit};
 use datafusion::arrow::array::cast::AsArray;
 use datafusion::arrow::array::types::{
-    Decimal128Type, Float16Type, Float32Type, Float64Type, Int8Type, Int32Type, Int64Type,
-    Time32MillisecondType, Time32SecondType, Time64MicrosecondType, Time64NanosecondType,
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType, UInt8Type, UInt32Type, UInt64Type,
+    Date64Type, Decimal128Type, Float16Type, Float32Type, Float64Type, Int8Type, Int32Type,
+    Int64Type, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
+    Time64NanosecondType, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt32Type, UInt64Type,
 };
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch};
 use datafusion::arrow::datatypes::{Decimal256Type, i256};
 use num_bigint::{BigInt, Sign};
 use regex::Regex;
 use serde_json::json;
+
+use crate::error::{Result, StreamlingError};
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 trait SerializeTarget {
     fn add(&mut self, i: usize, name: &str, value: Value);
@@ -219,16 +220,6 @@ fn get_field_schema<'a>(schema: &'a Schema, name: &str, nullable: bool) -> &'a S
     }
 }
 
-pub fn from_nanos(ts: u128) -> SystemTime {
-    UNIX_EPOCH
-        + Duration::from_secs((ts / 1_000_000_000) as u64)
-        + Duration::from_nanos((ts % 1_000_000_000) as u64)
-}
-
-pub fn to_micros(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH).unwrap().as_micros() as u64
-}
-
 fn sanitize_field(s: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"[^a-zA-Z0-9_.]").unwrap());
@@ -270,7 +261,7 @@ fn serialize_column<T: SerializeTarget>(
     column: &ArrayRef,
     nullable: bool,
     field: Option<&Field>,
-) {
+) -> Result<()> {
     // decimal_arb columns store canonical bytes in a LargeBinary
     // array but must surface as Avro's `decimal` logical type. We
     // detect via the field's extension metadata before falling through
@@ -304,35 +295,48 @@ fn serialize_column<T: SerializeTarget>(
                 );
             }
         }
-        return;
+        return Ok(());
+    }
+
+    let out_of_range = |value: i64, avro_type: &str| {
+        crate::streamling_user_err!(
+            "column '{}': {} value {value} does not fit the Avro {avro_type} type",
+            field.map_or(name, |f| f.name().as_str()),
+            column.data_type()
+        )
+    };
+
+    // `$to_value` turns one non-null cell into an Avro value, or an error
+    // for a cell the Avro type cannot hold.
+    macro_rules! write_values {
+        ($as_call:path, $to_value:expr) => {{
+            for (i, v) in $as_call(column).iter().enumerate() {
+                if !values.is_some(i) {
+                    continue;
+                }
+                let value = v.map($to_value).transpose()?;
+                if nullable {
+                    values.add(
+                        i,
+                        name,
+                        Value::Union(
+                            value.is_some() as u32,
+                            Box::new(value.unwrap_or(Value::Null)),
+                        ),
+                    );
+                } else {
+                    values.add(i, name, value.expect("cannot be none"));
+                }
+            }
+        }};
     }
 
     macro_rules! write_arrow_value {
-        ($as_call:path, $value_variant:path, $converter:expr) => {{
-            $as_call(column).iter().enumerate().for_each(|(i, v)| {
-                if values.is_some(i) {
-                    if nullable {
-                        values.add(
-                            i,
-                            name,
-                            Value::Union(
-                                v.is_some() as u32,
-                                Box::new(
-                                    v.map(|v| $value_variant($converter(v)))
-                                        .unwrap_or(Value::Null),
-                                ),
-                            ),
-                        );
-                    } else {
-                        values.add(
-                            i,
-                            name,
-                            $value_variant($converter(v.expect("cannot be none"))),
-                        );
-                    }
-                }
-            })
-        }};
+        ($as_call:path, $value_variant:path, $converter:expr) => {
+            write_values!($as_call, |v| Ok::<Value, StreamlingError>($value_variant(
+                $converter(v)
+            )))
+        };
     }
 
     macro_rules! write_primitive {
@@ -390,11 +394,12 @@ fn serialize_column<T: SerializeTarget>(
             );
         }
 
-        DataType::Timestamp(TimeUnit::Second, _) => write_arrow_value!(
-            ArrayRef::as_primitive::<TimestampSecondType>,
-            Value::TimestampMillis,
-            |v| v * 1_000
-        ),
+        DataType::Timestamp(TimeUnit::Second, _) => {
+            write_values!(ArrayRef::as_primitive::<TimestampSecondType>, |v: i64| v
+                .checked_mul(1_000)
+                .map(Value::TimestampMillis)
+                .ok_or_else(|| out_of_range(v, "timestamp-millis")))
+        }
 
         DataType::Timestamp(TimeUnit::Millisecond, _) => write_arrow_value!(
             ArrayRef::as_primitive::<TimestampMillisecondType>,
@@ -411,16 +416,15 @@ fn serialize_column<T: SerializeTarget>(
         DataType::Timestamp(TimeUnit::Nanosecond, _) => write_arrow_value!(
             ArrayRef::as_primitive::<TimestampNanosecondType>,
             Value::TimestampMicros,
-            |v| to_micros(from_nanos(v as u128)) as i64
+            |v: i64| v.div_euclid(1_000)
         ),
 
-        DataType::Time32(TimeUnit::Second) => write_arrow_value!(
-            ArrayRef::as_primitive::<Time32SecondType>,
-            Value::TimeMillis,
-            |v: i32| v
+        DataType::Time32(TimeUnit::Second) => {
+            write_values!(ArrayRef::as_primitive::<Time32SecondType>, |v: i32| v
                 .checked_mul(1_000)
-                .expect("Time32(Second) value overflows Avro time-millis")
-        ),
+                .map(Value::TimeMillis)
+                .ok_or_else(|| out_of_range(v.into(), "time-millis")))
+        }
         DataType::Time32(TimeUnit::Millisecond) => write_arrow_value!(
             ArrayRef::as_primitive::<Time32MillisecondType>,
             Value::TimeMillis,
@@ -440,11 +444,11 @@ fn serialize_column<T: SerializeTarget>(
         DataType::Date32 => {
             write_arrow_value!(ArrayRef::as_primitive::<Int32Type>, Value::Date, |v| v)
         }
-        DataType::Date64 => write_arrow_value!(
-            ArrayRef::as_primitive::<Int64Type>,
-            Value::Date,
-            |v| (v / 86400000) as i32
-        ),
+        DataType::Date64 => write_values!(ArrayRef::as_primitive::<Date64Type>, |v: i64| {
+            i32::try_from(v.div_euclid(86_400_000))
+                .map(Value::Date)
+                .map_err(|_| out_of_range(v, "date"))
+        }),
 
         DataType::Binary => {
             write_arrow_value!(ArrayRef::as_binary::<i32>, Value::Bytes, |v: &[u8]| v
@@ -494,7 +498,7 @@ fn serialize_column<T: SerializeTarget>(
                         &column.expect("unmasked null in list"),
                         item.is_nullable(),
                         Some(item.as_ref()),
-                    )
+                    )?;
                 }
 
                 if nullable {
@@ -540,7 +544,7 @@ fn serialize_column<T: SerializeTarget>(
                         column,
                         field.is_nullable(),
                         Some(field.as_ref()),
-                    );
+                    )?;
                 }
 
                 for (i, struct_v) in struct_values.into_iter().enumerate() {
@@ -572,7 +576,7 @@ fn serialize_column<T: SerializeTarget>(
                         column,
                         field.is_nullable(),
                         Some(field.as_ref()),
-                    );
+                    )?;
                 }
 
                 for (i, struct_v) in struct_values.into_iter().enumerate() {
@@ -583,9 +587,12 @@ fn serialize_column<T: SerializeTarget>(
 
         _ => unimplemented!("unsupported data type: {}", column.data_type()),
     };
+    Ok(())
 }
 
-pub fn serialize(schema: &Schema, batch: &RecordBatch) -> Vec<Value> {
+/// Serialize `batch` into Avro records for `schema`. Fails when a cell does
+/// not fit its Avro type.
+pub fn serialize(schema: &Schema, batch: &RecordBatch) -> Result<Vec<Value>> {
     let mut values = (0..batch.num_rows())
         .map(|_| Some(Record::new(schema).unwrap()))
         .collect::<Vec<_>>();
@@ -602,10 +609,10 @@ pub fn serialize(schema: &Schema, batch: &RecordBatch) -> Vec<Value> {
             column,
             field.is_nullable(),
             Some(field.as_ref()),
-        );
+        )?;
     }
 
-    values.into_iter().flatten().map(|r| r.into()).collect()
+    Ok(values.into_iter().flatten().map(|r| r.into()).collect())
 }
 
 #[cfg(test)]
@@ -820,7 +827,7 @@ mod tests {
         )
         .unwrap();
 
-        let result: Vec<apache_avro::types::Value> = serialize(&avro_schema, &batch);
+        let result: Vec<apache_avro::types::Value> = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
             result,
@@ -949,7 +956,7 @@ mod tests {
             RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(builder.finish())]).unwrap();
 
         let avro_schema = to_avro("Test", &arrow_schema.fields);
-        let result = serialize(&avro_schema, &batch);
+        let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
             result,
@@ -986,7 +993,7 @@ mod tests {
         .unwrap();
 
         let avro_schema = to_avro("Test", &arrow_schema.fields);
-        let result = serialize(&avro_schema, &batch);
+        let result = serialize(&avro_schema, &batch).unwrap();
 
         let row = |s, ms, us, ns: Value| {
             Record(vec![
@@ -1015,6 +1022,148 @@ mod tests {
     }
 
     #[test]
+    fn test_time32_second_overflow_is_an_error() {
+        use datafusion::arrow::array::Time32SecondArray;
+
+        let arrow_schema = Arc::new(Schema::new(vec![Field::new(
+            "t",
+            DataType::Time32(TimeUnit::Second),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![Arc::new(Time32SecondArray::from(vec![i32::MAX]))],
+        )
+        .unwrap();
+
+        let err = serialize(&to_avro("Test", &arrow_schema.fields), &batch).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "column 't': Time32(s) value 2147483647 does not fit the Avro time-millis type"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_pre_1970_timestamps_and_dates() {
+        use apache_avro::types::Value::*;
+        use datafusion::arrow::array::{
+            Date64Array, TimestampMicrosecondArray, TimestampMillisecondArray,
+            TimestampNanosecondArray, TimestampSecondArray,
+        };
+        const S_1900: i64 = -2_208_988_800;
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Timestamp(TimeUnit::Second, None), false),
+            Field::new(
+                "ms",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new(
+                "us",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                false,
+            ),
+            Field::new("ns", DataType::Timestamp(TimeUnit::Nanosecond, None), false),
+            Field::new("d", DataType::Date64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                Arc::new(TimestampSecondArray::from(vec![-1, S_1900, 0])),
+                Arc::new(TimestampMillisecondArray::from(vec![
+                    -1,
+                    S_1900 * 1_000,
+                    -500,
+                ])),
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    -1,
+                    S_1900 * 1_000_000,
+                    -500_000,
+                ])),
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    -1,
+                    S_1900 * 1_000_000_000,
+                    -500_000_000,
+                ])),
+                Arc::new(Date64Array::from(vec![-1, S_1900 * 1_000, -86_400_001])),
+            ],
+        )
+        .unwrap();
+
+        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let result = serialize(&avro_schema, &batch).unwrap();
+
+        let row = |s, ms, us, ns, d| {
+            Record(vec![
+                ("s".to_string(), TimestampMillis(s)),
+                ("ms".to_string(), TimestampMillis(ms)),
+                ("us".to_string(), TimestampMicros(us)),
+                ("ns".to_string(), TimestampMicros(ns)),
+                ("d".to_string(), Date(d)),
+            ])
+        };
+        assert_eq!(
+            result,
+            vec![
+                // -1 ns floors to -1 us: 1969-12-31 23:59:59.999999.
+                row(-1_000, -1, -1, -1, -1),
+                row(
+                    S_1900 * 1_000,
+                    S_1900 * 1_000,
+                    S_1900 * 1_000_000,
+                    S_1900 * 1_000_000,
+                    -25_567
+                ),
+                row(0, -500, -500_000, -500_000, -2),
+            ]
+        );
+    }
+
+    /// A cell the Avro type cannot hold fails the batch with the column name
+    /// and raw value instead of panicking the sink.
+    #[test]
+    fn test_out_of_range_cell_is_an_error() {
+        use datafusion::arrow::array::{Date64Array, TimestampSecondArray};
+
+        let cases: Vec<(Field, ArrayRef, &str)> = vec![
+            (
+                Field::new(
+                    "deadline",
+                    DataType::Timestamp(TimeUnit::Second, None),
+                    true,
+                ),
+                Arc::new(TimestampSecondArray::from(vec![
+                    Some(1),
+                    Some(i64::MAX / 10),
+                ])),
+                "922337203685477580",
+            ),
+            (
+                Field::new("day", DataType::Date64, false),
+                Arc::new(Date64Array::from(vec![
+                    0,
+                    (i32::MAX as i64 + 1) * 86_400_000,
+                ])),
+                "185542587187200000",
+            ),
+        ];
+        for (field, array, raw) in cases {
+            let name = field.name().clone();
+            let arrow_schema = Arc::new(Schema::new(vec![field]));
+            let batch = RecordBatch::try_new(arrow_schema.clone(), vec![array]).unwrap();
+            let avro_schema = to_avro("Test", &arrow_schema.fields);
+            let err = serialize(&avro_schema, &batch).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("'{name}'")) && err.contains(raw),
+                "error should name column {name} and value {raw}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn test_timestamp_second_serialization() {
         use apache_avro::types::Value::*;
 
@@ -1035,7 +1184,7 @@ mod tests {
             RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(builder.finish())]).unwrap();
 
         let avro_schema = to_avro("Test", &arrow_schema.fields);
-        let result = serialize(&avro_schema, &batch);
+        let result = serialize(&avro_schema, &batch).unwrap();
 
         // Seconds are converted to millis for Avro's timestamp-millis logical type
         assert_eq!(
@@ -1068,7 +1217,7 @@ mod tests {
             RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(builder.finish())]).unwrap();
 
         let avro_schema = to_avro("Test", &arrow_schema.fields);
-        let result = serialize(&avro_schema, &batch);
+        let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
             result,
@@ -1112,7 +1261,7 @@ mod tests {
         .unwrap();
 
         let avro_schema = to_avro("StellarLedger", &arrow_schema.fields);
-        let result = serialize(&avro_schema, &batch);
+        let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
             result,
@@ -1225,7 +1374,7 @@ mod tests {
 
         let batch = RecordBatch::try_new(arrow_schema, vec![outer_array]).unwrap();
 
-        let result: Vec<apache_avro::types::Value> = serialize(&avro_schema, &batch);
+        let result: Vec<apache_avro::types::Value> = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
             result,
@@ -1298,7 +1447,7 @@ mod tests {
 
         let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(array)]).unwrap();
         let avro_schema = to_avro("U256Record", &arrow_schema.fields);
-        let result = serialize(&avro_schema, &batch);
+        let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
             result,
@@ -1328,7 +1477,7 @@ mod tests {
 
         let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(array)]).unwrap();
         let avro_schema = to_avro("MaybeHash", &arrow_schema.fields);
-        let result = serialize(&avro_schema, &batch);
+        let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
             result,
@@ -1362,7 +1511,7 @@ mod tests {
 
         let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(array)]).unwrap();
         let avro_schema = to_avro("Payload", &arrow_schema.fields);
-        let result = serialize(&avro_schema, &batch);
+        let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
             result,
@@ -1400,7 +1549,7 @@ mod tests {
 
         let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(array)]).unwrap();
         let avro_schema = to_avro("LogData", &arrow_schema.fields);
-        let result = serialize(&avro_schema, &batch);
+        let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
             result,
@@ -1426,7 +1575,7 @@ mod tests {
 
         let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(array)]).unwrap();
         let avro_schema = to_avro("TxInput", &arrow_schema.fields);
-        let result = serialize(&avro_schema, &batch);
+        let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
             result,
@@ -1553,7 +1702,7 @@ mod tests {
         let (arrow_schema, batch) = build_decimal_arb_batch(80, 4, false, &[Some("123.4500")]);
 
         let avro_schema = to_avro("Test", &arrow_schema.fields);
-        let result = serialize(&avro_schema, &batch);
+        let result = serialize(&avro_schema, &batch).unwrap();
 
         let Value::Record(fields) = &result[0] else {
             panic!("expected Record, got {:?}", result[0]);
@@ -1576,7 +1725,7 @@ mod tests {
         let (arrow_schema, batch) = build_decimal_arb_batch(80, 6, false, &[Some("-0.000123")]);
 
         let avro_schema = to_avro("Test", &arrow_schema.fields);
-        let result = serialize(&avro_schema, &batch);
+        let result = serialize(&avro_schema, &batch).unwrap();
 
         let Value::Record(fields) = &result[0] else {
             panic!("expected Record");
@@ -1598,7 +1747,7 @@ mod tests {
             build_decimal_arb_batch(80, 4, true, &[Some("1.0000"), None, Some("-2.5000")]);
 
         let avro_schema = to_avro("Test", &arrow_schema.fields);
-        let result = serialize(&avro_schema, &batch);
+        let result = serialize(&avro_schema, &batch).unwrap();
 
         // Row 0: positive
         let Value::Record(fields0) = &result[0] else {
@@ -1642,7 +1791,7 @@ mod tests {
         let (arrow_schema, batch) = build_decimal_arb_batch(120, 0, false, &[Some(&big)]);
 
         let avro_schema = to_avro("Test", &arrow_schema.fields);
-        let result = serialize(&avro_schema, &batch);
+        let result = serialize(&avro_schema, &batch).unwrap();
 
         let Value::Record(fields) = &result[0] else {
             panic!("expected Record");
