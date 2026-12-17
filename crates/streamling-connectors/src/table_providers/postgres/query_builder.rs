@@ -101,6 +101,16 @@ impl PostgresQueryBuilder {
         }
     }
 
+    /// The columns an upsert writes: `column_names`, plus
+    /// `_gs_checkpoint_epoch` when checkpoint truncation stamps each row.
+    pub fn upsert_columns(column_names: &[String], with_checkpoint_epoch: bool) -> Vec<String> {
+        let mut columns = column_names.to_vec();
+        if with_checkpoint_epoch {
+            columns.push("_gs_checkpoint_epoch".to_string());
+        }
+        columns
+    }
+
     /// Whether a conflict in [`Self::build_upsert_query`] leaves the existing
     /// row untouched (`DO NOTHING`): asked for, or nothing but keys to update.
     fn conflict_does_nothing(
@@ -254,11 +264,8 @@ impl PostgresQueryBuilder {
         checkpoint_epoch: Option<u64>,
         type_options: PgTypeOptions,
     ) -> String {
-        // If checkpoint_epoch is provided, add _gs_checkpoint_epoch to column list
-        let mut column_names_with_epoch = column_names.to_vec();
-        if checkpoint_epoch.is_some() {
-            column_names_with_epoch.push("_gs_checkpoint_epoch".to_string());
-        }
+        let column_names_with_epoch =
+            Self::upsert_columns(column_names, checkpoint_epoch.is_some());
 
         let (query_template, num_placeholders_per_row) = Self::build_upsert_query(
             schema,

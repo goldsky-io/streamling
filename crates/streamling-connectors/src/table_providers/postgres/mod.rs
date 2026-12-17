@@ -90,11 +90,15 @@ fn acks_mean_accepted(
     on_conflict: &str,
     update_where: Option<&BTreeMap<String, String>>,
     append_only_mode: bool,
+    checkpoint_truncation: bool,
 ) -> bool {
     let keys = key_columns(primary_key, append_only_mode);
     (append_only_mode || !keys.is_empty())
         && PostgresQueryBuilder::upsert_applies_every_row(
-            &ColumnInfo::from_schema(schema, append_only_mode).names,
+            &PostgresQueryBuilder::upsert_columns(
+                &ColumnInfo::from_schema(schema, append_only_mode).names,
+                checkpoint_truncation,
+            ),
             &keys,
             on_conflict,
             update_where,
@@ -224,6 +228,7 @@ impl TableProvider for PostgresSinkTableProvider {
             &self.on_conflict,
             self.update_where.as_ref(),
             self.append_only_mode,
+            self.checkpoint_truncation,
         );
         let wrapper_sink = Arc::new(
             WrappingDataSink::new(
@@ -476,6 +481,7 @@ mod tests {
         on_conflict: &str,
         update_where: Option<BTreeMap<String, String>>,
         append_only_mode: bool,
+        checkpoint_truncation: bool,
     ) -> bool {
         use arrow_schema::{DataType, Field, Schema};
         use datafusion::physical_plan::empty::EmptyExec;
@@ -503,7 +509,7 @@ mod tests {
             on_conflict.to_string(),
             update_where,
             append_only_mode,
-            append_only_mode,
+            checkpoint_truncation,
             None,
             PgTypeOptions::default(),
             "pg_sink".to_string(),
@@ -534,18 +540,23 @@ mod tests {
         let cols = ["id", "value", "_gs_op"];
         let gated = BTreeMap::from([("value".to_string(), ">".to_string())]);
 
-        // Upsert that applies every row, and the aggregation landing table.
-        assert!(tracks_delivery(&cols, Some("id"), "update", None, false).await);
-        assert!(tracks_delivery(&cols, Some("id"), "update", None, true).await);
+        let key_only = ["id", "_gs_op"];
+
+        // Upsert that applies every row.
+        assert!(tracks_delivery(&cols, Some("id"), "update", None, false, false).await);
+        // The aggregation landing table, also when its source has only keys:
+        // the checkpoint epoch column is updated on conflict.
+        assert!(tracks_delivery(&cols, Some("id"), "update", None, true, true).await);
+        assert!(tracks_delivery(&key_only, Some("id"), "update", None, true, true).await);
 
         // ON CONFLICT DO NOTHING drops a conflicting row.
-        assert!(!tracks_delivery(&cols, Some("id"), "nothing", None, false).await);
+        assert!(!tracks_delivery(&cols, Some("id"), "nothing", None, false, false).await);
         // `update` over key-only columns degrades to DO NOTHING.
-        assert!(!tracks_delivery(&["id", "_gs_op"], Some("id"), "update", None, false).await);
+        assert!(!tracks_delivery(&key_only, Some("id"), "update", None, false, false).await);
         // `update_where` can leave a conflicting row unchanged.
-        assert!(!tracks_delivery(&cols, Some("id"), "update", Some(gated), false).await);
+        assert!(!tracks_delivery(&cols, Some("id"), "update", Some(gated), false, false).await);
         // Without a key, deletes are dropped.
-        assert!(!tracks_delivery(&cols, None, "update", None, false).await);
+        assert!(!tracks_delivery(&cols, None, "update", None, false, false).await);
     }
 
     #[test]

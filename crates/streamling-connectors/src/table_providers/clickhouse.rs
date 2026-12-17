@@ -1178,19 +1178,17 @@ impl TableProvider for ClickHouseTableProvider {
             table_created: tokio::sync::OnceCell::new(),
             records_processed: std::sync::atomic::AtomicU64::new(0),
         });
-        // Acks follow successful INSERTs and keyed DELETEs (a primary key is
-        // required, so no delete is dropped).
-        let wrapper_sink = Arc::new(
-            WrappingDataSink::new(
-                clickhouse_sink,
-                self.metric_metadata_id.clone(),
-                sink_params
-                    .deduplicate
-                    .then(|| sink_params.primary_keys.join(",")),
-                sink_params.telemetry.as_ref(),
-            )
-            .with_delivery_tracking(true),
-        );
+        // No delivery tracking: an ack can precede storage, since an
+        // `async_insert` profile answers once the insert is queued, and a
+        // DELETE mutation runs after the ALTER returns.
+        let wrapper_sink = Arc::new(WrappingDataSink::new(
+            clickhouse_sink,
+            self.metric_metadata_id.clone(),
+            sink_params
+                .deduplicate
+                .then(|| sink_params.primary_keys.join(",")),
+            sink_params.telemetry.as_ref(),
+        ));
         Ok(Arc::new(ParallelSinkExec::new(
             projection_exec,
             wrapper_sink,
