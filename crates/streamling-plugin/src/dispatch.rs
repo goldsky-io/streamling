@@ -334,6 +334,7 @@ impl SourcePluginDispatcher {
         self.source_plugin.initialize().await?;
         let mut beacon = LivenessBeacon::new(&self.channels);
         let host_terminated = Arc::new(AtomicBool::new(false));
+        let control_failure: Arc<std::sync::Mutex<Option<PluginError>>> = Arc::default();
 
         loop {
             beacon.beat();
@@ -352,6 +353,7 @@ impl SourcePluginDispatcher {
             let channels_clone = self.channels.clone();
             let source_plugin_clone = self.source_plugin.clone();
             let host_terminated_clone = host_terminated.clone();
+            let control_failure_clone = control_failure.clone();
             let generate_batch_future = async move {
                 match source_plugin.generate_batch().await {
                     Ok(batch) => {
@@ -360,9 +362,15 @@ impl SourcePluginDispatcher {
                             let source_plugin = source_plugin_clone.clone();
                             let runtime = runtime_clone.clone();
                             let host_terminated = host_terminated_clone.clone();
+                            let control_failure = control_failure_clone.clone();
                             Box::pin(async move {
                                 // Handle control messages in case the output channel is full
-                                let _ = handle_control_messages(&channels, &source_plugin, &runtime, &host_terminated).await;
+                                if let Err(e) = handle_control_messages(&channels, &source_plugin, &runtime, &host_terminated).await {
+                                    // The control message is already consumed, so the error is the
+                                    // only trace of it; stop sending and let the loop fail.
+                                    *control_failure.lock().unwrap() = Some(e);
+                                    return false;
+                                }
                                 // Check if plugin is still running
                                 source_plugin.is_running()
                             })
@@ -379,7 +387,7 @@ impl SourcePluginDispatcher {
                             Duration::from_millis(50),
                         )
                         .await;
-                        // Ignore errors - source plugin doesn't propagate them
+                        // Send errors are dropped; a control-message failure is in `control_failure`.
                     }
                     Err(e) => {
                         error!("Error generating batch: {:?}", e);
@@ -394,14 +402,20 @@ impl SourcePluginDispatcher {
             // input channel behind it — the host-side control writer would
             // stay blocked and the drain would wedge (same rationale as the
             // sink/transform hook paths above).
-            if let Err(e) = handle_control_messages(
-                &self.channels,
-                &self.source_plugin,
-                &runtime,
-                &host_terminated,
-            )
-            .await
-            {
+            let failure = control_failure.lock().unwrap().take();
+            let result = match failure {
+                Some(e) => Err(e),
+                None => {
+                    handle_control_messages(
+                        &self.channels,
+                        &self.source_plugin,
+                        &runtime,
+                        &host_terminated,
+                    )
+                    .await
+                }
+            };
+            if let Err(e) = result {
                 return drain_discard_after_failure(
                     &self.channels,
                     &runtime,
@@ -1255,6 +1269,120 @@ mod tests {
             matches!(last, Some(Ok(PluginMsg::Terminate))),
             "bounded source must signal completion with output Terminate, got {last:?}"
         );
+    }
+
+    /// Endless source whose checkpoint finalizer fails.
+    struct FailingFinalizerSource {
+        running: AtomicBool,
+    }
+
+    #[async_trait]
+    impl SupportsGracefulShutdown for FailingFinalizerSource {
+        fn is_running(&self) -> bool {
+            self.running.load(Ordering::SeqCst)
+        }
+        async fn terminate(&self) -> Result<(), PluginError> {
+            self.running.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl SourcePlugin for FailingFinalizerSource {
+        async fn initialize(&self) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn output_schema(&self) -> Result<SchemaRef, PluginError> {
+            Ok(empty_schema())
+        }
+        async fn generate_batch(&self) -> Result<RecordBatch, PluginError> {
+            Ok(RecordBatch::new_empty(empty_schema()))
+        }
+        async fn process_checkpoint_marker(
+            &self,
+            _epoch: crate::api::CheckpointEpoch,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+        async fn process_checkpoint_finalizer(
+            &self,
+            _epoch: crate::api::CheckpointEpoch,
+        ) -> Result<(), PluginError> {
+            Err(PluginError::Execution("offset commit failed".to_string()))
+        }
+    }
+
+    /// A finalizer consumed while the batch send waits on a full output
+    /// channel must still fail the source, even when no later control message
+    /// arrives: the host must get `PluginMsg::Error` once it drains, never the
+    /// finalizer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn source_finalizer_failure_on_full_output_is_reported() {
+        let channels = make_channels();
+        while channels
+            .output
+            .sender
+            .try_send(NonExhaustive::new(PluginMsg::CheckpointMarker {
+                epoch: crate::ffi::PluginCheckpointEpoch(0),
+            }))
+            .is_ok()
+        {}
+        for msg in [
+            PluginMsg::Init,
+            PluginMsg::CheckpointFinalizer {
+                epoch: crate::ffi::PluginCheckpointEpoch(1),
+            },
+        ] {
+            channels.input.sender.send(NonExhaustive::new(msg)).unwrap();
+        }
+        let plugin: Arc<dyn SourcePlugin> = Arc::new(FailingFinalizerSource {
+            running: AtomicBool::new(true),
+        });
+        let dispatcher = SourcePluginDispatcher::new(channels.clone(), plugin);
+        let runtime = DirectTokioProxy::new().into_async_runtime_obj();
+        let running = tokio::spawn(async move { dispatcher.start(runtime).await });
+
+        // The finalizer is consumed by the full-channel retry path, before the
+        // host reads any output.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !channels.input.receiver.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the dispatcher must consume the finalizer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let message = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match channels.output.receiver.try_recv().map(|m| m.into_enum()) {
+                    Ok(Ok(PluginMsg::Error { message })) => break message,
+                    Ok(Ok(PluginMsg::CheckpointFinalizer { .. })) => {
+                        panic!("a failed finalizer must not be forwarded")
+                    }
+                    Ok(_) => {}
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("the finalizer failure must be reported once the host drains");
+        assert!(
+            message.as_str().contains("offset commit failed"),
+            "{message}"
+        );
+
+        channels
+            .input
+            .sender
+            .send(NonExhaustive::new(PluginMsg::Terminate))
+            .unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("the dispatcher must exit on Terminate")
+            .unwrap()
+            .expect_err("the finalizer error must surface at exit");
+        assert!(err.to_string().contains("offset commit failed"), "{err}");
     }
 
     #[tokio::test]
