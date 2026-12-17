@@ -1,6 +1,6 @@
 use clap::{CommandFactory, Parser, Subcommand};
 use std::fs::read_to_string;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -23,6 +23,7 @@ use tracing::log::warn;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
+mod init;
 mod initializations;
 use initializations::{initialize_live_data_inspect, start_admin_api_server};
 use streamling_common::logging::FlatJsonFormat;
@@ -30,16 +31,15 @@ use streamling_common::logging::FlatJsonFormat;
 #[derive(Parser)]
 #[command(version, about, disable_help_subcommand = true)]
 struct Cli {
-    /// Subcommand (`plugin`).
     #[command(subcommand)]
     command: Option<Command>,
 
     /// Pipeline definition file; overrides pipeline_definition_location from config.
     pipeline_file: Option<String>,
 
-    /// Config file base name or path (.yaml/.yml/.json auto-detected).
-    #[arg(long, global = true, default_value = "config")]
-    config: String,
+    /// Config file base name or path (default: config, .yaml/.yml/.json auto-detected).
+    #[arg(long, global = true)]
+    config: Option<String>,
 
     /// Build and validate the pipeline without running it (no data is processed).
     #[arg(long, global = true)]
@@ -52,6 +52,17 @@ struct Cli {
 
 #[derive(Subcommand, Debug, Clone)]
 enum Command {
+    /// Create a runnable CSV and SQL example in a new or empty directory.
+    // Global pipeline flags don't apply to project creation.
+    #[command(
+        override_usage = "streamling init [DIRECTORY]",
+        help_template = "{about-with-newline}\n{usage-heading} {usage}\n\n{positionals}{after-help}",
+        after_help = "Try it in a new directory\n  streamling init my-demo\n  cd my-demo\n  streamling pipeline.yaml"
+    )]
+    Init {
+        /// Project directory (defaults to the current directory).
+        directory: Option<PathBuf>,
+    },
     /// Manage npm-distributed Streamling plugins.
     Plugin {
         #[command(subcommand)]
@@ -63,20 +74,38 @@ impl Cli {
     // --config is shared and may precede the subcommand, so clap's
     // args_conflicts_with_subcommands would reject valid invocations too.
     fn check_args(mut self) -> std::result::Result<Self, clap::Error> {
-        // A lone "plugin" was a valid pipeline filename before subcommands.
-        if matches!(self.command, Some(Command::Plugin { action: None }))
-            && self.pipeline_file.is_none()
-        {
-            self.pipeline_file = Some("plugin".into());
-            self.command = None;
+        // Preserve extensionless pipeline filenames. An explicit destination
+        // like `init my-demo` always selects the command.
+        if self.pipeline_file.is_none() {
+            let filename = match self.command {
+                Some(Command::Plugin { action: None }) => Some("plugin"),
+                Some(Command::Init { directory: None }) if Path::new("init").is_file() => {
+                    Some("init")
+                }
+                _ => None,
+            };
+            if let Some(name) = filename {
+                self.pipeline_file = Some(name.into());
+                self.command = None;
+            }
+        }
+        if matches!(self.command, Some(Command::Init { .. })) && self.config.is_some() {
+            return Err(Self::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "init cannot be combined with --config",
+            ));
         }
         if self.command.is_some() && (self.pipeline_file.is_some() || self.is_dry_run()) {
             return Err(Self::command().error(
                 clap::error::ErrorKind::ArgumentConflict,
-                "plugin commands cannot be combined with a pipeline file, --dry-run or --validate",
+                "subcommands cannot be combined with a pipeline file, --dry-run or --validate",
             ));
         }
         Ok(self)
+    }
+
+    fn config_path(&self) -> &str {
+        self.config.as_deref().unwrap_or("config")
     }
 
     fn is_dry_run(&self) -> bool {
@@ -298,10 +327,21 @@ async fn main() -> ExitCode {
     install_global_panic_hook();
 
     let cli = Cli::parse().check_args().unwrap_or_else(|err| err.exit());
+    if let Some(Command::Init { directory }) = cli.command {
+        let dir = directory.as_deref().unwrap_or_else(|| Path::new("."));
+        return match init::create_project(dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Cannot initialize '{}': {error}", dir.display());
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let validate = cli.validate;
     let dry_run = cli.is_dry_run();
 
-    let app_config = match AppConfig::load_from_path(&cli.config) {
+    let app_config = match AppConfig::load_from_path(cli.config_path()) {
         Ok(config) => config,
         Err(e) => {
             if validate {
@@ -376,7 +416,7 @@ mod tests {
     fn defaults_when_no_args() {
         let cli = Cli::try_parse_from(["streamling"]).unwrap();
         assert_eq!(cli.pipeline_file, None);
-        assert_eq!(cli.config, "config");
+        assert_eq!(cli.config_path(), "config");
         assert!(!cli.dry_run);
         assert!(!cli.validate);
         assert!(!cli.is_dry_run());
@@ -391,7 +431,7 @@ mod tests {
     #[test]
     fn config_flag_overrides_default() {
         let cli = Cli::try_parse_from(["streamling", "--config", "custom.yaml"]).unwrap();
-        assert_eq!(cli.config, "custom.yaml");
+        assert_eq!(cli.config_path(), "custom.yaml");
     }
 
     #[test]
@@ -429,6 +469,42 @@ mod tests {
             assert_eq!(cli.pipeline_file.as_deref(), Some(path));
             assert!(cli.command.is_none());
             assert!(cli.validate);
+        }
+    }
+
+    #[test]
+    fn init_is_a_command_with_an_optional_destination() {
+        for args in [
+            vec!["streamling", "init"],
+            vec!["streamling", "init", "demo"],
+        ] {
+            let cli = Cli::try_parse_from(args).and_then(Cli::check_args).unwrap();
+            assert!(cli.command.is_some());
+            assert!(cli.pipeline_file.is_none());
+        }
+    }
+
+    #[test]
+    fn init_help_only_advertises_supported_arguments() {
+        let help = Cli::try_parse_from(["streamling", "init", "--help"])
+            .err()
+            .expect("clap should display help")
+            .to_string();
+        assert!(help.contains("[DIRECTORY]"));
+        for flag in ["--config", "--validate", "--dry-run"] {
+            assert!(!help.contains(flag), "{help}");
+        }
+    }
+
+    #[test]
+    fn init_rejects_pipeline_flags_before_writing() {
+        for args in [
+            vec!["streamling", "init", "--validate"],
+            vec!["streamling", "--dry-run", "init", "demo"],
+            vec!["streamling", "pipeline.yaml", "init"],
+            vec!["streamling", "init", "--config", "custom.yaml"],
+        ] {
+            assert!(Cli::try_parse_from(args).and_then(Cli::check_args).is_err());
         }
     }
 
@@ -478,7 +554,7 @@ mod tests {
             "/opt/streamling/plugins",
         ])
         .unwrap();
-        assert_eq!(install.config, "prod.yaml");
+        assert_eq!(install.config_path(), "prod.yaml");
         assert!(matches!(
             install.command,
             Some(Command::Plugin { action: Some(PluginSubcommand::Install(i)) })

@@ -1,11 +1,10 @@
 use crate::functions::util::{get_array_from_arg, validate_arg_count};
 use crate::types::decimal_arb::{DecimalArbType, DecimalArbValue};
-use crate::utils::timestamp_format::format_timestamp_value;
+use crate::utils::timestamp_format::{format_date_from_days, format_timestamp_value};
 use crate::{streamling_err, streamling_user_bail};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringArray};
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::Int64Type;
-use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::arrow::datatypes::{DataType, Date32Type, Date64Type, Field, Int64Type};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::common::Result;
 use datafusion::logical_expr::{
@@ -156,13 +155,38 @@ fn scalar_texts(array: &dyn Array, field: &Field) -> Result<Vec<Option<String>>>
         // which a `::timestamp[]` cast drops: write UTC like the scalar path.
         let values = cast(array, &DataType::Int64)?;
         let values = values.as_primitive::<Int64Type>();
-        return Ok((0..values.len())
+        return (0..values.len())
             .map(|i| {
                 values
                     .is_valid(i)
                     .then(|| format_timestamp_value(values.value(i), *unit))
+                    .transpose()
             })
-            .collect());
+            .collect();
+    }
+    // Arrow writes year 0 for 1 BC, which Postgres rejects.
+    let days: Option<Vec<Option<i64>>> = match array.data_type() {
+        DataType::Date32 => Some(
+            array
+                .as_primitive::<Date32Type>()
+                .iter()
+                .map(|days| days.map(i64::from))
+                .collect(),
+        ),
+        DataType::Date64 => Some(
+            array
+                .as_primitive::<Date64Type>()
+                .iter()
+                .map(|ms| ms.map(|ms| ms.div_euclid(86_400_000)))
+                .collect(),
+        ),
+        _ => None,
+    };
+    if let Some(days) = days {
+        return days
+            .into_iter()
+            .map(|days| days.map(format_date_from_days).transpose())
+            .collect();
     }
     // Arrow renders binary as bare hex; Postgres bytea input wants the `\x` prefix.
     let prefix = match array.data_type() {
@@ -210,7 +234,7 @@ mod tests {
         LargeBinaryArray, LargeListArray, ListArray,
     };
     use datafusion::arrow::buffer::OffsetBuffer;
-    use datafusion::arrow::datatypes::Int64Type;
+    use datafusion::arrow::datatypes::{Int64Type, TimeUnit};
 
     fn literals(list: &dyn Array) -> Vec<Option<String>> {
         pg_array_literals(list)
@@ -439,6 +463,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Postgres rejects `0000-12-31`: a date or timestamp before year 1 is
+    /// written ` BC`, as a scalar is.
+    #[test]
+    fn bc_date_and_timestamp_elements_use_the_scalar_text() {
+        use datafusion::arrow::array::{Date32Array, Date64Array, TimestampSecondArray};
+        // 0001-01-01 is day -719162, so the day before is 1 BC.
+        let bc_day = -719_163i32;
+        let date32 = single_row_list(
+            Arc::new(Date32Array::from(vec![Some(bc_day), Some(0), None])),
+            Field::new("item", DataType::Date32, true),
+        );
+        assert_eq!(
+            literals(&date32),
+            vec![Some(r#"{"0001-12-31 BC","1970-01-01",NULL}"#.to_string())]
+        );
+        let date64 = single_row_list(
+            Arc::new(Date64Array::from(vec![i64::from(bc_day) * 86_400_000, -1])),
+            Field::new("item", DataType::Date64, true),
+        );
+        assert_eq!(
+            literals(&date64),
+            vec![Some(r#"{"0001-12-31 BC","1969-12-31"}"#.to_string())]
+        );
+        let timestamp = single_row_list(
+            Arc::new(TimestampSecondArray::from(vec![
+                i64::from(bc_day) * 86_400 + 3_661,
+            ])),
+            Field::new("item", DataType::Timestamp(TimeUnit::Second, None), true),
+        );
+        assert_eq!(
+            literals(&timestamp),
+            vec![Some(r#"{"0001-12-31 01:01:01 BC"}"#.to_string())]
+        );
+    }
+
+    /// A value Postgres cannot store fails the batch instead of being sent
+    /// for Postgres to reject on every retry.
+    #[test]
+    fn out_of_range_timestamp_and_date_elements_are_errors() {
+        use datafusion::arrow::array::{Date32Array, TimestampSecondArray};
+        let timestamp = single_row_list(
+            Arc::new(TimestampSecondArray::from(vec![i64::MAX])),
+            Field::new("item", DataType::Timestamp(TimeUnit::Second, None), true),
+        );
+        assert!(pg_array_literals(&timestamp).is_err());
+        let date = single_row_list(
+            Arc::new(Date32Array::from(vec![i32::MIN])),
+            Field::new("item", DataType::Date32, true),
+        );
+        assert!(pg_array_literals(&date).is_err());
     }
 
     #[test]

@@ -85,51 +85,27 @@ Streamling is a single-node engine. Scale horizontally with Kafka consumer group
 
 ## Quick start
 
-This is the simplest path to a running pipeline. Most production flows add plugin stages and multiple transforms. See [Common patterns](#common-patterns).
+Run a local CSV → SQL → print pipeline without any external services.
+
+Once the release notes confirm npm availability, users with Node.js 18+ can install the runtime with `npm install -g @streamling/cli` or try `npx @streamling/cli --help`. See [supported npm platforms](npm/cli/README.md#supported-platforms). Until then, use the installer below.
 
 ```bash
-# 1. Install the runtime (macOS/Linux)
+# Install the runtime on macOS or Linux
 curl -fsSL https://www.streamling.dev/install.sh | bash
 
-# 2. Create some data to read
-mkdir -p data
-cat > data/transactions.csv <<'EOF'
-id,amount
-1,500
-2,1500
-3,2500
-4,750
-EOF
-
-# 3. Write a pipeline
-cat > pipeline.yaml <<'EOF'
-sources:
-  raw_transactions:
-    type: file
-    path: ./data/
-    format: csv
-    primary_key: id
-    mode:
-      type: bounded
-transforms:
-  large_transactions:
-    type: sql
-    primary_key: id
-    sql: |
-      SELECT *
-      FROM raw_transactions
-      WHERE amount > 1000
-sinks:
-  print_large:
-    type: print
-    from: large_transactions
-EOF
-
-# 4. Run it
+streamling init my-demo
+cd my-demo
+streamling pipeline.yaml --validate
 streamling pipeline.yaml
 ```
 
-The bounded file source reads `data/transactions.csv` once, the SQL transform keeps the rows with `amount > 1000`, and the print sink writes them to stdout before the pipeline terminates on its own. Change `type: bounded` to `type: continuous` to keep polling the folder for new files.
+The pipeline reads four rows from `data/transactions.csv`, prints the two transactions with amounts **1500** and **2500**, then exits. Change `amount > 1000` to `amount > 2000` in `pipeline.yaml` and run it again. Only the **2500** transaction should appear.
+
+Use `streamling init` in an empty directory or pass a new directory name. If a pipeline file named `init` already exists, the bare command still runs that file. Use `streamling init my-demo` to create the example alongside it.
+
+The sample's `config.yaml` keeps checkpoints in memory so each run rereads the CSV. Use [durable state](#state-backends) for pipelines that need to resume after a restart.
+
+If your installed version predates `init`, copy the [quickstart files](crates/streamling/quickstart/) into an empty directory and run the same validation and pipeline commands there.
 
 You can also swap the print sink for [Postgres](#postgres-sink) or [webhook](#webhook-http-sink), or switch the source to [Kafka](#kafka-source) for a live stream, in production.
 

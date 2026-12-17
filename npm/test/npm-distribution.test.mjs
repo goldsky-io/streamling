@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -9,6 +10,11 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import {
+  parseArgs as parsePublishArgs,
+  publishPackages,
+  waitForPackages,
+} from "../scripts/publish-packages.mjs";
 import { stagePackages } from "../scripts/stage-packages.mjs";
 
 const require = createRequire(import.meta.url);
@@ -268,6 +274,71 @@ test("stage-packages rejects invalid semver, missing artifacts unless --allow-pa
     );
   }));
 
+test("an empty partial build identifies the missing artifact directory", () =>
+  withTempDir((dir) => {
+    const artifactsDir = path.join(dir, "missing");
+    assert.throws(
+      () => stagePackages({
+        version: "0.6.0", artifactsDir, outDir: path.join(dir, "stage"), allowPartial: true,
+      }),
+      (error) => error.message.includes(`No release artifacts found under ${artifactsDir}`)
+    );
+  }));
+
+test("release recovery requires the selected tag and all five matching archive digests",
+  { skip: !["linux", "darwin"].includes(process.platform) }, () =>
+  withTempDir((dir) => {
+    const version = "0.6.0";
+    const repo = "example/streamling";
+    const out = path.join(dir, "stage");
+    const assets = ALL_ARTIFACT_TARGETS.map(({ key, bin }) => {
+      const windows = bin.endsWith(".exe");
+      const name = `streamling-${key}.${windows ? "zip" : "tar.gz"}`;
+      fs.writeFileSync(path.join(dir, bin), key);
+      if (windows) {
+        execFileSync("python3", ["-m", "zipfile", "-c", name, bin], { cwd: dir });
+      } else {
+        execFileSync("tar", ["-czf", name, bin], { cwd: dir });
+      }
+      const hash = createHash("sha256").update(fs.readFileSync(path.join(dir, name)));
+      return { name, digest: "sha256:" + hash.digest("hex") };
+    });
+    const stage = (tag, files) => {
+      fs.writeFileSync(path.join(dir, "release.json"), JSON.stringify({
+        tag_name: tag, html_url: `https://github.com/${repo}/releases/tag/${tag}`, assets: files,
+      }));
+      execFileSync(process.execPath, [
+        STAGE_SCRIPT, "--version", version, "--release-dir", dir, "--out-dir", out,
+      ], { env: { ...process.env, GITHUB_REPOSITORY: repo }, stdio: "pipe" });
+    };
+    assert.throws(() => stage("v0.5.0", assets), /release tag/i);
+    assert.throws(() => stage("v0.6.0", assets.slice(0, 4)), /digest/i);
+    const first = assets[0];
+    assert.throws(
+      () => stage("v0.6.0", [{ ...first, digest: assets[1].digest }, ...assets.slice(1)]),
+      /digest/i
+    );
+    assert.ok(!fs.existsSync(out));
+    stage("v0.6.0", assets);
+    const packages = path.join(out, "packages");
+    for (const { key, bin, shortName } of ALL_ARTIFACT_TARGETS) {
+      const file = path.join(packages, "@streamling", shortName, "bin", bin);
+      assert.equal(fs.readFileSync(file, "utf8"), key);
+    }
+    for (const name of ["cli", ...ALL_ARTIFACT_TARGETS.map(t => t.shortName)]) {
+      const file = path.join(packages, "@streamling", name, "package.json");
+      const metadata = JSON.parse(fs.readFileSync(file, "utf8"));
+      assert.equal(metadata.repository.url, `git+https://github.com/${repo}.git`);
+    }
+    for (const arch of ["arm64", "x64"]) {
+      const { binaryPath } = resolveBinaryPath({
+        env: {}, platform: "darwin", arch, resolve: file => path.join(packages, file),
+      });
+      assert.equal(binaryPath, path.join(packages, "@streamling", `cli-darwin-${arch}`, "bin", "streamling"));
+      fs.accessSync(binaryPath, fs.constants.X_OK);
+    }
+  }));
+
 test("launcher unit helpers cover musl detection, overrides, and platform error diagnostics", () =>
   withTempDir((tmpDir) => {
     assert.equal(
@@ -496,6 +567,94 @@ test("launcher executes resolved staged package, passes args/exit code, honors S
   });
 });
 
+test("missing option values cannot consume dry-run or verification flags", () => {
+  for (const flag of ["--dry-run", "--verify-only"]) {
+    for (const option of ["--tag", "--registry", "--staged-dir"]) {
+      assert.throws(() => parsePublishArgs(["--staged-dir", "stage", option, flag]), /argument|value/i);
+    }
+  }
+  const opts = parsePublishArgs(["--staged-dir", "stage", "--tag", "next", "--verify-only"]);
+  assert.equal(opts.tag, "next");
+  assert.equal(opts.verifyOnly, true);
+});
+
+test("verification reports registry authorization errors instead of a propagation timeout", async () => {
+  for (const status of [401, 403]) {
+    await assert.rejects(waitForPackages({
+      registry: "https://registry.example",
+      packages: [{ name: "@streamling/cli", version: "0.6.0" }],
+      tag: "latest",
+      timeoutMs: 0,
+      fetchImpl: async () => new Response(null, { status }),
+    }), new RegExp(`HTTP ${status}`));
+  }
+});
+
+test("publishing rejects an incomplete or inconsistent stage before registry access", () =>
+  withTempDir(async (dir) => {
+    const artifactsDir = path.join(dir, "artifacts");
+    const stagedDir = path.join(dir, "staged");
+    const version = "0.6.0";
+    const deps = {
+      checkExists: () => assert.fail("unexpected registry access"),
+      publishOne: () => assert.fail("unexpected publication"),
+    };
+    createMockArtifacts(artifactsDir, [ALL_ARTIFACT_TARGETS[0]]);
+    stagePackages({ version, artifactsDir, outDir: stagedDir, allowPartial: true });
+    await assert.rejects(publishPackages({ stagedDir }, deps), /incomplete/i);
+
+    createMockArtifacts(artifactsDir);
+    const full = path.join(dir, "full");
+    const { metaPackage, platformPackages } = stagePackages({ version, artifactsDir, outDir: full });
+    const filename = path.join(metaPackage.dir, "package.json");
+    const launcher = JSON.parse(fs.readFileSync(filename, "utf8"));
+    const name = platformPackages[4].name;
+    launcher.optionalDependencies[name] = "^0.6.0";
+    fs.writeFileSync(filename, JSON.stringify(launcher));
+    await assert.rejects(publishPackages({ stagedDir: full }, deps), /optionalDependencies/);
+    launcher.optionalDependencies[name] = version;
+    fs.writeFileSync(filename, JSON.stringify(launcher));
+    fs.truncateSync(path.join(platformPackages[4].dir, "bin", "streamling.exe"));
+    await assert.rejects(publishPackages({ stagedDir: full }, deps), /streamling.exe/);
+  }));
+
+test("a conflicting launcher stops a retry before it publishes any binaries", () =>
+  withTempDir(async (dir) => {
+    const artifactsDir = path.join(dir, "artifacts");
+    const stagedDir = path.join(dir, "staged");
+    createMockArtifacts(artifactsDir);
+    stagePackages({ version: "0.6.0", artifactsDir, outDir: stagedDir });
+    const writes = [];
+    await assert.rejects(publishPackages({ stagedDir }, {
+      checkExists: async (_, pkg) => {
+        if (pkg.name === "@streamling/cli") throw new Error("registry conflict");
+        return false;
+      },
+      publishOne: (pkg) => writes.push(pkg.name),
+      waitForAll: async () => {},
+    }), /registry conflict/);
+    assert.deepEqual(writes, []);
+  }));
+
+test("a prerelease defaults to next and never silently updates latest", () =>
+  withTempDir(async (dir) => {
+    const artifactsDir = path.join(dir, "artifacts");
+    const stagedDir = path.join(dir, "staged");
+    createMockArtifacts(artifactsDir);
+    stagePackages({ version: "0.6.0-rc.1", artifactsDir, outDir: stagedDir });
+    const tags = [];
+    const deps = {
+      checkExists: async () => false,
+      publishOne: (_, opts) => tags.push(opts.tag),
+    };
+    await publishPackages({ stagedDir, dryRun: true }, deps);
+    assert.deepEqual(tags, Array(6).fill("next"));
+    await assert.rejects(
+      publishPackages({ stagedDir, dryRun: true, tag: "latest" }, deps),
+      /prerelease/i
+    );
+  }));
+
 test("publish-packages publishes platforms first, polls registry propagation, skips existing versions, and respects --dry-run", async () => {
   if (process.platform === "win32") {
     return;
@@ -508,6 +667,8 @@ test("publish-packages publishes platforms first, polls registry propagation, sk
     stagePackages({ version: "0.5.0", artifactsDir, outDir: stagedDir });
 
     let integrity = "sha512-mock";
+    let tag = "next";
+    let pins = Object.fromEntries(ALL_ARTIFACT_TARGETS.map(t => ["@streamling/" + t.shortName, "0.5.0"]));
     const publishedVersions = new Map();
     const pendingVisibilityPolls = new Map();
     const npmCallsFile = path.join(tmpDir, "npm-calls.log");
@@ -578,8 +739,11 @@ test("publish-packages publishes platforms first, polls registry propagation, sk
       for (const v of vers) {
         versionsObj[v] = { name: pkgName, version: v, dist: { integrity } };
       }
+      if (pkgName === "@streamling/cli") {
+        versionsObj["0.5.0"].optionalDependencies = pins;
+      }
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ name: pkgName, versions: versionsObj }));
+      res.end(JSON.stringify({ name: pkgName, "dist-tags": { [tag]: "0.5.0" }, versions: versionsObj }));
     });
 
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -653,6 +817,21 @@ test("publish-packages publishes platforms first, polls registry propagation, sk
       // Re-run after all packages are published: should be an idempotent no-op.
       fs.writeFileSync(npmCallsFile, "");
       pendingVisibilityPolls.clear();
+      const verify = [
+        PUBLISH_SCRIPT, "--staged-dir", stagedDir, "--registry", registryUrl,
+        "--verify-only", "--tag", "next", "--wait-timeout-secs", "0",
+      ];
+      await runScriptAsync(verify, shimEnv);
+      tag = "latest";
+      await assert.rejects(runScriptAsync(verify, shimEnv), /next.*@streamling/);
+      const savedPins = pins;
+      pins = {};
+      await assert.rejects(
+        runScriptAsync(verify.map(arg => arg === "next" ? "latest" : arg), shimEnv),
+        /optionalDependencies/
+      );
+      pins = savedPins;
+      assert.equal(fs.readFileSync(npmCallsFile, "utf8"), "");
       await runScriptAsync(
         [
           PUBLISH_SCRIPT,
@@ -695,6 +874,7 @@ test("publish-packages publishes platforms first, polls registry propagation, sk
         ],
         shimEnv
       );
+      await assert.rejects(runScriptAsync(verify, shimEnv), /@streamling/);
       const dryRunCalls = fs
         .readFileSync(npmCallsFile, "utf8")
         .trim()

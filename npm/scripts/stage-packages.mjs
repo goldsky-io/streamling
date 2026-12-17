@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -79,6 +81,8 @@ export function parseArgs(argv) {
       opts.allowPartial = true;
     } else if (arg === "--version") {
       opts.version = argv[++i] ?? "";
+    } else if (arg === "--release-dir") {
+      opts.releaseDir = argv[++i] ?? "";
     } else if (arg === "--artifacts-dir") {
       opts.artifactsDir = argv[++i] ?? "";
     } else if (arg === "--out-dir") {
@@ -95,8 +99,8 @@ export function parseArgs(argv) {
   if (!opts.version) {
     throw new Error("--version is required");
   }
-  if (!opts.artifactsDir) {
-    throw new Error("--artifacts-dir is required");
+  if (Boolean(opts.artifactsDir) === Boolean(opts.releaseDir)) {
+    throw new Error("Specify exactly one of --artifacts-dir or --release-dir");
   }
   if (!opts.outDir) {
     throw new Error("--out-dir is required");
@@ -127,10 +131,53 @@ function commonMetadata() {
   };
 }
 
+// A skipped or expired Actions run can be recovered from the original GitHub release.
+function verifyRelease(dir, version) {
+  const repo = process.env.GITHUB_REPOSITORY;
+  const release = JSON.parse(fs.readFileSync(path.join(dir, "release.json"), "utf8"));
+  if (!repo || release.draft || release.tag_name !== `v${version}` ||
+      release.html_url !== `https://github.com/${repo}/releases/tag/v${version}`) {
+    throw new Error(`Expected published release tag v${version} for GITHUB_REPOSITORY`);
+  }
+
+  // Verify the whole set before creating the stage or extracting a single archive.
+  const archives = new Map();
+  for (const { artifactKey, binaryName } of PLATFORM_TARGETS) {
+    const extension = binaryName.endsWith(".exe") ? "zip" : "tar.gz";
+    const name = `streamling-${artifactKey}.${extension}`;
+    const file = path.resolve(dir, name);
+    const asset = release.assets.find(a => a.name === name);
+    const digest = createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+    if (asset?.digest !== `sha256:${digest}`) {
+      throw new Error(`Missing or mismatched release digest for ${name}`);
+    }
+    archives.set(artifactKey, file);
+  }
+  return archives;
+}
+
+function extractBinary(archive, name, destination) {
+  // Stream just the expected member into a new file, ignoring paths and permissions in the archive.
+  const fd = fs.openSync(destination, "wx");
+  try {
+    const stdio = ["ignore", fd, "pipe"];
+    if (archive.endsWith(".zip")) {
+      execFileSync("unzip", ["-p", archive, name], { stdio });
+    } else {
+      execFileSync("tar", ["-xOzf", archive, name], { stdio });
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function stagePackages(opts) {
   validateSemver(opts.version);
 
-  const artifactsDir = path.resolve(opts.artifactsDir);
+  if (opts.releaseDir && opts.allowPartial) {
+    throw new Error("--allow-partial is only available for local build artifacts");
+  }
+  const archives = opts.releaseDir && verifyRelease(opts.releaseDir, opts.version);
   const outDir = path.resolve(opts.outDir);
   const licenseFile = path.resolve(
     opts.licenseFile ?? path.join(REPO_ROOT, "LICENSE.txt")
@@ -161,22 +208,17 @@ export function stagePackages(opts) {
   const missingArtifacts = [];
 
   for (const target of PLATFORM_TARGETS) {
-    const srcBinary = path.join(
-      artifactsDir,
-      `release-binary-${target.artifactKey}`,
-      target.binaryName
+    const archive = archives?.get(target.artifactKey);
+    const source = archive ?? path.resolve(
+      opts.artifactsDir, `release-binary-${target.artifactKey}`, target.binaryName
     );
-    if (!fs.existsSync(srcBinary)) {
-      if (!opts.allowPartial) {
-        missingArtifacts.push(srcBinary);
-        continue;
-      }
+    if (!fs.existsSync(source)) {
+      if (!opts.allowPartial) missingArtifacts.push(source);
       continue;
     }
-
-    const stat = fs.statSync(srcBinary);
+    const stat = fs.statSync(source);
     if (!stat.isFile() || stat.size === 0) {
-      throw new Error(`Artifact binary is empty or not a regular file: ${srcBinary}`);
+      throw new Error(`Artifact binary is empty or not a regular file: ${source}`);
     }
 
     const pkgDir = path.join(packagesRoot, "@streamling", target.shortName);
@@ -184,7 +226,12 @@ export function stagePackages(opts) {
     fs.mkdirSync(binDir, { recursive: true });
 
     const destBinary = path.join(binDir, target.binaryName);
-    fs.copyFileSync(srcBinary, destBinary);
+    if (archive) {
+      extractBinary(archive, target.binaryName, destBinary);
+      if (!fs.statSync(destBinary).size) throw new Error(`Empty binary in ${archive}`);
+    } else {
+      fs.copyFileSync(source, destBinary);
+    }
     if (target.executable) {
       fs.chmodSync(destBinary, 0o755);
     }
@@ -229,7 +276,7 @@ export function stagePackages(opts) {
   }
   if (stagedPlatforms.length === 0) {
     throw new Error(
-      `No release artifacts found under ${artifactsDir} (expected release-binary-<os>-<arch>/*)`
+      `No release artifacts found under ${opts.artifactsDir} (expected release-binary-<os>-<arch>/*)`
     );
   }
 

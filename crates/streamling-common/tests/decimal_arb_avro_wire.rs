@@ -375,6 +375,7 @@ fn native_negative_scale_avro_diagnostic() {
         .unwrap();
         let a = to_avro("NativeScaleV3", &b.schema().fields);
         let results = serialize(&a, &b)
+            .unwrap()
             .into_iter()
             .map(|v| {
                 to_avro_datum(&a, v)
