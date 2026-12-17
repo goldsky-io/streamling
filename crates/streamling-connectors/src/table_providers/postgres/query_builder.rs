@@ -314,11 +314,13 @@ impl PostgresQueryBuilder {
 
         let key_match: Vec<String> = quoted_pk_columns
             .iter()
-            .map(|c| format!(r#""{schema}"."{table}".{c} = "_gs_keys".{c}"#))
+            .map(|c| format!(r#""_gs_target".{c} = "_gs_keys".{c}"#))
             .collect();
 
+        // Both sides get aliases, so a table named like the keys alias
+        // cannot collide with it.
         format!(
-            r#"DELETE FROM "{schema}"."{table}" USING (VALUES {}) AS "_gs_keys" ({}) WHERE {}"#,
+            r#"DELETE FROM "{schema}"."{table}" AS "_gs_target" USING (VALUES {}) AS "_gs_keys" ({}) WHERE {}"#,
             values.join(", "),
             quoted_pk_columns.join(", "),
             key_match.join(" AND ")
@@ -353,7 +355,7 @@ mod tests {
         assert_eq!(
             query,
             format!(
-                r#"DELETE FROM "public"."t" USING (VALUES ($1::{id_cast}, $2::{amount_cast}), ($3::{id_cast}, $4::{amount_cast})) AS "_gs_keys" ("id", "amount") WHERE "public"."t"."id" = "_gs_keys"."id" AND "public"."t"."amount" = "_gs_keys"."amount""#
+                r#"DELETE FROM "public"."t" AS "_gs_target" USING (VALUES ($1::{id_cast}, $2::{amount_cast}), ($3::{id_cast}, $4::{amount_cast})) AS "_gs_keys" ("id", "amount") WHERE "_gs_target"."id" = "_gs_keys"."id" AND "_gs_target"."amount" = "_gs_keys"."amount""#
             )
         );
     }
@@ -369,7 +371,7 @@ mod tests {
         let query = PostgresQueryBuilder::build_delete_query("public", "t", &pk, 1, &cast_map);
         assert_eq!(
             query,
-            r#"DELETE FROM "public"."t" USING (VALUES ($1)) AS "_gs_keys" ("id") WHERE "public"."t"."id" = "_gs_keys"."id""#
+            r#"DELETE FROM "public"."t" AS "_gs_target" USING (VALUES ($1)) AS "_gs_keys" ("id") WHERE "_gs_target"."id" = "_gs_keys"."id""#
         );
     }
 
@@ -646,7 +648,7 @@ mod tests {
         );
         assert_eq!(
             delete,
-            r#"DELETE FROM "public"."t" USING (VALUES ($1)) AS "_gs_keys" ("camelCase") WHERE "public"."t"."camelCase" = "_gs_keys"."camelCase""#
+            r#"DELETE FROM "public"."t" AS "_gs_target" USING (VALUES ($1)) AS "_gs_keys" ("camelCase") WHERE "_gs_target"."camelCase" = "_gs_keys"."camelCase""#
         );
     }
 

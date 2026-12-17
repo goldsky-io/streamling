@@ -470,6 +470,21 @@ mod tests {
         assert!(result.unwrap());
     }
 
+    #[test]
+    fn bind_limited_slices_cover_every_row_within_the_limit() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from((0..20_000).collect::<Vec<i64>>())) as ArrayRef],
+        )
+        .unwrap();
+        let sizes: Vec<usize> = bind_limited_slices(&batch, 7)
+            .map(|slice| slice.num_rows())
+            .collect();
+        assert_eq!(sizes, vec![9_362, 9_362, 1_276]);
+        assert!(bind_limited_slices(&batch.slice(0, 0), 7).next().is_none());
+    }
+
     #[tokio::test]
     async fn test_batch_processor_context_clone() {
         // Verify that BatchProcessorContext can be cloned (required for async closures)

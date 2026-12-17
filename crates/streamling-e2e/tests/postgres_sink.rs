@@ -229,9 +229,10 @@ sinks:
     assert_eq!(count, 18, "Should have 18 records after multiple batches");
 }
 
-/// A batch with more than 65,535 values (rows x columns) does not fit in one
-/// PostgreSQL statement, and a composite-key DELETE of thousands of rows must
-/// not exceed the Postgres stack depth limit.
+/// A batch with more than 65,535 values (rows x columns, or rows x key
+/// columns for a DELETE) does not fit in one PostgreSQL statement, and a
+/// composite-key DELETE of thousands of rows must not exceed the Postgres
+/// stack depth limit.
 #[tokio::test]
 async fn test_large_batches_with_composite_key() {
     init_tracing();
@@ -274,7 +275,7 @@ sources:
     type: kafka
     topic: {topic}
     starting_offsets: earliest
-    primary_key: c0,c1
+    primary_key: c0,c1,c2,c3,c4,c5,c6
 
 transforms: {{}}
 
@@ -284,7 +285,7 @@ sinks:
     from: kafka_source
     table: test_large_batches
     schema: public
-    primary_key: c0,c1
+    primary_key: c0,c1,c2,c3,c4,c5,c6
     on_conflict: update
     batch_size: 10000
     batch_flush_interval: 30s
