@@ -291,9 +291,6 @@ impl PostgresQueryBuilder {
             .map(|c| format!(r#""{}""#, c))
             .collect();
 
-        // Join a VALUES list, not `(pk1, pk2) IN ((..), (..))`: Postgres
-        // expands the row IN list into one nested comparison per row, and a
-        // few thousand rows exceed its stack depth limit.
         let mut placeholder_num = 1;
         let mut values = Vec::new();
 
@@ -309,9 +306,21 @@ impl PostgresQueryBuilder {
                     ph
                 })
                 .collect();
-            values.push(format!("({})", row_placeholders.join(", ")));
+            values.push(row_placeholders.join(", "));
         }
 
+        // A scalar IN list plans as `= ANY(...)` with an index scan.
+        if let [column] = quoted_pk_columns.as_slice() {
+            return format!(
+                r#"DELETE FROM "{schema}"."{table}" WHERE {column} IN ({})"#,
+                values.join(", ")
+            );
+        }
+
+        // A composite key joins a VALUES list, not `(pk1, pk2) IN ((..), ..)`:
+        // Postgres expands a row IN list into one nested comparison per row,
+        // and a few thousand rows exceed its stack depth limit.
+        let rows: Vec<String> = values.iter().map(|row| format!("({row})")).collect();
         let key_match: Vec<String> = quoted_pk_columns
             .iter()
             .map(|c| format!(r#""_gs_target".{c} = "_gs_keys".{c}"#))
@@ -321,7 +330,7 @@ impl PostgresQueryBuilder {
         // cannot collide with it.
         format!(
             r#"DELETE FROM "{schema}"."{table}" AS "_gs_target" USING (VALUES {}) AS "_gs_keys" ({}) WHERE {}"#,
-            values.join(", "),
+            rows.join(", "),
             quoted_pk_columns.join(", "),
             key_match.join(" AND ")
         )
@@ -369,10 +378,7 @@ mod tests {
         let pk = vec!["id".to_string()];
         let cast_map = PostgresQueryBuilder::build_cast_map(&schema, &pk, PgTypeOptions::default());
         let query = PostgresQueryBuilder::build_delete_query("public", "t", &pk, 1, &cast_map);
-        assert_eq!(
-            query,
-            r#"DELETE FROM "public"."t" AS "_gs_target" USING (VALUES ($1)) AS "_gs_keys" ("id") WHERE "_gs_target"."id" = "_gs_keys"."id""#
-        );
+        assert_eq!(query, r#"DELETE FROM "public"."t" WHERE "id" IN ($1)"#);
     }
 
     #[test]
@@ -648,7 +654,7 @@ mod tests {
         );
         assert_eq!(
             delete,
-            r#"DELETE FROM "public"."t" AS "_gs_target" USING (VALUES ($1)) AS "_gs_keys" ("camelCase") WHERE "_gs_target"."camelCase" = "_gs_keys"."camelCase""#
+            r#"DELETE FROM "public"."t" WHERE "camelCase" IN ($1)"#
         );
     }
 
