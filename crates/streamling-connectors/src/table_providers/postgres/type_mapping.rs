@@ -154,7 +154,8 @@ mod tests {
             DataType::Time64(TimeUnit::Microsecond),
             DataType::Time64(TimeUnit::Nanosecond),
         ] {
-            let info = get_postgres_type_info(&Field::new("t", data_type, true), false);
+            let info =
+                get_postgres_type_info(&Field::new("t", data_type, true), PgTypeOptions::default());
             assert_eq!(info.column_type, "TIME");
             assert_eq!(info.string_cast_sql, Some("time".to_string()));
         }
