@@ -291,7 +291,9 @@ impl PostgresQueryBuilder {
             .map(|c| format!(r#""{}""#, c))
             .collect();
 
-        // Build WHERE clause conditions: (pk1, pk2, ...) IN (($1, $2, ...), ($3, $4, ...), ...)
+        // Join a VALUES list, not `(pk1, pk2) IN ((..), (..))`: Postgres
+        // expands the row IN list into one nested comparison per row, and a
+        // few thousand rows exceed its stack depth limit.
         let mut placeholder_num = 1;
         let mut values = Vec::new();
 
@@ -310,12 +312,16 @@ impl PostgresQueryBuilder {
             values.push(format!("({})", row_placeholders.join(", ")));
         }
 
-        let pk_tuple = format!("({})", quoted_pk_columns.join(", "));
-        let values_clause = values.join(", ");
+        let key_match: Vec<String> = quoted_pk_columns
+            .iter()
+            .map(|c| format!(r#""{schema}"."{table}".{c} = "_gs_keys".{c}"#))
+            .collect();
 
         format!(
-            r#"DELETE FROM "{}"."{}" WHERE {} IN ({})"#,
-            schema, table, pk_tuple, values_clause
+            r#"DELETE FROM "{schema}"."{table}" USING (VALUES {}) AS "_gs_keys" ({}) WHERE {}"#,
+            values.join(", "),
+            quoted_pk_columns.join(", "),
+            key_match.join(" AND ")
         )
     }
 }
@@ -347,7 +353,7 @@ mod tests {
         assert_eq!(
             query,
             format!(
-                r#"DELETE FROM "public"."t" WHERE ("id", "amount") IN (($1::{id_cast}, $2::{amount_cast}), ($3::{id_cast}, $4::{amount_cast}))"#
+                r#"DELETE FROM "public"."t" USING (VALUES ($1::{id_cast}, $2::{amount_cast}), ($3::{id_cast}, $4::{amount_cast})) AS "_gs_keys" ("id", "amount") WHERE "public"."t"."id" = "_gs_keys"."id" AND "public"."t"."amount" = "_gs_keys"."amount""#
             )
         );
     }
@@ -361,7 +367,10 @@ mod tests {
         let pk = vec!["id".to_string()];
         let cast_map = PostgresQueryBuilder::build_cast_map(&schema, &pk, PgTypeOptions::default());
         let query = PostgresQueryBuilder::build_delete_query("public", "t", &pk, 1, &cast_map);
-        assert_eq!(query, r#"DELETE FROM "public"."t" WHERE ("id") IN (($1))"#);
+        assert_eq!(
+            query,
+            r#"DELETE FROM "public"."t" USING (VALUES ($1)) AS "_gs_keys" ("id") WHERE "public"."t"."id" = "_gs_keys"."id""#
+        );
     }
 
     #[test]
@@ -637,7 +646,7 @@ mod tests {
         );
         assert_eq!(
             delete,
-            r#"DELETE FROM "public"."t" WHERE ("camelCase") IN (($1))"#
+            r#"DELETE FROM "public"."t" USING (VALUES ($1)) AS "_gs_keys" ("camelCase") WHERE "public"."t"."camelCase" = "_gs_keys"."camelCase""#
         );
     }
 
