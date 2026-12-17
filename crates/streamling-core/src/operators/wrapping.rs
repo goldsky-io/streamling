@@ -1205,6 +1205,9 @@ pub struct WrappingDataSink {
     /// (source processing + all transforms + batch-flush behavior ahead of
     /// this point in the plan).
     event_time_instrumentation: Option<EventTimeInstrumentation>,
+    /// Whether an acked write means its rows reached the destination; see
+    /// [`Self::without_delivery_tracking`].
+    tracks_delivery: bool,
 }
 
 impl WrappingDataSink {
@@ -1219,7 +1222,15 @@ impl WrappingDataSink {
             reference_name,
             primary_key,
             event_time_instrumentation: EventTimeInstrumentation::from_telemetry(telemetry),
+            tracks_delivery: true,
         }
+    }
+
+    /// Record no delivery latency for a sink that acks writes whose rows it
+    /// dropped (a webhook skipping errors).
+    pub fn without_delivery_tracking(mut self) -> Self {
+        self.tracks_delivery = false;
+        self
     }
 
     /// The sink's `reference_name` (metric_key form `"{app}::{name}"`). The
@@ -1250,8 +1261,9 @@ impl DataSink for WrappingDataSink {
         let metrics = self.metrics();
         let metrics_recorder = get_metrics_recorder().clone();
         let event_time_instrumentation = self.event_time_instrumentation.clone();
-        let mut deliveries =
-            SinkDeliveries::new(get_reference_name_from_metric_key(&metric_metadata_id));
+        let mut deliveries = self
+            .tracks_delivery
+            .then(|| SinkDeliveries::new(get_reference_name_from_metric_key(&metric_metadata_id)));
 
         let primary_key = self.primary_key.clone();
 
@@ -1290,15 +1302,20 @@ impl DataSink for WrappingDataSink {
                 };
                 match batch_result {
                     Ok(batch) => {
-                        let markers: Vec<CheckpointEpoch> =
-                            extract_checkpoint_messages(batch.schema().metadata())
-                                .into_iter()
-                                .filter_map(|message| match message {
-                                    CheckpointMessage::Marker { epoch, .. } => Some(epoch),
-                                    _ => None,
-                                })
-                                .collect();
-                        let batch = deliveries.observe(batch, &markers);
+                        let batch = match deliveries.as_mut() {
+                            Some(deliveries) => {
+                                let markers: Vec<CheckpointEpoch> =
+                                    extract_checkpoint_messages(batch.schema().metadata())
+                                        .into_iter()
+                                        .filter_map(|message| match message {
+                                            CheckpointMessage::Marker { epoch, .. } => Some(epoch),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                deliveries.observe(batch, &markers)
+                            }
+                            None => delivery::with_tokens(batch, &delivery::Tokens::new()),
+                        };
                         metrics_recorder.record_execution_plan_metrics(
                             metric_metadata_id.as_str(),
                             &batch,
@@ -2290,10 +2307,20 @@ mod tests {
             assert!(delivered(&batches).iter().all(Option::is_none));
         }
 
-        /// A live scan under a source filter `block_timestamp < max_seconds`.
-        async fn filtered(seconds: &[i64], max_seconds: i64) -> Vec<RecordBatch> {
+        /// A live scan, whose batch carries the marker of `epoch`, under a
+        /// source filter `block_timestamp < max_seconds`.
+        async fn filtered(seconds: &[i64], max_seconds: i64, epoch: u64) -> Vec<RecordBatch> {
             let batch = blocks(seconds);
-            let schema = batch.schema();
+            let mut metadata = HashMap::new();
+            crate::checkpoints::checkpoint_management::enrich_batch_metadata_with_checkpoints(
+                &mut metadata,
+                &[CheckpointMessage::Marker {
+                    epoch: CheckpointEpoch(epoch),
+                    created_at_ms: 0,
+                }],
+            );
+            let schema = Arc::new(batch.schema().as_ref().clone().with_metadata(metadata));
+            let batch = batch.with_schema(schema.clone()).unwrap();
             let ctx = SessionContext::new();
             let live = live_table(batch)
                 .scan(&ctx.state(), None, &[], None)
@@ -2326,17 +2353,35 @@ mod tests {
             .await
         }
 
+        fn markers(batches: &[RecordBatch]) -> Vec<u64> {
+            batches
+                .iter()
+                .flat_map(|b| extract_checkpoint_messages(b.schema().metadata()))
+                .filter_map(|m| match m {
+                    CheckpointMessage::Marker { epoch, .. } => Some(epoch.0),
+                    _ => None,
+                })
+                .collect()
+        }
+
         #[tokio::test]
         async fn source_filter_stamps_only_the_rows_it_keeps() {
             // The newest row is filtered out: the token is the newest row kept.
+            let batches = filtered(&[5, 50, 9], 10, 7).await;
+            assert_eq!(markers(&batches), vec![7]);
             assert_eq!(
-                delivered(&filtered(&[5, 50, 9], 10).await),
+                delivered(&batches),
                 vec![Some(Tokens::from([("app::blocks".to_string(), 9_000)]))]
             );
-            // Every row filtered out: nothing delivered.
-            let batches = filtered(&[5, 50, 9], 1).await;
-            assert!(batches.iter().all(|b| b.num_rows() == 0));
-            assert!(delivered(&batches).iter().all(Option::is_none));
+        }
+
+        #[tokio::test]
+        async fn source_filter_dropping_every_row_forwards_the_marker_without_a_token() {
+            let batches = filtered(&[5, 50, 9], 1, 8).await;
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].num_rows(), 0);
+            assert_eq!(markers(&batches), vec![8]);
+            assert_eq!(delivered(&batches), vec![None]);
         }
     }
 
@@ -3675,6 +3720,80 @@ mod tests {
 
         let ids = ids_written.lock().unwrap();
         ids.clone()
+    }
+
+    /// Writes one batch from `source`, stamped 5s old and carrying the marker of
+    /// `epoch`, through `sink`, acks the epoch, and returns the source's
+    /// delivery samples at the sink.
+    async fn delivery_samples(sink: WrappingDataSink, source: &str, epoch: u64) -> u64 {
+        use crate::telemetry::delivery::{DELIVERY_LAG, Tokens, record_ack, with_tokens};
+        use crate::telemetry::recorder::test_support;
+        let schema: SchemaRef =
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let mut metadata = HashMap::new();
+        crate::checkpoints::checkpoint_management::enrich_batch_metadata_with_checkpoints(
+            &mut metadata,
+            &[CheckpointMessage::Marker {
+                epoch: CheckpointEpoch(epoch),
+                created_at_ms: 0,
+            }],
+        );
+        let schema = Arc::new(schema.as_ref().clone().with_metadata(metadata));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1i64]))])
+                .unwrap();
+        let batch = with_tokens(
+            batch,
+            &Tokens::from([(source.to_string(), now_ms() - 5_000)]),
+        );
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::iter(vec![Ok(batch)]),
+        ));
+        let sink_id = get_reference_name_from_metric_key(sink.reference_name());
+        sink.write_all(stream, &Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+        record_ack(&CheckpointEpoch(epoch), &sink_id);
+        test_support::histogram_samples(DELIVERY_LAG, source, &sink_id).1
+    }
+
+    fn recording_sink(name: &str) -> WrappingDataSink {
+        WrappingDataSink::new(
+            Arc::new(RecordingSink {
+                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                ids_written: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+            format!("app::{name}"),
+            None,
+            None,
+        )
+    }
+
+    /// A webhook skipping errors acks epochs whose rows it dropped, so its acks
+    /// record no delivery; a sink that writes every row it acks does.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn sink_acks_record_delivery_only_when_the_ack_means_written() {
+        use crate::telemetry::recorder::test_support;
+        let _guard = test_support::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        test_support::init_recorder_with_nodes(&["delivery_written_src", "delivery_skipped_src"]);
+
+        let written = delivery_samples(
+            recording_sink("delivery_written_sink"),
+            "delivery_written_src",
+            9_100_001,
+        )
+        .await;
+        let skipped = delivery_samples(
+            recording_sink("delivery_skipped_sink").without_delivery_tracking(),
+            "delivery_skipped_src",
+            9_100_002,
+        )
+        .await;
+        assert_eq!((written, skipped), (1, 0));
     }
 
     /// A sink waiting on its upstream is starved just like any other node:

@@ -322,12 +322,17 @@ impl TableProvider for HttpTableProvider {
             self.source_name.clone(),
             self.metric_metadata_id.clone(),
         )?);
-        let telemetry_data_sink = Arc::new(WrappingDataSink::new(
+        let telemetry_data_sink = WrappingDataSink::new(
             http_sink,
             self.metric_metadata_id.clone(),
             None,
             self.telemetry.as_ref(),
-        ));
+        );
+        let telemetry_data_sink = Arc::new(if self.skip_on_error.unwrap_or(false) {
+            telemetry_data_sink.without_delivery_tracking()
+        } else {
+            telemetry_data_sink
+        });
         Ok(Arc::new(ParallelSinkExec::new(
             input,
             telemetry_data_sink,
