@@ -1401,6 +1401,9 @@ mod tests {
                     Ok(Ok(PluginMsg::CheckpointFinalizer { .. })) => {
                         panic!("a failed finalizer must not be forwarded")
                     }
+                    Ok(Ok(PluginMsg::NextBatch { .. })) => {
+                        panic!("the pending batch must not be sent after the finalizer failed")
+                    }
                     Ok(_) => {}
                     Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
                 }
