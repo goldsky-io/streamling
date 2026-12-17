@@ -290,46 +290,49 @@ impl WrappingSourceTableProvider {
         )
     }
 
-    /// `projection` extended with the event-time column when it would leave
-    /// it out, so the source's freshness and delivery stamps can read it, and
-    /// the width of the requested projection to restore on top.
+    /// `projection` with the event-time column added when it would leave it
+    /// out, so the source's freshness and delivery stamps can read it, and the
+    /// names of the requested columns to restore on top.
     fn with_event_time_column(
         &self,
         projection: Option<&Vec<usize>>,
-    ) -> (Option<Vec<usize>>, Option<usize>) {
+    ) -> (Option<Vec<usize>>, Option<Vec<String>>) {
         let (Some(instrumentation), Some(requested)) =
             (&self.event_time_instrumentation, projection)
         else {
             return (projection.cloned(), None);
         };
         let schema = self.inner.schema();
-        match schema.index_of(instrumentation.reader.column_name()) {
-            Ok(index) if !requested.contains(&index) => {
-                let mut extended = requested.clone();
-                extended.push(index);
-                (Some(extended), Some(requested.len()))
+        let Ok(event_time) = schema.index_of(instrumentation.reader.column_name()) else {
+            return (Some(requested.clone()), None);
+        };
+        match projection_with(requested, event_time) {
+            Some(extended) => {
+                let names = requested
+                    .iter()
+                    .map(|&i| schema.field(i).name().clone())
+                    .collect();
+                (Some(extended), Some(names))
             }
-            _ => (Some(requested.clone()), None),
+            None => (Some(requested.clone()), None),
         }
     }
 
-    /// The first `width` columns of `plan`, keeping batch metadata.
-    fn project_prefix(
+    /// The `columns` of `plan` by name, keeping batch metadata. By name, since
+    /// a provider may ignore the pushed projection and return every column.
+    fn project_columns(
         plan: Arc<dyn ExecutionPlan>,
-        width: usize,
+        columns: &[String],
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let schema = plan.schema();
-        let exprs = schema
-            .fields()
+        let exprs = columns
             .iter()
-            .take(width)
-            .enumerate()
-            .map(|(index, field)| {
+            .map(|name| {
                 let column: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
-                    Arc::new(Column::new(field.name(), index));
-                (column, field.name().clone())
+                    Arc::new(Column::new(name, schema.index_of(name)?));
+                Ok((column, name.clone()))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         let projection = ProjectionExec::try_new(exprs, plan)?;
         Ok(Arc::new(
             StreamingProjectionExec::from_original(projection)?.with_source_owned(),
@@ -434,6 +437,22 @@ impl WrappingSourceTableProvider {
             source_input(inner_exec, side_outputs, event_time_instrumentation)
         }
     }
+}
+
+/// `requested` with column `index` inserted in schema order, or `None` when it
+/// already holds it. Schema order matters: a connector appends synthesized
+/// columns (Kafka's `_gs_op`) after its payload columns.
+fn projection_with(requested: &[usize], index: usize) -> Option<Vec<usize>> {
+    if requested.contains(&index) {
+        return None;
+    }
+    let mut extended = requested.to_vec();
+    let at = extended
+        .iter()
+        .position(|&i| i > index)
+        .unwrap_or(extended.len());
+    extended.insert(at, index);
+    Some(extended)
 }
 
 impl SupportsSideOutputs for WrappingSourceTableProvider {
@@ -571,7 +590,7 @@ impl TableProvider for WrappingSourceTableProvider {
             )?))
         } else {
             // No scan sharing - use the old behavior
-            let (projection, requested_width) = self.with_event_time_column(projection);
+            let (projection, requested_columns) = self.with_event_time_column(projection);
             let inner_exec = self
                 .inner
                 .scan(state, projection.as_ref(), filters, limit)
@@ -593,8 +612,8 @@ impl TableProvider for WrappingSourceTableProvider {
                 self.input_rows_id.clone(),
                 false,
             );
-            match requested_width {
-                Some(width) => Self::project_prefix(wrapped, width),
+            match requested_columns {
+                Some(columns) => Self::project_columns(wrapped, &columns),
                 None => Ok(wrapped),
             }
         }
@@ -2213,6 +2232,54 @@ mod tests {
                 delivered(&batches),
                 vec![Some(Tokens::from([("app::blocks".to_string(), 9_000)]))]
             );
+        }
+
+        /// A provider that ignores the pushed projection and scans every column.
+        #[derive(Debug)]
+        struct IgnoresProjection(Arc<dyn TableProvider>);
+
+        #[async_trait]
+        impl TableProvider for IgnoresProjection {
+            fn schema(&self) -> SchemaRef {
+                self.0.schema()
+            }
+            fn table_type(&self) -> TableType {
+                self.0.table_type()
+            }
+            async fn scan(
+                &self,
+                state: &dyn Session,
+                _projection: Option<&Vec<usize>>,
+                filters: &[Expr],
+                limit: Option<usize>,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                self.0.scan(state, None, filters, limit).await
+            }
+        }
+
+        #[tokio::test]
+        async fn projection_is_restored_by_name_when_the_provider_ignores_it() {
+            // `[block_timestamp, id]`, queried as `SELECT id`.
+            let batch = blocks(&[3, 9, 5]);
+            let reordered = batch.project(&[1, 0]).unwrap();
+            let provider = Arc::new(IgnoresProjection(live_table(reordered)));
+            let plan = scan(provider, Some(vec![1])).await;
+            assert_eq!(plan.schema().field(0).name(), "id");
+            let batches = run(plan).await;
+            assert_eq!(batches[0].num_columns(), 1);
+            assert_eq!(batches[0].column(0), batch.column(0));
+            assert_eq!(
+                delivered(&batches),
+                vec![Some(Tokens::from([("app::blocks".to_string(), 9_000)]))]
+            );
+        }
+
+        #[test]
+        fn event_time_keeps_schema_order_ahead_of_synthesized_columns() {
+            // `[id, block_timestamp, _gs_op]`, queried as `SELECT id, _gs_op`.
+            assert_eq!(projection_with(&[0, 2], 1), Some(vec![0, 1, 2]));
+            assert_eq!(projection_with(&[0], 1), Some(vec![0, 1]));
+            assert_eq!(projection_with(&[0, 1], 1), None);
         }
 
         #[tokio::test]
