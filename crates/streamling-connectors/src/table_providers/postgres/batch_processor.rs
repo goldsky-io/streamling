@@ -179,7 +179,6 @@ async fn execute_insert_statement(
     slice: &RecordBatch,
     epoch_for_rows: Option<u64>,
 ) -> streamling_core::error::Result<()> {
-
     let query = PostgresQueryBuilder::build_complete_upsert_query(
         &context.schema_name,
         &context.table,
@@ -234,7 +233,6 @@ async fn execute_delete_statement(
     context: &BatchProcessorContext,
     slice: &RecordBatch,
 ) -> streamling_core::error::Result<()> {
-
     // Same casts as the INSERT path: a text-bound key (UInt64, Decimal,
     // decimal_arb) needs `::numeric(p, s)` or Postgres rejects the statement.
     let cast_map = PostgresQueryBuilder::build_cast_map(
