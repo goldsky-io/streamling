@@ -35,6 +35,7 @@ use streamling_core::operators::external_handlers::{
 use streamling_core::operators::wasm_runner::WasmRunnerNode;
 use streamling_core::session::{SessionManager, SubqueryHandling};
 use streamling_core::topology::PipelineTopology;
+use streamling_core::utils::pg::PgTypeOptions;
 use streamling_core::{streamling_bail, streamling_err, streamling_user_bail, streamling_user_err};
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
@@ -1869,7 +1870,10 @@ impl Streamling {
                         .expect("node context must exist");
                     let sql = &sql_transform.sql;
                     let (sql_plan, source_name) = session_manager
-                        .create_supported_logical_plan(sql.clone())
+                        .create_supported_logical_plan_with_identifier_case(
+                            sql.clone(),
+                            sql_transform.preserve_identifier_case,
+                        )
                         .await
                         .streamling_with_context(|| {
                             format!(
@@ -2556,6 +2560,12 @@ impl Streamling {
                     if let Some(uw) = update_where {
                         validate_update_where(uw, &source_schema, &reference_name)?;
                     }
+                    if postgres.native_arrays {
+                        streamling_core::utils::pg::validate_native_arrays(
+                            &source_schema,
+                            &reference_name,
+                        )?;
+                    }
 
                     validate_sink_decimal_arb(
                         &source_schema,
@@ -2586,7 +2596,10 @@ impl Streamling {
                         false, // append_only_mode (normal Postgres sink)
                         false, // checkpoint_truncation (disabled for normal sink)
                         postgres.deduplicate,
-                        postgres.compact_decimals,
+                        PgTypeOptions {
+                            compact_decimals: postgres.compact_decimals,
+                            native_arrays: postgres.native_arrays,
+                        },
                         reference_name.clone(),
                         postgres.parallelism,
                         sink_telemetry.clone(),
@@ -2722,7 +2735,7 @@ impl Streamling {
                         true, // append_only_mode (aggregation sink)
                         true, // checkpoint_truncation (enabled for aggregation sink)
                         postgres.deduplicate,
-                        false, // compact_decimals (no such option on the aggregation sink)
+                        PgTypeOptions::default(), // no type options on the aggregation sink
                         reference_name.clone(),
                         postgres.parallelism,
                         sink_telemetry.clone(),
@@ -4372,6 +4385,42 @@ mod tests {
         );
     }
     use super::*;
+
+    /// A SQL transform with `preserve_identifier_case` outputs `camelCase`, so
+    /// its `primary_key: camelCase` must resolve; without the option the
+    /// column is `camelcase` and the key is rejected.
+    #[tokio::test]
+    async fn a_mixed_case_primary_key_matches_a_case_preserving_transform() {
+        use arrow_schema::{DataType, Field, Schema};
+        use streamling_core::dynamic_table::DynamicTableRegistry;
+        use streamling_core::session::SessionManager;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let session_manager = SessionManager::new(100, 10, DynamicTableRegistry::new(), 1).unwrap();
+        session_manager
+            .register_table(
+                "src",
+                Arc::new(datafusion::datasource::MemTable::try_new(schema, vec![vec![]]).unwrap()),
+            )
+            .unwrap();
+
+        for (preserve_identifier_case, resolves) in [(true, true), (false, false)] {
+            let (plan, source) = session_manager
+                .create_supported_logical_plan_with_identifier_case(
+                    "SELECT id AS camelCase FROM src".to_string(),
+                    preserve_identifier_case,
+                )
+                .await
+                .unwrap();
+            let tracked = PrimaryKeyRegistry::new(true).track_primary_key_for_transform_or_sink(
+                &Some("camelCase".to_string()),
+                source,
+                "t".to_string(),
+                plan.schema().inner(),
+            );
+            assert_eq!(tracked.is_ok(), resolves, "{tracked:?}");
+        }
+    }
 
     fn sink_entry(name: &str, placement: Placement, parallelism: Option<usize>) -> SinkEntry {
         let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(

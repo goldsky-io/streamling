@@ -1,5 +1,5 @@
+use crate::streamling_err;
 use datafusion::error::Result;
-use streamling_core::streamling_err;
 
 const SECONDS_PER_DAY: i64 = 86_400;
 /// Days from 1970-01-01 to 4714-11-24 BC (Julian day 0), the first day of
@@ -40,6 +40,21 @@ pub fn format_timestamp(seconds: i64, nanos: u32) -> Result<String> {
         "{}-{:02}-{:02} {hours:02}:{minutes:02}:{secs:02}{fraction}{}",
         date.year, date.month, date.day, date.era
     ))
+}
+
+/// Format an Arrow timestamp value (`unit`s since the Unix epoch, UTC) as
+/// PostgreSQL `timestamp` text. The zone of the Arrow type is ignored: the
+/// value is already UTC, and a `timestamp` column drops an offset.
+pub fn format_timestamp_value(value: i64, unit: arrow_schema::TimeUnit) -> Result<String> {
+    use arrow_schema::TimeUnit;
+    let per_second: i64 = match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => 1_000,
+        TimeUnit::Microsecond => 1_000_000,
+        TimeUnit::Nanosecond => 1_000_000_000,
+    };
+    let nanos = value.rem_euclid(per_second) * (1_000_000_000 / per_second);
+    format_timestamp(value.div_euclid(per_second), nanos as u32)
 }
 
 /// Format days since Unix epoch as PostgreSQL `date` text (`YYYY-MM-DD[ BC]`).

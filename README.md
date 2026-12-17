@@ -498,6 +498,11 @@ transforms:
     primary_key: id
 ```
 
+`preserve_identifier_case: true` keeps the case of unquoted identifiers and resolves them case-sensitively, as Flink SQL
+does, for pipelines migrated from Mirror: `SELECT x AS camelCase` outputs `camelCase`, not `camelcase`, and
+`SELECT Amount` no longer finds a column `amount`. Function names stay case-insensitive. A later transform that reads
+a mixed-case name from an earlier one also needs the option (or quoted names). Default: `false`.
+
 #### HTTP Handler Transform
 
 The HTTP Handler transform allows sending records to an external HTTP endpoint for processing. The transformed data is
@@ -1493,7 +1498,7 @@ graph-node number as `decimal(100, 18)`, so it is meant for pipelines migrated f
 
 | Sink | `false` (default) | `true` |
 |---|---|---|
-| `postgres` | `NUMERIC(p, s)`, `5.000000000000000000` | `NUMERIC` (new tables), `5`, `1.5` |
+| `postgres` | `NUMERIC(p, s)`, `5.000000000000000000` | `NUMERIC` (new tables), `5`, `1.5`; also for `DECIMAL(p, s)` columns (`Decimal128`/`Decimal256`), so a table the sink creates gets plain `NUMERIC` for them too |
 | `webhook`, `kafka` json | `"5.000000000000000000"` | `"5"`, `"1.5"` (still JSON strings) |
 | `clickhouse` | p > 76 rejected without `coerce_to: string` | p > 76 → `Decimal(76, s)`; a value that does not fit fails the batch. `coerce_to: string` columns get `"5"`, `"1.5"` |
 
@@ -1505,6 +1510,27 @@ can hold them needs `coerce_to: string`, which writes compact text.
 Do not turn the option on for an existing `clickhouse` table whose key includes a `coerce_to: string` decimal column:
 new rows get key text `"5"` where old rows hold `"5.000000000000000000"`, so `ReplacingMergeTree` keeps both and
 deletes miss the old row.
+
+### Native Arrays
+
+`native_arrays: true` on a `postgres` sink writes a list column as a native Postgres array instead of `JSONB`, as
+Mirror sinks do, so a pipeline migrated from Mirror can write into the `text[]` / `bigint[]` columns of the table Mirror
+created. Default: `false`.
+
+| Column | `false` (default) | `true` |
+|---|---|---|
+| list of a scalar (`List`, `LargeList`, `FixedSizeList`) | `JSONB` | `<element type>[]`, e.g. `TEXT[]`, `BIGINT[]`, `NUMERIC[]` |
+| struct, map, list (or list of lists) of structs or maps | `JSONB` | `JSONB` (unchanged) |
+| list of lists of a scalar, list of retired `streamling.u256` / `streamling.i256` | `JSONB` | rejected at plan time |
+
+As in Mirror:
+
+- A null list is written as an empty array `{}`, not `NULL`.
+- A decimal element goes into plain `NUMERIC[]` and loses fractional trailing zeros (`1.50` → `1.5`).
+- Text elements lose NUL characters.
+
+A binary element goes into `BYTEA[]`. Any other element type follows the mapping of a top-level column of that type.
+Timestamp elements are written as UTC.
 
 ## Plugin System
 

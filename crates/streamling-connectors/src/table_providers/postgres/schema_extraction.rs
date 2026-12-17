@@ -1,10 +1,13 @@
 use datafusion::arrow::array::*;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{
+    DataType, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType,
+};
 use datafusion::error::Result;
 use std::sync::Arc;
 use streamling_core::streamling_err;
 
-use crate::table_providers::util::timestamp_format;
+use streamling_core::utils::timestamp_format;
 
 /// Simple hex encoding for binary data (for PostgreSQL BYTEA)
 fn hex_encode(bytes: &[u8]) -> String {
@@ -120,52 +123,19 @@ pub fn extract_value_from_array(array: &Arc<dyn Array>, index: usize) -> Result<
             timestamp_format::format_date_from_days(arr.value(index).div_euclid(86_400_000))?
         }
         DataType::Timestamp(unit, _tz) => {
-            // Convert Arrow timestamp to PostgreSQL timestamp string format
-            // Arrow timestamps are stored as integers representing time since Unix epoch
-            let (timestamp_seconds, nanos) = match unit {
-                datafusion::arrow::datatypes::TimeUnit::Second => {
-                    let arr = array
-                        .as_any()
-                        .downcast_ref::<TimestampSecondArray>()
-                        .unwrap();
-                    (arr.value(index), 0)
-                }
-                datafusion::arrow::datatypes::TimeUnit::Millisecond => {
-                    let arr = array
-                        .as_any()
-                        .downcast_ref::<TimestampMillisecondArray>()
-                        .unwrap();
-                    let ms = arr.value(index);
-                    (
-                        ms.div_euclid(1000),
-                        (ms.rem_euclid(1000) * 1_000_000) as u32,
-                    )
-                }
-                datafusion::arrow::datatypes::TimeUnit::Microsecond => {
-                    let arr = array
-                        .as_any()
-                        .downcast_ref::<TimestampMicrosecondArray>()
-                        .unwrap();
-                    let us = arr.value(index);
-                    (
-                        us.div_euclid(1_000_000),
-                        (us.rem_euclid(1_000_000) * 1000) as u32,
-                    )
-                }
-                datafusion::arrow::datatypes::TimeUnit::Nanosecond => {
-                    let arr = array
-                        .as_any()
-                        .downcast_ref::<TimestampNanosecondArray>()
-                        .unwrap();
-                    let ns = arr.value(index);
-                    (
-                        ns.div_euclid(1_000_000_000),
-                        ns.rem_euclid(1_000_000_000) as u32,
-                    )
+            let value = match unit {
+                TimeUnit::Second => array.as_primitive::<TimestampSecondType>().value(index),
+                TimeUnit::Millisecond => array
+                    .as_primitive::<TimestampMillisecondType>()
+                    .value(index),
+                TimeUnit::Microsecond => array
+                    .as_primitive::<TimestampMicrosecondType>()
+                    .value(index),
+                TimeUnit::Nanosecond => {
+                    array.as_primitive::<TimestampNanosecondType>().value(index)
                 }
             };
-
-            timestamp_format::format_timestamp(timestamp_seconds, nanos)?
+            timestamp_format::format_timestamp_value(value, *unit)?
         }
         DataType::Time32(unit) | DataType::Time64(unit) => {
             use datafusion::arrow::datatypes::{

@@ -4,7 +4,7 @@ use datafusion::error::Result;
 use std::sync::Arc;
 use streamling_core::streamling_err;
 
-use crate::table_providers::postgres::type_mapping::get_postgres_type_info;
+use crate::table_providers::postgres::type_mapping::{PgTypeOptions, get_postgres_type_info};
 
 /// Helper to determine if a DataType should be bound as string
 /// This uses the type mapping to centralize the decision
@@ -12,7 +12,7 @@ fn should_bind_as_string(data_type: &DataType) -> bool {
     // Create a temporary field to query the type mapping
     // Note: This won't have metadata for U256/I256, but those are transformed to Utf8 anyway
     let field = arrow_schema::Field::new("temp", data_type.clone(), false);
-    get_postgres_type_info(&field, false)
+    get_postgres_type_info(&field, PgTypeOptions::default())
         .string_cast_sql
         .is_some()
 }
@@ -20,12 +20,15 @@ fn should_bind_as_string(data_type: &DataType) -> bool {
 /// Helper module for binding Arrow array values to PostgreSQL queries with proper types
 /// Based on patterns from datafusion-table-providers
 /// Bind a value from an Arrow array to a sqlx PostgreSQL query
-/// Handles type conversion and null values properly
+/// Handles type conversion and null values properly.
+/// `compact_decimals` writes `Decimal128`/`Decimal256` without fractional
+/// trailing zeros.
 pub fn bind_arrow_value_to_query<'q>(
     q: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
     array: &Arc<dyn datafusion::arrow::array::Array>,
     index: usize,
     data_type: &DataType,
+    compact_decimals: bool,
 ) -> Result<sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>> {
     if array.is_null(index) {
         // Bind null with the appropriate type based on Arrow data type
@@ -151,16 +154,14 @@ pub fn bind_arrow_value_to_query<'q>(
             // value is the UNSCALED integer; place the point `scale` from the right.
             let arr = array.as_any().downcast_ref::<Decimal128Array>().unwrap();
             let unscaled = arr.value(index).to_string();
-            let formatted = unscaled_to_numeric_string(&unscaled, *scale);
-            q.bind(formatted)
+            q.bind(decimal_text(&unscaled, *scale, compact_decimals))
         }
         DataType::Decimal256(_precision, scale) => {
             // Decimal256 binds as string (determined by type mapping). The array
             // value is the UNSCALED integer; place the point `scale` from the right.
             let arr = array.as_any().downcast_ref::<Decimal256Array>().unwrap();
             let unscaled = arr.value(index).to_string();
-            let formatted = unscaled_to_numeric_string(&unscaled, *scale);
-            q.bind(formatted)
+            q.bind(decimal_text(&unscaled, *scale, compact_decimals))
         }
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
             // String types - already stringified (including U256/I256/nested JSON)
@@ -226,6 +227,20 @@ pub fn bind_arrow_value_to_query<'q>(
     Ok(q)
 }
 
+/// The Postgres `NUMERIC` input text of an Arrow decimal's unscaled value.
+/// Compact text drops fractional trailing zeros (`1.500` → `1.5`, `0.00` →
+/// `0`) and keeps integer zeros (`1000`), as Mirror's `stripTrailingZeros()`
+/// lands in Postgres: pgjdbc sends `1E+3` as text or as binary `NUMERIC` with
+/// display scale 0, and Postgres stores `1000` either way.
+fn decimal_text(unscaled: &str, scale: i8, compact: bool) -> String {
+    let text = unscaled_to_numeric_string(unscaled, scale);
+    if compact && text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        text
+    }
+}
+
 /// Render a base-10 **unscaled integer** — the raw value of an Arrow
 /// `Decimal128`/`Decimal256` (e.g. `"12345"` for `123.45` at scale 2) — as the
 /// decimal string Postgres `NUMERIC` expects, with the point placed `scale`
@@ -285,7 +300,7 @@ mod tests {
         // Create a dummy query - we can't easily test the actual binding without a real connection
         // but we can at least verify the function doesn't panic
         let query = sqlx::query("SELECT $1");
-        let result = bind_arrow_value_to_query(query, &array, index, data_type);
+        let result = bind_arrow_value_to_query(query, &array, index, data_type, false);
         assert!(result.is_ok(), "Binding should succeed for {:?}", data_type);
     }
 
@@ -352,6 +367,70 @@ mod tests {
                 .unwrap(),
         );
         test_binding_doesnt_panic(array, 0, &DataType::Decimal128(10, 2));
+    }
+
+    #[test]
+    fn compact_decimal_text_matches_what_mirror_lands_in_postgres() {
+        let max38 = "9".repeat(38);
+        let max76 = "9".repeat(76);
+        let cases: [(&str, i8, &str, &str); 12] = [
+            ("1500", 3, "1.500", "1.5"),
+            ("0", 2, "0.00", "0"),
+            ("-150", 2, "-1.50", "-1.5"),
+            ("-15000000000", 10, "-1.5000000000", "-1.5"),
+            ("1500000000000000000", 18, "1.500000000000000000", "1.5"),
+            ("1000", 0, "1000", "1000"),
+            // Mirror's `1E+3` (a BigDecimal with negative scale) lands as 1000.
+            ("1", -3, "1000", "1000"),
+            ("1000", 3, "1.000", "1"),
+            ("5", 3, "0.005", "0.005"),
+            (
+                &max38,
+                18,
+                "99999999999999999999.999999999999999999",
+                "99999999999999999999.999999999999999999",
+            ),
+            (
+                &max76,
+                38,
+                &format!("{}.{}", "9".repeat(38), "9".repeat(38)),
+                &format!("{}.{}", "9".repeat(38), "9".repeat(38)),
+            ),
+            (
+                "10000000000000000000000000000000000000",
+                10,
+                "1000000000000000000000000000.0000000000",
+                "1000000000000000000000000000",
+            ),
+        ];
+        for (unscaled, scale, full, compact) in cases {
+            assert_eq!(
+                decimal_text(unscaled, scale, false),
+                full,
+                "{unscaled} @ {scale}"
+            );
+            assert_eq!(
+                decimal_text(unscaled, scale, true),
+                compact,
+                "{unscaled} @ {scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_decimal_binding_accepts_null_and_values() {
+        let array: Arc<dyn Array> = Arc::new(
+            Decimal128Array::from(vec![Some(1500i128), None])
+                .with_precision_and_scale(10, 3)
+                .unwrap(),
+        );
+        for index in 0..2 {
+            let query = sqlx::query("SELECT $1");
+            assert!(
+                bind_arrow_value_to_query(query, &array, index, &DataType::Decimal128(10, 3), true)
+                    .is_ok()
+            );
+        }
     }
 
     #[test]

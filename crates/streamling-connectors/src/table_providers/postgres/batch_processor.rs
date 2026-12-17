@@ -20,7 +20,7 @@ use crate::table_providers::postgres::execution::{
     SinkContext, execute_batch_delete, execute_batch_insert,
 };
 use crate::table_providers::postgres::query_builder::PostgresQueryBuilder;
-use streamling_core::utils::pg::truncate_finalized_checkpoint_data;
+use streamling_core::utils::pg::{PgTypeOptions, truncate_finalized_checkpoint_data};
 
 /// Filter a RecordBatch to only include rows at the specified indices
 /// Uses safe_take to handle potential overflow with large string/binary arrays
@@ -66,9 +66,9 @@ pub struct BatchProcessorContext {
     pub update_where: Option<BTreeMap<String, String>>,
     pub append_only_mode: bool,
     pub checkpoint_truncation: bool,
-    /// The sink's `compact_decimals` option: `decimal_arb` casts to
-    /// unconstrained `numeric`.
-    pub compact_decimals: bool,
+    /// The sink's `compact_decimals` and `native_arrays` options, which
+    /// change the SQL cast of a column.
+    pub type_options: PgTypeOptions,
     pub current_checkpoint_epoch: Arc<Mutex<u64>>,
     /// Client-side bound for a single statement execution; see
     /// `PostgresSinkConfig::client_statement_timeout`.
@@ -165,7 +165,7 @@ async fn execute_insert_slice(
         context.update_where.as_ref(),
         &context.table,
         epoch_for_rows,
-        context.compact_decimals,
+        context.type_options,
     );
 
     let columns: Vec<_> = (0..slice.num_columns())
@@ -187,6 +187,7 @@ async fn execute_insert_slice(
         &sink_ctx,
         epoch_for_rows,
         context.client_statement_timeout,
+        context.type_options.compact_decimals,
     )
     .await
 }
@@ -205,7 +206,7 @@ async fn execute_delete_slice(
     let cast_map = PostgresQueryBuilder::build_cast_map(
         &context.original_schema,
         &context.primary_key_columns,
-        context.compact_decimals,
+        context.type_options,
     );
     let query = PostgresQueryBuilder::build_delete_query(
         &context.schema_name,
@@ -233,6 +234,7 @@ async fn execute_delete_slice(
         slice.num_rows(),
         &sink_ctx,
         context.client_statement_timeout,
+        context.type_options.compact_decimals,
     )
     .await
 }
@@ -421,7 +423,7 @@ mod tests {
             update_where: None,
             append_only_mode: false,
             checkpoint_truncation: false,
-            compact_decimals: false,
+            type_options: PgTypeOptions::default(),
             current_checkpoint_epoch: Arc::new(Mutex::new(0)),
             client_statement_timeout: Some(Duration::from_secs(120)),
         };
@@ -463,7 +465,7 @@ mod tests {
             update_where: None,
             append_only_mode: false,
             checkpoint_truncation: false,
-            compact_decimals: false,
+            type_options: PgTypeOptions::default(),
             current_checkpoint_epoch: Arc::new(Mutex::new(0)),
             client_statement_timeout: Some(Duration::from_secs(120)),
         };

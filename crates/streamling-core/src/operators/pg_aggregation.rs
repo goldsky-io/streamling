@@ -1,8 +1,8 @@
 use crate::error::{Result, ResultExt};
 use crate::topology::{AggregateColumn, AggregateFunction, GroupByColumn};
 use crate::utils::pg::{
-    PostgresConnection, arrow_field_to_postgres_type, create_schema_and_table_if_needed,
-    postgres_type_to_arrow_field,
+    PgTypeOptions, PostgresConnection, arrow_field_to_postgres_type,
+    create_schema_and_table_if_needed, postgres_type_to_arrow_field,
 };
 use crate::{streamling_bail, streamling_user_bail};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -583,8 +583,8 @@ EXECUTE FUNCTION {function_name}();"#,
             self.input_schema.inner(),
             Some(&self.source_table_pk),
             true,
-            true,  // checkpoint_truncation (enabled for landing table)
-            false, // compact_decimals
+            true, // checkpoint_truncation (enabled for landing table)
+            PgTypeOptions::default(),
         )
         .await?;
 

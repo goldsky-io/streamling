@@ -7,4 +7,3 @@ pub mod kafka;
 pub mod memory;
 pub mod postgres;
 pub mod print;
-pub mod util;

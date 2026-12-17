@@ -552,6 +552,13 @@ pub struct DynamicTableTransform {
 pub struct SqlTransform {
     pub primary_key: String,
     pub sql: String,
+    /// Keep the case of unquoted identifiers in `sql` and resolve them
+    /// case-sensitively, as Flink SQL does: `SELECT x AS camelCase` outputs
+    /// the column `camelCase`, not `camelcase`. A later transform that reads a
+    /// mixed-case name from this one also needs the option (or quoted names).
+    /// Matches Mirror for migrated pipelines. Defaults to false.
+    #[serde(default)]
+    pub preserve_identifier_case: bool,
     /// Width of this transform's output: the rows are hash-partitioned by
     /// `primary_key` into this many streams, letting a narrow source feed wider
     /// downstream compute. Defaults to the input's width.
@@ -753,11 +760,23 @@ pub struct PostgresSink {
     #[serde(default = "default_on_conflict")]
     pub on_conflict: String,
     pub update_where: Option<std::collections::BTreeMap<String, String>>,
-    /// Write decimal values in their shortest form: no fractional trailing
-    /// zeros (`5.000` → `5`, `1.500` → `1.5`). Matches Mirror sinks for
-    /// migrated pipelines. Defaults to false.
+    /// Write `decimal_arb`, `Decimal128` and `Decimal256` values in their
+    /// shortest form: no fractional trailing zeros (`5.000` → `5`, `1.500` →
+    /// `1.5`, `0.00` → `0`), into unconstrained `NUMERIC` columns. A table the
+    /// sink creates also gets plain `NUMERIC` for fixed-precision decimals.
+    /// Matches Mirror sinks for migrated pipelines. Defaults to false.
     #[serde(default)]
     pub compact_decimals: bool,
+    /// Write a one-dimensional list of scalars as a native Postgres array
+    /// (`text[]`, `bigint[]`, `numeric[]`, ...) instead of `JSONB`. Matches
+    /// Mirror sinks for migrated pipelines. Structs, maps and lists (or lists
+    /// of lists) of them stay `JSONB`; a list of lists of scalars and a list
+    /// of retired u256/i256 values fail at plan time. As in Mirror, a null
+    /// list is written as an empty array `{}`, decimal elements go into plain
+    /// `numeric[]` without fractional trailing zeros, and text elements lose
+    /// NUL characters. Defaults to false.
+    #[serde(default)]
+    pub native_arrays: bool,
     /// Number of concurrent write streams into the table, keyed by
     /// `primary_key` so a key is never written by two streams at once.
     /// Also sizes the connection pool. Defaults to 1.
@@ -1422,6 +1441,16 @@ script: "function process(input) { return input; }"
         // Preserves the historical producer default when YAML omits the field.
         let sink: KafkaSink = serde_yaml::from_str(&kafka_sink_yaml("")).unwrap();
         assert_eq!(sink.compression, KafkaCompression::Lz4);
+    }
+
+    #[test]
+    fn postgres_sink_native_arrays_parses_and_defaults_to_false() {
+        let yaml = "from: src\ntable: t\nschema: public\n";
+        let sink: PostgresSink = serde_yaml::from_str(yaml).unwrap();
+        assert!(!sink.native_arrays);
+        let sink: PostgresSink =
+            serde_yaml::from_str(&format!("{yaml}native_arrays: true\n")).unwrap();
+        assert!(sink.native_arrays);
     }
 
     #[test]
