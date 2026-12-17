@@ -277,6 +277,7 @@ mod tests {
         topology::Transform::sql(topology::SqlTransform {
             primary_key: "id".to_string(),
             sql: sql.to_string(),
+            preserve_identifier_case: false,
             parallelism: None,
             telemetry: None,
         })
@@ -308,6 +309,7 @@ mod tests {
             schema: None,
             parallelism: None,
             batch_size: None,
+            batch_flush_interval: None,
             telemetry: None,
         })
     }
@@ -552,6 +554,7 @@ mod tests {
             from: "script_transform".to_string(),
             options: None,
             primary_key: None,
+            parallelism: None,
             telemetry: None,
             batch_size: None,
             batch_flush_interval: None,
@@ -629,6 +632,7 @@ mod tests {
             time_column: None,
             cache: None,
             cache_refresh_debounce_ms: None,
+            max_connections: None,
             telemetry: None,
         });
         transforms.insert("dynamic_table1".to_string(), dynamic_table1);
@@ -642,6 +646,7 @@ mod tests {
             time_column: None,
             cache: None,
             cache_refresh_debounce_ms: None,
+            max_connections: None,
             telemetry: None,
         });
         transforms.insert("dynamic_table2".to_string(), dynamic_table2);
@@ -650,6 +655,7 @@ mod tests {
         let sql_with_dynamic_deps = topology::Transform::sql(topology::SqlTransform {
             primary_key: "id".to_string(),
             sql: "SELECT * FROM some_source WHERE dynamic_table_check('dynamic_table1', id) AND dynamic_table_check('dynamic_table2', name)".to_string(),
+            preserve_identifier_case: false,
             parallelism: None,
             telemetry: None,
         });
@@ -672,6 +678,7 @@ mod tests {
                 time_column: None,
                 cache: None,
                 cache_refresh_debounce_ms: None,
+                max_connections: None,
                 telemetry: None,
             });
         transforms.insert("independent_dynamic".to_string(), independent_dynamic);
@@ -723,6 +730,7 @@ mod tests {
             time_column: None,
             cache: None,
             cache_refresh_debounce_ms: None,
+            max_connections: None,
             telemetry: None,
         });
         transforms.insert("filtered_market".to_string(), filtered_market);
@@ -731,6 +739,7 @@ mod tests {
         let updated_transactions = topology::Transform::sql(topology::SqlTransform {
             primary_key: "id".to_string(),
             sql: "SELECT id, vid, _gs_op FROM preprocessed_transactions WHERE dynamic_table_check('filtered_market', id)".to_string(),
+            preserve_identifier_case: false,
             parallelism: None,
             telemetry: None,
         });
@@ -770,6 +779,7 @@ mod tests {
             from: "solana_source".to_string(),
             options: None,
             primary_key: None,
+            parallelism: None,
             telemetry: None,
             batch_size: None,
             batch_flush_interval: None,
@@ -789,6 +799,7 @@ mod tests {
       where
         program_id = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'"
                 .to_string(),
+            preserve_identifier_case: false,
             parallelism: None,
             telemetry: None,
         });
@@ -1199,6 +1210,7 @@ mod tests {
             time_column: None,
             cache: None,
             cache_refresh_debounce_ms: None,
+            max_connections: None,
             telemetry: None,
         });
         transforms.insert("hot_wallets".to_string(), dt);

@@ -4,7 +4,7 @@ use datafusion::error::Result;
 use std::sync::Arc;
 use streamling_core::streamling_err;
 
-use crate::table_providers::postgres::type_mapping::get_postgres_type_info;
+use crate::table_providers::postgres::type_mapping::{PgTypeOptions, get_postgres_type_info};
 
 /// Helper to determine if a DataType should be bound as string
 /// This uses the type mapping to centralize the decision
@@ -12,18 +12,23 @@ fn should_bind_as_string(data_type: &DataType) -> bool {
     // Create a temporary field to query the type mapping
     // Note: This won't have metadata for U256/I256, but those are transformed to Utf8 anyway
     let field = arrow_schema::Field::new("temp", data_type.clone(), false);
-    get_postgres_type_info(&field).string_cast_sql.is_some()
+    get_postgres_type_info(&field, PgTypeOptions::default())
+        .string_cast_sql
+        .is_some()
 }
 
 /// Helper module for binding Arrow array values to PostgreSQL queries with proper types
 /// Based on patterns from datafusion-table-providers
 /// Bind a value from an Arrow array to a sqlx PostgreSQL query
-/// Handles type conversion and null values properly
+/// Handles type conversion and null values properly.
+/// `compact_decimals` writes `Decimal128`/`Decimal256` without fractional
+/// trailing zeros.
 pub fn bind_arrow_value_to_query<'q>(
     q: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
     array: &Arc<dyn datafusion::arrow::array::Array>,
     index: usize,
     data_type: &DataType,
+    compact_decimals: bool,
 ) -> Result<sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>> {
     if array.is_null(index) {
         // Bind null with the appropriate type based on Arrow data type
@@ -145,23 +150,18 @@ pub fn bind_arrow_value_to_query<'q>(
             q.bind(timestamp)
         }
         DataType::Decimal128(_precision, scale) => {
-            // Decimal128 binds as string (determined by type mapping)
+            // Decimal128 binds as string (determined by type mapping). The array
+            // value is the UNSCALED integer; place the point `scale` from the right.
             let arr = array.as_any().downcast_ref::<Decimal128Array>().unwrap();
-            let value = arr.value(index);
-            // Convert decimal to properly formatted string with scale
-            let scaled = value.to_string();
-            // Format with proper decimal places
-            let formatted = format_decimal_string(&scaled, *scale as usize);
-            q.bind(formatted)
+            let unscaled = arr.value(index).to_string();
+            q.bind(decimal_text(&unscaled, *scale, compact_decimals))
         }
         DataType::Decimal256(_precision, scale) => {
-            // Decimal256 binds as string (determined by type mapping)
+            // Decimal256 binds as string (determined by type mapping). The array
+            // value is the UNSCALED integer; place the point `scale` from the right.
             let arr = array.as_any().downcast_ref::<Decimal256Array>().unwrap();
-            let value = arr.value(index);
-            // Convert decimal256 to string with proper scale
-            let scaled = value.to_string();
-            let formatted = format_decimal_string(&scaled, *scale as usize);
-            q.bind(formatted)
+            let unscaled = arr.value(index).to_string();
+            q.bind(decimal_text(&unscaled, *scale, compact_decimals))
         }
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
             // String types - already stringified (including U256/I256/nested JSON)
@@ -227,35 +227,63 @@ pub fn bind_arrow_value_to_query<'q>(
     Ok(q)
 }
 
-/// Format a decimal string with the specified scale (number of decimal places)
-fn format_decimal_string(value: &str, scale: usize) -> String {
-    if scale == 0 {
-        return value.to_string();
-    }
-
-    // If value already has decimal point, ensure it has the right number of decimal places
-    if let Some(dot_pos) = value.find('.') {
-        let integer_part = &value[..dot_pos];
-        let decimal_part = &value[dot_pos + 1..];
-
-        if decimal_part.len() == scale {
-            value.to_string()
-        } else if decimal_part.len() < scale {
-            // Pad with zeros
-            format!(
-                "{}.{}{}",
-                integer_part,
-                decimal_part,
-                "0".repeat(scale - decimal_part.len())
-            )
-        } else {
-            // Truncate (shouldn't happen, but handle it)
-            format!("{}.{}", integer_part, &decimal_part[..scale])
-        }
+/// The Postgres `NUMERIC` input text of an Arrow decimal's unscaled value.
+/// Compact text drops fractional trailing zeros (`1.500` → `1.5`, `0.00` →
+/// `0`) and keeps integer zeros (`1000`), as Mirror's `stripTrailingZeros()`
+/// lands in Postgres: pgjdbc sends `1E+3` as text or as binary `NUMERIC` with
+/// display scale 0, and Postgres stores `1000` either way.
+fn decimal_text(unscaled: &str, scale: i8, compact: bool) -> String {
+    let text = unscaled_to_numeric_string(unscaled, scale);
+    if compact && text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
     } else {
-        // No decimal point, add it with zeros
-        format!("{}.{}", value, "0".repeat(scale))
+        text
     }
+}
+
+/// Render a base-10 **unscaled integer** — the raw value of an Arrow
+/// `Decimal128`/`Decimal256` (e.g. `"12345"` for `123.45` at scale 2) — as the
+/// decimal string Postgres `NUMERIC` expects, with the point placed `scale`
+/// digits from the right.
+///
+/// The previous implementation *appended* `scale` trailing zeros (treating the
+/// unscaled integer as if it were already the integer part), which inflated the
+/// magnitude by 10^scale: it both wrote wrong values and overflowed otherwise
+/// wide-enough NUMERIC columns for high-scale / all-fractional decimals (F3).
+pub(crate) fn unscaled_to_numeric_string(unscaled: &str, scale: i8) -> String {
+    if scale == 0 {
+        return unscaled.to_string();
+    }
+    let (sign, digits) = match unscaled.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", unscaled),
+    };
+    if digits.bytes().all(|b| b == b'0') {
+        // Never emit "-0", "-0.000…" or "000" for a zero magnitude.
+        return if scale > 0 {
+            format!("0.{}", "0".repeat(scale as usize))
+        } else {
+            "0".to_string()
+        };
+    }
+    // Arrow allows a negative scale: the value is `unscaled × 10^-scale`,
+    // an integer with trailing zeros. `scale as usize` on it would have
+    // asked for ~1.8e19 zeros.
+    let Ok(scale) = usize::try_from(scale) else {
+        return format!(
+            "{sign}{digits}{}",
+            "0".repeat(scale.unsigned_abs() as usize)
+        );
+    };
+    let body = if digits.len() > scale {
+        // Has integer digits: split `scale` from the right.
+        let (int_part, frac_part) = digits.split_at(digits.len() - scale);
+        format!("{int_part}.{frac_part}")
+    } else {
+        // Magnitude < 1: pad with leading zeros after "0.".
+        format!("0.{}{}", "0".repeat(scale - digits.len()), digits)
+    };
+    format!("{sign}{body}")
 }
 
 #[cfg(test)]
@@ -272,7 +300,7 @@ mod tests {
         // Create a dummy query - we can't easily test the actual binding without a real connection
         // but we can at least verify the function doesn't panic
         let query = sqlx::query("SELECT $1");
-        let result = bind_arrow_value_to_query(query, &array, index, data_type);
+        let result = bind_arrow_value_to_query(query, &array, index, data_type, false);
         assert!(result.is_ok(), "Binding should succeed for {:?}", data_type);
     }
 
@@ -342,22 +370,107 @@ mod tests {
     }
 
     #[test]
-    fn test_format_decimal_string() {
-        use super::format_decimal_string;
+    fn compact_decimal_text_matches_what_mirror_lands_in_postgres() {
+        let max38 = "9".repeat(38);
+        let max76 = "9".repeat(76);
+        let cases: [(&str, i8, &str, &str); 12] = [
+            ("1500", 3, "1.500", "1.5"),
+            ("0", 2, "0.00", "0"),
+            ("-150", 2, "-1.50", "-1.5"),
+            ("-15000000000", 10, "-1.5000000000", "-1.5"),
+            ("1500000000000000000", 18, "1.500000000000000000", "1.5"),
+            ("1000", 0, "1000", "1000"),
+            // Mirror's `1E+3` (a BigDecimal with negative scale) lands as 1000.
+            ("1", -3, "1000", "1000"),
+            ("1000", 3, "1.000", "1"),
+            ("5", 3, "0.005", "0.005"),
+            (
+                &max38,
+                18,
+                "99999999999999999999.999999999999999999",
+                "99999999999999999999.999999999999999999",
+            ),
+            (
+                &max76,
+                38,
+                &format!("{}.{}", "9".repeat(38), "9".repeat(38)),
+                &format!("{}.{}", "9".repeat(38), "9".repeat(38)),
+            ),
+            (
+                "10000000000000000000000000000000000000",
+                10,
+                "1000000000000000000000000000.0000000000",
+                "1000000000000000000000000000",
+            ),
+        ];
+        for (unscaled, scale, full, compact) in cases {
+            assert_eq!(
+                decimal_text(unscaled, scale, false),
+                full,
+                "{unscaled} @ {scale}"
+            );
+            assert_eq!(
+                decimal_text(unscaled, scale, true),
+                compact,
+                "{unscaled} @ {scale}"
+            );
+        }
+    }
 
-        // Test with scale 0
-        assert_eq!(format_decimal_string("123", 0), "123");
+    #[test]
+    fn compact_decimal_binding_accepts_null_and_values() {
+        let array: Arc<dyn Array> = Arc::new(
+            Decimal128Array::from(vec![Some(1500i128), None])
+                .with_precision_and_scale(10, 3)
+                .unwrap(),
+        );
+        for index in 0..2 {
+            let query = sqlx::query("SELECT $1");
+            assert!(
+                bind_arrow_value_to_query(query, &array, index, &DataType::Decimal128(10, 3), true)
+                    .is_ok()
+            );
+        }
+    }
 
-        // Test adding decimal point
-        assert_eq!(format_decimal_string("123", 2), "123.00");
+    #[test]
+    fn test_unscaled_to_numeric_string() {
+        use super::unscaled_to_numeric_string;
 
-        // Test padding decimals
-        assert_eq!(format_decimal_string("123.4", 3), "123.400");
+        // scale 0: unchanged
+        assert_eq!(unscaled_to_numeric_string("123", 0), "123");
+        // point placed `scale` from the right
+        assert_eq!(unscaled_to_numeric_string("12345", 2), "123.45");
+        // exactly `scale` digits -> "0.<digits>"
+        assert_eq!(unscaled_to_numeric_string("45", 2), "0.45");
+        // all-fractional (scale == precision), the F3 dec128(10,10) shape
+        assert_eq!(unscaled_to_numeric_string("1234567890", 10), "0.1234567890");
+        // magnitude < 10^scale needs leading zero padding
+        assert_eq!(unscaled_to_numeric_string("5", 3), "0.005");
+        // zero
+        assert_eq!(unscaled_to_numeric_string("0", 2), "0.00");
+        assert_eq!(unscaled_to_numeric_string("0", 0), "0");
+        assert_eq!(unscaled_to_numeric_string("-0", 2), "0.00");
+        // A negative scale (Arrow allows it) scales the integer up.
+        assert_eq!(unscaled_to_numeric_string("12", -2), "1200");
+        assert_eq!(unscaled_to_numeric_string("-12", -2), "-1200");
+        assert_eq!(unscaled_to_numeric_string("0", -2), "0");
 
-        // Test truncation (shouldn't happen but handled)
-        assert_eq!(format_decimal_string("123.456", 2), "123.45");
+        // negatives
+        assert_eq!(unscaled_to_numeric_string("-12345", 2), "-123.45");
+        assert_eq!(
+            unscaled_to_numeric_string("-1234567890", 10),
+            "-0.1234567890"
+        );
+        assert_eq!(unscaled_to_numeric_string("-5", 3), "-0.005");
 
-        // Test already correct scale
-        assert_eq!(format_decimal_string("123.45", 2), "123.45");
+        // F3 dec256(60,30) high-scale shape: 60-digit unscaled -> 30 integer +
+        // 30 fractional digits (fits NUMERIC(80,30); the old code produced 60
+        // integer digits and overflowed).
+        let big = "1".repeat(60);
+        assert_eq!(
+            unscaled_to_numeric_string(&big, 30),
+            format!("{}.{}", "1".repeat(30), "1".repeat(30))
+        );
     }
 }

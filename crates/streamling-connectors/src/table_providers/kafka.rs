@@ -27,13 +27,13 @@ use async_trait::async_trait;
 use datafusion::arrow::array::{RecordBatch, StringArray};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
-use datafusion::common::{DFSchema, not_impl_err};
+use datafusion::common::not_impl_err;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::Result;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Expr;
+use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_expr::expressions::col as physical_col;
-use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
@@ -59,16 +59,18 @@ use streamling_state::StateBackendErrorKind;
 use streamling_state::StateKey;
 use streamling_state::StateOperatorBackend;
 
-use crate::util::lag::LagResult;
 use apache_avro::types::Value::Union;
-use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::arrow::error::ArrowError;
 use datafusion::datasource::sink::DataSink;
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::physical_plan::metrics::MetricsSet;
 use futures::StreamExt;
 use once_cell::sync::OnceCell;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
-use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
+use rdkafka::consumer::{
+    BaseConsumer, CommitMode, Consumer, ConsumerContext, DefaultConsumerContext, Rebalance,
+    StreamConsumer,
+};
 use rdkafka::message::{BorrowedHeaders, BorrowedMessage, Header, Headers, OwnedHeaders, ToBytes};
 use rdkafka::producer::{BaseRecord, Producer, ThreadedProducer};
 use rdkafka::util::Timeout;
@@ -84,16 +86,19 @@ use schema_registry_converter::schema_registry_common::{
 };
 use serde_derive::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Debug, Formatter};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration as StdDuration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
 use streamling_core::operators::parallel_sink::ParallelSinkExec;
 use streamling_core::operators::wrapping::WrappingDataSink;
+use streamling_core::telemetry::arrow_bytes::batch_data_bytes;
 use streamling_core::telemetry::provider::get_reference_name_from_metric_key;
-use streamling_core::telemetry::recorder::{MetricsRecorder, get_metrics_recorder};
+use streamling_core::telemetry::recorder::{MetricsRecorder, SnapshotGauge, get_metrics_recorder};
+use streamling_core::telemetry::startup;
+use streamling_core::telemetry::task_wait::TaskWaitMeter;
 use streamling_core::topology::Telemetry;
 use tokio::sync::watch;
 use tokio::time::{Duration, Instant, sleep, sleep_until};
@@ -130,13 +135,16 @@ impl KafkaProducerContext {
 impl ClientContext for KafkaProducerContext {}
 
 impl rdkafka::producer::ProducerContext for KafkaProducerContext {
-    type DeliveryOpaque = ();
+    type DeliveryOpaque = Arc<BatchDelivery>;
 
     fn delivery(
         &self,
         result: &rdkafka::producer::DeliveryResult<'_>,
-        _opaque: Self::DeliveryOpaque,
+        batch: Self::DeliveryOpaque,
     ) {
+        if result.is_ok() {
+            batch.delivered.fetch_add(1, Ordering::Relaxed);
+        }
         if let Err((e, msg)) = result {
             let topic = msg.topic();
             error!("Kafka delivery failed for topic {}: {}", topic, e);
@@ -149,6 +157,46 @@ impl rdkafka::producer::ProducerContext for KafkaProducerContext {
 }
 
 type KafkaThreadedProducer = ThreadedProducer<KafkaProducerContext>;
+
+/// One sink batch on its way to the broker. Every message of the batch holds a reference;
+/// the last one released (by its delivery callback, or by a send that never queued it)
+/// records the rows the broker acknowledged and their share of the batch's bytes.
+struct BatchDelivery {
+    metrics_recorder: Arc<MetricsRecorder>,
+    metric_metadata_id: String,
+    batch_rows: u64,
+    batch_bytes: Option<std::result::Result<usize, ArrowError>>,
+    delivered: AtomicU64,
+}
+
+impl BatchDelivery {
+    fn new(
+        batch: &RecordBatch,
+        metrics_recorder: Arc<MetricsRecorder>,
+        metric_metadata_id: &str,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            metrics_recorder,
+            metric_metadata_id: metric_metadata_id.to_string(),
+            batch_rows: batch.num_rows() as u64,
+            batch_bytes: Some(batch_data_bytes(batch)),
+            delivered: AtomicU64::new(0),
+        })
+    }
+}
+
+impl Drop for BatchDelivery {
+    fn drop(&mut self) {
+        if let Some(batch_bytes) = self.batch_bytes.take() {
+            self.metrics_recorder.record_sink_delivery(
+                *self.delivered.get_mut(),
+                self.batch_rows,
+                batch_bytes,
+                &self.metric_metadata_id,
+            );
+        }
+    }
+}
 
 static CONSUMER_SEEK_TIMEOUT_SEC: u64 = 60;
 static CONSUMER_ASSIGNMENT_TIMEOUT_SEC: u64 = 60;
@@ -176,12 +224,12 @@ static QUEUE_FULL_SHUTDOWN_RETRY_WINDOW: StdDuration = StdDuration::from_secs(10
 /// finish, but those threads may also be waiting for cleanup coordination.
 ///
 /// This wrapper moves the drop operation to a blocking thread to prevent deadlock.
-struct SafeKafkaConsumer {
-    consumer: Option<Arc<StreamConsumer>>,
+struct SafeKafkaConsumer<C: ConsumerContext + 'static = DefaultConsumerContext> {
+    consumer: Option<Arc<StreamConsumer<C>>>,
 }
 
-impl SafeKafkaConsumer {
-    fn new(consumer: StreamConsumer) -> Self {
+impl<C: ConsumerContext + 'static> SafeKafkaConsumer<C> {
+    fn new(consumer: StreamConsumer<C>) -> Self {
         tracing::debug!("SafeKafkaConsumer: created");
         Self {
             consumer: Some(Arc::new(consumer)),
@@ -193,20 +241,20 @@ impl SafeKafkaConsumer {
     /// avoid the cleanup overhead entirely.
     fn forget(mut self) {
         if let Some(consumer) = self.consumer.take() {
-            tracing::info!("SafeKafkaConsumer: forget() called, skipping drop");
+            tracing::trace!("SafeKafkaConsumer: forget() called, skipping drop");
             std::mem::forget(consumer);
         }
     }
 }
 
-impl std::ops::Deref for SafeKafkaConsumer {
-    type Target = Arc<StreamConsumer>;
+impl<C: ConsumerContext + 'static> std::ops::Deref for SafeKafkaConsumer<C> {
+    type Target = Arc<StreamConsumer<C>>;
     fn deref(&self) -> &Self::Target {
         self.consumer.as_ref().expect("consumer already taken")
     }
 }
 
-impl Drop for SafeKafkaConsumer {
+impl<C: ConsumerContext + 'static> Drop for SafeKafkaConsumer<C> {
     fn drop(&mut self) {
         if let Some(consumer) = self.consumer.take() {
             // Run rd_kafka_destroy on a detached OS thread, NOT spawn_blocking:
@@ -221,54 +269,135 @@ impl Drop for SafeKafkaConsumer {
                  moving rd_kafka_destroy to a detached thread to prevent deadlock"
             );
             std::thread::spawn(move || {
-                tracing::info!("SafeKafkaConsumer: detached rd_kafka_destroy starting");
                 drop(consumer);
-                tracing::info!("SafeKafkaConsumer: detached rd_kafka_destroy completed");
             });
         }
     }
 }
+
+/// Live Kafka partition assignment of every consumer instance of one source
+/// in this process, kept current by [`AssignmentTrackingContext`]. Per-pod
+/// telemetry must cover exactly the partitions this pod owns now: a startup
+/// snapshot goes stale on the first rebalance, and with several pods in one
+/// group each pod would keep reporting partitions another pod now owns.
+#[derive(Clone, Default)]
+struct PartitionAssignments(Arc<std::sync::Mutex<BTreeMap<usize, BTreeSet<i32>>>>);
+
+impl PartitionAssignments {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<usize, BTreeSet<i32>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set(&self, instance: usize, partitions: BTreeSet<i32>) {
+        self.lock().insert(instance, partitions);
+    }
+
+    /// Partitions owned by any instance of the source in this process.
+    fn owned(&self) -> BTreeSet<i32> {
+        self.lock().values().flatten().copied().collect()
+    }
+
+    /// Max known lag over the partitions one instance owns; see [`own_max_lag`].
+    fn own_max_lag(&self, instance: usize, lags: &BTreeMap<i32, i64>) -> Option<i64> {
+        self.lock()
+            .get(&instance)
+            .map_or(Some(0), |own| own_max_lag(lags, own))
+    }
+}
+
+/// Consumer context that records the instance's partition assignment after
+/// every rebalance, and when it first owned a partition.
+struct AssignmentTrackingContext {
+    instance: usize,
+    topic: String,
+    assignments: PartitionAssignments,
+    first_assigned_at: Arc<OnceLock<StdInstant>>,
+}
+
+impl AssignmentTrackingContext {
+    fn record_assignment(&self, partitions: BTreeSet<i32>) {
+        if !partitions.is_empty() {
+            let _ = self.first_assigned_at.set(StdInstant::now());
+        }
+        self.assignments.set(self.instance, partitions);
+    }
+}
+
+impl ClientContext for AssignmentTrackingContext {}
+
+impl ConsumerContext for AssignmentTrackingContext {
+    fn post_rebalance(&self, base_consumer: &BaseConsumer<Self>, _rebalance: &Rebalance<'_>) {
+        // The default `rebalance` has already (un)assigned synchronously, so
+        // `assignment()` reflects this rebalance for eager and cooperative alike.
+        match base_consumer.assignment() {
+            Ok(assignment) => self.record_assignment(
+                assignment
+                    .elements_for_topic(&self.topic)
+                    .iter()
+                    .map(|element| element.partition())
+                    .collect(),
+            ),
+            Err(e) => warn!(
+                "Failed to read the partition assignment of topic '{}' after a rebalance: {}",
+                self.topic, e
+            ),
+        }
+    }
+}
+
+/// Latest lag per owned partition, published by the source's lag task.
+/// `None` until the first lag computation.
+type PartitionLags = Option<Arc<BTreeMap<i32, i64>>>;
+
+const KAFKA_CONSUMER_LAG_METRIC: &str = "kafka_consumer_messages_lag";
 
 /// Wrapper that keeps rdkafka *producer* teardown off tokio worker threads.
 ///
 /// Same rationale as [`SafeKafkaConsumer`]: dropping the last handle runs
 /// `rd_kafka_destroy()`, which waits on internal librdkafka threads and can
 /// deadlock a tokio worker — at runtime teardown that wedges `Runtime::drop`
-/// and the process hangs until SIGKILL. The sink's producers are dropped with
-/// the DataFusion plan on a worker thread, so they need the same deferral.
-struct SafeKafkaProducers {
-    producers: Option<Vec<KafkaThreadedProducer>>,
+/// and the process hangs until SIGKILL. Each sink write stream drops its
+/// producer on a worker thread, so it needs the same deferral.
+struct SafeKafkaProducer {
+    producer: Option<KafkaThreadedProducer>,
 }
 
-impl SafeKafkaProducers {
-    fn new(producers: Vec<KafkaThreadedProducer>) -> Self {
+impl SafeKafkaProducer {
+    fn new(producer: KafkaThreadedProducer) -> Self {
         Self {
-            producers: Some(producers),
+            producer: Some(producer),
         }
     }
+}
 
-    fn as_slice(&self) -> &[KafkaThreadedProducer] {
-        self.producers.as_deref().unwrap_or(&[])
+impl std::ops::Deref for SafeKafkaProducer {
+    type Target = KafkaThreadedProducer;
+    fn deref(&self) -> &Self::Target {
+        self.producer.as_ref().expect("producer already taken")
     }
 }
 
-impl Drop for SafeKafkaProducers {
+impl Drop for SafeKafkaProducer {
     fn drop(&mut self) {
-        if let Some(producers) = self.producers.take() {
+        if let Some(producer) = self.producer.take() {
             // Detached OS thread, not spawn_blocking — see SafeKafkaConsumer:
             // a blocking task queued during runtime shutdown never runs and
             // its closure is dropped inline on the shutdown thread, restoring
-            // the very deadlock this wrapper exists to prevent. The sink has
-            // already flushed by the time producers drop, so abandoning the
-            // destroy at process exit loses nothing.
+            // the very deadlock this wrapper exists to prevent. A stream that
+            // ends cleanly has flushed already. On an error or cancellation,
+            // the destroy delivers the last acks, so their BatchDelivery
+            // records can land late or be lost at exit. Those rows all follow
+            // the last acked checkpoint, so the restart replays and recounts
+            // them.
             tracing::info!(
-                "SafeKafkaProducers: moving rd_kafka_destroy of {} producer(s) \
-                 to a detached thread to prevent worker-thread deadlock",
-                producers.len()
+                "SafeKafkaProducer: moving rd_kafka_destroy to a detached thread \
+                 to prevent worker-thread deadlock"
             );
             std::thread::spawn(move || {
-                drop(producers);
-                tracing::info!("SafeKafkaProducers: rd_kafka_destroy completed");
+                drop(producer);
+                tracing::info!("SafeKafkaProducer: rd_kafka_destroy completed");
             });
         }
     }
@@ -289,8 +418,12 @@ pub struct TopicPartition {
 
 impl TopicPartition {
     fn state_key(&self, reference_name: String) -> String {
-        format!("{}:{}:{}", reference_name, self.topic, self.partition)
+        partition_state_key(&reference_name, &self.topic, self.partition)
     }
+}
+
+fn partition_state_key(reference_name: &str, topic: &str, partition: i32) -> String {
+    format!("{}:{}:{}", reference_name, topic, partition)
 }
 
 pub struct TopicPartitionList {
@@ -563,6 +696,16 @@ fn json_payload_to_string(
     })
 }
 
+/// Do two Avro schemas differ in anything the encoder cares about?
+///
+/// Compared as serialised JSON, not with `Schema`'s `PartialEq`: that
+/// implementation follows Parsing Canonical Form, which strips `logicalType`
+/// and would call a plain `bytes` field and a `decimal` field equal — the one
+/// difference this check exists to see.
+fn avro_schemas_differ(a: &AvroSchema, b: &AvroSchema) -> bool {
+    serde_json::to_value(a).ok() != serde_json::to_value(b).ok()
+}
+
 struct KafkaCommon {}
 
 impl KafkaCommon {
@@ -683,6 +826,8 @@ struct KafkaSourceExec {
     /// instance would then read the whole topic instead of a disjoint slice.
     group_id: String,
     lag_group_id: String,
+    assignments: PartitionAssignments,
+    partition_lags: Arc<watch::Sender<PartitionLags>>,
 }
 
 impl Debug for KafkaSourceExec {
@@ -775,6 +920,8 @@ impl KafkaSourceExec {
             parallelism,
             group_id,
             lag_group_id,
+            assignments: PartitionAssignments::default(),
+            partition_lags: Arc::new(watch::channel(None).0),
         }
     }
 
@@ -811,8 +958,8 @@ impl KafkaSourceExec {
     /// must not tear down the stream; but the terminal caller MUST NOT log
     /// its "drained tail committed" line on it — the offsets were not
     /// committed and the tail replays.
-    async fn commit_offsets_for_finalized_epoch(
-        consumer: &StreamConsumer,
+    async fn commit_offsets_for_finalized_epoch<C: ConsumerContext + 'static>(
+        consumer: &StreamConsumer<C>,
         state_backend: &Arc<dyn StateOperatorBackend<TopicPartitionOffset>>,
         reference_name: &str,
         consumer_offsets: &mut BTreeMap<CheckpointEpoch, KafkaTopicPartitionList>,
@@ -872,19 +1019,12 @@ impl KafkaSourceExec {
                 //
                 // rd_kafka_commit with async=0 blocks the calling thread for a
                 // full broker round trip — coordinator rediscovery and retry
-                // backoff included — so run it under block_in_place: during a
-                // drain every async worker is needed, and a slow commit
-                // (observed multi-second in the field) must not pin one. The
-                // flavor check keeps current_thread runtimes (unit tests) on
-                // the direct call, where block_in_place would panic.
+                // backoff included: during a drain every async worker is
+                // needed, and a slow commit (observed multi-second in the
+                // field) must not pin one.
                 let commit_started = std::time::Instant::now();
-                let commit_result = if tokio::runtime::Handle::current().runtime_flavor()
-                    == tokio::runtime::RuntimeFlavor::MultiThread
-                {
-                    tokio::task::block_in_place(|| consumer.commit(position, CommitMode::Sync))
-                } else {
-                    consumer.commit(position, CommitMode::Sync)
-                };
+                let commit_result =
+                    block_in_place_if_multi_thread(|| consumer.commit(position, CommitMode::Sync));
                 let commit_elapsed = commit_started.elapsed();
                 if commit_elapsed > Duration::from_secs(1) {
                     warn!(
@@ -1049,13 +1189,14 @@ impl KafkaSourceExec {
         }
     }
 
-    fn create_consumer(
+    fn create_consumer<C: ConsumerContext + 'static>(
         config: &KafkaConfig,
         starting_offsets: &Option<String>,
         reference_name: &str,
         group_id: &str,
         is_lag_consumer: bool,
-    ) -> StreamConsumer {
+        context: C,
+    ) -> StreamConsumer<C> {
         let mut builder = KafkaCommon::build_client(config);
 
         debug!(
@@ -1080,7 +1221,9 @@ impl KafkaSourceExec {
                 builder.set(key, value);
             });
 
-        builder.create().expect("Failed to create client")
+        builder
+            .create_with_context(context)
+            .expect("Failed to create client")
     }
 
     fn extract_op_from_headers(headers: Option<&BorrowedHeaders>) -> Option<&str> {
@@ -1098,8 +1241,8 @@ impl KafkaSourceExec {
         })
     }
 
-    async fn wait_for_assignment(
-        consumer: &StreamConsumer,
+    async fn wait_for_assignment<C: ConsumerContext + 'static>(
+        consumer: &StreamConsumer<C>,
     ) -> streamling_core::error::Result<KafkaTopicPartitionList> {
         let timeout = Duration::from_secs(CONSUMER_ASSIGNMENT_TIMEOUT_SEC);
         let tpl = tokio::time::timeout(timeout, async {
@@ -1122,85 +1265,200 @@ impl KafkaSourceExec {
         Ok(tpl)
     }
 
+    /// Seeks every listed partition exactly once. A partition still waiting
+    /// for its committed-offset fetch fails the seek with `__STATE` (it is in
+    /// `assignment()` before its fetcher starts), so only those are retried:
+    /// re-seeking a done partition to `Offset::End` would skip what it fetched.
+    async fn seek_partitions_once_started<C: ConsumerContext + 'static>(
+        consumer: &StreamConsumer<C>,
+        topic_partition_list: KafkaTopicPartitionList,
+        topic: &str,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> streamling_core::error::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(CONSUMER_ASSIGNMENT_TIMEOUT_SEC);
+        let mut pending = topic_partition_list;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(streamling_retriable_err!(
+                    "{} partitions of topic '{}' did not start fetching within {}s",
+                    pending.count(),
+                    topic,
+                    CONSUMER_ASSIGNMENT_TIMEOUT_SEC
+                ));
+            }
+            let seek_timeout = remaining.min(Duration::from_secs(CONSUMER_SEEK_TIMEOUT_SEC));
+            pending = Self::seek_started_partitions(consumer, pending, seek_timeout, topic)?;
+            if pending.count() == 0 {
+                return Ok(());
+            }
+            if !*shutdown.borrow() {
+                tokio::select! {
+                    _ = sleep(Duration::from_millis(100)) => continue,
+                    _ = shutdown.changed() => {}
+                }
+            }
+            return Err(streamling_retriable_err!(
+                "Kafka source startup for topic '{}' cancelled by shutdown",
+                topic
+            ));
+        }
+    }
+
+    /// One seek attempt; returns the partitions whose fetcher has not started.
+    fn seek_started_partitions<C: ConsumerContext + 'static>(
+        consumer: &StreamConsumer<C>,
+        topic_partition_list: KafkaTopicPartitionList,
+        timeout: Duration,
+        topic: &str,
+    ) -> streamling_core::error::Result<KafkaTopicPartitionList> {
+        let result = consumer
+            .seek_partitions(topic_partition_list, Timeout::After(timeout))
+            .streamling_with_context(|| format!("failed to seek partitions (topic: {})", topic))?;
+        let mut not_started = KafkaTopicPartitionList::new();
+        for tp in result.elements() {
+            match tp.error() {
+                Ok(()) => debug!(
+                    "Seeked to topic: {}, partition: {}, offset: {:?}",
+                    tp.topic(),
+                    tp.partition(),
+                    tp.offset()
+                ),
+                Err(rdkafka::error::KafkaError::OffsetFetch(
+                    rdkafka::types::RDKafkaErrorCode::State,
+                )) => not_started
+                    .add_partition_offset(tp.topic(), tp.partition(), tp.offset())
+                    .streamling_with_context(|| {
+                        format!("failed to queue seek retry (topic: {})", topic)
+                    })?,
+                Err(e) => {
+                    return Err(streamling_err!(
+                        "failed to seek topic '{}' partition {}: {}",
+                        tp.topic(),
+                        tp.partition(),
+                        e
+                    ));
+                }
+            }
+        }
+        Ok(not_started)
+    }
+
+    /// A shutdown requested while this instance was still starting (e.g. the
+    /// record-limit stop path firing off a sibling instance's records) is a
+    /// graceful stop, not a pipeline failure: this instance consumed nothing,
+    /// so ending its stream empty is exact — there is no tail to lose. Letting
+    /// the cancellation error propagate instead fails the sink future and turns
+    /// a requested drain into exit 1.
+    fn shutdown_requested_during_startup(shutdown_rx: &watch::Receiver<bool>) -> bool {
+        *streamling_core::shutdown::subscribe().borrow() || *shutdown_rx.borrow()
+    }
+
+    fn stop_before_first_record<C: ConsumerContext + 'static>(
+        consumer: SafeKafkaConsumer<C>,
+        reference_name: &str,
+        checkpoint_subscriber_id: streamling_core::checkpoints::channels::SubscriberId,
+    ) {
+        info!(
+            "Kafka source '{}': shutdown requested during startup; stopping before the first record",
+            reference_name
+        );
+        unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, checkpoint_subscriber_id);
+        consumer.unsubscribe();
+        consumer.forget();
+    }
+
     /// Triggers the consumer poll loop until we observe either:
     /// - a partition assignment, or
     /// - the first message.
     ///
     /// If no message arrives within the fetch timeout, we keep retrying
     /// so idle topics do not fail source startup.
-    async fn wait_for_initial_assignment_or_message(
-        consumer: &StreamConsumer,
+    async fn wait_for_initial_assignment_or_message<C: ConsumerContext + 'static>(
+        consumer: &StreamConsumer<C>,
         topic: &str,
     ) -> streamling_core::error::Result<()> {
         let shutdown = streamling_core::shutdown::subscribe();
-        Self::wait_for_initial_assignment_or_message_cancellable(consumer, topic, shutdown).await
+        let fetch_timeout = Duration::from_secs(Self::consumer_fetch_timeout_sec());
+        Self::wait_for_initial_assignment_or_message_cancellable(
+            consumer,
+            topic,
+            fetch_timeout,
+            shutdown,
+        )
+        .await
     }
 
     /// [`Self::wait_for_initial_assignment_or_message`] with an explicit
-    /// shutdown watch (unit-testable without flipping the process-global
-    /// signal).
+    /// fetch timeout and shutdown watch (unit-testable without the process
+    /// env or flipping the process-global signal).
     ///
     /// A SIGTERM during startup used to be unobservable here: this wait looped
     /// forever (broker unreachable, stuck rebalance, idle topic) and the
     /// consume loop's shutdown handling hadn't been reached yet.
-    async fn wait_for_initial_assignment_or_message_cancellable(
-        consumer: &StreamConsumer,
+    async fn wait_for_initial_assignment_or_message_cancellable<C: ConsumerContext + 'static>(
+        consumer: &StreamConsumer<C>,
         topic: &str,
+        fetch_timeout: Duration,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> streamling_core::error::Result<()> {
-        let fetch_timeout_sec = Self::consumer_fetch_timeout_sec();
+        let mut stream = consumer.stream();
         loop {
-            if let Ok(tpl) = consumer.assignment()
-                && !tpl.elements().is_empty()
-            {
-                return Ok(());
-            }
-            if *shutdown.borrow() {
-                return Err(streamling_retriable_err!(
-                    "Kafka source startup for topic '{}' cancelled by shutdown",
-                    topic
-                ));
-            }
+            let fetch = tokio::time::timeout(fetch_timeout, stream.next());
+            tokio::pin!(fetch);
+            loop {
+                if let Ok(tpl) = consumer.assignment()
+                    && !tpl.elements().is_empty()
+                {
+                    return Ok(());
+                }
+                if *shutdown.borrow() {
+                    return Err(streamling_retriable_err!(
+                        "Kafka source startup for topic '{}' cancelled by shutdown",
+                        topic
+                    ));
+                }
 
-            let mut stream = consumer.stream();
-            tokio::select! {
-                fetched = tokio::time::timeout(
-                    Duration::from_secs(fetch_timeout_sec),
-                    stream.next(),
-                ) => match fetched {
-                    Ok(Some(Ok(_message))) => return Ok(()),
-                    Ok(Some(Err(e))) => {
-                        return Err(streamling_err!(
-                            "fetching initial message from topic '{}': {:?}",
-                            topic,
-                            e
-                        ));
+                // The join can finish mid-fetch with no record to wake the
+                // stream, so re-check the assignment without waiting out the fetch.
+                tokio::select! {
+                    fetched = &mut fetch => match fetched {
+                        Ok(Some(Ok(_message))) => return Ok(()),
+                        Ok(Some(Err(e))) => {
+                            return Err(streamling_err!(
+                                "fetching initial message from topic '{}': {:?}",
+                                topic,
+                                e
+                            ));
+                        }
+                        Ok(None) => {
+                            return Err(streamling_err!(
+                                "Kafka stream ended unexpectedly (topic: {})",
+                                topic
+                            ));
+                        }
+                        Err(_) => {
+                            debug!(
+                                "initial message fetch timed out after {}s (topic: {}), no new records yet; retrying",
+                                fetch_timeout.as_secs(), topic
+                            );
+                            break;
+                        }
+                    },
+                    _ = sleep(Duration::from_millis(100)) => {}
+                    res = shutdown.changed() => {
+                        if res.is_err() {
+                            // Watch sender dropped (cannot happen for the
+                            // process-global signal): treat as shutdown rather
+                            // than spinning on a closed channel.
+                            return Err(streamling_retriable_err!(
+                                "Kafka source startup for topic '{}' cancelled by shutdown",
+                                topic
+                            ));
+                        }
+                        // Flag flipped: loop back — the borrow check at the top
+                        // returns the cancellation error.
                     }
-                    Ok(None) => {
-                        return Err(streamling_err!(
-                            "Kafka stream ended unexpectedly (topic: {})",
-                            topic
-                        ));
-                    }
-                    Err(_) => {
-                        debug!(
-                            "initial message fetch timed out after {}s (topic: {}), no new records yet; retrying",
-                            fetch_timeout_sec, topic
-                        );
-                    }
-                },
-                res = shutdown.changed() => {
-                    if res.is_err() {
-                        // Watch sender dropped (cannot happen for the
-                        // process-global signal): treat as shutdown rather
-                        // than spinning on a closed channel.
-                        return Err(streamling_retriable_err!(
-                            "Kafka source startup for topic '{}' cancelled by shutdown",
-                            topic
-                        ));
-                    }
-                    // Flag flipped: loop back — the borrow check at the top
-                    // returns the cancellation error.
                 }
             }
         }
@@ -1230,6 +1488,45 @@ impl KafkaSourceExec {
 
         state_topic_partition_list
     }
+}
+
+/// Runs a blocking librdkafka call under `block_in_place` so a slow broker
+/// round trip does not pin an async worker. A current_thread runtime (unit
+/// tests) calls it directly, where `block_in_place` would panic.
+fn block_in_place_if_multi_thread<T>(f: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::current().runtime_flavor()
+        == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
+/// `(kafka_assignment, kafka_assignment_wait)`: `subscribe` to the first
+/// assignment, then the first assignment to `waited_until`. Contiguous, so an
+/// unstamped first assignment leaves the whole span in `kafka_assignment`.
+fn assignment_phases(
+    subscribed_at: StdInstant,
+    first_assigned_at: Option<StdInstant>,
+    waited_until: StdInstant,
+) -> (StdDuration, StdDuration) {
+    let assigned_at = first_assigned_at
+        .unwrap_or(waited_until)
+        .clamp(subscribed_at, waited_until);
+    (assigned_at - subscribed_at, waited_until - assigned_at)
+}
+
+/// Max known lag over an instance's own partitions; `Some(0)` when it owns
+/// none (nothing to consume), `None` when no owned partition's lag is known.
+fn own_max_lag(lags: &BTreeMap<i32, i64>, own: &BTreeSet<i32>) -> Option<i64> {
+    if own.is_empty() {
+        return Some(0);
+    }
+    own.iter()
+        .filter_map(|partition| lags.get(partition))
+        .copied()
+        .max()
 }
 
 fn is_stalled_with_lag(
@@ -1262,11 +1559,18 @@ struct KafkaSourceWatchdogState {
     stall_timeout: Duration,
     stall_check_count: u64,
     last_stall_log_at: Option<Instant>,
-    lag_rx: watch::Receiver<Option<i64>>,
+    lag_rx: watch::Receiver<PartitionLags>,
+    assignments: PartitionAssignments,
+    instance: usize,
 }
 
 impl KafkaSourceWatchdogState {
-    fn new(stall_timeout: Duration, lag_rx: watch::Receiver<Option<i64>>) -> Self {
+    fn new(
+        stall_timeout: Duration,
+        lag_rx: watch::Receiver<PartitionLags>,
+        assignments: PartitionAssignments,
+        instance: usize,
+    ) -> Self {
         Self {
             has_received_data: false,
             last_input_row_at: Instant::now(),
@@ -1276,6 +1580,8 @@ impl KafkaSourceWatchdogState {
             stall_check_count: 0,
             last_stall_log_at: None,
             lag_rx,
+            assignments,
+            instance,
         }
     }
 
@@ -1291,7 +1597,11 @@ impl KafkaSourceWatchdogState {
             return;
         }
 
-        self.max_observed_lag = *self.lag_rx.borrow();
+        self.max_observed_lag = self
+            .lag_rx
+            .borrow()
+            .as_deref()
+            .and_then(|lags| self.assignments.own_max_lag(self.instance, lags));
 
         if self.max_observed_lag.is_some() {
             self.lag_unavailable_since = None;
@@ -1357,15 +1667,18 @@ impl KafkaSourceWatchdogState {
     }
 }
 
+/// Reports the lag of the partitions the source's local instances own at each
+/// tick, both as the `kafka_consumer_messages_lag` gauge and to the stall
+/// watchdogs through `partition_lags`.
 async fn calculate_lag_task(
     reference_name: String,
-    metric_metadata_id: String,
-    kafka_topic_partition_list: KafkaTopicPartitionList,
+    topic: String,
+    assignments: PartitionAssignments,
     consumer: SafeKafkaConsumer,
     state_backend: Arc<dyn StateOperatorBackend<TopicPartitionOffset>>,
-    metrics_recorder: Arc<MetricsRecorder>,
+    lag_gauge: Option<SnapshotGauge>,
     lag_report_interval_ms: Option<u64>,
-    max_lag_tx: watch::Sender<Option<i64>>,
+    partition_lags: Arc<watch::Sender<PartitionLags>>,
     mut shutdown_rx: watch::Receiver<bool>,
     cancel: Option<streamling_core::shutdown::CancellationToken>,
 ) {
@@ -1418,92 +1731,87 @@ async fn calculate_lag_task(
             },
             _ = interval.tick() => {
                 trace!("Calculating lag for reference_name: {}", reference_name);
-                let mut lag_results = Vec::new();
-        let topic_partition_list = TopicPartitionList::from(kafka_topic_partition_list.clone());
-
-        let mut max_lag: Option<i64> = None;
-
-        for topic_partition in topic_partition_list.topic_partitions {
-            // Add yield point for better cancellation responsiveness
-            tokio::task::yield_now().await;
-
-            trace!(
-                "Calculating lag for reference_name: {}, topic: {}, partition: {}",
-                reference_name, topic_partition.topic, topic_partition.partition
-            );
-            let (_, high_watermark) = match consumer.fetch_watermarks(
-                &topic_partition.topic,
-                topic_partition.partition,
-                Duration::from_secs(5),
-            ) {
-                Ok(watermarks) => watermarks,
-                Err(e) => {
-                    error!(
-                        "Failed to fetch watermarks for topic: {}, partition {}: {:?}; lag metric will not be reported",
-                        topic_partition.topic, topic_partition.partition, e
-                    );
-                    continue;
+                let lags = Arc::new(
+                    owned_partition_lags(
+                        &reference_name,
+                        &topic,
+                        &assignments.owned(),
+                        &consumer,
+                        &state_backend,
+                    )
+                    .await,
+                );
+                if let Some(lag_gauge) = &lag_gauge {
+                    lag_gauge.replace(lags.iter().map(|(partition, lag)| {
+                        (vec![("partition", partition.to_string())], *lag as u64)
+                    }));
                 }
-            };
-
-            let state_key = StateKey::from(topic_partition.state_key(reference_name.to_string()));
-            let tail_at = match state_backend.get(state_key).await {
-                Ok(Some(offset_state)) => offset_state.offset,
-                Ok(None) => {
-                    trace!(
-                        "No offset found in state backend for topic: {}, partition {}; fallback to 0",
-                        topic_partition.topic, topic_partition.partition
-                    );
-                    0
-                }
-                Err(_) => {
-                    error!(
-                        "Failed to fetch offsets from state backend for topic: {}, partition {}, lag metric will not be reported",
-                        topic_partition.topic, topic_partition.partition,
-                    );
-                    continue;
-                }
-            };
-
-            let partition_lag = (high_watermark - tail_at).max(0);
-            max_lag = Some(max_lag.unwrap_or(0).max(partition_lag));
-
-            lag_results.push(LagResult {
-                metric_metadata_id: metric_metadata_id.to_string(),
-                unit: "messages".to_string(),
-                head_at_provider: "kafka_consumer".to_string(),
-                head_at: high_watermark as u64,
-                tail_at: tail_at as u64,
-                tags: vec![(
-                    String::from("partition"),
-                    topic_partition.partition.to_string(),
-                )],
-            });
-        }
-
-        let _ = max_lag_tx.send(max_lag);
-
-        lag_results.iter().for_each(|lag_result| {
-            let tags = lag_result
-                .tags
-                .iter()
-                .map(|tuple| (tuple.0.as_str(), tuple.1.as_str()))
-                .collect();
-            let metric_name = &format!("{}_{}_lag", lag_result.head_at_provider, lag_result.unit);
-            debug!("Recording lag result with metric_name: {}", metric_name);
-            metrics_recorder.record_gauge_w_tags(
-                metric_name,
-                lag_result.head_at - lag_result.tail_at,
-                tags,
-                lag_result.metric_metadata_id.as_str(),
-            );
-        });
-
+                partition_lags.send_replace(Some(lags));
             }
         }
     }
 
+    partition_lags.send_replace(None);
     info!("Lag task shutting down for {}", reference_name);
+}
+
+/// Lag (high watermark minus the committed offset in the state backend) of
+/// each `owned` partition. A partition whose lag cannot be read this tick is
+/// left out, so the gauge and the stall watchdog see it as unknown rather
+/// than as a stale value.
+async fn owned_partition_lags(
+    reference_name: &str,
+    topic: &str,
+    owned: &BTreeSet<i32>,
+    consumer: &SafeKafkaConsumer,
+    state_backend: &Arc<dyn StateOperatorBackend<TopicPartitionOffset>>,
+) -> BTreeMap<i32, i64> {
+    let mut lags = BTreeMap::new();
+    for &partition in owned {
+        // Add yield point for better cancellation responsiveness
+        tokio::task::yield_now().await;
+
+        trace!(
+            "Calculating lag for reference_name: {}, topic: {}, partition: {}",
+            reference_name, topic, partition
+        );
+        // A blocking broker round trip (up to the 5s timeout) per partition.
+        let high_watermark = match block_in_place_if_multi_thread(|| {
+            consumer.fetch_watermarks(topic, partition, Duration::from_secs(5))
+        }) {
+            Ok((_, high_watermark)) => high_watermark,
+            Err(e) => {
+                // Only this partition's lag metric is lost; the pipeline runs on.
+                warn!(
+                    "Failed to fetch watermarks for topic: {}, partition {}: {:?}; lag metric will not be reported",
+                    topic, partition, e
+                );
+                continue;
+            }
+        };
+
+        let state_key = StateKey::from(partition_state_key(reference_name, topic, partition));
+        let tail_at = match state_backend.get(state_key).await {
+            Ok(Some(offset_state)) => offset_state.offset,
+            Ok(None) => {
+                trace!(
+                    "No offset found in state backend for topic: {}, partition {}; fallback to 0",
+                    topic, partition
+                );
+                0
+            }
+            Err(_) => {
+                error!(
+                    "Failed to fetch offsets from state backend for topic: {}, partition {}; lag metric will not be reported",
+                    topic, partition,
+                );
+                continue;
+            }
+        };
+
+        lags.insert(partition, (high_watermark - tail_at).max(0));
+    }
+    lags
 }
 
 impl DisplayAs for KafkaSourceExec {
@@ -1543,13 +1851,16 @@ impl ExecutionPlan for KafkaSourceExec {
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let mut builder = RecordBatchReceiverStreamBuilder::new(
             self.full_schema_projected.clone(),
             self.internal_buffer_size as usize,
         );
         let tx = builder.tx();
+        // The consume loop runs in a spawned task: waiting on the broker is
+        // `starved`, decoding is `busy`.
+        let task_wait = TaskWaitMeter::claim(&context);
 
         let state_backend = self.state_backend.clone();
 
@@ -1557,13 +1868,23 @@ impl ExecutionPlan for KafkaSourceExec {
         // broker hands each a disjoint slice of the topic's Kafka partitions.
         // Checkpoint state is keyed by (topic, kafka partition) and seeks are
         // scoped to this instance's assignment, so instances never collide.
+        // Stamped in the rebalance callback, not when the startup wait notices
+        // it: the gap between them is `kafka_assignment_wait`.
+        let first_assigned_at = Arc::new(OnceLock::new());
         let consumer = SafeKafkaConsumer::new(Self::create_consumer(
             &self.kafka_config,
             &self.start_at,
             &self.reference_name,
             &self.group_id,
             false,
+            AssignmentTrackingContext {
+                instance: partition,
+                topic: self.topic.clone(),
+                assignments: self.assignments.clone(),
+                first_assigned_at: first_assigned_at.clone(),
+            },
         ));
+        let subscribed_at = StdInstant::now();
         consumer
             .subscribe(&[&*self.topic])
             .streamling_with_context(|| format!("failed to subscribe to topic '{}'", self.topic))?;
@@ -1585,7 +1906,10 @@ impl ExecutionPlan for KafkaSourceExec {
                     .expect("schema_registry_url is required for Avro format");
                 let reader_schema_json = serde_json::to_string(&avro.avro_schema)
                     .expect("reader avro schema serializes to JSON");
+                // The consume loop flushes after at most `record_batch_size` messages and always
+                // takes at least one, so that is the most rows one arrow-avro generation holds.
                 let mut decoder = ConfluentAvroDecoder::new()
+                    .with_batch_size(self.record_batch_size.max(1) as usize)
                     .with_reader_schema(&avro.avro_schema)
                     .map_err(|e| streamling_err!("failed to set arrow-avro reader schema: {e}"))?
                     // Honor `skip_schema_resolution`: when set, decode each message against its own
@@ -1667,8 +1991,8 @@ impl ExecutionPlan for KafkaSourceExec {
         let metric_metadata_id = self.metric_metadata_id.clone();
         let kafka_lag_reporter_interval = self.kafka_config.lag_report_interval_ms;
         let metrics_recorder = get_metrics_recorder().clone();
-        // Lag is a per-source metric, and every instance would report the same
-        // topic-wide numbers, so only instance 0 runs the reporter.
+        // One lag reporter per source in this process: instance 0 runs it for
+        // the partitions every local instance currently owns.
         //
         // Wrap the lag consumer so its rd_kafka_destroy is deferred to a
         // blocking thread on drop, instead of running inline on a tokio worker
@@ -1680,13 +2004,48 @@ impl ExecutionPlan for KafkaSourceExec {
                 &self.reference_name,
                 &self.lag_group_id,
                 true,
+                DefaultConsumerContext,
             ))
         });
         let topic = self.topic.clone();
+        let assignments = self.assignments.clone();
+        let partition_lags = self.partition_lags.clone();
         let stall_watchdog_timeout = Duration::from_secs(Self::stall_watchdog_timeout_sec());
         builder.spawn(async move {
-            let (max_lag_tx, max_lag_rx) = watch::channel(None);
-            let mut watchdog = KafkaSourceWatchdogState::new(stall_watchdog_timeout, max_lag_rx);
+            // Only the instance that was handed the lag consumer reports lag
+            // (one per source, not one per parallel instance); it spawns
+            // through the scope so the drain ladder tracks it. Spawn before
+            // this instance's own assignment: it may own no partition (more
+            // consumers in the group than partitions) while its siblings do.
+            if let Some(lag_consumer) = lag_consumer {
+                let lag_gauge = metrics_recorder
+                    .resolve_snapshot_gauge(KAFKA_CONSUMER_LAG_METRIC, &metric_metadata_id);
+                if lag_gauge.is_none() {
+                    warn!(
+                        "Kafka source '{}': metric '{}' is denied or metadata_id '{}' is not registered; lag will not be exported",
+                        reference_name, KAFKA_CONSUMER_LAG_METRIC, metric_metadata_id
+                    );
+                }
+                let lag_task = calculate_lag_task(
+                    reference_name.clone(),
+                    topic.clone(),
+                    assignments.clone(),
+                    lag_consumer,
+                    state_backend.clone(),
+                    lag_gauge,
+                    kafka_lag_reporter_interval,
+                    partition_lags.clone(),
+                    shutdown_rx.clone(),
+                    Some(scope.token().clone()),
+                );
+                scope.spawn(lag_task);
+            }
+            let mut watchdog = KafkaSourceWatchdogState::new(
+                stall_watchdog_timeout,
+                partition_lags.subscribe(),
+                assignments.clone(),
+                partition,
+            );
             // first, wait for the consumer to be assigned partitions and then check the offsets
             // in the state backend
 
@@ -1694,54 +2053,49 @@ impl ExecutionPlan for KafkaSourceExec {
             // Unfortunately, the high-level StreamConsumer doesn't expose this method
             // So, instead, we trigger it indirectly by calling "next" on the stream
             // We'll seek to the correct position afterward based on state backend or config
-            if let Err(e) = Self::wait_for_initial_assignment_or_message(&consumer, &topic).await {
-                // A shutdown requested while this instance was still starting
-                // (e.g. the record-limit stop path firing off a sibling
-                // instance's records) is a graceful stop, not a pipeline
-                // failure: this instance consumed nothing, so ending its
-                // stream empty is exact — there is no tail to lose. Letting
-                // the cancellation error propagate instead fails the sink
-                // future and turns a requested drain into exit 1.
-                if *streamling_core::shutdown::subscribe().borrow() || *shutdown_rx.borrow() {
-                    info!(
-                        "Kafka source '{}': shutdown requested during startup; stopping before first assignment",
-                        reference_name
-                    );
-                    unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, checkpoint_subscriber_id);
-                    consumer.unsubscribe();
-                    consumer.forget();
+            if let Err(e) = task_wait
+                .wait_input(Self::wait_for_initial_assignment_or_message(&consumer, &topic))
+                .await
+            {
+                if Self::shutdown_requested_during_startup(&shutdown_rx) {
+                    Self::stop_before_first_record(consumer, &reference_name, checkpoint_subscriber_id);
                     return Ok(());
                 }
                 return Err(e.into());
             }
 
             // A blocking call to wait for the assignment to finish
-            let kafka_topic_partition_list = Self::wait_for_assignment(&consumer).await?;
-            // Only the instance that was handed the lag consumer reports lag
-            // (one per source, not one per parallel instance); it spawns
-            // through the scope so the drain ladder tracks it.
-            if let Some(lag_consumer) = lag_consumer {
-                let lag_task = calculate_lag_task(
-                    reference_name.clone(),
-                    metric_metadata_id.clone(),
-                    kafka_topic_partition_list.clone(),
-                    lag_consumer,
-                    state_backend.clone(),
-                    metrics_recorder.clone(),
-                    kafka_lag_reporter_interval,
-                    max_lag_tx,
-                    shutdown_rx.clone(),
-                    Some(scope.token().clone()),
-                );
-                scope.spawn(lag_task);
-            }
+            let kafka_topic_partition_list =
+                task_wait.wait_input(Self::wait_for_assignment(&consumer)).await?;
+            let state_read_at = StdInstant::now();
+            let (assignment, assignment_wait) = assignment_phases(
+                subscribed_at,
+                first_assigned_at.get().copied(),
+                state_read_at,
+            );
+            metrics_recorder.record_node_startup_phase(
+                startup::KAFKA_ASSIGNMENT,
+                assignment,
+                &metric_metadata_id,
+            );
+            metrics_recorder.record_node_startup_phase(
+                startup::KAFKA_ASSIGNMENT_WAIT,
+                assignment_wait,
+                &metric_metadata_id,
+            );
             let kafka_topic_partition_list_to_seek = Self::find_offsets_in_state_backend(
                 state_backend.clone(),
                 reference_name.clone(),
                 kafka_topic_partition_list,
             ).await;
+            metrics_recorder.record_node_startup_phase(
+                startup::KAFKA_STATE_READ,
+                state_read_at.elapsed(),
+                &metric_metadata_id,
+            );
 
-            if kafka_topic_partition_list_to_seek.count() > 0 {
+            let seek_at = StdInstant::now();
+            let partitions_to_seek = if kafka_topic_partition_list_to_seek.count() > 0 {
                 // One info! summary so the multi-partition case doesn't dump
                 // N info! lines on startup; per-partition targets stay at
                 // debug! since this fires once per pipeline lifetime.
@@ -1759,22 +2113,9 @@ impl ExecutionPlan for KafkaSourceExec {
                     );
                 }
 
-                let seek_result = consumer
-                    // batch seek for performance
-                    .seek_partitions(kafka_topic_partition_list_to_seek.clone(), Timeout::After(Duration::from_secs(CONSUMER_SEEK_TIMEOUT_SEC)))
-                    .streamling_with_context(|| format!("failed to seek partitions from state (topic: {})", topic))?;
-
-                trace!("Seek result: {:?}", seek_result);
-
-                for topic_partition in seek_result.elements() {
-                    if topic_partition.error().is_err() {
-                        error!("Failed to seek to partition: {:?}", topic_partition.error());
-                        return Err(streamling_err!("{}", topic_partition.error().unwrap_err()).into());
-                    }
-                }
-
-                // if the seek was successful, we assume the offsets from the state were committed
-                committed_offsets = Some(kafka_topic_partition_list_to_seek);
+                // if the seek succeeds, the offsets from the state were committed
+                committed_offsets = Some(kafka_topic_partition_list_to_seek.clone());
+                kafka_topic_partition_list_to_seek
             } else {
                 // No offsets found in the state backend, so we need to seek to the configured
                 // starting position (earliest/latest) for all assigned partitions
@@ -1796,32 +2137,26 @@ impl ExecutionPlan for KafkaSourceExec {
                 assignment
                     .set_all_offsets(target_offset)
                     .streamling_with_context(|| format!("failed to set offsets to {:?} (topic: {})", target_offset, topic))?;
+                assignment
+            };
 
-                let seek_result = consumer
-                    .seek_partitions(assignment, Timeout::After(Duration::from_secs(CONSUMER_SEEK_TIMEOUT_SEC)))
-                    .streamling_with_context(|| format!("failed to seek partitions to {:?} (topic: {})", target_offset, topic))?;
-
-                let mut seek_count = 0usize;
-                for topic_partition in seek_result.elements() {
-                    if topic_partition.error().is_err() {
-                        error!("Failed to seek to partition: {:?}", topic_partition.error());
-                        return Err(streamling_err!("{}", topic_partition.error().unwrap_err()).into());
-                    }
-                    seek_count += 1;
-                    // Per-partition seek confirmation, kept at debug! since
-                    // this fires once per pipeline lifetime.
-                    debug!(
-                        "Seeked to topic: {}, partition: {}, offset: {:?}",
-                        topic_partition.topic(),
-                        topic_partition.partition(),
-                        topic_partition.offset()
-                    );
+            let shutdown = streamling_core::shutdown::subscribe();
+            if let Err(e) = task_wait
+                .wait_input(Self::seek_partitions_once_started(&consumer, partitions_to_seek, &topic, shutdown))
+                .await
+            {
+                if Self::shutdown_requested_during_startup(&shutdown_rx) {
+                    Self::stop_before_first_record(consumer, &reference_name, checkpoint_subscriber_id);
+                    return Ok(());
                 }
-                debug!(
-                    "Seeked {} partitions of topic '{}' to start_at={:?}",
-                    seek_count, topic, target_offset
-                );
+                error!("{}", e);
+                return Err(e.into());
             }
+            metrics_recorder.record_node_startup_phase(
+                startup::KAFKA_SEEK,
+                seek_at.elapsed(),
+                &metric_metadata_id,
+            );
 
             // now, enter the main loop and start processing messages
             let metrics_recorder = get_metrics_recorder().clone();
@@ -1875,6 +2210,7 @@ impl ExecutionPlan for KafkaSourceExec {
 
                 let mut row_kinds = Vec::new();
                 let mut batch_row_count = 0u64;
+                let mut batch_payload_bytes = 0u64;
 
                 loop {
                     tokio::select! {
@@ -1897,7 +2233,7 @@ impl ExecutionPlan for KafkaSourceExec {
                             }
                         },
                         // Await the next record
-                        messge = consumer.recv() => {
+                        messge = task_wait.wait_input(consumer.recv()) => {
                             match messge {
                                 Ok(message) => {
                                     if should_enrich_op_column {
@@ -1921,7 +2257,7 @@ impl ExecutionPlan for KafkaSourceExec {
                                     converter.decode_and_buffer(&message).await?;
                                     watchdog.on_record();
                                     batch_row_count += 1;
-                                    metrics_recorder.record_count("input_rows", 1, metric_metadata_id.as_str());
+                                    batch_payload_bytes += message.payload().map_or(0, <[u8]>::len) as u64;
                                     if batch_row_count >= batch_size_limit {
                                         break;
                                     }
@@ -1939,6 +2275,9 @@ impl ExecutionPlan for KafkaSourceExec {
                 }
 
                 let payload_batch = converter.convert_to_batch()?;
+                if batch_payload_bytes > 0 {
+                    metrics_recorder.record_count("input_bytes_delta", batch_payload_bytes, metric_metadata_id.as_str());
+                }
 
                 let mut record_columns = payload_batch.columns().to_vec();
                 if append_op_column {
@@ -2035,7 +2374,7 @@ impl ExecutionPlan for KafkaSourceExec {
                     }
                 }
 
-                match tx.send(Ok(record_batch)).await {
+                match task_wait.send(tx.send(Ok(record_batch))).await {
                     Ok(_) => {}
                     Err(e) => {
                         // this could simply mean shutdown
@@ -2097,7 +2436,7 @@ impl ExecutionPlan for KafkaSourceExec {
                     full_schema.clone(),
                 );
                 if let Some(batch) = flush_batch
-                    && tx.send(Ok(batch)).await.is_err()
+                    && task_wait.send(tx.send(Ok(batch))).await.is_err()
                 {
                     warn!(
                         "Kafka source '{}': receiver dropped before final checkpoint flush",
@@ -2120,9 +2459,13 @@ impl ExecutionPlan for KafkaSourceExec {
                 // "committed in" is the broker commit + state-backend
                 // persistence that follows.
                 let wait_started = std::time::Instant::now();
-                if tokio::time::timeout(finalize_timeout, control.await_terminal_finalized())
-                    .await
-                    .is_ok()
+                // A wait on the sinks is neither input, work, nor a send.
+                if tokio::time::timeout(
+                    finalize_timeout,
+                    task_wait.untimed(control.await_terminal_finalized()),
+                )
+                .await
+                .is_ok()
                 {
                     let waited = wait_started.elapsed();
                     let commit_started = std::time::Instant::now();
@@ -2366,7 +2709,7 @@ impl KafkaSourceTableProvider {
         debug!("Full schema: {:?}", full_schema);
 
         if let Some(ref filter_expr) = filter {
-            Self::validate_filter_against_schema(filter_expr, &full_schema, &session_manager)?;
+            session_manager.plan_source_filter(filter_expr, &full_schema)?;
         }
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -2595,12 +2938,12 @@ impl KafkaSourceTableProvider {
 
         if let Some(filter_expr) = &filter {
             let unprojected_schema = kafka_source_exec.schema();
-            let filter_predicate = Self::prepare_filter_expression(
-                filter_expr,
-                &unprojected_schema,
-                &self.session_manager,
-            )
-            .streamling_with_context(|| format!("invalid filter for source '{reference_name}'"))?;
+            let filter_predicate = self
+                .session_manager
+                .plan_source_filter(filter_expr, &unprojected_schema)
+                .streamling_with_context(|| {
+                    format!("invalid filter for source '{reference_name}'")
+                })?;
             // Use StreamingFilterExec to preserve batch metadata (including checkpoint markers)
             let original_filter = FilterExec::try_new(filter_predicate, kafka_source_exec)?;
             let filtered: Arc<dyn ExecutionPlan> =
@@ -2630,50 +2973,6 @@ impl KafkaSourceTableProvider {
         } else {
             Ok(kafka_source_exec)
         }
-    }
-
-    fn validate_filter_against_schema(
-        filter_expr: &str,
-        schema: &SchemaRef,
-        session_manager: &SessionManager,
-    ) -> Result<()> {
-        let session_state = session_manager.session_state();
-        let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
-
-        let logical_expr = session_state.create_logical_expr(filter_expr, &df_schema)?;
-        Self::validate_filter_columns(&logical_expr, schema)
-    }
-
-    fn prepare_filter_expression(
-        filter_expr: &str,
-        schema: &SchemaRef,
-        session_manager: &SessionManager,
-    ) -> Result<Arc<dyn PhysicalExpr>> {
-        let session_state = session_manager.session_state();
-        let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
-
-        let logical_expr = session_state.create_logical_expr(filter_expr, &df_schema)?;
-        Self::validate_filter_columns(&logical_expr, schema)?;
-
-        session_state.create_physical_expr(logical_expr, &df_schema)
-    }
-
-    fn validate_filter_columns(expr: &Expr, schema: &SchemaRef) -> Result<()> {
-        expr.apply(|e| {
-            if let Expr::Column(col) = e {
-                let field_exists = schema.fields().iter().any(|f| f.name() == &col.name);
-
-                if !field_exists {
-                    streamling_user_bail!(
-                        "column '{}' in the source filter does not exist in the source schema",
-                        col.name
-                    );
-                }
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-
-        Ok(())
     }
 
     /// Extracts primary key information from the doc string (typically populated by the data producers).
@@ -2790,7 +3089,6 @@ pub struct KafkaSink {
     /// per-partition `write_all` streams (`ParallelSinkExec`).
     rows_received: AtomicU64,
     metric_metadata_id: String,
-    producers: OnceCell<SafeKafkaProducers>,
     primary_key: Option<String>,
     /// Maximum number of messages to batch before sending (maps to Kafka's batch.num.messages)
     batch_size: Option<u32>,
@@ -2800,6 +3098,8 @@ pub struct KafkaSink {
     message_max_bytes: Option<u32>,
     /// Producer compression codec (maps to librdkafka's compression.type)
     compression: KafkaCompression,
+    /// JSON format only: write `decimal_arb` values in compact form.
+    compact_decimals: bool,
 }
 
 impl KafkaSink {
@@ -2816,6 +3116,7 @@ impl KafkaSink {
         batch_flush_interval_ms: Option<u64>,
         message_max_bytes: Option<u32>,
         compression: KafkaCompression,
+        compact_decimals: bool,
     ) -> Self {
         let subject_name_strategy = SubjectNameStrategy::TopicNameStrategy(topic.to_owned(), false);
         let topic_partitions = topic_partitions.unwrap_or(DEFAULT_NUM_PARTITIONS);
@@ -2831,12 +3132,12 @@ impl KafkaSink {
             num_records_before_stop,
             rows_received: AtomicU64::new(0),
             metric_metadata_id: reference_name,
-            producers: OnceCell::new(),
             primary_key,
             batch_size,
             batch_flush_interval_ms,
             message_max_bytes,
             compression,
+            compact_decimals,
         }
     }
 
@@ -2911,7 +3212,7 @@ impl KafkaSink {
     /// as before.
     fn send_record_absorbing_queue_full<K, P>(
         producer: &KafkaThreadedProducer,
-        mut record: BaseRecord<'_, K, P>,
+        mut record: BaseRecord<'_, K, P, Arc<BatchDelivery>>,
         topic: &str,
         shutdown: &tokio::sync::watch::Receiver<bool>,
         shutdown_retry_window: StdDuration,
@@ -2990,14 +3291,13 @@ impl KafkaSink {
         builder
     }
 
-    /// One producer per sink, shared by every concurrent write stream.
+    /// Builds the producer for one write stream.
     ///
-    /// The sink used to fan out to N producers and route rows between them by
-    /// `hash(key) % N` — a hash exchange hand-rolled inside the sink. The
-    /// `parallelism` knob now drives a real `StreamingRepartitionExec` upstream,
-    /// which gives each key its own write stream, so the internal routing is
-    /// gone. `ThreadedProducer` is `Sync` and batches internally, so the streams
-    /// share it.
+    /// `ParallelSinkExec` runs one `write_all` per input partition, and each
+    /// stream owns its producer: its own broker connections, queue, and flush.
+    /// A marker flush therefore waits only on this stream's messages. Write
+    /// parallelism comes from the plan (`StreamingRepartitionExec` upstream),
+    /// not from routing rows between producers inside the sink.
     fn create_producer(&self) -> streamling_core::error::Result<KafkaThreadedProducer> {
         info!(
             "Creating Kafka producer for topic: {} (message.timeout.ms=600000, acks=all, batch_size={:?}, batch_flush_interval_ms={:?}, message_max_bytes={:?}, compression={})",
@@ -3026,6 +3326,7 @@ impl KafkaSink {
         converter: &FromArrowToAvroConverter,
         encoder: &AvroEncoder<'_>,
         metrics_recorder: Arc<MetricsRecorder>,
+        delivery: &Arc<BatchDelivery>,
     ) -> streamling_core::error::Result<()> {
         let num_rows = batch.num_rows();
 
@@ -3062,17 +3363,19 @@ impl KafkaSink {
             total_bytes += bytes.len();
             encoded_payloads.push(bytes);
         }
-        let avg_msg_bytes = if num_rows > 0 {
-            total_bytes / num_rows
-        } else {
-            0
-        };
+        let avg_msg_bytes = total_bytes.checked_div(num_rows).unwrap_or(0);
         debug!(
             "Encoded {} rows for topic: {} ({} bytes total, {} bytes/msg avg)",
             num_rows, self.topic, total_bytes, avg_msg_bytes,
         );
 
-        self.send_payloads_to_producer(encoded_payloads, &row_kinds, keys.as_ref(), producer)
+        self.send_payloads_to_producer(
+            encoded_payloads,
+            &row_kinds,
+            keys.as_ref(),
+            producer,
+            delivery,
+        )
     }
 
     /// Extract keys from batch based on primary key column names
@@ -3112,6 +3415,7 @@ impl KafkaSink {
         batch: &RecordBatch,
         producer: &KafkaThreadedProducer,
         converter: &FromArrowToJsonConverter,
+        delivery: &Arc<BatchDelivery>,
     ) -> streamling_core::error::Result<()> {
         let num_rows = batch.num_rows();
 
@@ -3130,7 +3434,13 @@ impl KafkaSink {
             None
         };
 
-        self.send_payloads_to_producer(serialized_values, &row_kinds, keys.as_ref(), producer)
+        self.send_payloads_to_producer(
+            serialized_values,
+            &row_kinds,
+            keys.as_ref(),
+            producer,
+            delivery,
+        )
     }
 
     /// Send pre-serialized payloads to Kafka producers with key-based partitioning,
@@ -3142,6 +3452,7 @@ impl KafkaSink {
         row_kinds: &[RowKind],
         keys: Option<&Vec<String>>,
         producer: &KafkaThreadedProducer,
+        delivery: &Arc<BatchDelivery>,
     ) -> streamling_core::error::Result<()> {
         let topic = &self.topic;
         let shutdown = streamling_core::shutdown::subscribe();
@@ -3156,7 +3467,7 @@ impl KafkaSink {
                     value: Some(op.as_str()),
                 });
 
-                let mut record = BaseRecord::to(topic)
+                let mut record = BaseRecord::with_opaque_to(topic, delivery.clone())
                     .payload(&encoded_bytes)
                     .headers(headers);
 
@@ -3189,7 +3500,7 @@ impl KafkaSink {
     }
 
     fn create_json_converter(&self) -> FromArrowToJsonConverter {
-        FromArrowToJsonConverter::new()
+        FromArrowToJsonConverter::new().with_compact_decimals(self.compact_decimals)
     }
 
     async fn ensure_topic_and_schema_exist(&self) -> streamling_core::error::Result<()> {
@@ -3265,26 +3576,39 @@ impl KafkaSink {
             }
         }
 
-        // Ensure the schema exists in the schema registry
-        // Only need to do it after the initial topic creation
+        // Make sure the schema this sink encodes with is the subject's latest
+        // version. The encoder fetches the registered schema itself, so a
+        // subject left holding an older shape — a wide-int column registered
+        // as plain `bytes` before the decimal_arb migration gave it a
+        // `decimal` logicalType — made every record fail validation on the
+        // first encode, forever (the subject was never re-registered). When
+        // the registered schema differs, register ours as a new version; the
+        // registry's compatibility check decides whether that is allowed.
         if self.format == KafkaFormat::Avro {
             let schema_registry_settings =
                 self.config.get_schema_registry_settings().ok_or_else(|| {
                     streamling_user_err!("schema_registry_url is required for Avro format")
                 })?;
-            let existing_avro_schema = KafkaCommon::fetch_avro_schema(&self.config, &self.topic);
-
-            if existing_avro_schema.is_ok() {
-                debug!(
-                    "Schema already exists in schema registry for topic: {}",
-                    self.topic
-                );
-                return Ok(());
-            }
-
             let avro_schema = to_avro(&self.topic, &self.schema.fields);
             let avro_schema =
                 post_process_avro_schema_for_writing(avro_schema, self.primary_key.clone());
+
+            if let Ok((existing, existing_id)) =
+                KafkaCommon::fetch_avro_schema(&self.config, &self.topic)
+            {
+                if !avro_schemas_differ(&existing, &avro_schema) {
+                    debug!(
+                        "Schema already registered for topic {} (id {}); nothing to register",
+                        self.topic, existing_id
+                    );
+                    return Ok(());
+                }
+                info!(
+                    "Registered Avro schema for topic {} (id {}) differs from the schema this \
+                     sink writes; registering a new version",
+                    self.topic, existing_id
+                );
+            }
 
             let subject = self
                 .subject_name_strategy
@@ -3306,7 +3630,10 @@ impl KafkaSink {
 
             let registered_schema = registered_schema.streamling_with_context(|| {
                 format!(
-                    "failed to register schema with Schema Registry (topic: {}, subject: {})",
+                    "failed to register schema with Schema Registry (topic: {}, subject: {}). \
+                     A schema already registered for this subject must be compatible with the \
+                     one this sink writes under the subject's compatibility level — wide \
+                     integers are now written as `bytes` with a `decimal` logicalType",
                     self.topic, subject
                 )
             })?;
@@ -3337,18 +3664,11 @@ impl DataSink for KafkaSink {
 
         self.ensure_topic_and_schema_exist().await?;
 
-        // One producer, shared by the concurrent per-partition write_all
-        // streams (write parallelism comes from the plan, not from producer
-        // fan-out) — still inside SafeKafkaProducers so its rdkafka teardown
-        // runs on a detached OS thread and can never deadlock the drain.
-        let producers: &[KafkaThreadedProducer] = self
-            .producers
-            .get_or_try_init(|| {
-                self.create_producer()
-                    .map(|producer| SafeKafkaProducers::new(vec![producer]))
-            })?
-            .as_slice();
-        let producer: &KafkaThreadedProducer = &producers[0];
+        // One producer per write stream, inside SafeKafkaProducer so its
+        // rdkafka teardown runs on a detached OS thread and can never deadlock
+        // the drain.
+        let safe_producer = SafeKafkaProducer::new(self.create_producer()?);
+        let producer: &KafkaThreadedProducer = &safe_producer;
         let metrics_recorder = get_metrics_recorder().clone();
         let shutdown = streamling_core::shutdown::subscribe();
 
@@ -3367,6 +3687,9 @@ impl DataSink for KafkaSink {
 
             if batch.num_rows() != 0 {
                 let start_at = Instant::now();
+                // Counted by the broker's delivery acks, not here.
+                let delivery =
+                    BatchDelivery::new(&batch, metrics_recorder.clone(), &self.metric_metadata_id);
                 match &sink_converter {
                     KafkaSinkConverter::Avro { converter, encoder } => {
                         self.send_batch_to_kafka_as_avro(
@@ -3375,11 +3698,12 @@ impl DataSink for KafkaSink {
                             converter,
                             encoder,
                             metrics_recorder.clone(),
+                            &delivery,
                         )
                         .await?;
                     }
                     KafkaSinkConverter::Json { converter } => {
-                        self.send_batch_to_kafka_as_json(&batch, producer, converter)?;
+                        self.send_batch_to_kafka_as_json(&batch, producer, converter, &delivery)?;
                     }
                 }
                 metrics_recorder.record_time(
@@ -3389,10 +3713,6 @@ impl DataSink for KafkaSink {
                 );
                 metrics_recorder
                     .record_elapsed_compute(start_at.elapsed(), self.metric_metadata_id.as_str());
-                metrics_recorder.record_output_rows_count(
-                    batch.num_rows() as u64,
-                    self.metric_metadata_id.as_str(),
-                )
             }
 
             row_count += batch.num_rows();
@@ -3426,11 +3746,8 @@ impl DataSink for KafkaSink {
                         "Received marker for epoch {}, flushing Kafka producer for topic: {}",
                         epoch.0, self.topic,
                     );
-                    tokio::task::block_in_place(|| -> streamling_core::error::Result<()> {
-                        for producer in producers {
-                            Self::flush_producer(producer, &self.topic, &shutdown)?;
-                        }
-                        Ok(())
+                    tokio::task::block_in_place(|| {
+                        Self::flush_producer(producer, &self.topic, &shutdown)
                     })
                     .map_err(datafusion::error::DataFusionError::from)?;
 
@@ -3468,21 +3785,13 @@ impl DataSink for KafkaSink {
             }
         }
 
-        tokio::task::block_in_place(|| -> streamling_core::error::Result<()> {
-            for producer in producers {
-                Self::flush_producer(producer, &self.topic, &shutdown)?;
-            }
-            Ok(())
-        })
-        .map_err(datafusion::error::DataFusionError::from)?;
-        for producer in producers {
-            producer.context().check_error().map_err(|e| {
-                datafusion::error::DataFusionError::from(
-                    streamling_core::streamling_err!("Kafka producer error: {}", e)
-                        .mark_retriable(),
-                )
-            })?;
-        }
+        tokio::task::block_in_place(|| Self::flush_producer(producer, &self.topic, &shutdown))
+            .map_err(datafusion::error::DataFusionError::from)?;
+        producer.context().check_error().map_err(|e| {
+            datafusion::error::DataFusionError::from(
+                streamling_core::streamling_err!("Kafka producer error: {}", e).mark_retriable(),
+            )
+        })?;
 
         info!(
             "[{}] write_all completed with {} rows (topic '{}')",
@@ -3532,6 +3841,7 @@ pub struct KafkaSinkTableProvider {
     /// Producer compression codec (maps to librdkafka's compression.type)
     compression: KafkaCompression,
     deduplicate: bool,
+    compact_decimals: bool,
     telemetry: Option<Telemetry>,
 }
 
@@ -3551,6 +3861,7 @@ impl KafkaSinkTableProvider {
         message_max_bytes: Option<u32>,
         compression: KafkaCompression,
         deduplicate: Option<bool>,
+        compact_decimals: bool,
         telemetry: Option<Telemetry>,
     ) -> Self {
         Self {
@@ -3567,6 +3878,7 @@ impl KafkaSinkTableProvider {
             message_max_bytes,
             compression,
             deduplicate: deduplicate.unwrap_or(true),
+            compact_decimals,
             telemetry,
         }
     }
@@ -3611,6 +3923,7 @@ impl TableProvider for KafkaSinkTableProvider {
             self.batch_flush_interval_ms,
             self.message_max_bytes,
             self.compression,
+            self.compact_decimals,
         ));
         let metric_metadata_id = self.metric_metadata_id.clone();
         let wrapper_data_sink = Arc::new(WrappingDataSink::new(
@@ -3629,6 +3942,26 @@ impl TableProvider for KafkaSinkTableProvider {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn avro_schemas_differ_sees_a_logical_type() {
+        // `Schema::eq` is Parsing-Canonical-Form equality and ignores
+        // logicalType, so it cannot tell the pre-migration `bytes` field
+        // from the decimal it became.
+        let plain = apache_avro::Schema::parse_str(
+            r#"{"type":"record","name":"r","fields":[{"name":"v","type":"bytes"}]}"#,
+        )
+        .unwrap();
+        let decimal = apache_avro::Schema::parse_str(
+            r#"{"type":"record","name":"r","fields":[{"name":"v","type":{"type":"bytes","logicalType":"decimal","precision":78,"scale":0}}]}"#,
+        )
+        .unwrap();
+        assert!(super::avro_schemas_differ(&plain, &decimal));
+        assert!(!super::avro_schemas_differ(&decimal, &decimal.clone()));
+        let reparsed = apache_avro::Schema::parse_str(&decimal.canonical_form()).unwrap();
+        // Canonical form drops the logical type: the two really do differ
+        // for the encoder, and the check says so.
+        assert!(super::avro_schemas_differ(&decimal, &reparsed));
+    }
     use super::*;
 
     /// A topology-level source `filter:` is defined against the source's full
@@ -3851,11 +4184,20 @@ mod tests {
         assert_eq!(cfg.get("message.timeout.ms"), Some("600000"));
     }
 
+    fn test_delivery() -> Arc<BatchDelivery> {
+        let batch = RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()));
+        BatchDelivery::new(&batch, get_metrics_recorder().clone(), "test")
+    }
+
     fn unreachable_broker_producer(extra_config: &[(&str, &str)]) -> KafkaThreadedProducer {
-        let mut config = test_kafka_config();
         // Port 1 never hosts a broker; producer creation is offline so this
         // still succeeds and everything sent just sits in the local queue.
-        config.brokers = "127.0.0.1:1".to_string();
+        producer_for("127.0.0.1:1", extra_config)
+    }
+
+    fn producer_for(brokers: &str, extra_config: &[(&str, &str)]) -> KafkaThreadedProducer {
+        let mut config = test_kafka_config();
+        config.brokers = brokers.to_string();
         let mut builder =
             KafkaSink::build_producer_config(&config, None, None, None, KafkaCompression::None);
         for (key, value) in extra_config {
@@ -3866,12 +4208,98 @@ mod tests {
             .expect("producer creation does not contact the broker")
     }
 
+    fn send_with_delivery(
+        producer: &KafkaThreadedProducer,
+        topic: &str,
+        delivery: &Arc<BatchDelivery>,
+    ) {
+        producer
+            .send(BaseRecord::<str, str, _>::with_opaque_to(topic, delivery.clone()).payload("p"))
+            .map_err(|(e, _)| e)
+            .expect("send only queues locally");
+    }
+
+    /// The broker's acks, not the sends, drive the billed count, and every
+    /// callback releases its message's share so the batch's Drop records.
+    #[test]
+    fn delivery_callback_counts_acked_messages_and_releases_batch() {
+        let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock cluster");
+        cluster.create_topic("ack-topic", 1, 1).expect("mock topic");
+        let producer = producer_for(&cluster.bootstrap_servers(), &[]);
+        let delivery = test_delivery();
+        send_with_delivery(&producer, "ack-topic", &delivery);
+        send_with_delivery(&producer, "ack-topic", &delivery);
+
+        producer
+            .flush(Duration::from_secs(10))
+            .expect("mock broker acks");
+
+        assert_eq!(delivery.delivered.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            Arc::strong_count(&delivery),
+            1,
+            "every callback released its clone"
+        );
+        assert!(producer.context().check_error().is_ok());
+    }
+
+    #[test]
+    fn failed_delivery_is_not_counted() {
+        let producer =
+            unreachable_broker_producer(&[("linger.ms", "0"), ("message.timeout.ms", "1")]);
+        let delivery = test_delivery();
+        send_with_delivery(&producer, "fail-topic", &delivery);
+
+        let deadline = StdInstant::now() + StdDuration::from_secs(10);
+        while Arc::strong_count(&delivery) > 1 {
+            assert!(StdInstant::now() < deadline, "delivery callback never ran");
+            std::thread::sleep(StdDuration::from_millis(10));
+        }
+
+        assert_eq!(delivery.delivered.load(Ordering::Relaxed), 0);
+        assert!(producer.context().check_error().is_err());
+    }
+
+    /// Counts the startup wait's fetch-timeout retry events.
+    struct FetchRetryEvents(Arc<AtomicU64>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for FetchRetryEvents {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct IsRetry(bool);
+            impl tracing::field::Visit for IsRetry {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
+                    if field.name() == "message" {
+                        self.0 |= format!("{value:?}").contains("initial message fetch timed out");
+                    }
+                }
+            }
+            let mut is_retry = IsRetry(false);
+            event.record(&mut is_retry);
+            if is_retry.0 {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Regression: the pre-consume startup
     /// wait looped forever with no shutdown observation — a SIGTERM during a
     /// broker outage or stuck rebalance at startup had no effect because the
-    /// consume loop's shutdown handling hadn't been reached yet.
+    /// consume loop's shutdown handling hadn't been reached yet. Shutdown is
+    /// sent only after two fetch timeouts, proving they retry rather than fail
+    /// startup.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn startup_wait_cancels_on_shutdown() {
+    async fn startup_wait_retries_fetch_timeouts_until_shutdown() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let retries = Arc::new(AtomicU64::new(0));
+        // The wait runs on this thread, so a thread-local subscriber sees its events.
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(FetchRetryEvents(retries.clone())),
+        );
+
         // A black-hole "broker": accepts TCP connections and never answers.
         // (A refused port would surface a BrokerTransportFailure on the
         // stream and error out; the hang mode is a broker that just never
@@ -3895,9 +4323,14 @@ mod tests {
         let (tx, rx) = tokio::sync::watch::channel(false);
         // Test-only helper task; the disallowed-methods lint targets production code.
         #[allow(clippy::disallowed_methods)]
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let _ = tx.send(true);
+        tokio::spawn({
+            let retries = retries.clone();
+            async move {
+                while retries.load(Ordering::Relaxed) < 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let _ = tx.send(true);
+            }
         });
 
         let result = tokio::time::timeout(
@@ -3905,12 +4338,201 @@ mod tests {
             KafkaSourceExec::wait_for_initial_assignment_or_message_cancellable(
                 &consumer,
                 "startup-cancel-topic",
+                Duration::from_millis(100),
                 rx,
             ),
         )
         .await
-        .expect("shutdown must cancel the startup wait promptly");
+        .expect("two fetch timeouts must retry, then shutdown must cancel the wait");
         let err = result.expect_err("cancelled startup must error");
+        assert!(err.to_string().contains("cancelled by shutdown"), "{err}");
+        assert!(retries.load(Ordering::Relaxed) >= 2);
+    }
+
+    /// Regression: on an idle topic the startup wait checked the assignment
+    /// only before each fetch, so a group join that finished mid-fetch went
+    /// unseen until the full fetch timeout elapsed. The maximal fetch timeout
+    /// also proves the configured value cannot overflow the timer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_wait_returns_on_assignment_without_message() {
+        let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock cluster");
+        cluster
+            .create_topic("idle-topic", 1, 1)
+            .expect("mock topic");
+        let mut config = test_kafka_config();
+        config.brokers = cluster.bootstrap_servers();
+        let consumer: StreamConsumer = KafkaCommon::build_client(&config)
+            .set("group.id", "startup-assignment-test")
+            .create()
+            .expect("consumer");
+        consumer.subscribe(&["idle-topic"]).expect("subscribe");
+
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let start = StdInstant::now();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            KafkaSourceExec::wait_for_initial_assignment_or_message_cancellable(
+                &consumer,
+                "idle-topic",
+                Duration::from_secs(u64::MAX),
+                shutdown_rx,
+            ),
+        )
+        .await
+        .expect("the wait must return once partitions are assigned, not after the fetch timeout")
+        .expect("an idle topic must not fail startup");
+        assert!(
+            !consumer
+                .assignment()
+                .expect("assignment")
+                .elements()
+                .is_empty(),
+            "returned after {:?} without an assignment",
+            start.elapsed()
+        );
+    }
+
+    /// Regression: the startup wait now returns on assignment, which can
+    /// precede the committed-offset fetch that starts each partition's fetcher;
+    /// seeking in that window failed startup with `__STATE`. The broker delay
+    /// holds the offset fetch open past the assignment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_seek_waits_for_fetcher_after_assignment() {
+        let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock cluster");
+        cluster
+            .create_topic("seek-topic", 1, 1)
+            .expect("mock topic");
+        cluster
+            .broker_round_trip_time(1, StdDuration::from_millis(500))
+            .expect("broker delay");
+        let mut config = test_kafka_config();
+        config.brokers = cluster.bootstrap_servers();
+        let consumer: StreamConsumer = KafkaCommon::build_client(&config)
+            .set("group.id", "startup-seek-test")
+            .create()
+            .expect("consumer");
+        consumer.subscribe(&["seek-topic"]).expect("subscribe");
+
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            KafkaSourceExec::wait_for_initial_assignment_or_message_cancellable(
+                &consumer,
+                "seek-topic",
+                Duration::from_secs(60),
+                shutdown_rx,
+            ),
+        )
+        .await
+        .expect("assignment")
+        .expect("startup wait");
+
+        let mut assignment = consumer.assignment().expect("assignment");
+        assignment
+            .set_all_offsets(Offset::Beginning)
+            .expect("set offsets");
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        KafkaSourceExec::seek_partitions_once_started(
+            &consumer,
+            assignment,
+            "seek-topic",
+            shutdown_rx,
+        )
+        .await
+        .expect("every partition seeks once its fetcher starts");
+    }
+
+    /// A two-partition consumer whose partition 0 starts fetching at once
+    /// (absolute offset) while partition 1 waits on a committed-offset fetch
+    /// that the broker delay holds open.
+    fn consumer_with_one_fetcher_pending(
+        cluster: &rdkafka::mocking::MockCluster<'_, rdkafka::producer::DefaultProducerContext>,
+        group_id: &str,
+    ) -> StreamConsumer {
+        cluster
+            .create_topic("mixed-topic", 2, 1)
+            .expect("mock topic");
+        cluster
+            .broker_round_trip_time(1, StdDuration::from_secs(5))
+            .expect("broker delay");
+        let mut config = test_kafka_config();
+        config.brokers = cluster.bootstrap_servers();
+        let consumer: StreamConsumer = KafkaCommon::build_client(&config)
+            .set("group.id", group_id)
+            .create()
+            .expect("consumer");
+        let mut assignment = KafkaTopicPartitionList::new();
+        assignment
+            .add_partition_offset("mixed-topic", 0, Offset::Offset(0))
+            .expect("partition 0");
+        assignment
+            .add_partition_offset("mixed-topic", 1, Offset::Stored)
+            .expect("partition 1");
+        consumer.assign(&assignment).expect("assign");
+        consumer
+    }
+
+    fn both_partitions_at_end() -> KafkaTopicPartitionList {
+        let mut tpl = KafkaTopicPartitionList::new();
+        tpl.add_partition_offset("mixed-topic", 0, Offset::End)
+            .expect("partition 0");
+        tpl.add_partition_offset("mixed-topic", 1, Offset::End)
+            .expect("partition 1");
+        tpl
+    }
+
+    /// A seek to `Offset::End` is a fresh broker lookup, so re-seeking a
+    /// partition that already seeked would skip records it fetched meanwhile:
+    /// only the partition whose fetcher has not started may be retried.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_seek_retries_only_partitions_not_started() {
+        let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock cluster");
+        let consumer = consumer_with_one_fetcher_pending(&cluster, "seek-subset-test");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let not_started = KafkaSourceExec::seek_started_partitions(
+            &consumer,
+            both_partitions_at_end(),
+            Duration::from_secs(5),
+            "mixed-topic",
+        )
+        .expect("seek attempt");
+        let retried: Vec<(i32, Offset)> = not_started
+            .elements()
+            .iter()
+            .map(|tp| (tp.partition(), tp.offset()))
+            .collect();
+        assert_eq!(retried, vec![(1, Offset::End)]);
+    }
+
+    /// The seek retry runs after the startup wait has seen the assignment, so
+    /// it must observe shutdown itself rather than retry for its whole budget.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_seek_retry_cancels_on_shutdown() {
+        let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock cluster");
+        let consumer = consumer_with_one_fetcher_pending(&cluster, "seek-shutdown-test");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        // Test-only helper task; the disallowed-methods lint targets production code.
+        #[allow(clippy::disallowed_methods)]
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = tx.send(true);
+        });
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(3),
+            KafkaSourceExec::seek_partitions_once_started(
+                &consumer,
+                both_partitions_at_end(),
+                "mixed-topic",
+                rx,
+            ),
+        )
+        .await
+        .expect("shutdown must cancel the seek retry promptly")
+        .expect_err("cancelled startup must error");
         assert!(err.to_string().contains("cancelled by shutdown"), "{err}");
     }
 
@@ -3922,7 +4544,10 @@ mod tests {
     fn flush_gives_up_between_attempts_once_shutdown_requested() {
         let producer = unreachable_broker_producer(&[]);
         producer
-            .send(BaseRecord::<str, str>::to("flush-topic").payload("payload"))
+            .send(
+                BaseRecord::<str, str, _>::with_opaque_to("flush-topic", test_delivery())
+                    .payload("payload"),
+            )
             .map_err(|(e, _)| e)
             .expect("send only queues locally");
 
@@ -3948,7 +4573,10 @@ mod tests {
     fn queue_full_retry_gives_up_after_shutdown_window() {
         let producer = unreachable_broker_producer(&[("queue.buffering.max.messages", "1")]);
         producer
-            .send(BaseRecord::<str, str>::to("qf-topic").payload("fills-the-queue"))
+            .send(
+                BaseRecord::<str, str, _>::with_opaque_to("qf-topic", test_delivery())
+                    .payload("fills-the-queue"),
+            )
             .map_err(|(e, _)| e)
             .expect("first send fits the single-slot queue");
 
@@ -3956,7 +4584,8 @@ mod tests {
         let start = StdInstant::now();
         let result = KafkaSink::send_record_absorbing_queue_full(
             &producer,
-            BaseRecord::<str, str>::to("qf-topic").payload("overflows"),
+            BaseRecord::<str, str, _>::with_opaque_to("qf-topic", test_delivery())
+                .payload("overflows"),
             "qf-topic",
             &shutdown_rx,
             StdDuration::from_millis(300),
@@ -3979,7 +4608,10 @@ mod tests {
     fn queue_full_retry_keeps_retrying_without_shutdown() {
         let producer = unreachable_broker_producer(&[("queue.buffering.max.messages", "1")]);
         producer
-            .send(BaseRecord::<str, str>::to("qf-topic").payload("fills-the-queue"))
+            .send(
+                BaseRecord::<str, str, _>::with_opaque_to("qf-topic", test_delivery())
+                    .payload("fills-the-queue"),
+            )
             .map_err(|(e, _)| e)
             .expect("first send fits the single-slot queue");
 
@@ -3993,7 +4625,8 @@ mod tests {
         let start = StdInstant::now();
         let result = KafkaSink::send_record_absorbing_queue_full(
             &producer,
-            BaseRecord::<str, str>::to("qf-topic").payload("overflows"),
+            BaseRecord::<str, str, _>::with_opaque_to("qf-topic", test_delivery())
+                .payload("overflows"),
             "qf-topic",
             &shutdown_rx,
             StdDuration::from_millis(0),
@@ -4112,10 +4745,21 @@ mod tests {
         ));
     }
 
+    fn lags(points: &[(i32, i64)]) -> PartitionLags {
+        Some(Arc::new(points.iter().copied().collect()))
+    }
+
+    fn assigned(instance: usize, partitions: &[i32]) -> PartitionAssignments {
+        let assignments = PartitionAssignments::default();
+        assignments.set(instance, partitions.iter().copied().collect());
+        assignments
+    }
+
     #[test]
     fn test_watchdog_reads_lag_from_channel() {
         let (tx, rx) = watch::channel(None);
-        let mut watchdog = KafkaSourceWatchdogState::new(Duration::from_secs(60), rx);
+        let mut watchdog =
+            KafkaSourceWatchdogState::new(Duration::from_secs(60), rx, assigned(0, &[0, 1]), 0);
 
         watchdog.on_record();
 
@@ -4125,18 +4769,18 @@ mod tests {
         assert!(watchdog.lag_unavailable_since.is_some());
 
         // Lag task publishes positive lag
-        tx.send(Some(500)).unwrap();
+        tx.send(lags(&[(0, 500), (1, 20)])).unwrap();
         watchdog.refresh_lag();
         assert_eq!(watchdog.max_observed_lag, Some(500));
         assert!(watchdog.lag_unavailable_since.is_none());
 
         // Lag task publishes caught-up
-        tx.send(Some(0)).unwrap();
+        tx.send(lags(&[(0, 0), (1, 0)])).unwrap();
         watchdog.refresh_lag();
         assert_eq!(watchdog.max_observed_lag, Some(0));
         assert!(watchdog.lag_unavailable_since.is_none());
 
-        // Lag task publishes None (watermarks temporarily unavailable)
+        // Lag task stopped
         tx.send(None).unwrap();
         watchdog.refresh_lag();
         assert_eq!(watchdog.max_observed_lag, None);
@@ -4146,167 +4790,123 @@ mod tests {
     #[test]
     fn test_watchdog_skips_refresh_before_data() {
         let (tx, rx) = watch::channel(None);
-        let mut watchdog = KafkaSourceWatchdogState::new(Duration::from_secs(60), rx);
+        let mut watchdog =
+            KafkaSourceWatchdogState::new(Duration::from_secs(60), rx, assigned(0, &[0]), 0);
 
-        tx.send(Some(100)).unwrap();
+        tx.send(lags(&[(0, 100)])).unwrap();
         watchdog.refresh_lag();
 
         // Should not read from channel before first record
         assert_eq!(watchdog.max_observed_lag, None);
     }
 
-    mod filter_validation {
-        use super::*;
-        use arrow_schema::{DataType, Field, Schema};
-        use streamling_core::dynamic_table::DynamicTableRegistry;
-        use streamling_core::session::SessionManager;
+    /// Every local instance's watchdog sees the lag of its own partitions,
+    /// not of partitions another instance (or pod) consumes.
+    #[test]
+    fn test_watchdog_uses_only_own_partitions() {
+        let assignments = assigned(0, &[0]);
+        assignments.set(1, [1].into());
+        let (tx, rx) = watch::channel(lags(&[(0, 900), (1, 7)]));
+        let mut watchdog =
+            KafkaSourceWatchdogState::new(Duration::from_secs(60), rx, assignments.clone(), 1);
+        watchdog.on_record();
 
-        fn test_session_manager() -> SessionManager {
-            SessionManager::new(100, 10, DynamicTableRegistry::new(), 1)
-                .expect("test session manager initialisation failed")
-        }
+        watchdog.refresh_lag();
+        assert_eq!(watchdog.max_observed_lag, Some(7));
 
-        fn test_schema() -> SchemaRef {
-            Arc::new(Schema::new(vec![
-                Field::new("id", DataType::Int64, false),
-                Field::new("block", DataType::Int64, false),
-                Field::new("data", DataType::Utf8, true),
-            ]))
-        }
+        // A rebalance moves partition 0 to instance 1.
+        assignments.set(0, BTreeSet::new());
+        assignments.set(1, [0, 1].into());
+        tx.send(lags(&[(0, 900), (1, 7)])).unwrap();
+        watchdog.refresh_lag();
+        assert_eq!(watchdog.max_observed_lag, Some(900));
+    }
 
-        #[tokio::test]
-        async fn valid_numeric_filter() {
-            let schema = test_schema();
-            let session_manager = test_session_manager();
-            let result = KafkaSourceTableProvider::validate_filter_against_schema(
-                "block > 60",
-                &schema,
-                &session_manager,
-            );
-            assert!(
-                result.is_ok(),
-                "Expected valid filter to pass: {:?}",
-                result
-            );
-        }
+    #[test]
+    fn test_own_max_lag() {
+        let lags: BTreeMap<i32, i64> = [(0, 5), (1, 9)].into();
+        assert_eq!(own_max_lag(&lags, &[0, 1].into()), Some(9));
+        assert_eq!(own_max_lag(&lags, &[0].into()), Some(5));
+        // Owning nothing means nothing to consume, not unknown lag.
+        assert_eq!(own_max_lag(&lags, &BTreeSet::new()), Some(0));
+        // Partitions without a known lag are skipped; none known is unknown.
+        assert_eq!(own_max_lag(&lags, &[0, 2].into()), Some(5));
+        assert_eq!(own_max_lag(&lags, &[2].into()), None);
+    }
 
-        #[tokio::test]
-        async fn valid_string_filter() {
-            let schema = test_schema();
-            let session_manager = test_session_manager();
-            let result = KafkaSourceTableProvider::validate_filter_against_schema(
-                "data = 'target'",
-                &schema,
-                &session_manager,
-            );
-            assert!(
-                result.is_ok(),
-                "Expected valid filter to pass: {:?}",
-                result
-            );
-        }
+    #[test]
+    fn test_partition_assignments_track_each_instance() {
+        let assignments = PartitionAssignments::default();
+        assignments.set(0, [0, 1].into());
+        assignments.set(1, [2].into());
+        assert_eq!(assignments.owned(), [0, 1, 2].into());
+        let lags = [(0, 5), (1, 9), (2, 3)].into();
+        assert_eq!(assignments.own_max_lag(1, &lags), Some(3));
+        // An instance with no recorded assignment owns nothing.
+        assert_eq!(assignments.own_max_lag(7, &lags), Some(0));
 
-        #[tokio::test]
-        async fn valid_compound_filter() {
-            let schema = test_schema();
-            let session_manager = test_session_manager();
-            let result = KafkaSourceTableProvider::validate_filter_against_schema(
-                "block > 10 AND id < 100",
-                &schema,
-                &session_manager,
-            );
-            assert!(
-                result.is_ok(),
-                "Expected valid filter to pass: {:?}",
-                result
-            );
-        }
+        // A rebalance replaces an instance's assignment, it never accumulates.
+        assignments.set(0, [1].into());
+        assert_eq!(assignments.owned(), [1, 2].into());
+    }
 
-        #[tokio::test]
-        async fn nonexistent_column_fails() {
-            let schema = test_schema();
-            let session_manager = test_session_manager();
-            let result = KafkaSourceTableProvider::validate_filter_against_schema(
-                "nonexistent > 5",
-                &schema,
-                &session_manager,
-            );
-            assert!(result.is_err(), "Expected error for nonexistent column");
-            let err_msg = result.unwrap_err().to_string();
-            assert!(
-                err_msg.contains("nonexistent"),
-                "Error should mention the bad column name, got: {}",
-                err_msg
-            );
-        }
+    /// `kafka_assignment` ends when the instance first owns a partition: an
+    /// empty rebalance does not stamp it, and a later one does not move it.
+    #[test]
+    fn first_assignment_is_stamped_once_and_only_when_nonempty() {
+        let context = AssignmentTrackingContext {
+            instance: 0,
+            topic: "t".to_string(),
+            assignments: PartitionAssignments::default(),
+            first_assigned_at: Arc::default(),
+        };
+        context.record_assignment(BTreeSet::new());
+        assert!(context.first_assigned_at.get().is_none());
 
-        #[tokio::test]
-        async fn syntax_error_fails() {
-            let schema = test_schema();
-            let session_manager = test_session_manager();
-            let result = KafkaSourceTableProvider::validate_filter_against_schema(
-                "block >>>",
-                &schema,
-                &session_manager,
-            );
-            assert!(result.is_err(), "Expected error for syntax error");
-        }
+        context.record_assignment([0].into());
+        let first = *context.first_assigned_at.get().expect("stamped");
+        std::thread::sleep(StdDuration::from_millis(2));
+        context.record_assignment([0, 1].into());
+        assert_eq!(context.first_assigned_at.get(), Some(&first));
+        assert_eq!(context.assignments.owned(), [0, 1].into());
+    }
 
-        #[tokio::test]
-        async fn validate_filter_columns_with_existing_columns() {
-            let schema = test_schema();
-            let session_manager = test_session_manager();
-            let session_state = session_manager.session_state();
-            let df_schema = DFSchema::try_from(schema.as_ref().clone()).unwrap();
-            let expr = session_state
-                .create_logical_expr("block > 60", &df_schema)
-                .unwrap();
-            let result = KafkaSourceTableProvider::validate_filter_columns(&expr, &schema);
-            assert!(result.is_ok());
-        }
-
-        #[tokio::test]
-        async fn validate_filter_columns_with_missing_column() {
-            let full_schema = Arc::new(Schema::new(vec![
-                Field::new("id", DataType::Int64, false),
-                Field::new("block", DataType::Int64, false),
-                Field::new("data", DataType::Utf8, true),
-                Field::new("extra", DataType::Int64, true),
-            ]));
-            let session_manager = test_session_manager();
-            let session_state = session_manager.session_state();
-            let df_schema = DFSchema::try_from(full_schema.as_ref().clone()).unwrap();
-            let expr = session_state
-                .create_logical_expr("extra > 5", &df_schema)
-                .unwrap();
-
-            let restricted_schema = test_schema();
-            let result =
-                KafkaSourceTableProvider::validate_filter_columns(&expr, &restricted_schema);
-            assert!(result.is_err());
-            let err_msg = result.unwrap_err().to_string();
-            assert!(
-                err_msg.contains("extra"),
-                "Error should mention 'extra', got: {}",
-                err_msg
-            );
-        }
+    /// The two assignment phases split `subscribe` to the end of the startup
+    /// wait at the first assignment, with no gap or overlap.
+    #[test]
+    fn assignment_phases_are_contiguous() {
+        let subscribed_at = StdInstant::now();
+        let assigned_at = subscribed_at + StdDuration::from_millis(170);
+        let waited_until = subscribed_at + StdDuration::from_millis(19_760);
+        assert_eq!(
+            assignment_phases(subscribed_at, Some(assigned_at), waited_until),
+            (
+                StdDuration::from_millis(170),
+                StdDuration::from_millis(19_590)
+            )
+        );
+        // Unstamped: the whole span is the assignment, nothing is counted twice.
+        assert_eq!(
+            assignment_phases(subscribed_at, None, waited_until),
+            (StdDuration::from_millis(19_760), StdDuration::ZERO)
+        );
     }
 }
 
 /// Real-payload regression check for the arrow-avro decode path (`ConfluentAvroDecoder` +
 /// recursive `coerce_batch_to_target`): decoding the real blockchain `traces` schema + payload
 /// must produce a `RecordBatch` whose schema matches streamling's `convert_avro_schema_to_arrow`
-/// mapping (top-level u256 + nested `List<Struct{…Decimal128(100,0)}>`) and whose u256 column
-/// round-trips. Lives inline per repo convention (no standalone test files in library crates).
+/// mapping (top-level wide decimal → `decimal_arb` + nested `List<Struct{…decimal_arb}>`) and
+/// whose `decimal_arb` column round-trips. Lives inline per repo convention (no standalone test
+/// files in library crates).
 #[cfg(test)]
 mod arrow_avro_real_payload_tests {
     use apache_avro::Schema as AvroSchema;
-    use arrow::array::{Array, FixedSizeBinaryArray};
+    use arrow::array::{Array, LargeBinaryArray};
     use arrow_schema::DataType;
     use streamling_core::formats::avro::arrow_avro::ConfluentAvroDecoder;
     use streamling_core::formats::avro::convert_avro_schema_to_arrow;
-    use streamling_core::types::u256::U256Type;
+    use streamling_core::types::decimal_arb::{DecimalArbType, DecimalArbValue};
 
     fn manifest_path(rel: &str) -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
@@ -4373,7 +4973,7 @@ mod arrow_avro_real_payload_tests {
             let schema = batch.schema();
 
             // The decoded batch must carry exactly streamling's target Arrow schema, recursively
-            // (field types, nullability, and u256/i256 extension metadata).
+            // (field types, nullability, and decimal_arb extension metadata).
             assert_eq!(
                 schema.fields(),
                 target.fields(),
@@ -4381,26 +4981,31 @@ mod arrow_avro_real_payload_tests {
             );
             assert_eq!(batch.num_rows(), 1, "expected one decoded row");
 
-            // Top-level `value` (avro decimal precision 100, scale 0) → u256 FixedSizeBinary(32).
+            // Top-level `value` (avro decimal precision 100, scale 0) → streamling.decimal_arb.
             let value_idx = target.index_of("value").unwrap();
             let value_field = schema.field(value_idx).clone();
             assert!(
-                U256Type::is_u256_field(&value_field),
-                "`value` field is not tagged u256: {value_field:?}"
+                DecimalArbType::is_decimal_arb_field(&value_field),
+                "`value` field is not tagged decimal_arb: {value_field:?}"
             );
+            let (_p, scale) = DecimalArbType::precision_scale_from_field(&value_field)
+                .expect("decimal_arb metadata");
             let value_col = batch
                 .column(value_idx)
                 .as_any()
-                .downcast_ref::<FixedSizeBinaryArray>()
-                .expect("u256 column is FixedSizeBinary(32)");
+                .downcast_ref::<LargeBinaryArray>()
+                .expect("decimal_arb column is LargeBinary");
             assert!(
                 !value_col.is_null(0),
                 "`value` should be non-null in this row"
             );
-            assert_eq!(value_col.value(0).len(), 32, "u256 is 32 bytes");
+            // The canonical payload decodes to a valid decimal_arb value at the declared scale.
+            DecimalArbValue::from_canonical_bytes_at_scale(value_col.value(0), scale)
+                .expect("`value` decodes as decimal_arb");
 
-            // Nested high-precision decimals inside the array-of-records become Decimal128(100,0)
-            // (matching streamling's top-level-only u256 fixup — nested decimals fall through).
+            // Nested high-precision decimals inside the array-of-records route to
+            // streamling.decimal_arb (precision 100 > 76), lossless — they no longer fall
+            // through to the truncating Decimal128(100,0) path.
             let xfers_idx = target.index_of("after_evm_transfers").unwrap();
             let DataType::List(elem) = schema.field(xfers_idx).data_type() else {
                 panic!("after_evm_transfers is not a List");
@@ -4409,14 +5014,14 @@ mod arrow_avro_real_payload_tests {
                 panic!("after_evm_transfers element is not a Struct");
             };
             let nested_value = fields.iter().find(|f| f.name() == "value").unwrap();
-            assert_eq!(
-                nested_value.data_type(),
-                &DataType::Decimal128(100, 0),
-                "nested transfer `value` should be Decimal128(100,0)"
+            assert!(
+                DecimalArbType::is_decimal_arb_field(nested_value),
+                "nested transfer `value` should be decimal_arb, got {:?}",
+                nested_value.data_type()
             );
 
             println!(
-                "  OK: {} cols, schema + u256 + nested types verified",
+                "  OK: {} cols, schema + decimal_arb + nested types verified",
                 batch.num_columns()
             );
         }

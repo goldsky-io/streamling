@@ -219,12 +219,13 @@ impl TestContext {
             None
         };
 
-        // Create Prometheus resource if URL is configured and needed
+        // Create Prometheus resource if needed
         let prometheus = if options.with_prometheus {
-            config
+            let prometheus_url = config
                 .prometheus_url
                 .as_ref()
-                .map(|url| PrometheusResource::new(url))
+                .ok_or_else(|| E2eError::EnvVarNotSet("E2E_PROMETHEUS_URL".to_string()))?;
+            Some(PrometheusResource::new(prometheus_url))
         } else {
             None
         };
@@ -497,7 +498,12 @@ impl TestContext {
         pipeline_yaml: &str,
         opts: PipelineOpts,
     ) -> Result<ExitStatus> {
-        let pipeline_path = self.temp_dir.path().join("pipeline.yaml");
+        // One file per run so concurrent runs (several replicas of a pipeline)
+        // never read each other's YAML.
+        let pipeline_path = self
+            .temp_dir
+            .path()
+            .join(format!("pipeline-{}.yaml", uuid::Uuid::new_v4()));
         std::fs::write(&pipeline_path, pipeline_yaml)?;
 
         let mut env_vars = self.build_env_vars();
@@ -553,6 +559,7 @@ impl TestContext {
     /// Like [`Self::run_pipeline_with_sigterm`], but signals once `signal_when`
     /// resolves. Wait on the pipeline's observed progress whenever a fixed delay
     /// would stop it somewhere else on a faster machine.
+    #[cfg(unix)]
     pub async fn run_pipeline_with_sigterm_when(
         &self,
         pipeline_yaml: &str,
@@ -770,6 +777,36 @@ impl TestContextOptions {
         self.with_plugin = true;
         self
     }
+}
+
+/// Build the in-repo example plugin (`plugin_examples/basic`) as a cdylib and
+/// return the shared-library path. It lives in its own cargo workspace, so
+/// this is a separate (cached) build.
+pub async fn build_basic_example_plugin() -> std::path::PathBuf {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("crates/streamling-e2e must sit two levels below the repo root")
+        .to_path_buf();
+    let plugin_dir = repo_root.join("plugin_examples/basic");
+
+    let status = tokio::process::Command::new("cargo")
+        .args(["build", "--lib"])
+        .current_dir(&plugin_dir)
+        .status()
+        .await
+        .expect("failed to invoke cargo build for plugin_examples/basic");
+    assert!(status.success(), "building plugin_examples/basic failed");
+
+    let debug_dir = plugin_dir.join("target/debug");
+    [
+        "libplugin_example_basic.so",
+        "libplugin_example_basic.dylib",
+    ]
+    .iter()
+    .map(|name| debug_dir.join(name))
+    .find(|p| p.exists())
+    .expect("built plugin cdylib not found in plugin_examples/basic/target/debug")
 }
 
 /// Initialize tracing for tests

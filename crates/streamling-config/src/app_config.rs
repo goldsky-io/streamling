@@ -40,6 +40,10 @@ pub struct PostgresStateBackendConfig {
     /// always reportable inside the drain window — sqlx's own 30s default
     /// out-waits every budget below ~42s of grace.
     pub acquire_timeout_secs: Option<u64>,
+    /// Ceiling on a single state statement, in seconds, enforced on the
+    /// client; a statement that exceeds it is retried once on a fresh
+    /// connection. Defaults to 60 s in the backend.
+    pub statement_timeout_secs: Option<u64>,
 }
 
 impl std::fmt::Debug for PostgresStateBackendConfig {
@@ -59,6 +63,8 @@ impl std::fmt::Debug for PostgresStateBackendConfig {
             .field("max_connections", &self.max_connections)
             .field("state_schema_name", &self.state_schema_name)
             .field("state_table_name", &self.state_table_name)
+            .field("acquire_timeout_secs", &self.acquire_timeout_secs)
+            .field("statement_timeout_secs", &self.statement_timeout_secs)
             .finish()
     }
 }
@@ -93,23 +99,14 @@ pub struct StateBackendConfig {
 impl StateBackendConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         match self.backend_type {
-            StateBackendType::Postgres => {
-                if self.postgres.is_none() {
-                    return Err(ConfigError::Message(
-                        "Postgres backend type requires postgres configuration".to_string(),
-                    ));
-                }
-            }
-            StateBackendType::Sqlite => {
-                if self.sqlite.is_none() {
-                    return Err(ConfigError::Message(
-                        "Sqlite backend type requires sqlite configuration".to_string(),
-                    ));
-                }
-            }
-            _ => {}
+            StateBackendType::Postgres if self.postgres.is_none() => Err(ConfigError::Message(
+                "Postgres backend type requires postgres configuration".to_string(),
+            )),
+            StateBackendType::Sqlite if self.sqlite.is_none() => Err(ConfigError::Message(
+                "Sqlite backend type requires sqlite configuration".to_string(),
+            )),
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -123,16 +120,11 @@ impl Default for StateBackendConfig {
     }
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Clone, Default)]
 pub enum DynamicTableBackendType {
     InMemory,
+    #[default]
     Postgres,
-}
-
-impl Default for DynamicTableBackendType {
-    fn default() -> Self {
-        Self::Postgres
-    }
 }
 
 impl<'de> SerdeDeserialize<'de> for DynamicTableBackendType {
@@ -468,6 +460,61 @@ impl<'de> SerdeDeserialize<'de> for GzipCompressionLevel {
     }
 }
 
+/// Per-column directive on a sink (or hybrid). Today only `coerce_to`
+/// is recognized; the YAML grammar reserves room for future variants.
+///
+/// Example:
+///
+/// ```yaml
+/// sinks:
+///   analytics:
+///     type: clickhouse
+///     columns:
+///       - name: amount
+///         coerce_to: string
+/// ```
+///
+/// `coerce_to: string` is the opt-in for emitting a wide-precision
+/// decimal_arb column to a destination that cannot hold it natively
+/// (e.g. ClickHouse `Decimal` capped at 76 digits). Without the
+/// directive, the pipeline is rejected at config load.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnDirective {
+    pub name: String,
+    /// Optional coercion the sink applies when emitting this column.
+    pub coerce_to: Option<CoercionTarget>,
+}
+
+/// Allowed values for `coerce_to:`. Only `string` exists in v1 — future
+/// variants would land here.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CoercionTarget {
+    /// Emit the column as a string field on the destination, encoded as
+    /// canonical decimal text. Required for wide-precision decimal_arb
+    /// columns flowing into ClickHouse / Protobuf / other destinations
+    /// that lack native arbitrary-precision decimals.
+    String,
+}
+
+impl ColumnDirective {
+    /// Look up directives for a specific column name in a list. Returns
+    /// `None` if the column has no entry; this is the "no opt-in" case
+    /// and the connector capability matrix decides what to do.
+    pub fn find<'a>(
+        directives: Option<&'a [ColumnDirective]>,
+        column: &str,
+    ) -> Option<&'a ColumnDirective> {
+        directives?.iter().find(|d| d.name == column)
+    }
+
+    /// Convenience: returns true iff this directive sets `coerce_to: string`.
+    pub fn coerces_to_string(&self) -> bool {
+        matches!(self.coerce_to, Some(CoercionTarget::String))
+    }
+}
+
 #[derive(Clone, Deserialize)]
 pub struct ClickHouseConfig {
     pub url: String,
@@ -484,6 +531,14 @@ pub struct ClickHouseConfig {
     /// default level 3), and `"lz4"` (frame format has no level knob).
     #[serde(default)]
     pub compression_level: GzipCompressionLevel,
+    /// Per-column directives applied to outgoing rows on the sink side.
+    /// See [`ColumnDirective`] for the supported keys.
+    ///
+    /// Accepts either a YAML/JSON list of directives (config-file shape) or
+    /// a JSON-encoded string of the same (env-var shape, e.g.
+    /// `STREAMLING__CLICKHOUSE_SINK__COLUMNS='[{"name":"amount","coerce_to":"string"}]'`).
+    #[serde(default, deserialize_with = "deserialize_optional_column_directives")]
+    pub columns: Option<Vec<ColumnDirective>>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -491,10 +546,12 @@ pub struct ClickHouseSourceConfig {
     #[serde(flatten)]
     pub connection: ClickHouseConfig,
     pub page_size: Option<usize>,
-    /// Range of the first sorting key (e.g. block_number) to scan per query batch.
-    /// Limits scan width to prevent timeouts on large tables. Automatically halved on timeout.
-    /// Only applies when the first sorting key is a numeric type.
-    /// Default: 1,000,000
+    /// Width of the first range on the first sorting key (e.g. block_number)
+    /// that the source reads. When set, the scan starts at this width and skips
+    /// the up-front row-count probe. After the first page the width adapts to
+    /// `page_size`, query time, and page bytes. When unset, the first width is
+    /// sized from a row-count probe to about `page_size` rows. Values below 100
+    /// are raised to 100. Only applies when the first sorting key is a numeric type.
     #[serde(alias = "block_range")]
     pub sort_key_range: Option<i64>,
 }
@@ -818,6 +875,13 @@ pub struct ExternalHttpHandlerConfig {
     pub trigger_max_count: u32,
     pub operator_timeout_sec: u32,
     pub buffer_size: u32,
+    /// Refuse webhook/handler destinations that are, or resolve to, private or
+    /// internal addresses (loopback, RFC 1918, link-local, ...).
+    #[serde(default)]
+    pub block_private_destinations: bool,
+    /// Exact hostnames exempt from `block_private_destinations`.
+    #[serde(default, deserialize_with = "deserialize_string_list")]
+    pub allowed_private_hosts: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -828,9 +892,28 @@ pub struct WasmScriptConfig {
     pub runtime_wasm_file_path: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub struct PluginConfig {
     pub path: Option<String>,
+    /// Optional path to a plugin manifest (`streamling-plugins.yaml`) loaded
+    /// in addition to `plugin.path`. Runtime manifest loading is opt-in and
+    /// requires this field (or `STREAMLING__PLUGIN__MANIFEST`) to be set.
+    #[serde(default)]
+    pub manifest: Option<String>,
+    /// Directory where npm-distributed plugin libraries are cached.
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+    /// When `true`, download and verify missing locked manifest plugins at
+    /// startup instead of failing.
+    #[serde(default)]
+    pub auto_install: bool,
+    /// Optional glob allowlist for manifest package names (`None` = unrestricted,
+    /// `Some(vec![])` = deny all manifest plugins).
+    #[serde(default, deserialize_with = "deserialize_optional_string_list")]
+    pub allowed_sources: Option<Vec<String>>,
+    /// Default npm registry URL override for plugin resolution.
+    #[serde(default)]
+    pub registry: Option<String>,
     #[serde(default = "default_plugin_channel_capacity")]
     pub channel_capacity: u32,
     #[serde(default, deserialize_with = "deserialize_string_list")]
@@ -843,8 +926,49 @@ pub struct PluginConfig {
     pub side_output_options: HashMap<String, HashMap<String, String>>,
 }
 
+// Plugin options are opaque to the host and may be credentials, so `Debug`
+// prints the option names only.
+impl std::fmt::Debug for PluginConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        fn option_names(
+            options: &HashMap<String, HashMap<String, String>>,
+        ) -> std::collections::BTreeMap<&str, std::collections::BTreeSet<&str>> {
+            options
+                .iter()
+                .map(|(id, options)| (id.as_str(), options.keys().map(String::as_str).collect()))
+                .collect()
+        }
+        f.debug_struct("PluginConfig")
+            .field("path", &self.path)
+            .field("manifest", &self.manifest)
+            .field("cache_dir", &self.cache_dir)
+            .field("auto_install", &self.auto_install)
+            .field("allowed_sources", &self.allowed_sources)
+            .field("registry", &self.registry)
+            .field("channel_capacity", &self.channel_capacity)
+            .field("preprocessor_ids", &self.preprocessor_ids)
+            .field(
+                "preprocessor_option_names",
+                &option_names(&self.preprocessor_options),
+            )
+            .field("side_output_ids", &self.side_output_ids)
+            .field(
+                "side_output_option_names",
+                &option_names(&self.side_output_options),
+            )
+            .finish()
+    }
+}
+
 fn default_plugin_channel_capacity() -> u32 {
     50
+}
+
+fn split_comma_list(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
 }
 
 /// Accepts either a YAML/JSON list of strings or a single comma-separated string.
@@ -863,11 +987,73 @@ where
 
     match StringOrList::deserialize(deserializer)? {
         StringOrList::List(list) => Ok(list),
-        StringOrList::String(s) => Ok(s
-            .split(',')
-            .map(|item| item.trim().to_string())
-            .filter(|item| !item.is_empty())
-            .collect()),
+        StringOrList::String(s) => Ok(split_comma_list(&s)),
+    }
+}
+
+/// Accepts omitted/`null` (`None`), an empty list/`""` (`Some(vec![])`), or a
+/// list / comma-separated string (`Some(items)`).
+fn deserialize_optional_string_list<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(SerdeDeserialize)]
+    #[serde(untagged)]
+    enum ListOrString {
+        List(Vec<String>),
+        String(String),
+        Null,
+    }
+
+    match Option::<ListOrString>::deserialize(deserializer)? {
+        None | Some(ListOrString::Null) => Ok(None),
+        Some(ListOrString::List(list)) => Ok(Some(list)),
+        Some(ListOrString::String(s)) => Ok(Some(split_comma_list(&s))),
+    }
+}
+
+/// Accepts either a YAML/JSON sequence of [`ColumnDirective`] entries (the
+/// normal config-file shape) or a JSON-encoded string of the same
+/// (the env-var shape — env vars are always strings, so a list of
+/// structs has to be encoded as JSON text).
+///
+/// Example env-var: `STREAMLING__CLICKHOUSE_SINK__COLUMNS='[{"name":"amount","coerce_to":"string"}]'`
+fn deserialize_optional_column_directives<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<ColumnDirective>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    use serde::de::Error;
+
+    #[derive(SerdeDeserialize)]
+    #[serde(untagged)]
+    enum ListOrString {
+        List(Vec<ColumnDirective>),
+        String(String),
+        Null,
+    }
+
+    match Option::<ListOrString>::deserialize(deserializer)? {
+        None | Some(ListOrString::Null) => Ok(None),
+        Some(ListOrString::List(list)) => Ok(Some(list)),
+        Some(ListOrString::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                serde_json::from_str::<Vec<ColumnDirective>>(trimmed)
+                    .map(Some)
+                    .map_err(|e| {
+                        D::Error::custom(format!(
+                            "failed to parse columns as JSON list of ColumnDirective: {}",
+                            e
+                        ))
+                    })
+            }
+        }
     }
 }
 
@@ -913,10 +1099,15 @@ pub struct AppConfig {
     pub record_batch_interval_ms: u64,
     pub record_batch_size: u32,
     pub internal_buffer_size: u32,
+    /// Bytes a sink or transform batch may hold once view and dictionary values
+    /// are copied out; a batch flushes at this size even below its `batch_size`.
+    /// Override with `STREAMLING__MAX_BATCH_BYTES`.
+    pub max_batch_bytes: u32,
     // Note: only used for integration tests
     // Some supported sinks will stop polling after this many records have been processed
     pub num_records_before_stop: Option<u64>,
     pub checkpoint_interval_sec: u64,
+    pub checkpoint_timeout_sec: u64,
     #[serde(default)]
     pub enforce_primary_keys: bool,
     pub state_backend: StateBackendConfig,
@@ -1080,6 +1271,13 @@ impl AppConfig {
             .validate()
             .context("invalid state backend configuration")?;
         app_config.clickhouse_sink.parsed_batch_flush_interval()?;
+        // Arrow `Utf8`/`Binary`/`List` offsets are `i32`: a larger merged batch overflows them.
+        anyhow::ensure!(
+            (1..i32::MAX as u32).contains(&app_config.max_batch_bytes),
+            "max_batch_bytes must be between 1 and {}, got {}",
+            i32::MAX - 1,
+            app_config.max_batch_bytes
+        );
         Ok(app_config.apply_env_overrides())
     }
 
@@ -1368,6 +1566,135 @@ mod tests {
         assert_eq!(config.clickhouse_sink.batch_flush_interval, "500ms");
     }
 
+    #[test]
+    fn plugin_config_debug_shows_option_names_but_not_values() {
+        let config = PluginConfig {
+            path: None,
+            manifest: None,
+            cache_dir: None,
+            auto_install: false,
+            allowed_sources: None,
+            registry: None,
+            channel_capacity: 50,
+            preprocessor_ids: vec!["enricher".to_string()],
+            preprocessor_options: HashMap::from([(
+                "enricher".to_string(),
+                HashMap::from([("api_key".to_string(), "preprocessor-secret".to_string())]),
+            )]),
+            side_output_ids: vec!["dlq".to_string()],
+            side_output_options: HashMap::from([(
+                "dlq".to_string(),
+                HashMap::from([("password".to_string(), "side-output-secret".to_string())]),
+            )]),
+        };
+
+        let logged = format!("{config:?}");
+
+        for secret in ["preprocessor-secret", "side-output-secret"] {
+            assert!(!logged.contains(secret), "{secret} leaked: {logged}");
+        }
+        for name in ["enricher", "api_key", "dlq", "password"] {
+            assert!(logged.contains(name), "{name} missing: {logged}");
+        }
+    }
+
+    /// Preprocessor options are documented as settable per preprocessor id via
+    /// env vars; the id and key segments must arrive lowercased and intact.
+    #[test]
+    fn preprocessor_options_are_env_overridable() {
+        let _guard = env_guard();
+
+        const NAME: &str = "STREAMLING__PLUGIN__PREPROCESSOR_OPTIONS__SUBGRAPH_ENTITY_PREPROCESSOR__TOPOLOGY_RESPONSE_TIMEOUT_SECS";
+        let previous = std::env::var(NAME).ok();
+
+        // SAFETY: we hold ENV_LOCK, serializing all env-var mutation in this test module.
+        unsafe {
+            std::env::set_var(NAME, "600");
+        }
+
+        let result = std::panic::catch_unwind(|| {
+            AppConfig::load().expect("embedded defaults plus env overrides must load")
+        });
+
+        // SAFETY: see above.
+        unsafe {
+            match previous {
+                Some(v) => std::env::set_var(NAME, v),
+                None => std::env::remove_var(NAME),
+            }
+        }
+
+        let config = result.expect("test body panicked");
+        assert_eq!(
+            config
+                .plugin
+                .preprocessor_options
+                .get("subgraph_entity_preprocessor")
+                .and_then(|options| options.get("topology_response_timeout_secs")),
+            Some(&"600".to_string())
+        );
+    }
+
+    #[test]
+    fn external_http_handler_private_destination_guard_defaults_off() {
+        let config = base_app_config();
+        assert!(!config.external_http_handler.block_private_destinations);
+        assert!(
+            config
+                .external_http_handler
+                .allowed_private_hosts
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn external_http_handler_private_destination_guard_env_overridable() {
+        let _guard = env_guard();
+
+        let vars = [
+            (
+                "STREAMLING__EXTERNAL_HTTP_HANDLER__BLOCK_PRIVATE_DESTINATIONS",
+                "true",
+            ),
+            (
+                "STREAMLING__EXTERNAL_HTTP_HANDLER__ALLOWED_PRIVATE_HOSTS",
+                "a.internal, b.internal",
+            ),
+        ];
+        let previous: Vec<_> = vars
+            .iter()
+            .map(|(name, _)| (*name, std::env::var(name).ok()))
+            .collect();
+
+        // SAFETY: we hold ENV_LOCK, serializing all env-var mutation in this test module.
+        unsafe {
+            for (name, value) in vars {
+                std::env::set_var(name, value);
+            }
+        }
+
+        let result = std::panic::catch_unwind(|| {
+            AppConfig::load().expect("embedded defaults plus env overrides must load")
+        });
+
+        // SAFETY: see above.
+        unsafe {
+            for (name, value) in previous {
+                match value {
+                    Some(v) => std::env::set_var(name, v),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+
+        let config = result.expect("test body panicked");
+        assert!(config.external_http_handler.block_private_destinations);
+        assert_eq!(
+            config.external_http_handler.allowed_private_hosts,
+            vec!["a.internal", "b.internal"]
+        );
+    }
+
     /// A typo in the interval env var must fail startup, not survive until the
     /// first ClickHouse sink is planned (which for a job-mode backfill can be
     /// minutes of source setup later).
@@ -1399,6 +1726,39 @@ mod tests {
         let rendered = format!("{err:#}");
         assert!(
             rendered.contains("batch_flush_interval") && rendered.contains("1 fortnight"),
+            "the error must name the field and the offending value, got: {rendered}"
+        );
+    }
+
+    /// Above `i32::MAX` a merged batch overflows Arrow's i32 offsets at flush.
+    #[test]
+    fn rejects_max_batch_bytes_past_i32_offsets_at_load() {
+        let _guard = env_guard();
+
+        let name = "STREAMLING__MAX_BATCH_BYTES";
+        let previous = std::env::var(name).ok();
+
+        // SAFETY: we hold ENV_LOCK, serializing all env-var mutation in this test module.
+        unsafe {
+            std::env::set_var(name, "2147483648");
+        }
+
+        let result = std::panic::catch_unwind(AppConfig::load);
+
+        // SAFETY: see above.
+        unsafe {
+            match previous {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
+
+        let err = result
+            .expect("test body panicked")
+            .expect_err("a max_batch_bytes past i32::MAX must fail the load");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("max_batch_bytes") && rendered.contains("2147483648"),
             "the error must name the field and the offending value, got: {rendered}"
         );
     }
@@ -1516,6 +1876,89 @@ mod tests {
         assert!(plugin.preprocessor_ids.is_empty());
     }
 
+    #[test]
+    fn deserialize_optional_string_list_distinguishes_unset_empty_and_populated() {
+        let omitted: PluginConfig = serde_yaml::from_str("{}\n").unwrap();
+        assert_eq!(omitted.allowed_sources, None);
+
+        let null_val: PluginConfig = serde_yaml::from_str("allowed_sources: null\n").unwrap();
+        assert_eq!(null_val.allowed_sources, None);
+
+        let empty_list: PluginConfig = serde_yaml::from_str("allowed_sources: []\n").unwrap();
+        assert_eq!(empty_list.allowed_sources, Some(Vec::new()));
+
+        let empty_str: PluginConfig = serde_yaml::from_str("allowed_sources: \"\"\n").unwrap();
+        assert_eq!(empty_str.allowed_sources, Some(Vec::new()));
+
+        let comma_str: PluginConfig =
+            serde_yaml::from_str("allowed_sources: \"@streamling/*, @acme/foo\"\n").unwrap();
+        assert_eq!(
+            comma_str.allowed_sources,
+            Some(vec!["@streamling/*".to_string(), "@acme/foo".to_string()])
+        );
+
+        let yaml_list: PluginConfig =
+            serde_yaml::from_str("allowed_sources:\n  - \"@streamling/*\"\n  - \"foo\"\n").unwrap();
+        assert_eq!(
+            yaml_list.allowed_sources,
+            Some(vec!["@streamling/*".to_string(), "foo".to_string()])
+        );
+    }
+
+    #[test]
+    fn plugin_manifest_fields_are_env_overridable() {
+        let _guard = env_guard();
+
+        let vars = [
+            ("STREAMLING__PLUGIN__MANIFEST", "./custom-plugins.yaml"),
+            ("STREAMLING__PLUGIN__CACHE_DIR", "/var/cache/plugins"),
+            ("STREAMLING__PLUGIN__AUTO_INSTALL", "true"),
+            ("STREAMLING__PLUGIN__ALLOWED_SOURCES", ""),
+            ("STREAMLING__PLUGIN__REGISTRY", "https://npm.example.org"),
+        ];
+        let previous: Vec<_> = vars
+            .iter()
+            .map(|(k, _)| (*k, std::env::var(k).ok()))
+            .collect();
+
+        // SAFETY: we hold ENV_LOCK, serializing all env-var mutation in this test module.
+        unsafe {
+            for (k, v) in vars {
+                std::env::set_var(k, v);
+            }
+        }
+
+        let result = std::panic::catch_unwind(|| {
+            AppConfig::load().expect("embedded defaults plus env overrides must load")
+        });
+
+        // SAFETY: see above.
+        unsafe {
+            for (k, prev) in previous {
+                match prev {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+
+        let config = result.expect("test body panicked");
+        assert_eq!(
+            config.plugin.manifest.as_deref(),
+            Some("./custom-plugins.yaml")
+        );
+        assert_eq!(
+            config.plugin.cache_dir.as_deref(),
+            Some("/var/cache/plugins")
+        );
+        assert!(config.plugin.auto_install);
+        assert_eq!(config.plugin.allowed_sources, Some(Vec::new()));
+        assert_eq!(
+            config.plugin.registry.as_deref(),
+            Some("https://npm.example.org")
+        );
+    }
+
     fn clickhouse_yaml(extra: &str) -> String {
         format!(
             r#"
@@ -1580,6 +2023,123 @@ password: ""
             err.to_string()
                 .contains("expected `none`, `gzip`, `zstd`, or `lz4`"),
             "unexpected error: {err}"
+        );
+    }
+
+    // ------- ColumnDirective YAML parsing -------
+
+    #[test]
+    fn parse_clickhouse_config_with_column_directives() {
+        let yaml = r#"
+url: http://localhost:8123
+database: analytics
+user: default
+password: ""
+columns:
+  - name: amount
+    coerce_to: string
+  - name: id
+"#;
+        let cfg: ClickHouseConfig = serde_yaml::from_str(yaml).unwrap();
+        let cols = cfg.columns.expect("columns parsed");
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[0].name, "amount");
+        assert_eq!(cols[0].coerce_to, Some(CoercionTarget::String));
+        assert!(cols[0].coerces_to_string());
+        assert_eq!(cols[1].name, "id");
+        assert_eq!(cols[1].coerce_to, None);
+        assert!(!cols[1].coerces_to_string());
+    }
+
+    #[test]
+    fn parse_clickhouse_columns_from_json_string() {
+        // Env-var shape: a JSON-encoded list-of-directives string.
+        // Mirrors `STREAMLING__CLICKHOUSE_SINK__COLUMNS='[...]'`.
+        let yaml = r#"
+url: http://localhost:8123
+database: analytics
+user: default
+password: ""
+columns: '[{"name":"amount","coerce_to":"string"},{"name":"id"}]'
+"#;
+        let cfg: ClickHouseConfig = serde_yaml::from_str(yaml).unwrap();
+        let cols = cfg.columns.expect("columns parsed from JSON string");
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[0].name, "amount");
+        assert!(cols[0].coerces_to_string());
+        assert_eq!(cols[1].name, "id");
+        assert!(!cols[1].coerces_to_string());
+    }
+
+    #[test]
+    fn parse_clickhouse_columns_empty_string_is_none() {
+        let yaml = r#"
+url: http://localhost:8123
+database: analytics
+user: default
+password: ""
+columns: ""
+"#;
+        let cfg: ClickHouseConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(cfg.columns.is_none());
+    }
+
+    #[test]
+    fn parse_clickhouse_columns_invalid_json_fails() {
+        let yaml = r#"
+url: http://localhost:8123
+database: analytics
+user: default
+password: ""
+columns: "not json"
+"#;
+        let err = serde_yaml::from_str::<ClickHouseConfig>(yaml).unwrap_err();
+        assert!(
+            err.to_string().contains("JSON"),
+            "error should mention JSON parsing: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn parse_clickhouse_config_without_columns_is_optional() {
+        let yaml = r#"
+url: http://localhost:8123
+database: analytics
+user: default
+password: ""
+"#;
+        let cfg: ClickHouseConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(cfg.columns.is_none());
+    }
+
+    #[test]
+    fn column_directive_rejects_unknown_keys() {
+        // CONN-002 in AGENTS.md: sink configs use deny_unknown_fields so
+        // typos surface at config load.
+        let yaml = r#"
+name: amount
+coerce_to: string
+extra_typo: oops
+"#;
+        let err = serde_yaml::from_str::<ColumnDirective>(yaml).unwrap_err();
+        assert!(format!("{}", err).contains("extra_typo"));
+    }
+
+    #[test]
+    fn column_directive_rejects_unknown_coerce_to_value() {
+        let yaml = r#"
+name: amount
+coerce_to: bigint_truncated
+"#;
+        // `bigint_truncated` is not in the CoercionTarget enum (only
+        // `string` exists). The parser should reject it.
+        let err = serde_yaml::from_str::<ColumnDirective>(yaml).unwrap_err();
+        assert!(
+            format!("{}", err).contains("bigint_truncated")
+                || format!("{}", err).contains("variant"),
+            "expected error to mention the rejected variant; got: {}",
+            err,
         );
     }
 
@@ -1702,6 +2262,7 @@ password: ""
         // Overridden key wins; unspecified keys still come from the embedded baseline.
         assert_eq!(config.application_id, "from_file");
         assert_eq!(config.checkpoint_interval_sec, 5);
+        assert_eq!(config.checkpoint_timeout_sec, 300);
     }
 
     /// Environment variables win over both the external file and the embedded baseline
@@ -1770,5 +2331,23 @@ password: ""
             config.client_statement_timeout(),
             Some(std::time::Duration::from_secs(u64::MAX))
         );
+    }
+
+    #[test]
+    fn column_directive_find_by_name() {
+        let directives = vec![
+            ColumnDirective {
+                name: "amount".to_string(),
+                coerce_to: Some(CoercionTarget::String),
+            },
+            ColumnDirective {
+                name: "id".to_string(),
+                coerce_to: None,
+            },
+        ];
+        assert!(ColumnDirective::find(Some(&directives), "amount").is_some());
+        assert!(ColumnDirective::find(Some(&directives), "id").is_some());
+        assert!(ColumnDirective::find(Some(&directives), "missing").is_none());
+        assert!(ColumnDirective::find(None, "amount").is_none());
     }
 }

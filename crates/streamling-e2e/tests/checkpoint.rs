@@ -6,6 +6,7 @@
 //! Ported from crates/streamling/tests/pipeline_checkpoint_test.rs
 
 use serde::Serialize;
+use streamling_e2e::resources::ExternalHandlerResource;
 use streamling_e2e::{init_tracing, PipelineOpts, TestContext, TestContextOptions};
 
 // ============================================================================
@@ -151,6 +152,129 @@ sinks:
     assert!(
         checkpoint_count > 0,
         "At least one checkpoint should complete while the unnest yields no rows, got {}",
+        checkpoint_count
+    );
+}
+
+/// Checkpoints must still commit when every Marker reaches the sink after the
+/// checkpoint timeout.
+///
+/// Each handler request takes 3s and at least one batch is always queued ahead
+/// of a Marker, so every Marker reaches the sink more than 3s after its epoch
+/// starts. With a 1s timeout (swept every 1s) every epoch is `TimedOut` before
+/// its ack arrives. The late ack must still finalize the epoch and persist
+/// source state; if late acks were dropped, the state table would stay empty.
+///
+/// There is enough backlog (50 records, ~150s of handler time) that no Marker
+/// ever overtakes the queue before the harness timeout kills the run, so the
+/// terminal checkpoint never runs.
+#[tokio::test]
+async fn test_checkpoint_commits_late_acks_from_slow_handler() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new())
+        .await
+        .expect("Failed to create test context");
+    let handler = ExternalHandlerResource::new()
+        .await
+        .expect("Failed to start handler server");
+    handler.set_delay(std::time::Duration::from_secs(3));
+
+    ctx.kafka
+        .register_schema(MARKER_TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+
+    let records: Vec<MarkerTestRecord> = (1..=50)
+        .map(|i| MarkerTestRecord {
+            id: i,
+            value: format!("value_{}", i),
+        })
+        .collect();
+    ctx.kafka
+        .produce_avro_records(&records)
+        .await
+        .expect("Failed to produce records");
+
+    let state_table = format!("slow_handler_state_{}", ctx.test_id.replace("-", "_"));
+    let application_id = format!("slow_handler_test_{}", ctx.test_id);
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms:
+  slow_handler:
+    type: handler
+    from: kafka_source
+    url: {handler_url}
+    one_row_per_request: false
+    payload_version: 0
+    primary_key: id
+
+sinks:
+  print_sink:
+    type: print
+    from: slow_handler
+"#,
+        topic = ctx.kafka_topic,
+        handler_url = handler.passthrough_handler_url(),
+    );
+
+    let run_result = ctx
+        .run_pipeline_with_opts(
+            &pipeline,
+            PipelineOpts::new()
+                .timeout(std::time::Duration::from_secs(30))
+                .env("STREAMLING__APPLICATION_ID", &application_id)
+                .env("STREAMLING__STATE_BACKEND__BACKEND_TYPE", "Postgres")
+                .env(
+                    "STREAMLING__STATE_BACKEND__POSTGRES__HOST",
+                    &ctx.postgres.host,
+                )
+                .env(
+                    "STREAMLING__STATE_BACKEND__POSTGRES__PORT",
+                    ctx.postgres.port.to_string(),
+                )
+                .env("STREAMLING__STATE_BACKEND__POSTGRES__USER", "postgres")
+                .env("STREAMLING__STATE_BACKEND__POSTGRES__PASSWORD", "postgres")
+                .env("STREAMLING__STATE_BACKEND__POSTGRES__DB", &ctx.pg_database)
+                .env("STREAMLING__STATE_BACKEND__POSTGRES__SSLMODE", "disable")
+                .env(
+                    "STREAMLING__STATE_BACKEND__POSTGRES__STATE_TABLE_NAME",
+                    &state_table,
+                )
+                .env("STREAMLING__CHECKPOINT_INTERVAL_SEC", "1")
+                .env("STREAMLING__CHECKPOINT_TIMEOUT_SEC", "1")
+                .env("STREAMLING__RECORD_BATCH_SIZE", "1")
+                .env("STREAMLING__INTERNAL_BUFFER_SIZE", "1")
+                .env("STREAMLING__EXTERNAL_HTTP_HANDLER__BUFFER_SIZE", "1"),
+        )
+        .await;
+    tracing::info!("Pipeline run ended: {:?}", run_result.is_ok());
+
+    assert!(
+        handler.request_count() < records.len(),
+        "the backlog must outlast the run, else a Marker could reach the sink in time"
+    );
+
+    let checkpoint_count = ctx
+        .postgres
+        .count(&format!(
+            "SELECT COUNT(*) FROM streamling.\"{}\"",
+            state_table
+        ))
+        .await
+        .expect("Failed to query checkpoint state table");
+
+    assert!(
+        checkpoint_count > 0,
+        "Late acks for timed-out epochs should commit checkpoints, got {}",
         checkpoint_count
     );
 }

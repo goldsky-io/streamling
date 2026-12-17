@@ -1,0 +1,170 @@
+# expected	before	check	filter
+a	=	sql	id = 'a'
+a,c	=	sql	id IN ('a', 'c')
+b,d,e,f	=	sql	id NOT IN ('a', 'c')
+a,c,d,e,f	=	sql	id <> 'b'
+c	=	sql	_gs_op = 'd'
+a,b,d,e,f	=	sql	_gs_op != 'd'
+a,d,e	=	sql	_gs_op IN ('c', 'r')
+b,f	=	sql	_gs_op = 'u' AND block_number > 100
+a	=	sql	name = 'Alpha'
+b	=	sql	name IS NULL
+a,c,d,e,f	=	sql	name IS NOT NULL
+e	=	sql	name = ''
+a,c,d,f	=	sql	name <> ''
+a	=	sql	name LIKE 'A%'
+e,f	=	sql	name NOT LIKE '%a'
+a,c,d,f	=	sql	name ILIKE '%A%'
+f	=	sql	name LIKE 'delta\_%'
+c	=	sql	name LIKE '_eta'
+d	=	sql	upper(name) = 'GAMMA'
+d	=	sql	lower(name) LIKE 'g%'
+a,d,f	=	sql	length(name) > 4
+c	=	sql	char_length(name) = 4
+f	=	sql	starts_with(name, 'del')
+a,c,d	=	sql	ends_with(name, 'a')
+c	=	sql	substr(name, 1, 1) = 'b'
+e	=	sql	trim(name) = ''
+c	=	sql	concat(name, '!') = 'beta!'
+a	=	sql	name || '?' = 'Alpha?'
+b	runtime-error	sql	coalesce(name, 'none') = 'none'
+b	runtime-error	sql	nvl(name, 'x') = 'x'
+b	runtime-error	sql	nvl2(name, 1, 0) = 0
+b	runtime-error	sql	ifnull(name, 'z') = 'z'
+b,e	=	sql	nullif(name, '') IS NULL
+a,c,d,f	=	sql	address ~ '^0x[0-9a-f]+$'
+a,b,f	=	sql	address ~* '^0XABC'
+e	=	sql	address !~ '^0x'
+c,d	=	sql	address !~* 'ABC'
+a,f	=	sql	regexp_like(address, '^0xab')
+a,b,e,f	=	sql	regexp_like(address, 'abc', 'i')
+d	=	sql	regexp_match(address, '[0-9]{6}') IS NOT NULL
+a	=	sql	regexp_replace(address, '^0x', '') = 'abc123'
+-	=	sql	address SIMILAR TO '0x%'
+b	=	sql	lower(address) = '0xabc456'
+d,e	=	sql	address IN ('abc', '0x000000')
+a,e	=	sql	json_value(payload, '$.type') = 'swap'
+e	=	sql	json_value(payload, '$.user.id') = 'u2'
+a,e	=	sql	CAST(json_value(payload, '$.amount') AS DOUBLE) > 1
+a,e	=	sql	json_exists(payload, '$.user')
+a,b,e,f	=	sql	is_json(payload)
+c,d	=	sql	NOT is_json(payload)
+b	=	sql	payload LIKE '%"type":"mint"%'
+d	=	sql	payload IS NULL
+a,c	=	sql	meta['chain'] = 'eth'
+b,d,e,f	=	sql	meta['block'] > 150
+d	=	sql	meta['chain'] IS NULL
+b,f	=	sql	get_field(meta, 'chain') = 'base'
+e	=	sql	meta.chain = 'arb'
+-	=	sql	meta IS NULL
+a,e	=	sql	array_has(tags, 'dex')
+b	=	sql	tags[1] = 'nft'
+c	=	sql	cardinality(tags) = 0
+a,e	=	sql	array_length(tags) > 1
+d	=	sql	tags IS NULL
+e,f	=	sql	array_has_any(tags, make_array('lp', 'bridge'))
+a,e	=	sql	array_contains(tags, 'swap')
+a,d	=	sql	"from" = '0x1'
+c	=	sql	"from" IS NULL
+b,e,f	=	sql	"from" IN ('0x2', '0x3')
+a,c,e	=	sql	"Mixed Case" > 0
+d	=	sql	"Mixed Case" IS NULL
+a,b,f	=	sql	"Mixed Case" BETWEEN -2 AND 1
+a	=	sql	"from" = '0x1' AND "Mixed Case" = 1
+c,d,e,f	=	sql	block_number > 250
+c,d	=	sql	block_number >= 300 AND block_number < 500
+b,c,d	=	sql	block_number BETWEEN 200 AND 400
+a,e,f	=	sql	block_number NOT BETWEEN 200 AND 400
+b,d	=	sql	block_number % 200 = 0
+a	=	sql	block_number + 1 = 101
+e,f	=	sql	block_number * 2 > 900
+a,b	=	sql	block_number - 100 IN (0, 100)
+f	=	sql	block_number = 9007199254740993
+f	=	sql	block_number > 9007199254740992
+d	=	sql	log_index IS NULL
+c,d,e,f	=	sql	log_index > 1 OR log_index IS NULL
+a,c,e	=	sql	log_index IN (0, 2, 4)
+a,f	=	sql	log_index = 0 OR log_index = 5
+c,d,e,f	=	sql	nonce > 1
+c	=	sql	nonce = 18446744073709551615
+a,b,d	=	sql	nonce < 4
+b,d,f	=	sql	gas_price > 1.5
+a,b,d,f	=	sql	gas_price >= 1.5
+e	=	sql	gas_price < 0
+c	=	sql	gas_price IS NULL
+d	=	sql	gas_price = 'NaN'::DOUBLE
+d,f	=	sql	gas_price > 1e19
+a	=	sql	TRY_CAST(gas_price AS INT) = 1
+a,b	=	sql	round(gas_price) = 2
+e	=	sql	abs(gas_price) = 0.5
+b,d,f	=	sql	amount > 1.5
+b	=	sql	amount = 2.5
+a,b	=	sql	amount BETWEEN 1 AND 3
+e	=	sql	amount < 0
+a,d	=	sql	amount IN (1, 3.99)
+-	=	sql	amount > 10000
+d,f	=	sql	amount * 2 > 7
+d,f	=	sql	CAST(amount AS DOUBLE) > 3.5
+d	=	lossy-cast	CAST(amount AS DECIMAL(10, 0)) = 4
+d	=	lossy-cast	CAST(amount AS DECIMAL(10, 1)) = 4.0
+d	=	lossy-cast	CAST(amount AS BIGINT) = 3
+b,d	=	lossy-cast	CAST(amount AS INT) IN (2, 3)
+d,f	=	sql	CAST(amount AS DECIMAL(38, 4)) > 2.5
+a	=	sql	TRY_CAST(amount AS DECIMAL(20, 2)) = 1
+b,d,f	runtime-error	sql	arrow_cast(amount, 'Float64') > 2
+a,c,d,f	=	sql	value > 0
+b	=	sql	value = 0
+a,c,f	=	sql	value >= 1000
+e	=	sql	value < 0
+d	=	sql	value = 2
+b,d	rejected	sql	value IN (0, 2)
+a,d	rejected	sql	value BETWEEN 1 AND 1000
+a,c,d,f	rejected	sql	value > 1.5
+a,c,f	=	sql	value * 2 > 4
+a,c,f	=	sql	value + 1 > 1000
+c,f	rejected	sql	CAST(value AS DECIMAL(78, 0)) > 1000
+c	rejected	sql	value > 115792089237316195423570985008687907853269984665640564039457584007913129639934
+a,d	rejected	sql	price > 1.5
+a	=	sql	price = 2
+b	=	sql	price IS NULL
+f	=	sql	price < 0
+a,c	rejected	sql	price BETWEEN 1.5 AND 2.5
+e	rejected	sql	price > 0 AND price < 0.001
+c,d	rejected	sql	price IN (1.5, 3)
+d	=	sql	CAST(price AS DOUBLE) > 2
+a,d,f	=	sql	is_active
+b,e	=	sql	NOT is_active
+a,d,f	=	sql	is_active IS TRUE
+b,c,e	=	sql	is_active IS NOT TRUE
+c	=	sql	is_active IS UNKNOWN
+a,d,f	=	sql	is_active = true AND _gs_op <> 'd'
+a,d,e,f	=	sql	is_active OR block_number > 400
+a,d	=	sql	__kafka_partition = 0
+b,c,e,f	=	sql	__kafka_partition IN (1, 2)
+d,e,f	=	sql	__kafka_offset > 12
+a,c,e	=	sql	__kafka_offset % 2 = 0
+b,d,e	=	sql	__kafka_timestamp > '2023-01-01T00:00:00'
+a,b,c,e,f	=	sql	__kafka_timestamp < now()
+d	=	sql	__kafka_timestamp > now() - INTERVAL '1 day'
+a,f	=	sql	__kafka_timestamp BETWEEN '2020-01-01' AND '2021-01-01'
+c	=	sql	__kafka_timestamp < CAST('1970-01-02' AS TIMESTAMP)
+b,e	=	sql	date_part('year', __kafka_timestamp) = 2023
+d	=	sql	extract(year FROM __kafka_timestamp) >= 2100
+a	=	sql	date_trunc('day', __kafka_timestamp) = TIMESTAMP '2020-01-01'
+d,e,f	=	sql	CASE WHEN block_number > 300 THEN 'high' ELSE 'low' END = 'high'
+a,b,d,e,f	=	sql	CASE _gs_op WHEN 'd' THEN false ELSE true END
+a,d,f	=	sql	CASE WHEN name IS NULL THEN 0 ELSE length(name) END > 4
+b,e	=	sql	(block_number > 100 AND _gs_op = 'c') OR name IS NULL
+a,b,c,d,f	=	sql	NOT (block_number > 100 AND _gs_op = 'c')
+a	=	sql	(id = 'a' OR id = 'b') AND NOT (name IS NULL)
+a,b,c,d,e,f	=	sql	true
+-	=	sql	false
+a,b,c,d,e,f	=	sql	1 = 1
+-	non-boolean	sql	NULL
+a	=	sql	id = 'a' -- trailing comment
+b,c,d,e,f	=	alias	block_number > 100 AS late
+rejected	=	-	unknown_column > 0
+rejected	=	-	block_number >
+rejected	=	-	EXISTS (SELECT 1)
+rejected	=	-	block_number > 0) OR (true
+rejected	=	-	sum(block_number) > 0

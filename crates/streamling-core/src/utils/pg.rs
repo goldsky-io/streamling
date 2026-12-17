@@ -1,6 +1,11 @@
 use crate::data::COLUMN_NAME_OP;
 use crate::error::{Result, ResultExt, StreamlingError};
-use crate::types::{i256::I256Type, u256::U256Type};
+use crate::types::decimal_arb::DecimalArbType;
+use crate::types::decimal_arb_legacy::{LEGACY_WIDE_INT_PRECISION, legacy_wide_int_kind};
+// The U256/I256 imports are gone; wide-int values flow through
+// decimal_arb. Postgres NUMERIC(78, 0) source columns
+// are auto-promoted to decimal_arb(78, 0) + native_int_kind=u256 in
+// `postgres_type_to_arrow_field` above.
 use crate::utils::parse_primary_key_columns;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use sqlx::Executor;
@@ -166,17 +171,58 @@ pub struct PostgresTypeInfo {
     pub string_cast_sql: Option<String>,
 }
 
+/// Postgres sink options that change how an Arrow type maps to a column.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PgTypeOptions {
+    /// `compact_decimals`: `decimal_arb`, `Decimal128` and `Decimal256` map to
+    /// unconstrained `NUMERIC`, as a declared scale would pad every value back
+    /// to it.
+    pub compact_decimals: bool,
+    /// `native_arrays`: a list of scalars maps to a Postgres array, not `JSONB`.
+    pub native_arrays: bool,
+}
+
 /// Get PostgreSQL type information for an Arrow field
 /// This is the single source of truth for Arrow → PostgreSQL type mapping
-pub fn get_postgres_type_info(field: &Field) -> PostgresTypeInfo {
-    // Check for U256/I256 types that become NUMERIC(78,0)
-    if matches!(field.data_type(), DataType::FixedSizeBinary(32))
-        && (U256Type::is_u256_metadata(field.metadata())
-            || I256Type::is_i256_metadata(field.metadata()))
+pub fn get_postgres_type_info(field: &Field, options: PgTypeOptions) -> PostgresTypeInfo {
+    if options.native_arrays
+        && let Some(info) = native_array_type_info(field)
+    {
+        return info;
+    }
+    // A declared scale would pad every value back to it.
+    if options.compact_decimals
+        && (DecimalArbType::precision_scale_from_field(field).is_some()
+            || matches!(
+                field.data_type(),
+                DataType::Decimal128(..) | DataType::Decimal256(..)
+            ))
     {
         return PostgresTypeInfo {
-            column_type: "NUMERIC(78,0)".to_string(),
-            string_cast_sql: Some("numeric(78,0)".to_string()),
+            column_type: "NUMERIC".to_string(),
+            string_cast_sql: Some("numeric".to_string()),
+        };
+    }
+    // decimal_arb fields with the
+    // `streamling.decimal_arb` extension metadata route to
+    // `NUMERIC(p, s)`. Pre-checked before the LargeBinary catch-all so
+    // wide-integer columns don't fall through to BYTEA.
+    if let Some((precision, scale)) = DecimalArbType::precision_scale_from_field(field) {
+        return PostgresTypeInfo {
+            column_type: format!("NUMERIC({}, {})", precision, scale),
+            string_cast_sql: Some(format!("numeric({},{})", precision, scale)),
+        };
+    }
+    // A retired `streamling.u256` / `streamling.i256` column from a plugin
+    // source: `build_projection_for_postgres` upgrades it to decimal_arb(78, 0)
+    // text, so it is a NUMERIC like any other wide integer — not the BYTEA the
+    // generic FixedSizeBinary arm below would pick. Without this arm the DDL
+    // pass (which runs over the pre-projection schema) writes BYTEA while the
+    // insert path casts to numeric(78,0), and every insert fails 42804.
+    if legacy_wide_int_kind(field).is_some() {
+        return PostgresTypeInfo {
+            column_type: format!("NUMERIC({}, 0)", LEGACY_WIDE_INT_PRECISION),
+            string_cast_sql: Some(format!("numeric({},0)", LEGACY_WIDE_INT_PRECISION)),
         };
     }
 
@@ -291,13 +337,139 @@ pub fn get_postgres_type_info(field: &Field) -> PostgresTypeInfo {
     }
 }
 
-/// Convert Arrow Field to PostgreSQL type string
-pub fn arrow_field_to_postgres_type(field: &Field) -> String {
-    get_postgres_type_info(field).column_type
+/// The element field of a `List`, `LargeList` or `FixedSizeList` field.
+fn list_element(data_type: &DataType) -> Option<&Field> {
+    match data_type {
+        DataType::List(element)
+        | DataType::LargeList(element)
+        | DataType::FixedSizeList(element, _) => Some(element),
+        _ => None,
+    }
 }
 
-/// Convert PostgreSQL type string to Arrow DataType
-/// This is the inverse of `get_postgres_type_info` for type override scenarios
+/// The Postgres array type of a one-dimensional list of scalars, as Mirror
+/// creates it: `ARRAY<T>` → `<pg type of T>[]`, with the element mapped like a
+/// top-level column of that type, except that a decimal element is plain
+/// `NUMERIC` (Mirror's `numeric[]`), as a declared scale would pad the trimmed
+/// element text back to it, and every binary element is `BYTEA`. `None` for
+/// any other field: a list of structs or maps stays `JSONB`, and
+/// [`validate_native_arrays`] rejects the rest.
+pub fn native_array_type_info(field: &Field) -> Option<PostgresTypeInfo> {
+    let element = list_element(field.data_type())?;
+    let element_type = match element.data_type() {
+        DataType::Struct(_) | DataType::Map(_, _) => return None,
+        data_type if list_element(data_type).is_some() => return None,
+        DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView
+        | DataType::FixedSizeBinary(_)
+            if DecimalArbType::precision_scale_from_field(element).is_none() =>
+        {
+            "BYTEA".to_string()
+        }
+        _ => {
+            get_postgres_type_info(
+                element,
+                PgTypeOptions {
+                    compact_decimals: true,
+                    native_arrays: false,
+                },
+            )
+            .column_type
+        }
+    };
+    let column_type = format!("{element_type}[]");
+    Some(PostgresTypeInfo {
+        string_cast_sql: Some(column_type.to_lowercase()),
+        column_type,
+    })
+}
+
+/// Lists `native_arrays` cannot write fail at plan time, not at write time:
+/// - a list of lists of scalars, as Postgres rejects a ragged or null-inner
+///   multidimensional literal and the sink would retry forever (a list of
+///   lists of structs or maps stays `JSONB`);
+/// - a list of retired `streamling.u256` / `streamling.i256` elements, which
+///   only a scalar column upgrades to `decimal_arb`.
+pub fn validate_native_arrays(schema: &Schema, sink_name: &str) -> Result<()> {
+    for field in schema.fields() {
+        let Some(element) = list_element(field.data_type()) else {
+            continue;
+        };
+        let mut leaf = element;
+        while let Some(inner) = list_element(leaf.data_type()) {
+            leaf = inner;
+        }
+        let problem = if legacy_wide_int_kind(element).is_some() {
+            "a list of retired u256/i256 values"
+        } else if !std::ptr::eq(leaf, element)
+            && !matches!(leaf.data_type(), DataType::Struct(_) | DataType::Map(_, _))
+        {
+            "a list of lists"
+        } else {
+            continue;
+        };
+        return Err(StreamlingError::user(format!(
+            "postgres sink '{sink_name}': column '{}' is {problem}, which native_arrays \
+             does not support; only one-dimensional lists of scalars, structs or maps \
+             are written",
+            field.name()
+        )));
+    }
+    Ok(())
+}
+
+/// Convert Arrow Field to PostgreSQL type string
+pub fn arrow_field_to_postgres_type(field: &Field) -> String {
+    get_postgres_type_info(field, PgTypeOptions::default()).column_type
+}
+
+/// Parse the precision and scale out of a parameterised PostgreSQL `NUMERIC(p, s)`
+/// or `DECIMAL(p, s)` type string. Returns `(precision, scale)` where `precision`
+/// is `u32` to accommodate the full `decimal_arb` range.
+fn parse_numeric_params(pg_type_lower: &str, pg_type: &str) -> Result<(u32, i32)> {
+    let params_start = pg_type_lower.find('(').ok_or_else(|| {
+        StreamlingError::user(format!(
+            "invalid PostgreSQL type '{}': missing opening parenthesis",
+            pg_type
+        ))
+    })?;
+    let params_end = pg_type_lower.rfind(')').ok_or_else(|| {
+        StreamlingError::user(format!(
+            "invalid PostgreSQL type '{}': missing closing parenthesis",
+            pg_type
+        ))
+    })?;
+    let params_str = &pg_type_lower[params_start + 1..params_end];
+    let parts: Vec<&str> = params_str.split(',').collect();
+
+    let precision = parts[0].trim().parse::<u32>().map_err(|_| {
+        StreamlingError::user(format!(
+            "invalid precision in PostgreSQL type '{}'",
+            pg_type
+        ))
+    })?;
+    let scale = if parts.len() > 1 {
+        parts[1].trim().parse::<i32>().map_err(|_| {
+            StreamlingError::user(format!("invalid scale in PostgreSQL type '{}'", pg_type))
+        })?
+    } else {
+        0
+    };
+    Ok((precision, scale))
+}
+
+/// Convert PostgreSQL type string to Arrow `DataType`.
+///
+/// Routing for `NUMERIC(p, s)` / `DECIMAL(p, s)`:
+/// - `p ≤ 38`            → `Decimal128(p, s)`
+/// - `38 < p ≤ 76`       → `Decimal256(p, s)`
+/// - `p > 76`            → `LargeBinary` (the storage type for `streamling.decimal_arb`)
+///
+/// The `LargeBinary` variant carries no per-`Field` extension metadata; if you
+/// need a complete `Field` with `decimal_arb` metadata attached, call
+/// [`postgres_type_to_arrow_field`] instead. Without that metadata downstream
+/// consumers will see the column as plain bytes, not a numeric value.
 pub fn postgres_type_to_arrow_type(pg_type: &str) -> Result<DataType> {
     let pg_type_lower = pg_type.to_lowercase();
     let base_type = pg_type_lower
@@ -323,35 +495,28 @@ pub fn postgres_type_to_arrow_type(pg_type: &str) -> Result<DataType> {
         "jsonb" | "json" => Ok(DataType::Utf8),
         "numeric" | "decimal" => {
             if pg_type_lower.contains('(') {
-                let params_start = pg_type_lower.find('(').unwrap();
-                let params_end = pg_type_lower.rfind(')').ok_or_else(|| {
+                let (precision, scale) = parse_numeric_params(&pg_type_lower, pg_type)?;
+                if precision > 76 {
+                    // Storage type only — caller must attach extension metadata
+                    // via `postgres_type_to_arrow_field` to make this a full
+                    // `decimal_arb` field.
+                    return Ok(DecimalArbType::new());
+                }
+                // Postgres allows any scale in [-1000, 1000]; Arrow decimals
+                // carry it as i8. `scale as i8` turned NUMERIC(76, 500) into
+                // Decimal256(76, -12) and corrupted every value.
+                let scale = i8::try_from(scale).map_err(|_| {
                     StreamlingError::user(format!(
-                        "invalid PostgreSQL type '{}': missing closing parenthesis",
-                        pg_type
+                        "unsupported PostgreSQL type '{}': scale {} is outside the range Arrow \
+                         decimals support (-128..=127)",
+                        pg_type, scale
                     ))
                 })?;
-                let params_str = &pg_type_lower[params_start + 1..params_end];
-                let parts: Vec<&str> = params_str.split(',').collect();
-
-                let precision = parts[0].trim().parse::<u8>().map_err(|_| {
-                    StreamlingError::user(format!(
-                        "invalid precision in PostgreSQL type '{}'",
-                        pg_type
-                    ))
-                })?;
-
-                let scale = if parts.len() > 1 {
-                    parts[1].trim().parse::<i8>().map_err(|_| {
-                        StreamlingError::user(format!(
-                            "invalid scale in PostgreSQL type '{}'",
-                            pg_type
-                        ))
-                    })?
+                if precision <= 38 {
+                    Ok(DataType::Decimal128(precision as u8, scale))
                 } else {
-                    0
-                };
-
-                Ok(DataType::Decimal128(precision, scale))
+                    Ok(DataType::Decimal256(precision as u8, scale))
+                }
             } else {
                 // Default precision and scale for NUMERIC without parameters
                 Ok(DataType::Decimal128(38, 9))
@@ -382,6 +547,50 @@ pub fn creation_race_lost(e: &sqlx::Error) -> bool {
         .is_some_and(|code| matches!(code.as_ref(), "23505" | "42P06" | "42P07" | "42710"))
 }
 
+/// Like [`postgres_type_to_arrow_type`] but returns a complete `Field` with
+/// the appropriate metadata attached. For `NUMERIC(p, s)` with `p > 76` this
+/// is the only path that produces a usable `decimal_arb` column — callers
+/// that just need a `DataType` will see `LargeBinary` without metadata,
+/// which is not a `decimal_arb` field per [`DecimalArbType::is_decimal_arb_field`].
+pub fn postgres_type_to_arrow_field(pg_type: &str, name: &str, nullable: bool) -> Result<Field> {
+    let pg_type_lower = pg_type.to_lowercase();
+    let base_type = pg_type_lower
+        .split('(')
+        .next()
+        .unwrap_or(&pg_type_lower)
+        .trim();
+
+    if (base_type == "numeric" || base_type == "decimal") && pg_type_lower.contains('(') {
+        let (precision, scale) = parse_numeric_params(&pg_type_lower, pg_type)?;
+        if precision > 76 {
+            if scale < 0 {
+                return Err(StreamlingError::user(format!(
+                    "decimal_arb does not support negative scale (PostgreSQL type '{}', scale {})",
+                    pg_type, scale,
+                )));
+            }
+            let field = DecimalArbType::field(name, precision, scale as u32, nullable)?;
+            // NUMERIC(78, 0) is the conventional unsigned
+            // 256-bit storage shape (Ethereum uint256 in blockchain data).
+            // Stamp the u256 hint so ClickHouse sinks downstream can emit
+            // UInt256 natively (preserving storage compactness on existing
+            // wide-int tables). Postgres NUMERIC has no native unsigned
+            // distinction, so there is no equivalent i256 path on this
+            // side.
+            if precision == 78 && scale == 0 {
+                return DecimalArbType::with_native_int_kind(
+                    field,
+                    crate::types::decimal_arb::NativeIntKind::U256,
+                );
+            }
+            return Ok(field);
+        }
+    }
+
+    let data_type = postgres_type_to_arrow_type(pg_type)?;
+    Ok(Field::new(name, data_type, nullable))
+}
+
 /// Create schema and table if they don't exist
 pub async fn create_schema_and_table_if_needed(
     pool: &PgPool,
@@ -391,6 +600,7 @@ pub async fn create_schema_and_table_if_needed(
     primary_key: Option<&String>,
     append_only_mode: bool,
     checkpoint_truncation: bool,
+    type_options: PgTypeOptions,
 ) -> Result<()> {
     // Create schema if needed
     let schema_sql = format!(r#"CREATE SCHEMA IF NOT EXISTS "{}""#, schema);
@@ -421,7 +631,7 @@ pub async fn create_schema_and_table_if_needed(
                 continue;
             }
         }
-        let col_type = arrow_field_to_postgres_type(f);
+        let col_type = get_postgres_type_info(f, type_options).column_type;
         cols.push(format!(r#""{}" {}"#, f.name(), col_type));
     }
 
@@ -553,15 +763,14 @@ pub async fn truncate_finalized_checkpoint_data(
     }
 }
 
-/// Override schema for PostgreSQL inserts: convert U256/I256 and nested types to Utf8
+/// Override schema for PostgreSQL inserts: convert nested types to Utf8
+/// (decimal_arb columns are handled separately via `build_projection_for_postgres`).
 pub fn override_schema_for_postgres_insert(source_schema: &SchemaRef) -> Schema {
     let fields: Vec<Field> = source_schema
         .fields()
         .iter()
         .map(|f| {
-            if U256Type::is_u256_field(f) || I256Type::is_i256_field(f) {
-                Field::new(f.name(), DataType::Utf8, f.is_nullable())
-            } else if matches!(
+            if matches!(
                 f.data_type(),
                 DataType::Struct(_)
                     | DataType::List(_)
@@ -577,6 +786,103 @@ pub fn override_schema_for_postgres_insert(source_schema: &SchemaRef) -> Schema 
         })
         .collect();
     Schema::new(fields)
+}
+
+/// Minimal fake PostgreSQL server: completes the startup handshake, then
+/// never responds to anything else while still reading (and ACKing) the
+/// client's bytes. This models a peer that died silently mid-connection —
+/// the client's write succeeds and its read waits forever, which is
+/// exactly the state that used to hang the sink with no logs.
+#[cfg(test)]
+pub(crate) async fn spawn_silent_postgres()
+-> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    let (addr, connections, _received) = spawn_silent_postgres_recording().await;
+    (addr, connections)
+}
+
+/// [`spawn_silent_postgres`], also returning every byte the server received
+/// after the startup handshake (e.g. session setup SQL from `after_connect`).
+#[cfg(test)]
+pub(crate) async fn spawn_silent_postgres_recording() -> (
+    std::net::SocketAddr,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<u8>>>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let connections = Arc::new(AtomicUsize::new(0));
+    let accepted = connections.clone();
+    let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorder = received.clone();
+
+    // Sanctioned: test-only fake server; dies with the test runtime.
+    #[allow(clippy::disallowed_methods)]
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            accepted.fetch_add(1, Ordering::SeqCst);
+            let recorder = recorder.clone();
+
+            #[allow(clippy::disallowed_methods)]
+            tokio::spawn(async move {
+                // Read the client's StartupMessage (length-prefixed, no type byte).
+                let mut len_buf = [0u8; 4];
+                if socket.read_exact(&mut len_buf).await.is_err() {
+                    return;
+                }
+                let len = (u32::from_be_bytes(len_buf) as usize).saturating_sub(4);
+                let mut body = vec![0u8; len];
+                if socket.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+
+                let mut reply: Vec<u8> = Vec::new();
+                // AuthenticationOk
+                reply.extend([b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
+                // ParameterStatus messages the client parses during connect
+                for (key, value) in [
+                    ("server_version", "14.0"),
+                    ("client_encoding", "UTF8"),
+                    ("DateStyle", "ISO, MDY"),
+                ] {
+                    let payload_len = 4 + key.len() + 1 + value.len() + 1;
+                    reply.push(b'S');
+                    reply.extend((payload_len as u32).to_be_bytes());
+                    reply.extend(key.as_bytes());
+                    reply.push(0);
+                    reply.extend(value.as_bytes());
+                    reply.push(0);
+                }
+                // BackendKeyData
+                reply.extend([b'K', 0, 0, 0, 12]);
+                reply.extend(1234u32.to_be_bytes());
+                reply.extend(5678u32.to_be_bytes());
+                // ReadyForQuery (idle)
+                reply.extend([b'Z', 0, 0, 0, 5, b'I']);
+                if socket.write_all(&reply).await.is_err() {
+                    return;
+                }
+
+                // Handshake complete. Play dead: keep draining client bytes
+                // so writes succeed, but never send another byte back.
+                let mut sink_buf = [0u8; 4096];
+                while let Ok(n @ 1..) = socket.read(&mut sink_buf).await {
+                    recorder
+                        .lock()
+                        .expect("recorder lock")
+                        .extend_from_slice(&sink_buf[..n]);
+                }
+            });
+        }
+    });
+
+    (addr, connections, received)
 }
 
 #[cfg(test)]
@@ -675,6 +981,29 @@ mod tests {
         );
     }
 
+    /// The DDL pass runs over the pre-projection schema, where a plugin's
+    /// retired `streamling.u256` column is still `FixedSizeBinary(32)`. It has
+    /// to agree with the insert path, which casts that column to
+    /// `numeric(78,0)`; BYTEA here means every insert fails with 42804.
+    #[test]
+    fn legacy_wide_int_is_numeric_not_bytea() {
+        for ext in ["streamling.u256", "streamling.i256"] {
+            let field = Field::new("balance", DataType::FixedSizeBinary(32), true).with_metadata(
+                std::collections::HashMap::from([(
+                    "ARROW:extension:name".to_string(),
+                    ext.to_string(),
+                )]),
+            );
+            let info = get_postgres_type_info(&field, PgTypeOptions::default());
+            assert_eq!(info.column_type, "NUMERIC(78, 0)", "{ext}");
+            assert_eq!(
+                info.string_cast_sql,
+                Some("numeric(78,0)".to_string()),
+                "{ext}"
+            );
+        }
+    }
+
     #[test]
     fn test_decimal_types() {
         assert_eq!(
@@ -738,16 +1067,243 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_u256_type() {
-        let field = Field::new("u256", U256Type::new(), false).with_metadata(U256Type::metadata());
-        assert_eq!(arrow_field_to_postgres_type(&field), "NUMERIC(78,0)");
+    fn list_of(element: Field) -> Field {
+        Field::new("c", DataType::List(Arc::new(element)), true)
+    }
+
+    fn native_arrays() -> PgTypeOptions {
+        PgTypeOptions {
+            compact_decimals: false,
+            native_arrays: true,
+        }
     }
 
     #[test]
-    fn test_i256_type() {
-        let field = Field::new("i256", I256Type::new(), false).with_metadata(I256Type::metadata());
-        assert_eq!(arrow_field_to_postgres_type(&field), "NUMERIC(78,0)");
+    fn native_arrays_map_scalar_lists_to_postgres_arrays() {
+        let cases = [
+            (DataType::Utf8, "TEXT[]", "text[]"),
+            (DataType::LargeUtf8, "TEXT[]", "text[]"),
+            (DataType::Int64, "BIGINT[]", "bigint[]"),
+            (DataType::Int32, "INTEGER[]", "integer[]"),
+            (DataType::Int16, "SMALLINT[]", "smallint[]"),
+            (DataType::Boolean, "BOOLEAN[]", "boolean[]"),
+            (DataType::Float32, "REAL[]", "real[]"),
+            (
+                DataType::Float64,
+                "DOUBLE PRECISION[]",
+                "double precision[]",
+            ),
+            (DataType::Binary, "BYTEA[]", "bytea[]"),
+            (DataType::Date32, "DATE[]", "date[]"),
+            (
+                DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+                "TIMESTAMP[]",
+                "timestamp[]",
+            ),
+            (DataType::Decimal128(10, 2), "NUMERIC[]", "numeric[]"),
+            (DataType::UInt64, "NUMERIC(20,0)[]", "numeric(20,0)[]"),
+        ];
+        for (element, column_type, cast) in cases {
+            let item = Field::new("item", element.clone(), true);
+            for field in [
+                list_of(item.clone()),
+                Field::new("c", DataType::LargeList(Arc::new(item.clone())), true),
+                Field::new("c", DataType::FixedSizeList(Arc::new(item), 2), true),
+            ] {
+                let info = get_postgres_type_info(&field, native_arrays());
+                assert_eq!(info.column_type, column_type, "{element:?}");
+                assert_eq!(info.string_cast_sql.as_deref(), Some(cast), "{element:?}");
+            }
+        }
+    }
+
+    /// Mirror creates a decimal array as plain `numeric[]`; a `numeric(p, s)[]`
+    /// cast would pad the trimmed element text back to the declared scale.
+    #[test]
+    fn native_arrays_map_every_decimal_element_to_plain_numeric() {
+        for element in [
+            Field::new("item", DataType::Decimal128(38, 18), true),
+            Field::new("item", DataType::Decimal256(76, 38), true),
+            DecimalArbType::field("item", 100, 18, true).unwrap(),
+        ] {
+            for compact_decimals in [false, true] {
+                let info = get_postgres_type_info(
+                    &list_of(element.clone()),
+                    PgTypeOptions {
+                        compact_decimals,
+                        native_arrays: true,
+                    },
+                );
+                assert_eq!(info.column_type, "NUMERIC[]", "{element:?}");
+                assert_eq!(info.string_cast_sql.as_deref(), Some("numeric[]"));
+            }
+        }
+    }
+
+    fn strukt_and_map() -> [DataType; 2] {
+        [
+            DataType::Struct(vec![Field::new("a", DataType::Int64, true)].into()),
+            DataType::Map(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(
+                        vec![
+                            Field::new("key", DataType::Utf8, false),
+                            Field::new("value", DataType::Utf8, true),
+                        ]
+                        .into(),
+                    ),
+                    false,
+                )),
+                false,
+            ),
+        ]
+    }
+
+    fn rejection(column: Field) -> String {
+        let schema = Schema::new(vec![Field::new("id", DataType::Int64, false), column]);
+        validate_native_arrays(&schema, "out")
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn native_arrays_reject_a_list_of_lists_of_scalars_naming_the_column() {
+        let inner = |data_type: DataType| Field::new("item", data_type, true);
+        let text = Arc::new(inner(DataType::Utf8));
+        for nested in [
+            DataType::List(text.clone()),
+            DataType::LargeList(text.clone()),
+            DataType::FixedSizeList(text.clone(), 2),
+            DataType::List(Arc::new(inner(DataType::List(text)))),
+        ] {
+            let err = rejection(Field::new(
+                "matrix",
+                DataType::List(Arc::new(inner(nested))),
+                true,
+            ));
+            assert!(err.contains("'matrix'") && err.contains("'out'"), "{err}");
+        }
+        let flat = Schema::new(vec![list_of(Field::new("item", DataType::Utf8, true))]);
+        assert!(validate_native_arrays(&flat, "out").is_ok());
+    }
+
+    /// Structs and maps stay `JSONB` however deep they sit in lists.
+    #[test]
+    fn native_arrays_keep_a_list_of_lists_of_structs_or_maps_as_jsonb() {
+        for leaf in strukt_and_map() {
+            let field = list_of(Field::new(
+                "item",
+                DataType::List(Arc::new(Field::new("item", leaf, true))),
+                true,
+            ));
+            assert!(validate_native_arrays(&Schema::new(vec![field.clone()]), "out").is_ok());
+            assert_eq!(
+                get_postgres_type_info(&field, native_arrays()).column_type,
+                "JSONB"
+            );
+        }
+    }
+
+    /// Every binary element is written as `\x..` text, so it must be `bytea[]`.
+    #[test]
+    fn native_arrays_map_every_binary_element_to_bytea() {
+        for element in [
+            DataType::Binary,
+            DataType::LargeBinary,
+            DataType::BinaryView,
+            DataType::FixedSizeBinary(16),
+        ] {
+            let info = get_postgres_type_info(
+                &list_of(Field::new("item", element.clone(), true)),
+                native_arrays(),
+            );
+            assert_eq!(info.column_type, "BYTEA[]", "{element:?}");
+            assert_eq!(info.string_cast_sql.as_deref(), Some("bytea[]"));
+        }
+    }
+
+    /// A retired u256/i256 element would be cast to `numeric(78,0)[]` but
+    /// written as `\x..` text; only a scalar column is upgraded to decimal_arb.
+    #[test]
+    fn native_arrays_reject_a_legacy_wide_int_element_naming_the_column() {
+        for kind in ["streamling.u256", "streamling.i256"] {
+            let element = Field::new("item", DataType::FixedSizeBinary(32), true).with_metadata(
+                std::collections::HashMap::from([(
+                    "ARROW:extension:name".to_string(),
+                    kind.to_string(),
+                )]),
+            );
+            let err = rejection(Field::new(
+                "balances",
+                DataType::List(Arc::new(element)),
+                true,
+            ));
+            assert!(err.contains("'balances'") && err.contains("'out'"), "{err}");
+        }
+    }
+
+    #[test]
+    fn native_arrays_keep_structs_maps_and_lists_of_them_as_jsonb() {
+        let strukt = DataType::Struct(vec![Field::new("a", DataType::Int64, true)].into());
+        let map = DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(
+                    vec![
+                        Field::new("key", DataType::Utf8, false),
+                        Field::new("value", DataType::Utf8, true),
+                    ]
+                    .into(),
+                ),
+                false,
+            )),
+            false,
+        );
+        for field in [
+            Field::new("c", strukt.clone(), true),
+            Field::new("c", map.clone(), true),
+            list_of(Field::new("item", strukt, true)),
+            list_of(Field::new("item", map, true)),
+        ] {
+            let info = get_postgres_type_info(&field, native_arrays());
+            assert_eq!(info.column_type, "JSONB", "{:?}", field.data_type());
+            assert_eq!(info.string_cast_sql.as_deref(), Some("jsonb"));
+        }
+    }
+
+    #[test]
+    fn lists_stay_jsonb_without_native_arrays() {
+        let field = list_of(Field::new("item", DataType::Utf8, true));
+        let info = get_postgres_type_info(&field, PgTypeOptions::default());
+        assert_eq!(info.column_type, "JSONB");
+        assert_eq!(info.string_cast_sql.as_deref(), Some("jsonb"));
+    }
+
+    // The U256/I256 → NUMERIC(78, 0) tests were deleted along with the
+    // retired types. Wide-integer fields now arrive as decimal_arb
+    // and route through the decimal_arb branch in get_postgres_type_info.
+    #[test]
+    fn numeric_scale_outside_i8_is_an_error_not_a_truncation() {
+        let err = postgres_type_to_arrow_type("numeric(76, 500)")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("scale 500"), "{err}");
+        assert_eq!(
+            postgres_type_to_arrow_type("numeric(76, 18)").unwrap(),
+            DataType::Decimal256(76, 18)
+        );
+        assert_eq!(
+            postgres_type_to_arrow_type("numeric(10, -2)").unwrap(),
+            DataType::Decimal128(10, -2)
+        );
+    }
+
+    #[test]
+    fn test_decimal_arb_78_0_maps_to_numeric_78_0() {
+        let field =
+            crate::types::decimal_arb::DecimalArbType::field("amount", 78, 0, false).unwrap();
+        assert_eq!(arrow_field_to_postgres_type(&field), "NUMERIC(78, 0)");
     }
 
     #[test]
@@ -762,86 +1318,7 @@ mod tests {
     }
 
     use sqlx::postgres::PgPoolOptions;
-    use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    /// Minimal fake PostgreSQL server: completes the startup handshake, then
-    /// never responds to anything else while still reading (and ACKing) the
-    /// client's bytes. This models a peer that died silently mid-connection —
-    /// the client's write succeeds and its read waits forever, which is
-    /// exactly the state that used to hang the sink with no logs.
-    async fn spawn_silent_postgres() -> (SocketAddr, Arc<AtomicUsize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("local_addr");
-        let connections = Arc::new(AtomicUsize::new(0));
-        let accepted = connections.clone();
-
-        // Sanctioned: test-only fake server; dies with the test runtime.
-        #[allow(clippy::disallowed_methods)]
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                accepted.fetch_add(1, Ordering::SeqCst);
-
-                #[allow(clippy::disallowed_methods)]
-                tokio::spawn(async move {
-                    // Read the client's StartupMessage (length-prefixed, no type byte).
-                    let mut len_buf = [0u8; 4];
-                    if socket.read_exact(&mut len_buf).await.is_err() {
-                        return;
-                    }
-                    let len = (u32::from_be_bytes(len_buf) as usize).saturating_sub(4);
-                    let mut body = vec![0u8; len];
-                    if socket.read_exact(&mut body).await.is_err() {
-                        return;
-                    }
-
-                    let mut reply: Vec<u8> = Vec::new();
-                    // AuthenticationOk
-                    reply.extend([b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
-                    // ParameterStatus messages the client parses during connect
-                    for (key, value) in [
-                        ("server_version", "14.0"),
-                        ("client_encoding", "UTF8"),
-                        ("DateStyle", "ISO, MDY"),
-                    ] {
-                        let payload_len = 4 + key.len() + 1 + value.len() + 1;
-                        reply.push(b'S');
-                        reply.extend((payload_len as u32).to_be_bytes());
-                        reply.extend(key.as_bytes());
-                        reply.push(0);
-                        reply.extend(value.as_bytes());
-                        reply.push(0);
-                    }
-                    // BackendKeyData
-                    reply.extend([b'K', 0, 0, 0, 12]);
-                    reply.extend(1234u32.to_be_bytes());
-                    reply.extend(5678u32.to_be_bytes());
-                    // ReadyForQuery (idle)
-                    reply.extend([b'Z', 0, 0, 0, 5, b'I']);
-                    if socket.write_all(&reply).await.is_err() {
-                        return;
-                    }
-
-                    // Handshake complete. Play dead: keep draining client bytes
-                    // so writes succeed, but never send another byte back.
-                    let mut sink_buf = [0u8; 4096];
-                    while socket
-                        .read(&mut sink_buf)
-                        .await
-                        .map(|n| n > 0)
-                        .unwrap_or(false)
-                    {}
-                });
-            }
-        });
-
-        (addr, connections)
-    }
+    use std::sync::atomic::Ordering;
 
     /// Reproduces the silent-hang bug: without the client-side bound in
     /// `execute_bounded`, executing a statement against a peer that stopped
@@ -900,5 +1377,78 @@ mod tests {
                 "each attempt must open a fresh physical connection (permit released by detach)"
             );
         }
+    }
+
+    // ------- postgres_type_to_arrow_type / _to_arrow_field routing -------
+    //
+    // Regression guard: prior to this fix, `NUMERIC(p, s)` with
+    // `p > 38` would return `Decimal128(p, s)` which violates Arrow's max
+    // Decimal128 precision (38). The fix routes by precision band:
+    //   p ≤ 38 → Decimal128, 38 < p ≤ 76 → Decimal256, p > 76 → decimal_arb.
+
+    #[test]
+    fn numeric_within_decimal128_precision_routes_to_decimal128() {
+        let dt = postgres_type_to_arrow_type("NUMERIC(20, 5)").unwrap();
+        assert_eq!(dt, DataType::Decimal128(20, 5));
+    }
+
+    #[test]
+    fn numeric_above_decimal128_routes_to_decimal256_when_within_76() {
+        // `NUMERIC(50, 10)` previously produced an invalid
+        // Decimal128(50, 10); now it routes to Decimal256.
+        let dt = postgres_type_to_arrow_type("NUMERIC(50, 10)").unwrap();
+        assert_eq!(dt, DataType::Decimal256(50, 10));
+    }
+
+    #[test]
+    fn numeric_at_decimal256_boundary_routes_to_decimal256() {
+        let dt = postgres_type_to_arrow_type("NUMERIC(76, 38)").unwrap();
+        assert_eq!(dt, DataType::Decimal256(76, 38));
+    }
+
+    #[test]
+    fn numeric_exceeding_decimal256_routes_to_decimal_arb_storage() {
+        // `NUMERIC(100, 18)` previously produced an invalid
+        // Decimal128(100, 18); now it routes to the decimal_arb storage type.
+        let dt = postgres_type_to_arrow_type("NUMERIC(100, 18)").unwrap();
+        assert_eq!(dt, DataType::LargeBinary);
+    }
+
+    #[test]
+    fn arrow_field_for_wide_numeric_carries_decimal_arb_metadata() {
+        let field = postgres_type_to_arrow_field("NUMERIC(100, 18)", "amount", true).unwrap();
+        assert!(
+            DecimalArbType::is_decimal_arb_field(&field),
+            "wide-precision NUMERIC must produce a decimal_arb field"
+        );
+        assert_eq!(
+            DecimalArbType::precision_scale_from_field(&field),
+            Some((100, 18))
+        );
+        assert!(field.is_nullable());
+    }
+
+    #[test]
+    fn arrow_field_for_narrow_numeric_omits_decimal_arb_metadata() {
+        let field = postgres_type_to_arrow_field("NUMERIC(20, 5)", "amount", false).unwrap();
+        assert!(!DecimalArbType::is_decimal_arb_field(&field));
+        assert_eq!(field.data_type(), &DataType::Decimal128(20, 5));
+    }
+
+    #[test]
+    fn arrow_field_for_wide_numeric_rejects_negative_scale() {
+        // decimal_arb invariant: scale >= 0; reject negative-scale Postgres types
+        // rather than silently dropping the constraint.
+        let result = postgres_type_to_arrow_field("NUMERIC(100, -2)", "x", false);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn numeric_without_params_keeps_default_routing() {
+        // Bare `NUMERIC` defaults to Decimal128(38, 9) per the existing
+        // contract; this test pins the behavior so the wide-precision fix
+        // doesn't accidentally change it.
+        let dt = postgres_type_to_arrow_type("NUMERIC").unwrap();
+        assert_eq!(dt, DataType::Decimal128(38, 9));
     }
 }

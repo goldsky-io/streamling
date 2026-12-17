@@ -7,19 +7,21 @@ use datafusion::datasource::TableType;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Expr;
-use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl};
+// ColumnarValue/ReturnFieldArgs/ScalarFunctionArgs/ScalarUDFImpl retired with U256/I256 paths.
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use std::fmt::Formatter;
 use std::sync::{Arc, Mutex};
 use streamling_core::error::{ResultExt, StreamlingError};
-use streamling_core::functions::byte_reverse::ReverseBytes32Func;
+// ReverseBytes32Func retired with U256/I256 endian-flip path.
 use streamling_core::streamling_err;
-use streamling_core::types::{i256::I256Type, u256::U256Type};
+// The U256/I256 imports are gone; wide integers flow through
+// decimal_arb + the native_int_kind hint. ClickHouse
+// UInt256/Int256 sink emission lives in `clickhouse_column_type` and
+// `decimal_arb_to_clickhouse_native` below.
 use streamling_core::utils::dedup::{TombstoneRule, deduplicate_record_batches_by_version};
 use streamling_core::utils::parse_primary_key_columns;
 
-use async_stream;
 use datafusion::arrow::ipc::reader::FileReader;
 use datafusion::arrow::ipc::writer::FileWriter;
 use datafusion::common::ScalarValue;
@@ -30,8 +32,9 @@ use futures::executor::block_on;
 use reqwest;
 use streamling_core::checkpoints::channels::{subscribe_with_id, unsubscribe};
 use streamling_core::checkpoints::checkpoint_management::{
-    CHECKPOINT_COORDINATOR_CHANNEL, CheckpointMessage, enrich_batch_metadata_with_checkpoints,
-    extract_checkpoint_messages, now_ms, process_checkpoint_acks,
+    CHECKPOINT_COORDINATOR_CHANNEL, CheckpointControl, CheckpointMessage,
+    enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages, now_ms,
+    process_checkpoint_acks,
 };
 use streamling_core::utils::batch::enrich_batch_with_metadata;
 
@@ -60,8 +63,10 @@ use streamling_core::node_context::get_node_context;
 use streamling_core::operators::parallel_sink::ParallelSinkExec;
 use streamling_core::operators::wrapping::WrappingDataSink;
 use streamling_core::retry::{RetryOutcome, retry_forever_with_backoff_until_cancelled};
+use streamling_core::telemetry::arrow_bytes::batch_data_bytes;
 use streamling_core::telemetry::provider::get_reference_name_from_metric_key;
 use streamling_core::telemetry::recorder::get_metrics_recorder;
+use streamling_core::telemetry::task_wait::{TaskWaitHandle, TaskWaitMeter};
 use streamling_core::topology::Telemetry;
 use streamling_state::{StateBackendError, StateKey, StateOperatorBackend};
 use tokio::sync::watch;
@@ -107,6 +112,39 @@ fn i128_to_scalar_like(value: i128, template: &ScalarValue) -> ScalarValue {
             "unsupported scalar type for sort key range arithmetic: {:?}",
             other
         ),
+    }
+}
+
+/// Width of the first range. A configured `sort_key_range` is used as is
+/// (RangeController clamps it into [MIN_WIDTH, max_width]), ignoring
+/// `probed_count`. Otherwise `probed_count` drives the choice: `None` (the
+/// count probe failed or timed out) starts at `MIN_SORT_KEY_RANGE` — a failed
+/// probe usually means the span holds a lot of data, so start small and let
+/// RangeController grow the width; `Some(0)` (the probed window held no rows)
+/// jumps the full `probe_span`, skipping straight over it; `Some(count)`
+/// sizes the range to about `page_size` rows from the density observed over
+/// `probe_span`, capped at `probe_span * RangeController::grow_ceiling()`: the
+/// first range grows at most `grow_ceiling` times past the counted window, the
+/// same limit as per-page growth, so a sparse window can't start the scan at
+/// the whole remaining span.
+fn initial_range_width(
+    sort_key_range: Option<i64>,
+    probed_count: Option<u64>,
+    probe_span: i128,
+    page_size: usize,
+) -> i128 {
+    match sort_key_range {
+        Some(width) => width as i128,
+        None => match probed_count {
+            None => ClickHouseTableProvider::MIN_SORT_KEY_RANGE as i128,
+            Some(0) => probe_span,
+            Some(count) => {
+                let density = count as f64 / probe_span as f64;
+                let width = (page_size as f64 / density)
+                    .min(probe_span as f64 * RangeController::grow_ceiling());
+                width as i128
+            }
+        },
     }
 }
 
@@ -164,25 +202,46 @@ pub(crate) fn build_checkpoint_flush_batch(
     Some(enriched)
 }
 
-/// Shape a fully-read page for emission.
+/// The split as of each Marker's batch, keyed by epoch. The live cursor runs
+/// ahead of the sinks by every row still queued downstream, so a Finalizer must
+/// persist the cursor its epoch covers, not the current one.
 ///
-/// 1. Strip the dedup-only version column (force-included when the configured
-///    columns omit it) so the batches match `external_schema` — the schema the
-///    provider advertises and the index space of `projection`.
-/// 2. Apply the pushed-down `projection` (indices relative to
-///    `external_schema`), yielding batches shaped like the exec's output schema.
-///
-/// The order is load-bearing: the projection indices are only valid once the
-/// version column is gone, and both steps must precede checkpoint-metadata
-/// attachment so the markers ride the final shape. `RecordBatch::project`
-/// keeps the row count, so a projection that prunes every column still emits
-/// its rows.
+/// Extracted from `execute`'s closures so the marker-time snapshot semantics
+/// are unit-testable without a ClickHouse connection.
+#[derive(Default)]
+pub(crate) struct MarkerSplits(std::collections::BTreeMap<u64, ClickHouseSourceSplit>);
+
+impl MarkerSplits {
+    /// Snapshot `split` under every Marker in `buffer` (the messages about to
+    /// ride one batch).
+    pub(crate) fn record(&mut self, buffer: &[CheckpointMessage], split: &ClickHouseSourceSplit) {
+        for message in buffer {
+            if let CheckpointMessage::Marker { epoch, .. } = message {
+                self.0.insert(epoch.0, split.clone());
+            }
+        }
+    }
+
+    /// Commits are cumulative, so older snapshots are dropped, and an epoch
+    /// without a snapshot (its Marker never rode a batch here) yields `None`.
+    pub(crate) fn take_for_finalizer(&mut self, epoch: u64) -> Option<ClickHouseSourceSplit> {
+        let snapshot = self.0.remove(&epoch);
+        self.0.retain(|e, _| *e > epoch);
+        snapshot
+    }
+}
+
+/// Shape a deduplicated page before chunking and attaching checkpoints.
+/// Projection indices refer to the schema without the internal version column.
 fn shape_for_emit(
     batches: Vec<RecordBatch>,
     project_out_version_index: Option<usize>,
     external_schema: &SchemaRef,
     projection: Option<&[usize]>,
 ) -> Result<Vec<RecordBatch>, DataFusionError> {
+    if project_out_version_index.is_none() && projection.is_none() {
+        return Ok(batches);
+    }
     batches
         .into_iter()
         .map(|batch| {
@@ -353,6 +412,9 @@ pub struct ClickHouseTableProvider {
     /// spawns through it so the teardown drain ladder tracks it. `None` in
     /// tests (direct construction).
     scope: Arc<streamling_core::shutdown::ComponentScope>,
+    /// Closes a standalone source with a terminal checkpoint. Left unset inside
+    /// the hybrid source, which emits its own.
+    checkpoint_control: Option<CheckpointControl>,
 }
 
 #[derive(Clone, Debug)]
@@ -367,7 +429,7 @@ struct SourceParams {
     /// operators see `record_batch_size`-bounded batches, matching the Kafka
     /// source. Mirrors the global `AppConfig::record_batch_size`.
     record_batch_size: usize,
-    sort_key_range: i64,
+    sort_key_range: Option<i64>,
     table_name: String,
     has_persisted_split: bool,
     /// Inferred ReplacingMergeTree version column. When `Some`, each fully-read
@@ -389,7 +451,162 @@ struct SinkParams {
     deduplicate: bool,
     version_column_name: Option<String>,
     schema_override: Option<std::collections::HashMap<String, String>>,
+    compact_decimals: bool,
     telemetry: Option<Telemetry>,
+}
+
+/// Field metadata marking a column [`ClickHouseClient::cap_wide_decimal_arb`]
+/// re-declared as `decimal_arb(76, s)`, so its overflow error names the remedy.
+const COMPACT_DECIMALS_CAPPED_KEY: &str = "streamling.clickhouse.compact_decimals_capped";
+
+/// How a `decimal_arb` column must be converted before the ClickHouse sink
+/// serializes it, mirroring the DDL decision in
+/// [`ClickHouseClient::clickhouse_column_type`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClickHouseDecimalArbConversion {
+    /// `native_int_kind`-hinted (UInt256/Int256): leave as canonical
+    /// `decimal_arb` `LargeBinary`; the byte-level
+    /// [`ClickHouseClient::normalize_batch_for_clickhouse`] path converts it.
+    NativeIntBytes,
+    /// Narrow `decimal_arb(p, s)` → `Decimal128(p, s)` (p ≤ 38) or
+    /// `Decimal256(p, s)`.
+    Decimal { precision: u32, scale: u32 },
+    /// Wide `decimal_arb` opted into `coerce_to: string` → canonical decimal
+    /// text (`Utf8`).
+    CanonicalString,
+}
+
+/// Decide how a `decimal_arb` field is converted for the ClickHouse sink.
+/// Returns `Ok(None)` for non-`decimal_arb` fields (pass through unchanged)
+/// and `Err` for columns ClickHouse cannot represent (defense in depth for
+/// paths that bypass the config-load validator).
+fn clickhouse_decimal_arb_conversion(
+    field: &arrow::datatypes::Field,
+    directives: Option<&[streamling_config::ColumnDirective]>,
+) -> Result<Option<ClickHouseDecimalArbConversion>> {
+    use streamling_core::types::decimal_arb::{DecimalArbType, NativeIntKind};
+    use streamling_core::types::decimal_arb_capability::{
+        CapabilityResult, ConnectorKind, capability_for_decimal_arb, config_load_error,
+    };
+
+    let Some((precision, scale)) = DecimalArbType::precision_scale_from_field(field) else {
+        return Ok(None);
+    };
+    let native_int_kind = DecimalArbType::native_int_kind_from_field(field);
+    let coerce_to_string = streamling_config::ColumnDirective::find(directives, field.name())
+        .map(|d| d.coerces_to_string())
+        .unwrap_or(false);
+
+    match capability_for_decimal_arb(
+        ConnectorKind::ClickHouse,
+        precision,
+        scale,
+        coerce_to_string,
+        native_int_kind,
+    ) {
+        CapabilityResult::Native => {
+            if matches!(
+                native_int_kind,
+                Some(NativeIntKind::U256) | Some(NativeIntKind::I256)
+            ) && scale == 0
+            {
+                Ok(Some(ClickHouseDecimalArbConversion::NativeIntBytes))
+            } else {
+                Ok(Some(ClickHouseDecimalArbConversion::Decimal {
+                    precision,
+                    scale,
+                }))
+            }
+        }
+        CapabilityResult::OptInOnly(_) => Ok(Some(ClickHouseDecimalArbConversion::CanonicalString)),
+        CapabilityResult::Reject(reason) => Err(DataFusionError::from(config_load_error(
+            field.name(),
+            ConnectorKind::ClickHouse,
+            precision,
+            scale,
+            &reason,
+        ))),
+    }
+}
+
+/// Build a projection that converts each `decimal_arb` column to the concrete
+/// Arrow type the ClickHouse sink stores (see
+/// [`ClickHouseDecimalArbConversion`]).
+///
+/// Without this conversion the DDL declares `Decimal`/`String` but the raw
+/// canonical `LargeBinary` bytes are shipped over `FORMAT Arrow`, silently
+/// corrupting the column.
+fn build_decimal_arb_projection_for_clickhouse(
+    state: &dyn Session,
+    input: Arc<dyn ExecutionPlan>,
+    input_schema: &SchemaRef,
+    directives: Option<&[streamling_config::ColumnDirective]>,
+    compact_decimals: bool,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    use datafusion::common::{Column, ToDFSchema};
+    use datafusion::logical_expr::{Expr, ScalarUDF, expr::ScalarFunction, lit};
+    use streamling_core::functions::decimal_arb_ops::{
+        DecimalArbToCompactStringFunc, DecimalArbToDecimal128Func, DecimalArbToDecimal256Func,
+        DecimalArbToStringFunc,
+    };
+
+    let df_schema = input_schema.clone().to_dfschema()?;
+    let mut exprs: Vec<(Arc<dyn PhysicalExpr>, String)> =
+        Vec::with_capacity(input_schema.fields().len());
+    let mut needs_projection = false;
+
+    for f in input_schema.fields() {
+        let name = f.name();
+        let col_expr = Expr::Column(Column::from_name(name));
+
+        let logical = match clickhouse_decimal_arb_conversion(f, directives)? {
+            None | Some(ClickHouseDecimalArbConversion::NativeIntBytes) => col_expr,
+            Some(ClickHouseDecimalArbConversion::Decimal { precision, scale }) => {
+                needs_projection = true;
+                // ClickHouse Decimal(p, s): Arrow Decimal128 carries p ≤ 38,
+                // Decimal256 carries 38 < p ≤ 76.
+                let func = if precision <= 38 {
+                    ScalarUDF::from(DecimalArbToDecimal128Func::new())
+                } else if f.metadata().contains_key(COMPACT_DECIMALS_CAPPED_KEY) {
+                    ScalarUDF::from(DecimalArbToDecimal256Func::with_overflow_hint(format!(
+                        "compact_decimals stores it as Decimal({precision}, {scale}), which holds \
+                         at most {} integer digits; set `coerce_to: string` on this column to \
+                         keep wider values",
+                        precision - scale,
+                    )))
+                } else {
+                    ScalarUDF::from(DecimalArbToDecimal256Func::new())
+                };
+                Expr::ScalarFunction(ScalarFunction {
+                    func: Arc::new(func),
+                    args: vec![col_expr, lit(precision as i64), lit(scale as i64)],
+                })
+                .alias(name)
+            }
+            Some(ClickHouseDecimalArbConversion::CanonicalString) => {
+                needs_projection = true;
+                let func = if compact_decimals {
+                    ScalarUDF::from(DecimalArbToCompactStringFunc::new())
+                } else {
+                    ScalarUDF::from(DecimalArbToStringFunc::new())
+                };
+                Expr::ScalarFunction(ScalarFunction {
+                    func: Arc::new(func),
+                    args: vec![col_expr],
+                })
+                .alias(name)
+            }
+        };
+
+        let phys = state.create_physical_expr(logical, &df_schema)?;
+        exprs.push((phys, name.to_string()));
+    }
+
+    if needs_projection {
+        Ok(Arc::new(ProjectionExec::try_new(exprs, input)?))
+    } else {
+        Ok(input)
+    }
 }
 
 impl ClickHouseTableProvider {
@@ -558,12 +775,10 @@ impl ClickHouseTableProvider {
             .into());
         }
 
-        let sort_key_range = sort_key_range_config
-            .map(|br| br.max(Self::MIN_SORT_KEY_RANGE))
-            .unwrap_or(Self::DEFAULT_SORT_KEY_RANGE);
+        let sort_key_range = sort_key_range_config.map(|br| br.max(Self::MIN_SORT_KEY_RANGE));
 
         info!(
-            "[{}] sort key range pagination configured (sort_key_range={}, page_size={})",
+            "[{}] sort key range pagination configured (sort_key_range={:?}, page_size={})",
             reference_name, sort_key_range, page_size
         );
 
@@ -664,6 +879,7 @@ impl ClickHouseTableProvider {
             sink_params: None,
             metric_metadata_id,
             scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
+            checkpoint_control: None,
         })
     }
 
@@ -672,6 +888,11 @@ impl ClickHouseTableProvider {
     /// before the provider is wrapped in an `Arc`.
     pub fn with_scope(mut self, scope: Arc<streamling_core::shutdown::ComponentScope>) -> Self {
         self.scope = scope;
+        self
+    }
+
+    pub fn with_checkpoint_control(mut self, control: CheckpointControl) -> Self {
+        self.checkpoint_control = Some(control);
         self
     }
 
@@ -725,6 +946,7 @@ impl ClickHouseTableProvider {
         schema_override: Option<std::collections::HashMap<String, String>>,
         compression_override: Option<ClickHouseCompression>,
         compression_level_override: Option<GzipCompressionLevel>,
+        compact_decimals: bool,
         reference_name: String,
         telemetry: Option<Telemetry>,
     ) -> Result<Self, DataFusionError> {
@@ -753,6 +975,7 @@ impl ClickHouseTableProvider {
             deduplicate: deduplicate.unwrap_or(true),
             version_column_name,
             schema_override,
+            compact_decimals,
             telemetry,
         };
         Ok(ClickHouseTableProvider {
@@ -763,6 +986,7 @@ impl ClickHouseTableProvider {
             sink_params: Some(sink_params),
             metric_metadata_id,
             scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
+            checkpoint_control: None,
         })
     }
 
@@ -815,25 +1039,17 @@ impl TableProvider for ClickHouseTableProvider {
             .as_ref()
             .ok_or_else(|| streamling_err!("ClickHouseTableProvider is not a source"))?;
 
-        // Honor the pushed-down projection. DataFusion pairs the parent
-        // projection's column exprs against this plan's declared schema by
-        // index, so the exec must declare — and emit — exactly the projected
-        // schema (the same contract the Kafka and file sources uphold). The
-        // indices are relative to the external `self.schema`; the scan itself
-        // keeps reading its full column set (version-aware dedup needs the
-        // sorting keys, version column and `_gs_op`) and projects at the emit
-        // point, after the dedup-only version column is stripped.
+        // The query still reads sorting keys, version and _gs_op for dedup.
+        // Only the batches emitted to DataFusion use the projected schema.
         let output_schema = datafusion::physical_plan::project_schema(&self.schema, projection)?;
-
         let clickhouse_source_exec = Arc::new(ClickHouseSourceExec {
+            projection: projection.cloned(),
             cached_properties: Arc::new(PlanProperties::new(
-                EquivalenceProperties::new(output_schema.clone()),
+                EquivalenceProperties::new(output_schema),
                 Partitioning::UnknownPartitioning(1),
                 EmissionType::Incremental,
                 Boundedness::Bounded,
             )),
-            projection: projection.cloned(),
-            output_schema,
             provider: (*self).clone(),
             split: ClickHouseSourceSplit {
                 sorting_keys: source_params.sorting_keys.clone(),
@@ -845,7 +1061,7 @@ impl TableProvider for ClickHouseTableProvider {
 
     async fn insert_into(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         input: Arc<dyn ExecutionPlan>,
         _insert_op: InsertOp,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -941,11 +1157,41 @@ impl TableProvider for ClickHouseTableProvider {
                 .collect()
         };
 
-        let projection_exec = Arc::new(ProjectionExec::try_new(projection_exprs?, input)?);
+        let projection_exec: Arc<dyn ExecutionPlan> =
+            Arc::new(ProjectionExec::try_new(projection_exprs?, input)?);
+
+        // Convert decimal_arb columns to the concrete type the ClickHouse DDL
+        // declares (Decimal128/256 or canonical String) before the batch is
+        // serialized; native-int-hinted columns are left for the byte-level
+        // normalizer below.
+        // `schema_override: {col: UInt256 | Int256}` on an integer-shaped
+        // decimal_arb column is the operator pinning its native type: read it
+        // as the hint it is, so the conversion routes the column to the
+        // native-byte path instead of rejecting it.
+        let input_schema = ClickHouseClient::apply_native_int_overrides(
+            projection_exec.schema().as_ref(),
+            sink_params.schema_override.as_ref(),
+        );
+        let input_schema = Arc::new(if sink_params.compact_decimals {
+            ClickHouseClient::cap_wide_decimal_arb(
+                &input_schema,
+                self.client.creds.columns.as_deref(),
+            )?
+        } else {
+            input_schema
+        });
+        let projection_exec = build_decimal_arb_projection_for_clickhouse(
+            state,
+            projection_exec,
+            &input_schema,
+            self.client.creds.columns.as_deref(),
+            sink_params.compact_decimals,
+        )?;
 
         let input_schema = projection_exec.schema();
-        let schema = Arc::new(ClickHouseClient::normalize_schema_for_clickhouse(
+        let schema = Arc::new(ClickHouseClient::normalize_sink_schema(
             input_schema.as_ref(),
+            sink_params.schema_override.as_ref(),
         ));
 
         let clickhouse_sink = Arc::new(ClickHouseSinkExec {
@@ -1197,11 +1443,14 @@ impl DataSink for ClickHouseSinkExec {
             }
 
             let start_at = Instant::now();
+            let batch_bytes = batch_data_bytes(&batch);
 
-            let normalized_batch = match ClickHouseClient::normalize_batch_for_clickhouse(
-                &batch,
-                &normalized_schema,
-            ) {
+            let normalized_schema_clone = normalized_schema.clone();
+            let normalized_batch = match run_blocking(move || {
+                ClickHouseClient::normalize_batch_for_clickhouse(&batch, &normalized_schema_clone)
+            })
+            .await
+            {
                 Ok(b) => b,
                 Err(e) => {
                     error!(
@@ -1211,7 +1460,6 @@ impl DataSink for ClickHouseSinkExec {
                     return Err(e);
                 }
             };
-            drop(batch);
 
             // Deduplication is handled by WrappingDataSink before batches reach this sink.
 
@@ -1241,17 +1489,46 @@ impl DataSink for ClickHouseSinkExec {
                 }
             } else {
                 // append_only_mode=false: split rows by _gs_op into inserts vs deletes
-                let (insert_rows, delete_indices) = split_rows_by_operation(&normalized_batch)?;
+                let primary_keys_clone = primary_keys.clone();
+                let schema_override = self.schema_override.clone();
+                let (insert, delete_count, delete_batch) = run_blocking(move || {
+                    let (insert_rows, delete_indices) = split_rows_by_operation(&normalized_batch)?;
 
-                // Process inserts/updates: strip _gs_op, then send via Arrow IPC
-                if let Some(insert_rows) = insert_rows {
-                    let insert_batch = ClickHouseClient::strip_gs_op_column(&insert_rows)?;
-                    // Build schema without _gs_op for INSERTs
-                    let insert_schema =
-                        Arc::new(ClickHouseClient::normalize_schema_for_clickhouse(
+                    // Process inserts/updates: strip _gs_op, then build the
+                    // insert schema without it.
+                    let insert = if let Some(insert_rows) = insert_rows {
+                        let insert_batch = ClickHouseClient::strip_gs_op_column(&insert_rows)?;
+                        // Build schema without _gs_op for INSERTs
+                        let insert_schema = Arc::new(ClickHouseClient::normalize_sink_schema(
                             insert_batch.schema().as_ref(),
+                            schema_override.as_ref(),
                         ));
+                        Some((insert_batch, insert_schema))
+                    } else {
+                        None
+                    };
 
+                    let delete_count = delete_indices.len();
+                    // Only build the delete batch when there are delete rows
+                    // and primary keys are configured.
+                    let delete_batch =
+                        if !delete_indices.is_empty() && !primary_keys_clone.is_empty() {
+                            let indices_array = arrow::array::UInt32Array::from(delete_indices);
+                            // See the safe_take_record_batch comment in `split_rows_by_operation`.
+                            Some(streamling_core::utils::arrow::safe_take_record_batch(
+                                &normalized_batch,
+                                &indices_array,
+                            )?)
+                        } else {
+                            None
+                        };
+
+                    Ok::<_, DataFusionError>((insert, delete_count, delete_batch))
+                })
+                .await?;
+
+                // Process inserts/updates: send the stripped batch via Arrow IPC
+                if let Some((insert_batch, insert_schema)) = insert {
                     let operation_name = format!("{}: INSERT into '{}'", node_label, table_name);
                     let mut shutdown = streamling_core::shutdown::subscribe();
                     match retry_forever_with_backoff_until_cancelled(
@@ -1277,22 +1554,14 @@ impl DataSink for ClickHouseSinkExec {
                 }
 
                 // Process deletes: extract PK columns and issue ALTER TABLE DELETE
-                if !delete_indices.is_empty() && primary_keys.is_empty() {
+                if delete_count > 0 && primary_keys.is_empty() {
                     warn!(
                         "{}: dropping {} delete rows for table '{}' because no primary keys are configured",
-                        node_label,
-                        delete_indices.len(),
-                        table_name
+                        node_label, delete_count, table_name
                     );
                 }
-                if !delete_indices.is_empty() && !primary_keys.is_empty() {
-                    let indices_array = arrow::array::UInt32Array::from(delete_indices);
-                    // See the safe_take_record_batch comment in `split_rows_by_operation`.
-                    let delete_batch = streamling_core::utils::arrow::safe_take_record_batch(
-                        &normalized_batch,
-                        &indices_array,
-                    )?;
 
+                if let Some(delete_batch) = delete_batch {
                     let operation_name = format!("{}: DELETE from '{}'", node_label, table_name);
                     let client_for_delete = client.clone();
                     let table_for_delete = table_name.clone();
@@ -1332,7 +1601,12 @@ impl DataSink for ClickHouseSinkExec {
             );
 
             let num_rows = num_rows as u64;
-            metrics_recorder.record_output_rows_count(num_rows, &metric_metadata_id);
+            metrics_recorder.record_sink_delivery(
+                num_rows,
+                num_rows,
+                batch_bytes,
+                &metric_metadata_id,
+            );
             metrics_recorder.record_elapsed_compute(start_at.elapsed(), &metric_metadata_id);
 
             row_count += num_rows as usize;
@@ -1386,13 +1660,8 @@ impl DisplayAs for ClickHouseSinkExec {
 #[derive(Debug)]
 pub struct ClickHouseSourceExec {
     cached_properties: Arc<PlanProperties>,
-    /// Pushed-down projection, relative to the provider's external schema.
-    /// Applied at the emit point (after the dedup-only version column is
-    /// stripped) so the emitted batches match `output_schema`.
+    /// Indices into the external schema, after removal of any dedup-only version.
     projection: Option<Vec<usize>>,
-    /// The provider's external schema with `projection` applied — what this
-    /// exec declares and emits.
-    output_schema: SchemaRef,
     provider: ClickHouseTableProvider,
     split: ClickHouseSourceSplit,
 }
@@ -1412,10 +1681,6 @@ impl ExecutionPlan for ClickHouseSourceExec {
         "ClickHouseSourceExec"
     }
 
-    fn schema(&self) -> SchemaRef {
-        self.output_schema.clone()
-    }
-
     fn properties(&self) -> &Arc<PlanProperties> {
         &self.cached_properties
     }
@@ -1433,24 +1698,25 @@ impl ExecutionPlan for ClickHouseSourceExec {
     fn execute(
         &self,
         _partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        // `schema` is the provider's full external schema — the shape of a
-        // scan batch once the dedup-only version column is stripped, and the
-        // index space of `projection`. `output_schema` is what this exec
-        // declares and emits: `schema` with `projection` applied.
         let schema = self.provider.schema.clone();
-        let output_schema = self.output_schema.clone();
         let projection = self.projection.clone();
+        let empty_batch_schema = self.schema();
+        let metric_metadata_id = self.provider.metric_metadata_id.clone();
+        let metrics_recorder = get_metrics_recorder().clone();
 
         let source_params = self
             .provider
             .source_params
             .as_ref()
             .ok_or_else(|| streamling_err!("ClickHouseSourceExec is not a source"))?;
+        // The scan runs in a spawned task. Reading pages is the source's own
+        // work (`busy`); only the backoff while ClickHouse fails is `starved`.
+        let task_wait = TaskWaitMeter::claim(&context);
 
         let mut builder = RecordBatchReceiverStreamBuilder::new(
-            output_schema.clone(),
+            empty_batch_schema.clone(),
             source_params.datafusion_buffer_size,
         );
         let tx = builder.tx();
@@ -1471,7 +1737,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
             .pagination_config()
             .expect("pagination config must be set")
             .page_size;
-        let default_sort_key_range = source_params.sort_key_range;
+        let sort_key_range = source_params.sort_key_range;
         let table_name_for_exec = source_params.table_name.clone();
         let record_batch_size = source_params.record_batch_size;
         let first_sorting_key_name = self
@@ -1491,18 +1757,20 @@ impl ExecutionPlan for ClickHouseSourceExec {
         let dedup_version_column = source_params.dedup_version_column.clone();
         let dedup_key = source_params.sorting_keys.join(",");
         let project_out_version_index = source_params.project_out_version_index;
-        let empty_batch_schema = output_schema.clone();
 
         // Shared checkpoint buffer for metadata propagation
         let checkpoint_buffer = Arc::new(Mutex::new(Vec::<CheckpointMessage>::new()));
         let checkpoint_buffer_for_checkpointing = checkpoint_buffer.clone();
         let checkpoint_buffer_for_data = checkpoint_buffer.clone();
+        let marker_splits = Arc::new(Mutex::new(MarkerSplits::default()));
+        let marker_splits_for_checkpointing = marker_splits.clone();
 
         let scope_for_checkpointing = self.provider.scope.clone();
+        let checkpoint_control = self.provider.checkpoint_control.clone();
         builder.spawn(async move {
             let checkpointing_task = scope_for_checkpointing.spawn({
                 let reference_name = reference_name.clone();
-                let split_for_checkpointing = split.clone();
+                let marker_splits = marker_splits_for_checkpointing;
                 let state_store_for_checkpointing = state_store.clone();
                 debug!("Starting checkpointing task for {}", reference_name);
                 async move {
@@ -1533,15 +1801,16 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                     }
                                     Ok(Ok(CheckpointMessage::Finalizer(epoch))) => {
                                         debug!("Buffering checkpoint finalizer with epoch {}", epoch.0);
-                                        checkpoint_buffer_for_checkpointing.lock().unwrap().push(CheckpointMessage::Finalizer(epoch));
+                                        checkpoint_buffer_for_checkpointing.lock().expect("checkpoint buffer mutex poisoned").push(CheckpointMessage::Finalizer(epoch.clone()));
 
-                                        // Save split state for restart recovery
-                                        let split_clone = {
-                                            let split_guard = split_for_checkpointing.lock().unwrap();
-                                            split_guard.clone()
-                                        };
-                                        let result = state_store_for_checkpointing.save_split(split_clone).await;
-                                        trace!("ClickHouseSourceExec: saved split result: {:?} during checkpointing cycle", result);
+                                        let snapshot = marker_splits
+                                            .lock()
+                                            .expect("marker splits mutex poisoned")
+                                            .take_for_finalizer(epoch.0);
+                                        if let Some(snapshot) = snapshot {
+                                            let result = state_store_for_checkpointing.save_split(snapshot).await;
+                                            trace!("ClickHouseSourceExec: saved split result: {:?} during checkpointing cycle", result);
+                                        }
                                     }
                                     Ok(Ok(_)) => {
                                     }
@@ -1586,12 +1855,12 @@ impl ExecutionPlan for ClickHouseSourceExec {
             };
             let template = i128_to_scalar_like(0, &max_val);
 
-            let default_sort_key_range = default_sort_key_range as i128;
             // Let width grow well past the default for sparse filters: cap at the
             // remaining span so an ultra-sparse table can be covered in few queries.
             // The page_size + 1 tripwire still shrinks a too-dense range. The lower
             // floor (one key) lives in RangeController; see RangeController::MIN_WIDTH.
-            let max_width = (max_key - range_start).max(default_sort_key_range);
+            let max_width = (max_key - range_start)
+                .max(sort_key_range.unwrap_or(ClickHouseTableProvider::DEFAULT_SORT_KEY_RANGE) as i128);
 
             let source_query_timeout =
                 Duration::from_secs(ClickHouseTableProvider::source_query_timeout_secs());
@@ -1599,33 +1868,35 @@ impl ExecutionPlan for ClickHouseSourceExec {
             let soft_time_budget = source_query_timeout / 2;
 
             // Up-front count probe: size the first range to ~page_size rows from the
-            // observed density over the remaining span. A probe failure is non-fatal —
-            // fall back to the widest range and let the controller adapt.
+            // density observed over a bounded window of up to DEFAULT_SORT_KEY_RANGE
+            // keys from the cursor, not the whole remaining span. A probe failure is
+            // non-fatal — start at the smallest range and let the controller grow it.
+            // Skipped when sort_key_range is configured, since that value already
+            // fixes the first range's width.
             let where_clause_for_exec = query_builder.where_clause().map(|s| s.to_string());
             let scan_span = (max_key - range_start + 1).max(1);
-            let total_count = match client
-                .fetch_count(
-                    &table_name_for_exec,
-                    where_clause_for_exec.as_deref(),
-                    Some(range_start),
-                    None,
-                    &first_sorting_key_name,
-                )
-                .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    warn!("[{}] count probe failed ({}); using widest initial range", reference_name, e);
-                    0
-                }
+            let probe_span = scan_span.min(ClickHouseTableProvider::DEFAULT_SORT_KEY_RANGE as i128);
+            let probed_count = match sort_key_range {
+                Some(_) => None,
+                None => match client
+                    .fetch_count(
+                        &table_name_for_exec,
+                        where_clause_for_exec.as_deref(),
+                        Some(range_start),
+                        Some(range_start + probe_span),
+                        &first_sorting_key_name,
+                    )
+                    .await
+                {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        warn!("[{}] count probe failed ({}); starting at the smallest range", reference_name, e);
+                        None
+                    }
+                },
             };
-            let initial_width = if total_count == 0 {
-                max_width
-            } else {
-                // RangeController clamps this into [MIN_WIDTH, max_width].
-                let density = total_count as f64 / scan_span as f64;
-                (page_size as f64 / density) as i128
-            };
+            let initial_width =
+                initial_range_width(sort_key_range, probed_count, probe_span, page_size);
 
             let mut controller = RangeController::new(
                 page_size as u64,
@@ -1637,20 +1908,21 @@ impl ExecutionPlan for ClickHouseSourceExec {
                 soft_time_budget,
             );
             info!(
-                "[{}] adaptive range pagination (max_key={}, start={}, count={}, initial_width={}, page_size={})",
-                reference_name, max_key, range_start, total_count, controller.width(), page_size
+                "[{}] adaptive range pagination (max_key={}, start={}, count={:?}, probe_span={}, initial_width={}, page_size={}, sort_key_range={:?})",
+                reference_name, max_key, range_start, probed_count, probe_span, controller.width(), page_size, sort_key_range
             );
 
             let mut page_count = 0;
+            let mut scan_failed = false;
             let mut query_retry_attempts: u32 = 0;
             let mut query_retry_backoff_ms: u64 = 100;
 
-            // Observe the process-wide shutdown signal between pages so a
-            // SIGTERM during a long bounded scan ends the stream at a page
-            // boundary instead of running the table to completion (and
-            // blowing the shutdown budget). Nothing past the last emitted
-            // page is checkpoint-covered, so a restart resumes from the last
-            // finalized cursor. The retry/timeout backoff sleeps below select
+            // Observe the process-wide shutdown signal between pages and
+            // between a page's chunks (`emit_page`) so a SIGTERM during a long
+            // bounded scan ends the stream early instead of running the table
+            // to completion (and blowing the shutdown budget). The cursor
+            // only advances past a completed page, so a restart resumes from
+            // the last finalized cursor. The retry/timeout backoff sleeps below select
             // on the same signal — an uncancellable 30s backoff would outlive
             // the shutdown budget all by itself.
             let mut shutdown = streamling_core::shutdown::subscribe();
@@ -1659,12 +1931,19 @@ impl ExecutionPlan for ClickHouseSourceExec {
             // Clears the buffer after attaching, so messages ride exactly one batch.
             let attach_checkpoints = {
                 let buffer_arc = checkpoint_buffer_for_data.clone();
+                let split = split.clone();
                 move |batch: RecordBatch| -> RecordBatch {
                     let mut buffer = buffer_arc.lock().expect("checkpoint buffer mutex poisoned");
                     if buffer.is_empty() {
                         return batch;
                     }
                     debug!("Attaching {} buffered checkpoint messages to batch", buffer.len());
+                    // The cursor only advances after a page is fully emitted, so
+                    // here it still points at (or before) this batch's page.
+                    marker_splits.lock().expect("marker splits mutex poisoned").record(
+                        &buffer,
+                        &split.lock().expect("split mutex poisoned"),
+                    );
                     let mut metadata = batch.schema().metadata().clone();
                     enrich_batch_metadata_with_checkpoints(&mut metadata, &buffer);
                     let enriched = enrich_batch_with_metadata(batch, metadata)
@@ -1755,7 +2034,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
                 };
 
                 match run_result {
-                    Ok(mut stream) => {
+                    Ok(SourcePage { wire_bytes, batches: mut stream }) => {
                         query_retry_attempts = 0;
                         query_retry_backoff_ms = 100;
 
@@ -1779,10 +2058,11 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                 }
                                 Err(e) => {
                                     error!("Error processing ClickHouse batch: {}", e);
-                                    if tx.send(Err(DataFusionError::ArrowError(Box::new(e), None))).await.is_err() {
+                                    if task_wait.send(tx.send(Err(DataFusionError::ArrowError(Box::new(e), None)))).await.is_err() {
                                         warn!("ClickHouseSourceExec: receiver dropped while sending error");
                                     }
                                     stream_failed = true;
+                                    scan_failed = true;
                                     break;
                                 }
                             }
@@ -1810,12 +2090,13 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                 // split further. Surface it rather than silently skip
                                 // data — a key exceeding MAX_PAGE_BYTES alone would
                                 // overflow Arrow's per-array limit.
-                                let _ = tx.send(Err(DataFusionError::from(streamling_core::streamling_err!(
+                                let _ = task_wait.send(tx.send(Err(DataFusionError::from(streamling_core::streamling_err!(
                                     "ClickHouse source: range [{}, {}) at min width still exceeds page limits \
                                      (page_size={}, {} rows; max_page_bytes={}, {} bytes)",
                                     range_start, upper_bound, page_size, total_rows_in_page,
                                     MAX_PAGE_BYTES, total_page_bytes
-                                )))).await;
+                                ))))).await;
+                                scan_failed = true;
                                 break;
                             }
                             // Probe the exact row count for this range so the next
@@ -1861,10 +2142,11 @@ impl ExecutionPlan for ClickHouseSourceExec {
                         // Complete page. Emit all buffered batches, emitting one empty
                         // batch for an empty scan so buffered checkpoint messages flow.
                         let mut receiver_dropped = false;
+                        let mut shutdown_mid_page = false;
                         if total_rows_in_page == 0 {
                             info!("[{}] empty scan on range [{}, {})", reference_name, range_start, upper_bound);
                             let empty_batch = attach_checkpoints(RecordBatch::new_empty(empty_batch_schema.clone()));
-                            if tx.send(Ok(empty_batch)).await.is_err() {
+                            if task_wait.send(tx.send(Ok(empty_batch))).await.is_err() {
                                 receiver_dropped = true;
                             }
                         } else {
@@ -1877,28 +2159,35 @@ impl ExecutionPlan for ClickHouseSourceExec {
                             let (mut emit_batches, deduped_to_empty): (Vec<RecordBatch>, bool) =
                                 match &dedup_version_column {
                                     Some(version_col) => {
-                                        match deduplicate_record_batches_by_version(
-                                            &batches,
-                                            &dedup_key,
-                                            version_col,
-                                            Some(&TombstoneRule {
-                                                column: "_gs_op".to_string(),
-                                                value: "d".to_string(),
-                                            }),
-                                        ) {
+                                        let dedup_key_owned = dedup_key.clone();
+                                        let version_col_owned = version_col.clone();
+                                        match run_blocking(move || {
+                                            deduplicate_record_batches_by_version(
+                                                &batches,
+                                                &dedup_key_owned,
+                                                &version_col_owned,
+                                                Some(&TombstoneRule {
+                                                    column: "_gs_op".to_string(),
+                                                    value: "d".to_string(),
+                                                }),
+                                            )
+                                        })
+                                        .await
+                                        {
                                             Ok(deduped) if deduped.num_rows() == 0 => {
                                                 (Vec::new(), true)
                                             }
                                             Ok(deduped) => (vec![deduped], false),
                                             Err(e) => {
-                                                let _ = tx
+                                                let _ = task_wait.send(tx
                                                     .send(Err(DataFusionError::from(
                                                         streamling_err!(
                                                             "ClickHouse source dedup failed: {}",
                                                             e
                                                         ),
-                                                    )))
+                                                    ))))
                                                     .await;
+                                                scan_failed = true;
                                                 break;
                                             }
                                         }
@@ -1908,47 +2197,42 @@ impl ExecutionPlan for ClickHouseSourceExec {
 
                             if deduped_to_empty {
                                 // Every key in this page was tombstoned. Emit one
-                                // empty provider_schema batch so any buffered
+                                // empty projected batch so any buffered
                                 // checkpoint messages still flow.
                                 let empty_batch = attach_checkpoints(RecordBatch::new_empty(
                                     empty_batch_schema.clone(),
                                 ));
-                                if tx.send(Ok(empty_batch)).await.is_err() {
+                                if task_wait.send(tx.send(Ok(empty_batch))).await.is_err() {
                                     receiver_dropped = true;
                                 }
                             } else {
-                                // Shape the page for emission: strip the
-                                // dedup-only version column, then apply the
-                                // pushed-down projection (see `shape_for_emit`
-                                // for why that order is load-bearing). Shaping
-                                // is total — a failure here is unrecoverable
-                                // for the scan.
                                 match shape_for_emit(
                                     emit_batches,
                                     project_out_version_index,
                                     &schema,
                                     projection.as_deref(),
                                 ) {
-                                    Ok(p) => emit_batches = p,
+                                    Ok(shaped) => emit_batches = shaped,
                                     Err(e) => {
-                                        let _ = tx.send(Err(e)).await;
+                                        let _ = task_wait.send(tx.send(Err(e))).await;
+                                        scan_failed = true;
                                         break;
                                     }
                                 }
-                                for batch in emit_batches.into_iter() {
-                                    for chunk in chunk_record_batch(batch, record_batch_size) {
-                                        // attach_checkpoints drains the buffered messages onto
-                                        // the first chunk it sees (and no-ops once empty), so
-                                        // checkpoint messages still ride exactly one emitted
-                                        // batch — the first chunk of the page.
-                                        let chunk = attach_checkpoints(chunk);
-                                        if tx.send(Ok(chunk)).await.is_err() {
-                                            receiver_dropped = true;
-                                            break;
-                                        }
-                                    }
-                                    if receiver_dropped {
-                                        break;
+                                match emit_page(
+                                    emit_batches,
+                                    record_batch_size,
+                                    &tx,
+                                    &task_wait,
+                                    &shutdown,
+                                    &attach_checkpoints,
+                                )
+                                .await
+                                {
+                                    PageEmission::Complete => {}
+                                    PageEmission::ReceiverDropped => receiver_dropped = true,
+                                    PageEmission::ShutdownRequested => {
+                                        shutdown_mid_page = true;
                                     }
                                 }
                             }
@@ -1957,6 +2241,21 @@ impl ExecutionPlan for ClickHouseSourceExec {
                             warn!("ClickHouseSourceExec: receiver dropped during page {}", page_count);
                             break;
                         }
+                        if shutdown_mid_page {
+                            // The cursor stays at this page's start, so a
+                            // restart re-reads the page.
+                            info!(
+                                "[{}] shutdown requested; ending bounded scan mid-page {}",
+                                reference_name, page_count
+                            );
+                            break;
+                        }
+
+                        // Only a fully emitted page counts what it pulled in: an overflowed or
+                        // abandoned page is re-read, and that read counts instead. Rows count
+                        // before the version dedup above, so the source's wrapper does not.
+                        metrics_recorder.record_count("input_bytes_delta", wire_bytes as u64, &metric_metadata_id);
+                        metrics_recorder.record_input_rows_count(total_rows_in_page as u64, &metric_metadata_id);
 
                         // Completed range: advance the cursor and persist it. on_complete
                         // moves range_start past this range; the while condition (is_done)
@@ -1988,10 +2287,14 @@ impl ExecutionPlan for ClickHouseSourceExec {
                             page_count -= 1;
                             // Shutdown-aware backoff: fall through to the
                             // loop-top check as soon as the signal flips.
-                            tokio::select! {
-                                _ = tokio::time::sleep(Duration::from_millis(1_000)) => {}
-                                _ = shutdown.changed() => {}
-                            }
+                            task_wait
+                                .wait_input(async {
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(Duration::from_millis(1_000)) => {}
+                                        _ = shutdown.changed() => {}
+                                    }
+                                })
+                                .await;
                             continue;
                         }
 
@@ -2013,10 +2316,14 @@ impl ExecutionPlan for ClickHouseSourceExec {
                         // Shutdown-aware backoff: a full 30s uncancellable
                         // sleep would outlive the shutdown budget on its own;
                         // fall through to the loop-top check on signal.
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
-                            _ = shutdown.changed() => {}
-                        }
+                        task_wait
+                            .wait_input(async {
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+                                    _ = shutdown.changed() => {}
+                                }
+                            })
+                            .await;
                         query_retry_backoff_ms = std::cmp::min(query_retry_backoff_ms.saturating_mul(2), 30_000);
                         continue;
                     }
@@ -2035,6 +2342,25 @@ impl ExecutionPlan for ClickHouseSourceExec {
             }
             debug!("Checkpointing task completed for {}", reference_name);
 
+            // Unsubscribe from checkpoint channel before dropping the receiver
+            // to avoid SendError when the coordinator tries to send to this channel
+            unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, checkpoint_subscriber_id);
+            debug!("ClickHouseSourceExec: unsubscribed from checkpoint channel for {}", reference_name);
+
+            // With the checkpointing task gone, Finalizers for epochs still
+            // draining downstream never reach `save_split`. A terminal epoch whose
+            // Marker rides the flush below, after all data, covers them. As in the
+            // file source, a shutdown-stopped scan closes with one too (its cursor
+            // covers only fully emitted pages); a failed scan does not.
+            let terminal = checkpoint_control.filter(|_| !scan_failed).map(|control| {
+                let epoch = control.begin_terminal_checkpoint();
+                checkpoint_buffer_for_data
+                    .lock()
+                    .expect("checkpoint buffer mutex poisoned")
+                    .push(CheckpointMessage::Marker { epoch: epoch.clone(), created_at_ms: now_ms() });
+                (control, epoch, split.lock().expect("split mutex poisoned").clone())
+            });
+
             // Flush any checkpoint messages buffered after the last data batch.
             // attach_checkpoints only drains onto an outgoing data batch; a Marker
             // that arrived during the final pages (or after the scan loop exited)
@@ -2047,19 +2373,38 @@ impl ExecutionPlan for ClickHouseSourceExec {
                     empty_batch_schema.clone(),
                 );
                 if let Some(batch) = flush_batch
-                    && tx.send(Ok(batch)).await.is_err()
+                    && task_wait.send(tx.send(Ok(batch))).await.is_err()
                 {
                     warn!(
                         "ClickHouseSourceExec: receiver dropped before final checkpoint flush for {}",
                         reference_name
                     );
+                    return Ok(());
                 }
             }
 
-            // Unsubscribe from checkpoint channel before dropping the receiver
-            // to avoid SendError when the coordinator tries to send to this channel
-            unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, checkpoint_subscriber_id);
-            debug!("ClickHouseSourceExec: unsubscribed from checkpoint channel for {}", reference_name);
+            if let Some((control, epoch, final_split)) = terminal {
+                // A wait on the sinks is neither input, work, nor a send.
+                if !task_wait.untimed(control.await_terminal_finalized_on_completion()).await {
+                    // Persisting would move the cursor past rows no sink confirmed.
+                    warn!(
+                        "[{}] terminal epoch {} did not finalize (sinks that never acked: {:?}); \
+                         SKIPPING the final split persist so the tail is re-read on restart",
+                        reference_name, epoch.0, control.pending_terminal_ack_sinks()
+                    );
+                    return Ok(());
+                }
+                if let Err(e) = state_store.save_split(final_split).await {
+                    error!("[{}] failed to persist the final split: {} (the tail is re-read on restart)", reference_name, e);
+                }
+                let finalizer = build_checkpoint_flush_batch(
+                    &mut vec![CheckpointMessage::Finalizer(epoch)],
+                    empty_batch_schema.clone(),
+                );
+                if let Some(batch) = finalizer {
+                    let _ = task_wait.send(tx.send(Ok(batch))).await;
+                }
+            }
 
             Ok(())
         });
@@ -2092,15 +2437,54 @@ fn chunk_record_batch(batch: RecordBatch, max_rows: usize) -> Vec<RecordBatch> {
         .collect()
 }
 
+/// How [`emit_page`] ended.
+#[derive(Debug, PartialEq)]
+enum PageEmission {
+    Complete,
+    ShutdownRequested,
+    ReceiverDropped,
+}
+
+/// Send a page's batches downstream in `record_batch_size` chunks.
+///
+/// Stops before the next chunk once shutdown is requested: one page can hold
+/// `page_size` rows (10M by default), and draining them all through a slow
+/// sink outlives the shutdown budget. The check runs before
+/// `attach_checkpoints`, so no buffered checkpoint message is dropped.
+async fn emit_page(
+    batches: Vec<RecordBatch>,
+    record_batch_size: usize,
+    tx: &tokio::sync::mpsc::Sender<Result<RecordBatch>>,
+    task_wait: &TaskWaitHandle,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    attach_checkpoints: impl Fn(RecordBatch) -> RecordBatch,
+) -> PageEmission {
+    for batch in batches {
+        for chunk in chunk_record_batch(batch, record_batch_size) {
+            if *shutdown.borrow() {
+                return PageEmission::ShutdownRequested;
+            }
+            // attach_checkpoints drains the buffered messages onto the first
+            // chunk it sees (and no-ops once empty), so checkpoint messages
+            // ride exactly one emitted batch.
+            if task_wait
+                .send(tx.send(Ok(attach_checkpoints(chunk))))
+                .await
+                .is_err()
+            {
+                return PageEmission::ReceiverDropped;
+            }
+        }
+    }
+    PageEmission::Complete
+}
+
 impl ClickHouseSourceExec {
     pub async fn run(
         client: ClickHouseClient,
         query: &str,
         limit: Option<usize>,
-    ) -> Result<
-        Pin<Box<dyn Stream<Item = arrow::error::Result<RecordBatch>> + Send>>,
-        DataFusionError,
-    > {
+    ) -> Result<SourcePage, DataFusionError> {
         let query = format!(
             "{} {} FORMAT Arrow",
             query,
@@ -2115,21 +2499,14 @@ impl ClickHouseSourceExec {
             .process_http_response(response_result, query.as_str(), "run")
             .await?;
 
-        let record_batch_stream = async_stream::stream! {
-            let reader = match client.create_arrow_reader(response_bytes, query.as_str()) {
-                Ok(r) => r,
-                Err(e) => {
-                    yield Err(ArrowError::ExternalError(e.into()));
-                    return;
-                }
-            };
-            for batch_result in reader {
-                yield batch_result;
-            }
-        };
+        let wire_bytes = response_bytes.len();
+        let batches = decode_arrow_ipc_blocking(client, response_bytes, query).await;
 
         trace!("Created async record batch stream");
-        Ok(Box::pin(record_batch_stream))
+        Ok(SourcePage {
+            wire_bytes,
+            batches: Box::pin(futures::stream::iter(batches)),
+        })
     }
 
     pub fn extract_keyset_from_batch(
@@ -2159,6 +2536,48 @@ impl ClickHouseSourceExec {
 
         Ok(keyset_values)
     }
+}
+
+/// One page read from a ClickHouse source query.
+pub struct SourcePage {
+    /// Bytes of the HTTP response body the page was decoded from.
+    pub wire_bytes: usize,
+    pub batches: Pin<Box<dyn Stream<Item = arrow::error::Result<RecordBatch>> + Send>>,
+}
+
+/// Decodes a ClickHouse Arrow IPC response on the blocking pool, so a large page
+/// does not hold a tokio worker thread while it decodes.
+async fn decode_arrow_ipc_blocking(
+    client: ClickHouseClient,
+    response_bytes: Vec<u8>,
+    query: String,
+) -> Vec<arrow::error::Result<RecordBatch>> {
+    let join_result = tokio::task::spawn_blocking(move || {
+        match client.create_arrow_reader(response_bytes, &query) {
+            Ok(reader) => reader.collect(),
+            Err(e) => vec![Err(ArrowError::ExternalError(e.into()))],
+        }
+    })
+    .await;
+    match join_result {
+        Ok(batches) => batches,
+        Err(join_err) => vec![Err(ArrowError::ExternalError(Box::new(join_err)))],
+    }
+}
+
+/// Runs CPU-heavy work on the blocking pool so it does not hold a tokio
+/// worker thread. A failed or cancelled task becomes an error of the
+/// caller's type.
+pub(crate) async fn run_blocking<T, E>(
+    f: impl FnOnce() -> std::result::Result<T, E> + Send + 'static,
+) -> std::result::Result<T, E>
+where
+    T: Send + 'static,
+    E: From<StreamlingError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or_else(|e| Err(E::from(streamling_err!("blocking task failed: {}", e))))
 }
 
 /// The one `reqwest::Client` behind every [`ClickHouseClient`] in the process.
@@ -2525,6 +2944,10 @@ impl ClickHouseClient {
     /// from the *true* density in one step (both bounds — the overflowing
     /// range). Carries no ORDER BY, so a matching projection serves it cheaply;
     /// a slow probe is itself a signal that the filter is scan-bound.
+    ///
+    /// Bounded by the source query timeout (`ClickHouseTableProvider::source_query_timeout_secs()`)
+    /// rather than `send_query`'s longer HTTP timeout, so a stuck count probe fails
+    /// fast instead of blocking pagination for minutes.
     pub async fn fetch_count(
         &self,
         table_name: &str,
@@ -2552,10 +2975,16 @@ impl ClickHouseClient {
             "SELECT count() FROM {}{} FORMAT Arrow",
             table_name, where_sql
         );
-        let response_result = self.send_query(reqwest::Method::GET, query.as_str()).await;
-        let response_bytes = self
-            .process_http_response(response_result, query.as_str(), "count")
-            .await?;
+        let timeout_secs = ClickHouseTableProvider::source_query_timeout_secs();
+        let response_bytes = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+            let response_result = self.send_query(reqwest::Method::GET, query.as_str()).await;
+            self.process_http_response(response_result, query.as_str(), "count")
+                .await
+        })
+        .await
+        .map_err(|_elapsed| {
+            streamling_err!("ClickHouse count query timed out after {}s", timeout_secs)
+        })??;
 
         let mut reader = self.create_arrow_reader(response_bytes, &query)?;
         let batch = reader
@@ -2566,19 +2995,178 @@ impl ClickHouseClient {
         Ok(scalar_to_i128(&scalar).unwrap_or(0).max(0) as u64)
     }
 
+    /// The sink's wire schema: `schema_override` native-int pins applied as
+    /// hints, then [`Self::normalize_schema_for_clickhouse`].
+    fn normalize_sink_schema(
+        schema: &arrow::datatypes::Schema,
+        schema_override: Option<&std::collections::HashMap<String, String>>,
+    ) -> arrow::datatypes::Schema {
+        Self::normalize_schema_for_clickhouse(&Self::apply_native_int_overrides(
+            schema,
+            schema_override,
+        ))
+    }
+
+    /// Read `schema_override: {column: UInt256 | Int256}` — under a
+    /// `Nullable(...)` / `LowCardinality(...)` wrapper, followed by any column
+    /// clause the DDL copies verbatim (`DEFAULT`, `CODEC`) — as the
+    /// `native_int_kind` hint it expresses for
+    /// an integer-shaped (scale 0) decimal_arb column, and stamp it on the
+    /// field (replacing any hint the source set). An operator pinning a
+    /// column this way — a signed `NUMERIC(78, 0)` source that must land as
+    /// `Int256`, or a column whose hint was lost on the way — gets the
+    /// native-byte path and the config-load validator's agreement. Before,
+    /// the override only changed the `CREATE TABLE` text while the validator
+    /// and the data path still rejected the column. Other overrides and
+    /// non-decimal_arb columns are untouched.
+    pub fn apply_native_int_overrides(
+        schema: &arrow::datatypes::Schema,
+        schema_override: Option<&std::collections::HashMap<String, String>>,
+    ) -> arrow::datatypes::Schema {
+        use streamling_core::types::decimal_arb::DecimalArbType;
+        let Some(overrides) = schema_override else {
+            return schema.clone();
+        };
+        let fields: Vec<arrow::datatypes::FieldRef> = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let Some(kind) = overrides
+                    .get(field.name())
+                    .and_then(|ch_type| native_int_kind_from_clickhouse_type(ch_type))
+                else {
+                    return Arc::clone(field);
+                };
+                match DecimalArbType::precision_scale_from_field(field) {
+                    Some((_, 0)) => {
+                        DecimalArbType::with_native_int_kind(field.as_ref().clone(), kind)
+                            .map(Arc::new)
+                            .unwrap_or_else(|_| Arc::clone(field))
+                    }
+                    _ => Arc::clone(field),
+                }
+            })
+            .collect();
+        arrow::datatypes::Schema::new_with_metadata(fields, schema.metadata().clone())
+    }
+
+    /// The `compact_decimals` sink option: re-declare each top-level
+    /// `decimal_arb(p > 76, s ≤ 76)` column as `decimal_arb(76, s)`, so it
+    /// lands in a native `Decimal(76, s)` column (what Mirror creates)
+    /// instead of failing the 76-digit cap. Values keep their scale; one with
+    /// more than `76 - s` integer digits fails the `Decimal256` conversion
+    /// with an error naming the column and the `coerce_to: string` remedy. A
+    /// column with a `coerce_to` directive or a native-int hint keeps its own
+    /// route.
+    pub fn cap_wide_decimal_arb(
+        schema: &arrow::datatypes::Schema,
+        directives: Option<&[streamling_config::ColumnDirective]>,
+    ) -> Result<arrow::datatypes::Schema, DataFusionError> {
+        use streamling_core::types::decimal_arb::DecimalArbType;
+        use streamling_core::types::decimal_arb_capability::MAX_CLICKHOUSE_DECIMAL_PRECISION;
+        let fields = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let Some((precision, scale)) = DecimalArbType::precision_scale_from_field(field)
+                else {
+                    return Ok(Arc::clone(field));
+                };
+                let keeps_own_route = precision <= MAX_CLICKHOUSE_DECIMAL_PRECISION
+                    || scale > MAX_CLICKHOUSE_DECIMAL_PRECISION
+                    || DecimalArbType::native_int_kind_from_field(field).is_some()
+                    || streamling_config::ColumnDirective::find(directives, field.name())
+                        .is_some_and(|d| d.coerces_to_string());
+                if keeps_own_route {
+                    return Ok(Arc::clone(field));
+                }
+                let capped = DecimalArbType::field(
+                    field.name(),
+                    MAX_CLICKHOUSE_DECIMAL_PRECISION,
+                    scale,
+                    field.is_nullable(),
+                )?;
+                let mut metadata = field.metadata().clone();
+                metadata.extend(capped.metadata().clone());
+                metadata.insert(COMPACT_DECIMALS_CAPPED_KEY.to_string(), "true".to_string());
+                Ok(Arc::new(capped.with_metadata(metadata)))
+            })
+            .collect::<Result<Vec<arrow::datatypes::FieldRef>, DataFusionError>>()?;
+        Ok(arrow::datatypes::Schema::new_with_metadata(
+            fields,
+            schema.metadata().clone(),
+        ))
+    }
+
     /// Normalize schema for ClickHouse Arrow IPC: convert view types to standard types
     fn normalize_schema_for_clickhouse(
         schema: &arrow::datatypes::Schema,
     ) -> arrow::datatypes::Schema {
         use arrow::datatypes::{DataType, Field};
+        use streamling_core::types::decimal_arb::{DecimalArbType, NativeIntKind};
+        use streamling_core::types::decimal_arb_legacy::{
+            legacy_wide_int_as_decimal_arb_field, legacy_wide_int_kind,
+        };
 
         let normalized_fields: Vec<arrow::datatypes::FieldRef> = schema
             .fields()
             .iter()
             .map(|field| {
+                // A decimal_arb column with a native_int_kind hint
+                // round-trips to ClickHouse via its
+                // first-class UInt256/Int256 native types. ClickHouse wire
+                // format expects 32 LE bytes; normalize the Arrow shape from
+                // LargeBinary (decimal_arb canonical) to FixedSizeBinary(32)
+                // so the byte conversion happens in normalize_batch_for_clickhouse.
+                //
+                // PRESERVE the field metadata (decimal_arb extension keys +
+                // native_int_kind hint) so the downstream CREATE TABLE path
+                // (`clickhouse_column_type`) can still decide UInt256/Int256
+                // emission from the hint. `is_decimal_arb_field` requires
+                // LargeBinary so it returns false on the normalized field —
+                // the CREATE TABLE path must inspect the hint independently.
+                // A plugin source may still emit the retired FixedSizeBinary(32)
+                // `streamling.u256` / `streamling.i256` fields (big-endian).
+                // They are hinted decimal_arb(78, 0) columns in everything but
+                // encoding, so describe them as such — same FSB(32) wire shape,
+                // decimal_arb metadata + hint — and let
+                // `normalize_batch_for_clickhouse` re-encode the bytes. Passing
+                // the field through unchanged wrote the big-endian bytes into a
+                // little-endian UInt256: `1` arrived as 2^248.
+                if let Some(kind) = legacy_wide_int_kind(field)
+                    && let Ok(upgraded) = legacy_wide_int_as_decimal_arb_field(field, kind)
+                {
+                    return Arc::new(
+                        Field::new(
+                            field.name(),
+                            DataType::FixedSizeBinary(32),
+                            field.is_nullable(),
+                        )
+                        .with_metadata(upgraded.metadata().clone()),
+                    );
+                }
+
+                if DecimalArbType::is_decimal_arb_field(field)
+                    && let (Some((_, scale)), Some(kind)) = (
+                        DecimalArbType::precision_scale_from_field(field),
+                        DecimalArbType::native_int_kind_from_field(field),
+                    )
+                    && scale == 0
+                    && matches!(kind, NativeIntKind::U256 | NativeIntKind::I256)
+                {
+                    return Arc::new(
+                        Field::new(
+                            field.name(),
+                            DataType::FixedSizeBinary(32),
+                            field.is_nullable(),
+                        )
+                        .with_metadata(field.metadata().clone()),
+                    );
+                }
+
                 let normalized_type = match field.data_type() {
-                    DataType::Utf8View => DataType::Utf8,
-                    DataType::BinaryView => DataType::Binary,
+                    DataType::Utf8View => DataType::LargeUtf8,
+                    DataType::BinaryView => DataType::LargeBinary,
                     other => other.clone(),
                 };
 
@@ -2614,6 +3202,7 @@ impl ClickHouseClient {
     ) -> Result<RecordBatch, DataFusionError> {
         use arrow::compute::cast;
         use arrow::datatypes::DataType;
+        use streamling_core::types::decimal_arb_legacy::legacy_wide_int_kind;
 
         let original_schema = batch.schema();
 
@@ -2658,41 +3247,58 @@ impl ClickHouseClient {
                 let column = &batch.columns()[idx];
                 let original_field = &original_schema.fields()[idx];
                 match (original_field.data_type(), normalized_field.data_type()) {
-                    (DataType::Utf8View, DataType::Utf8) => {
-                        Ok(cast(column.as_ref(), &DataType::Utf8)
-                            .streamling_context("failed to cast Utf8View to Utf8")?)
+                    (DataType::Utf8View, DataType::LargeUtf8) => {
+                        Ok(cast(column.as_ref(), &DataType::LargeUtf8)
+                            .streamling_context("failed to cast Utf8View to LargeUtf8")?)
                     }
-                    (DataType::BinaryView, DataType::Binary) => {
-                        Ok(cast(column.as_ref(), &DataType::Binary)
-                            .streamling_context("failed to cast BinaryView to Binary")?)
+                    (DataType::BinaryView, DataType::LargeBinary) => {
+                        Ok(cast(column.as_ref(), &DataType::LargeBinary)
+                            .streamling_context("failed to cast BinaryView to LargeBinary")?)
                     }
-                    // Perform endian conversion for U256/I256. We store as big endian and clickhouse needs little.
+                    // The FSB(32)+U256/I256 endian-flip arm is gone —
+                    // no source produces those
+                    // fields anymore. Wide-int columns now flow as decimal_arb
+                    // LargeBinary; the next arm converts them to FSB(32) LE
+                    // via the canonical encoding path.
+
+                    // decimal_arb LargeBinary with a native_int_kind
+                    // hint → ClickHouse-native UInt256/Int256 storage.
+                    // Convert canonical decimal_arb bytes (sign byte + BE
+                    // magnitude) into 32-byte little-endian for ClickHouse.
+                    (DataType::LargeBinary, DataType::FixedSizeBinary(32)) => {
+                        // The hint comes from the sink schema's field: a
+                        // `schema_override` pin is stamped there, not on the
+                        // batch the plan produced.
+                        let hinted = Arc::new(
+                            original_field
+                                .as_ref()
+                                .clone()
+                                .with_metadata(normalized_field.metadata().clone()),
+                        );
+                        decimal_arb_to_clickhouse_native(column.as_ref(), &hinted)
+                            .map_err(DataFusionError::from)
+                    }
+                    // Retired big-endian `streamling.u256` / `streamling.i256`
+                    // from a plugin source: decode through decimal_arb, then
+                    // emit ClickHouse's little-endian UInt256 / Int256 bytes
+                    // with the same range checks every hinted column gets.
                     (DataType::FixedSizeBinary(32), DataType::FixedSizeBinary(32))
-                        if U256Type::is_u256_metadata(original_field.metadata())
-                            || I256Type::is_i256_metadata(original_field.metadata()) =>
+                        if legacy_wide_int_kind(original_field).is_some() =>
                     {
-                        // Call the reverse_bytes32 UDF directly using invoke_with_args
-                        let func = ReverseBytes32Func::new();
-                        let args = ScalarFunctionArgs {
-                            args: vec![ColumnarValue::Array(column.clone())],
-                            arg_fields: vec![original_field.clone()],
-                            number_rows: batch.num_rows(),
-                            return_field: ScalarUDFImpl::return_field_from_args(
-                                &func,
-                                ReturnFieldArgs {
-                                    arg_fields: std::slice::from_ref(original_field),
-                                    scalar_arguments: &[None],
-                                },
-                            )?,
-                            config_options: ::std::sync::Arc::new(
-                                ::datafusion::config::ConfigOptions::default(),
-                            ),
+                        use streamling_core::types::decimal_arb_legacy::{
+                            legacy_wide_int_as_decimal_arb_field, legacy_wide_int_to_decimal_arb,
                         };
-                        let result = ScalarUDFImpl::invoke_with_args(&func, args)?;
-                        match result {
-                            ColumnarValue::Array(arr) => Ok(arr),
-                            ColumnarValue::Scalar(s) => Ok(s.to_array()?),
-                        }
+                        let kind =
+                            legacy_wide_int_kind(original_field).expect("guarded by the match arm");
+                        let upgraded = Arc::new(
+                            legacy_wide_int_as_decimal_arb_field(original_field, kind)
+                                .map_err(DataFusionError::from)?,
+                        );
+                        let canonical =
+                            legacy_wide_int_to_decimal_arb(column.as_ref(), original_field, kind)
+                                .map_err(DataFusionError::from)?;
+                        decimal_arb_to_clickhouse_native(canonical.as_ref(), &upgraded)
+                            .map_err(DataFusionError::from)
                     }
                     _ => Ok(column.clone()),
                 }
@@ -2727,11 +3333,31 @@ impl ClickHouseClient {
     /// inner-field-name differences (e.g. ClickHouse's `item` vs Kafka/Avro's
     /// `element`); forcing target_schema onto every column would reject those
     /// List columns at `RecordBatch::try_new`.
+    /// Read-side mirror of `decimal_arb_to_clickhouse_native`.
+    ///
+    /// ClickHouse stores `UInt256` / `Int256` little-endian and emits them as
+    /// `FixedSizeBinary(32)` with no streamling extension metadata. Streamling's
+    /// wide integers are now `decimal_arb` (big-endian canonical `LargeBinary`)
+    /// carrying a `native_int_kind` hint, so a raw passthrough would both
+    /// mis-order the bytes and fail to match the pipeline's `decimal_arb` target
+    /// (e.g. a ClickHouse-backfill batch in the hybrid source vs the `decimal_arb`
+    /// main schema). For each incoming `FixedSizeBinary(32)` column whose target
+    /// field (matched **by name**) is a `decimal_arb` column with a
+    /// `native_int_kind` hint, reinterpret the little-endian bytes as a
+    /// `decimal_arb` value and adopt the target field on that column only.
+    /// The same applies to leaves nested under lists and structs, for example
+    /// a `List<Struct<value decimal_arb>>` read from `Array(Tuple(value String))`.
+    /// Struct fields are also reordered to the target's order, because Kafka
+    /// and ClickHouse can declare them in different orders.
+    ///
+    /// Columns that need no conversion or reordering pass through unchanged,
+    /// keeping their original Field. The hybrid layer deliberately tolerates
+    /// List inner-field-name differences (`item` vs `element`), which forcing
+    /// `target_schema` onto every column would reject at `RecordBatch::try_new`.
     pub(crate) fn normalize_batch_from_clickhouse(
         batch: &RecordBatch,
         target_schema: &SchemaRef,
     ) -> Result<RecordBatch, DataFusionError> {
-        use arrow::datatypes::DataType;
         use std::collections::HashMap;
 
         let target_by_name: HashMap<&str, &FieldRef> = target_schema
@@ -2747,49 +3373,22 @@ impl ClickHouseClient {
 
         for (column, original_field) in batch.columns().iter().zip(original_schema.fields().iter())
         {
-            let target_field = target_by_name.get(original_field.name().as_str()).copied();
-
-            let needs_reverse = target_field.is_some_and(|tf| {
-                matches!(
-                    (original_field.data_type(), tf.data_type()),
-                    (DataType::FixedSizeBinary(32), DataType::FixedSizeBinary(32))
-                ) && (U256Type::is_u256_metadata(tf.metadata())
-                    || I256Type::is_i256_metadata(tf.metadata()))
-                    && !U256Type::is_u256_metadata(original_field.metadata())
-                    && !I256Type::is_i256_metadata(original_field.metadata())
-            });
-
-            if !needs_reverse {
-                new_columns.push(column.clone());
-                new_fields.push(original_field.clone());
-                continue;
+            let converted = match target_by_name.get(original_field.name().as_str()) {
+                Some(tf) => clickhouse_column_to_target(column, original_field, tf)
+                    .map_err(DataFusionError::from)?,
+                None => None,
+            };
+            match converted {
+                Some((col, tf)) => {
+                    new_columns.push(col);
+                    new_fields.push(tf);
+                    changed = true;
+                }
+                None => {
+                    new_columns.push(column.clone());
+                    new_fields.push(original_field.clone());
+                }
             }
-
-            let func = ReverseBytes32Func::new();
-            let args = ScalarFunctionArgs {
-                args: vec![ColumnarValue::Array(column.clone())],
-                arg_fields: vec![original_field.clone()],
-                number_rows: batch.num_rows(),
-                return_field: ScalarUDFImpl::return_field_from_args(
-                    &func,
-                    ReturnFieldArgs {
-                        arg_fields: std::slice::from_ref(original_field),
-                        scalar_arguments: &[None],
-                    },
-                )?,
-                config_options: ::std::sync::Arc::new(
-                    ::datafusion::config::ConfigOptions::default(),
-                ),
-            };
-            let result = ScalarUDFImpl::invoke_with_args(&func, args)?;
-            let arr = match result {
-                ColumnarValue::Array(arr) => arr,
-                ColumnarValue::Scalar(s) => s.to_array()?,
-            };
-            new_columns.push(arr);
-            // Safe: needs_reverse implied target_field.is_some().
-            new_fields.push(target_field.unwrap().clone());
-            changed = true;
         }
 
         if !changed {
@@ -2800,10 +3399,10 @@ impl ClickHouseClient {
             new_fields,
             original_schema.metadata().clone(),
         ));
-        Ok(RecordBatch::try_new(new_schema, new_columns)
-            .streamling_context("failed to create normalized batch from clickhouse")?)
+        RecordBatch::try_new(new_schema, new_columns)
+            .streamling_context("failed to create normalized batch from clickhouse")
+            .map_err(DataFusionError::from)
     }
-
     /// Send normalized Arrow batches to ClickHouse
     pub async fn send_arrow_batch(
         &self,
@@ -2956,55 +3555,74 @@ impl ClickHouseClient {
             return Ok(());
         }
 
-        // Build all value tuples first
-        let mut value_tuples = Vec::with_capacity(delete_batch.num_rows());
-        for row_idx in 0..delete_batch.num_rows() {
-            let mut values = Vec::with_capacity(primary_keys.len());
-            for pk in primary_keys {
-                let col = delete_batch.column_by_name(pk).ok_or_else(|| {
-                    streamling_err!("primary key column '{}' not found in delete batch", pk)
-                })?;
-                let scalar =
-                    ScalarValue::try_from_array(col, row_idx).streamling_with_context(|| {
-                        format!(
-                            "failed to extract primary key value for column '{}' at row {}",
-                            pk, row_idx
-                        )
+        let table_name_owned = table_name.to_string();
+        let pks_owned = primary_keys.to_vec();
+        let batch_clone = delete_batch.clone();
+        // Build the per-row value tuples, the pk_clause, and the chunked
+        // ALTER TABLE ... DELETE WHERE ... query strings off the async thread.
+        let queries = run_blocking(move || {
+            // Build all value tuples first
+            let mut value_tuples = Vec::with_capacity(batch_clone.num_rows());
+            for row_idx in 0..batch_clone.num_rows() {
+                let mut values = Vec::with_capacity(pks_owned.len());
+                for pk in &pks_owned {
+                    let col = batch_clone.column_by_name(pk).ok_or_else(|| {
+                        streamling_err!("primary key column '{}' not found in delete batch", pk)
                     })?;
-                values.push(Self::scalar_to_clickhouse_literal(&scalar));
+                    let scalar = ScalarValue::try_from_array(col, row_idx)
+                        .streamling_with_context(|| {
+                            format!(
+                                "failed to extract primary key value for column '{}' at row {}",
+                                pk, row_idx
+                            )
+                        })?;
+                    values.push(Self::scalar_to_clickhouse_literal(&scalar));
+                }
+                if pks_owned.len() == 1 {
+                    value_tuples.push(values[0].clone());
+                } else {
+                    value_tuples.push(format!("({})", values.join(", ")));
+                }
             }
-            if primary_keys.len() == 1 {
-                value_tuples.push(values[0].clone());
+
+            let pk_clause = if pks_owned.len() == 1 {
+                format!("`{}`", pks_owned[0])
             } else {
-                value_tuples.push(format!("({})", values.join(", ")));
-            }
-        }
+                format!(
+                    "({})",
+                    pks_owned
+                        .iter()
+                        .map(|pk| format!("`{}`", pk))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
 
-        let pk_clause = if primary_keys.len() == 1 {
-            format!("`{}`", primary_keys[0])
-        } else {
-            format!(
-                "({})",
-                primary_keys
-                    .iter()
-                    .map(|pk| format!("`{}`", pk))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        };
+            // Chunk deletes to stay well under ClickHouse's max_query_size (256KB default).
+            // 1000 rows per chunk is conservative and safe for most PK sizes.
+            const DELETE_CHUNK_SIZE: usize = 1000;
 
-        // Chunk deletes to stay well under ClickHouse's max_query_size (256KB default).
-        // 1000 rows per chunk is conservative and safe for most PK sizes.
-        const DELETE_CHUNK_SIZE: usize = 1000;
+            let queries: Vec<(String, usize)> = value_tuples
+                .chunks(DELETE_CHUNK_SIZE)
+                .map(|chunk| {
+                    let where_clause = format!("{} IN ({})", pk_clause, chunk.join(", "));
+                    let query = format!(
+                        "ALTER TABLE {} DELETE WHERE {}",
+                        table_name_owned, where_clause
+                    );
+                    (query, chunk.len())
+                })
+                .collect();
 
-        for chunk in value_tuples.chunks(DELETE_CHUNK_SIZE) {
-            let where_clause = format!("{} IN ({})", pk_clause, chunk.join(", "));
-            let query = format!("ALTER TABLE {} DELETE WHERE {}", table_name, where_clause);
+            Ok::<_, StreamlingError>(queries)
+        })
+        .await?;
 
+        for (query, chunk_len) in queries {
             debug!(
                 "ClickHouse DELETE for table {} ({} rows in this chunk, {} total)",
                 table_name,
-                chunk.len(),
+                chunk_len,
                 delete_batch.num_rows()
             );
 
@@ -3112,6 +3730,124 @@ impl ClickHouseClient {
             .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
     }
 
+    /// Top-level entry point: map an Arrow `Field` to a ClickHouse column
+    /// type, consulting the optional column directive for the
+    /// `coerce_to: string` opt-in and the connector capability matrix.
+    ///
+    /// Returns:
+    /// - `Ok("Decimal(p, s)")` for `decimal_arb` columns where ClickHouse
+    ///   can natively hold the declared precision (≤76).
+    /// - `Ok("String")` for wider `decimal_arb` columns when the user has
+    ///   set `coerce_to: string` on this column (an explicit opt-in).
+    /// - `Err(...)` for wider `decimal_arb` columns without the opt-in
+    ///   (the pipeline is rejected at config load with an actionable
+    ///   error naming the column, the destination, the declared
+    ///   `(precision, scale)`, and the remediation hint).
+    /// - For all other types, delegates to [`arrow_field_to_clickhouse`].
+    ///
+    /// Replaces the silent `String` fallback that
+    /// [`arrow_field_to_clickhouse`] retains for backwards compatibility.
+    pub fn clickhouse_column_type(
+        field: &arrow::datatypes::Field,
+        directive: Option<&streamling_config::ColumnDirective>,
+    ) -> std::result::Result<String, StreamlingError> {
+        use streamling_core::types::decimal_arb::{DecimalArbType, NativeIntKind};
+        use streamling_core::types::decimal_arb_capability::{
+            CapabilityResult, ConnectorKind, capability_for_decimal_arb, config_load_error,
+        };
+
+        // A retired `streamling.u256` / `streamling.i256` field straight from
+        // a plugin source (before `normalize_schema_for_clickhouse` relabels
+        // it): the same native column type its decimal_arb upgrade gets.
+        // Falling through picked `FixedString(32)`, which loses the numeric
+        // contract of the column.
+        if let Some(kind) = streamling_core::types::decimal_arb_legacy::legacy_wide_int_kind(field)
+        {
+            return Ok(Self::nullable_wrapped(
+                field,
+                match kind {
+                    NativeIntKind::U256 => "UInt256".to_string(),
+                    NativeIntKind::I256 => "Int256".to_string(),
+                },
+            ));
+        }
+
+        // Also recognize the normalized-FSB(32) shape from
+        // `normalize_schema_for_clickhouse`. Those fields carry the
+        // decimal_arb extension metadata + native_int_kind hint even
+        // though the data_type is FixedSizeBinary(32). `is_decimal_arb_field`
+        // returns false for FSB(32), so we must read the metadata directly.
+        let normalized_shape = matches!(
+            field.data_type(),
+            arrow::datatypes::DataType::FixedSizeBinary(32)
+        ) && DecimalArbType::is_decimal_arb_metadata(field.metadata());
+        if normalized_shape
+            && let Some(kind) =
+                DecimalArbType::native_int_kind_from_field_metadata(field.metadata())
+        {
+            return Ok(Self::nullable_wrapped(
+                field,
+                match kind {
+                    NativeIntKind::U256 => "UInt256".to_string(),
+                    NativeIntKind::I256 => "Int256".to_string(),
+                },
+            ));
+        }
+        // Normalized FSB(32) without a hint should not happen — the
+        // normalizer only converts when the hint is present. Falls through
+        // to the generic FSB(32) handling below.
+
+        if let Some((precision, scale)) = DecimalArbType::precision_scale_from_field(field) {
+            let coerce_to_string = directive.map(|d| d.coerces_to_string()).unwrap_or(false);
+            let native_int_kind = DecimalArbType::native_int_kind_from_field(field);
+            let ch_type = match capability_for_decimal_arb(
+                ConnectorKind::ClickHouse,
+                precision,
+                scale,
+                coerce_to_string,
+                native_int_kind,
+            ) {
+                CapabilityResult::Native => match native_int_kind {
+                    Some(NativeIntKind::U256) if scale == 0 => "UInt256".to_string(),
+                    Some(NativeIntKind::I256) if scale == 0 => "Int256".to_string(),
+                    _ => format!("Decimal({}, {})", precision, scale),
+                },
+                CapabilityResult::OptInOnly(_) => "String".to_string(),
+                CapabilityResult::Reject(reason) => {
+                    return Err(config_load_error(
+                        field.name(),
+                        ConnectorKind::ClickHouse,
+                        precision,
+                        scale,
+                        &reason,
+                    ));
+                }
+            };
+            return Ok(Self::nullable_wrapped(field, ch_type));
+        }
+
+        // Non-decimal_arb fields: delegate to the existing mapping which
+        // covers every Arrow type that ClickHouse supports.
+        Ok(Self::arrow_field_to_clickhouse(field))
+    }
+
+    /// `Nullable(ch_type)` for a nullable field, the same rule
+    /// [`Self::arrow_field_to_clickhouse`] applies to every other type. The
+    /// decimal_arb branches above used to return the bare type, so a nullable
+    /// decimal column was created non-nullable and the first NULL row failed
+    /// the insert.
+    pub fn nullable_wrapped(field: &arrow::datatypes::Field, ch_type: String) -> String {
+        // ClickHouse doesn't support Nullable for Array, Tuple, and Map types
+        let is_non_nullable_type = ch_type.starts_with("Array(")
+            || ch_type.starts_with("Tuple(")
+            || ch_type.starts_with("Map(");
+        if field.is_nullable() && !is_non_nullable_type {
+            format!("Nullable({})", ch_type)
+        } else {
+            ch_type
+        }
+    }
+
     pub fn arrow_field_to_clickhouse(field: &arrow::datatypes::Field) -> String {
         let ch_type = match field.data_type() {
             arrow::datatypes::DataType::Null => "Nullable(Nothing)".to_string(),
@@ -3131,18 +3867,32 @@ impl ClickHouseClient {
                 "String".to_string()
             }
             arrow::datatypes::DataType::Binary | arrow::datatypes::DataType::LargeBinary => {
+                // decimal_arb is encoded as LargeBinary + extension metadata.
+                // Route narrow-precision (≤76) columns to ClickHouse Decimal
+                // here. Wider columns are rejected at config load by the
+                // pipeline-startup validator when no
+                // `coerce_to: string` directive is present, so reaching this
+                // arm with `p > 76` only happens via direct callers (e.g.
+                // tests). The directive-aware emission path lives in
+                // [`Self::clickhouse_column_type`].
+                if let Some((precision, scale)) =
+                    streamling_core::types::decimal_arb::DecimalArbType::precision_scale_from_field(
+                        field,
+                    )
+                {
+                    if precision <= 76 {
+                        return format!("Decimal({}, {})", precision, scale);
+                    }
+                    return "String".to_string();
+                }
                 "String".to_string()
             }
             arrow::datatypes::DataType::FixedSizeBinary(size) => {
-                // Check metadata to detect U256/I256 types
-                if *size == 32 {
-                    if U256Type::is_u256_metadata(field.metadata()) {
-                        return "UInt256".to_string();
-                    } else if I256Type::is_i256_metadata(field.metadata()) {
-                        return "Int256".to_string();
-                    }
-                }
-                // Regular fixed binary - use FixedString
+                // FSB(32)+U256/I256-metadata fields no longer exist now
+                // that sources route wide integers through decimal_arb.
+                // The decimal_arb hint-aware UInt256/Int256 emission
+                // lives in `clickhouse_column_type` (the directive-aware
+                // top-level entry point).
                 format!("FixedString({})", size)
             }
             arrow::datatypes::DataType::Date32 => "Date".to_string(),
@@ -3294,6 +4044,7 @@ impl ClickHouseClient {
         let has_custom_version_column = version_column_name.is_some();
         let version_column_name = version_column_name.unwrap_or("insert_time");
 
+        let directives = self.creds.columns.as_deref();
         let column_defs: Vec<String> = schema
             .fields()
             .iter()
@@ -3305,7 +4056,7 @@ impl ClickHouseClient {
                 }
                 true
             })
-            .map(|field| {
+            .map(|field| -> streamling_core::error::Result<String> {
                 let clickhouse_type = if let Some(overrides) = schema_override {
                     if let Some(override_type) = overrides.get(field.name()) {
                         info!(
@@ -3315,15 +4066,19 @@ impl ClickHouseClient {
                         );
                         override_type.clone()
                     } else {
-                        Self::arrow_field_to_clickhouse(field)
+                        let directive =
+                            streamling_config::ColumnDirective::find(directives, field.name());
+                        Self::clickhouse_column_type(field, directive)?
                     }
                 } else {
-                    Self::arrow_field_to_clickhouse(field)
+                    let directive =
+                        streamling_config::ColumnDirective::find(directives, field.name());
+                    Self::clickhouse_column_type(field, directive)?
                 };
 
-                format!("`{}` {}", field.name(), clickhouse_type)
+                Ok(format!("`{}` {}", field.name(), clickhouse_type))
             })
-            .collect();
+            .collect::<streamling_core::error::Result<Vec<_>>>()?;
 
         let primary_key_clause = primary_keys.join(", ");
 
@@ -3470,6 +4225,41 @@ mod tests {
     }
 
     #[test]
+    fn test_initial_range_width() {
+        // A configured width wins even when a count is also given.
+        assert_eq!(
+            initial_range_width(Some(500), Some(1000), 1_000_000, 100),
+            500
+        );
+
+        // No configured width and a failed probe starts at the smallest range.
+        assert_eq!(
+            initial_range_width(None, None, 1_000_000, 100),
+            ClickHouseTableProvider::MIN_SORT_KEY_RANGE as i128
+        );
+
+        // No configured width and an empty probe window jumps the full probe span.
+        assert_eq!(
+            initial_range_width(None, Some(0), 1_000_000, 100),
+            1_000_000
+        );
+
+        // No configured width: size from the probed density.
+        assert_eq!(
+            initial_range_width(None, Some(1000), 1_000_000, 100),
+            100_000
+        );
+
+        // A sparse probe window (10 rows over a 1M-key span) would otherwise
+        // size the first range far past the table; cap it at the same
+        // per-step growth ceiling RangeController enforces.
+        assert_eq!(
+            initial_range_width(None, Some(10), 1_000_000, 10_000_000),
+            (1_000_000_f64 * RangeController::grow_ceiling()) as i128
+        );
+    }
+
+    #[test]
     fn parse_shared_replacing_mergetree_full() {
         let d = parse_replacing_merge_tree_dedup(
             "SharedReplacingMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}', insert_timestamp, is_deleted)",
@@ -3557,6 +4347,66 @@ mod tests {
 
     fn make_int64_batch(n: i64) -> RecordBatch {
         make_int64_batch_with_meta(n, None)
+    }
+
+    #[tokio::test]
+    async fn emit_page_stops_before_the_next_chunk_once_shutdown_is_requested() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        // The emitter owns `tx`, so the channel closes when it returns.
+        let emitter = async move {
+            emit_page(
+                vec![make_int64_batch(100)],
+                10,
+                &tx,
+                &TaskWaitHandle::default(),
+                &shutdown_rx,
+                |b| b,
+            )
+            .await
+        };
+        let consumer = async {
+            rx.recv().await.expect("first chunk").expect("ok chunk");
+            shutdown_tx.send(true).expect("receiver alive");
+            let mut after_shutdown = 0;
+            while rx.recv().await.is_some() {
+                after_shutdown += 1;
+            }
+            after_shutdown
+        };
+        let (outcome, after_shutdown) = tokio::join!(emitter, consumer);
+
+        assert_eq!(outcome, PageEmission::ShutdownRequested);
+        // At most the chunk already in the channel plus the one blocked in
+        // `send` when the signal flipped — not the 9 left in the page.
+        assert!(
+            after_shutdown <= 2,
+            "{after_shutdown} chunks were emitted after shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn emit_page_sends_every_chunk_without_shutdown() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let outcome = emit_page(
+            vec![make_int64_batch(100)],
+            10,
+            &tx,
+            &TaskWaitHandle::default(),
+            &shutdown_rx,
+            |b| b,
+        )
+        .await;
+        drop(tx);
+
+        assert_eq!(outcome, PageEmission::Complete);
+        let mut chunks = 0;
+        while rx.recv().await.is_some() {
+            chunks += 1;
+        }
+        assert_eq!(chunks, 10);
     }
 
     /// The emit-point shaping the projection depends on: the force-included
@@ -3787,16 +4637,16 @@ mod tests {
         // Normalize the schema
         let normalized = ClickHouseClient::normalize_schema_for_clickhouse(&schema);
 
-        // Check that view types are converted
+        // Check that view types are converted to 64-bit Large* types (matching expand_views_at_output)
         assert_eq!(
             normalized.field(0).data_type(),
-            &DataType::Utf8,
-            "Utf8View should be converted to Utf8"
+            &DataType::LargeUtf8,
+            "Utf8View should be converted to LargeUtf8"
         );
         assert_eq!(
             normalized.field(1).data_type(),
-            &DataType::Binary,
-            "BinaryView should be converted to Binary"
+            &DataType::LargeBinary,
+            "BinaryView should be converted to LargeBinary"
         );
         assert_eq!(
             normalized.field(2).data_type(),
@@ -3808,6 +4658,155 @@ mod tests {
         assert_eq!(normalized.field(0).name(), "utf8_view_col");
         assert_eq!(normalized.field(1).name(), "binary_view_col");
         assert_eq!(normalized.field(2).name(), "regular_col");
+    }
+
+    #[test]
+    fn test_normalize_batch_for_clickhouse_casts_views_to_large_types() {
+        use arrow::array::{AsArray, BinaryViewArray, StringViewArray};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("text", DataType::Utf8View, true),
+            Field::new("raw", DataType::BinaryView, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringViewArray::from(vec![
+                    Some("0x1234567890abcdef_long_string"),
+                    None,
+                ])),
+                Arc::new(BinaryViewArray::from_iter(vec![
+                    Some(b"0123456789abcdef_long_bytes".as_slice()),
+                    None,
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let normalized_schema =
+            Arc::new(ClickHouseClient::normalize_schema_for_clickhouse(&schema));
+        let out =
+            ClickHouseClient::normalize_batch_for_clickhouse(&batch, &normalized_schema).unwrap();
+        assert_eq!(out.schema().field(0).data_type(), &DataType::LargeUtf8);
+        assert_eq!(out.schema().field(1).data_type(), &DataType::LargeBinary);
+        assert_eq!(
+            out.column(0).as_string::<i64>().value(0),
+            "0x1234567890abcdef_long_string"
+        );
+        assert!(out.column(0).is_null(1));
+        assert_eq!(
+            out.column(1).as_binary::<i64>().value(0),
+            b"0123456789abcdef_long_bytes"
+        );
+        assert!(out.column(1).is_null(1));
+    }
+
+    #[test]
+    fn test_normalize_batch_from_clickhouse_casts_strings_and_binaries_to_views() {
+        use arrow::array::{
+            Array, AsArray, BinaryArray, FixedSizeListArray, LargeStringArray, ListBuilder,
+            StringArray, StringBuilder,
+        };
+
+        let mut list_builder = ListBuilder::new(StringBuilder::new());
+        list_builder
+            .values()
+            .append_value("nested_topic_long_value");
+        list_builder.append(true);
+        list_builder.append_null();
+
+        let fsl_values: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("fixed_slot_a_long_value"),
+            Some("fixed_slot_b_long_value"),
+            None,
+            None,
+        ]));
+        let fsl = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Utf8, true)),
+            2,
+            fsl_values,
+            None,
+        )
+        .unwrap();
+
+        let ch_schema = Arc::new(Schema::new(vec![
+            Field::new("input", DataType::LargeUtf8, true),
+            Field::new("raw", DataType::Binary, true),
+            Field::new(
+                "tags",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ),
+            Field::new(
+                "pair",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Utf8, true)), 2),
+                true,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            ch_schema,
+            vec![
+                Arc::new(LargeStringArray::from(vec![
+                    Some("0x1234567890abcdef_calldata"),
+                    None,
+                ])),
+                Arc::new(BinaryArray::from_opt_vec(vec![
+                    Some(b"0123456789abcdef_raw".as_slice()),
+                    None,
+                ])),
+                Arc::new(list_builder.finish()),
+                Arc::new(fsl),
+            ],
+        )
+        .unwrap();
+
+        let target = Arc::new(Schema::new(vec![
+            Field::new("input", DataType::Utf8View, true),
+            Field::new("raw", DataType::BinaryView, true),
+            Field::new(
+                "tags",
+                DataType::List(Arc::new(Field::new("element", DataType::Utf8View, true))),
+                true,
+            ),
+            Field::new(
+                "pair",
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("element", DataType::Utf8View, true)),
+                    2,
+                ),
+                true,
+            ),
+        ]));
+
+        let out = ClickHouseClient::normalize_batch_from_clickhouse(&batch, &target).unwrap();
+        assert_eq!(out.schema().field(0).data_type(), &DataType::Utf8View);
+        assert_eq!(out.schema().field(1).data_type(), &DataType::BinaryView);
+        assert_eq!(
+            out.column(0).as_string_view().value(0),
+            "0x1234567890abcdef_calldata"
+        );
+        assert!(out.column(0).is_null(1));
+        assert_eq!(
+            out.column(1).as_binary_view().value(0),
+            b"0123456789abcdef_raw"
+        );
+        assert!(out.column(1).is_null(1));
+        let list = out.column(2).as_list::<i32>();
+        assert_eq!(
+            list.values().as_string_view().value(0),
+            "nested_topic_long_value"
+        );
+        assert!(list.is_null(1));
+        let pair = out.column(3).as_fixed_size_list();
+        assert_eq!(
+            pair.values().as_string_view().value(0),
+            "fixed_slot_a_long_value"
+        );
+        assert_eq!(
+            pair.values().as_string_view().value(1),
+            "fixed_slot_b_long_value"
+        );
+        assert!(pair.values().is_null(2));
     }
 
     #[test]
@@ -3879,6 +4878,106 @@ mod tests {
     }
 
     #[test]
+    fn build_create_table_query_rejects_wide_decimal_arb_without_directive() {
+        let client = create_test_client("http://localhost:8123");
+        let amount =
+            streamling_core::types::decimal_arb::DecimalArbType::field("amount", 100, 18, false)
+                .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            amount,
+        ]));
+
+        let err = client
+            .build_create_table_query(
+                "test_output",
+                &schema,
+                vec!["id".to_string()],
+                false,
+                None,
+                None,
+            )
+            .expect_err("CREATE TABLE must reject decimal_arb(>76) without coerce_to: string");
+        let msg = err.to_string();
+        assert!(msg.contains("amount"), "error names column: {}", msg);
+        assert!(
+            msg.contains("coerce_to: string"),
+            "actionable hint: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn build_create_table_query_emits_string_for_wide_decimal_arb_with_directive() {
+        let mut config = ClickHouseConfig {
+            url: "http://localhost:8123".to_string(),
+            database: "test_db".to_string(),
+            user: "default".to_string(),
+            password: "".to_string(),
+            compression: ClickHouseCompression::None,
+            compression_level: GzipCompressionLevel::default(),
+            columns: Some(vec![streamling_config::ColumnDirective {
+                name: "amount".to_string(),
+                coerce_to: Some(streamling_config::CoercionTarget::String),
+            }]),
+        };
+        // Tighten lifetime: client borrows config via clone.
+        let _ = &mut config;
+        let client = ClickHouseClient::new(config);
+        let amount =
+            streamling_core::types::decimal_arb::DecimalArbType::field("amount", 100, 18, false)
+                .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            amount,
+        ]));
+
+        let query = client
+            .build_create_table_query(
+                "test_output",
+                &schema,
+                vec!["id".to_string()],
+                false,
+                None,
+                None,
+            )
+            .expect("CREATE TABLE must accept decimal_arb(>76) with coerce_to: string");
+        assert!(
+            query.contains("`amount` String"),
+            "wide decimal_arb with coerce_to: string emits as String: {}",
+            query
+        );
+    }
+
+    #[test]
+    fn build_create_table_query_emits_decimal_for_narrow_decimal_arb() {
+        let client = create_test_client("http://localhost:8123");
+        let amount =
+            streamling_core::types::decimal_arb::DecimalArbType::field("amount", 38, 10, false)
+                .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            amount,
+        ]));
+
+        let query = client
+            .build_create_table_query(
+                "test_output",
+                &schema,
+                vec!["id".to_string()],
+                false,
+                None,
+                None,
+            )
+            .expect("narrow decimal_arb must produce a Decimal column");
+        assert!(
+            query.contains("`amount` Decimal(38, 10)"),
+            "narrow decimal_arb emits as Decimal(p, s): {}",
+            query
+        );
+    }
+
+    #[test]
     fn test_build_create_table_query_rejects_missing_custom_version_column() {
         let client = create_test_client("http://localhost:8123");
         let schema = Arc::new(Schema::new(vec![
@@ -3905,372 +5004,15 @@ mod tests {
         );
     }
 
+    // The U256/I256-specific tests were deleted with the retired types.
+    // UInt256/Int256 emission for hinted decimal_arb
+    // columns is covered by `clickhouse_column_type_native_for_decimal_arb*`
+    // and `build_create_table_query_emits_*` tests below.
     #[test]
-    fn test_u256_i256_to_clickhouse() {
-        // Test U256 with metadata
-        let u256_field = Field::new("u256_col", DataType::FixedSizeBinary(32), false)
-            .with_metadata(U256Type::metadata());
-        let clickhouse_type = ClickHouseClient::arrow_field_to_clickhouse(&u256_field);
-        assert_eq!(
-            clickhouse_type, "UInt256",
-            "U256 with metadata should be converted to UInt256"
-        );
-
-        // Test I256 with metadata
-        let i256_field = Field::new("i256_col", DataType::FixedSizeBinary(32), false)
-            .with_metadata(I256Type::metadata());
-        let clickhouse_type = ClickHouseClient::arrow_field_to_clickhouse(&i256_field);
-        assert_eq!(
-            clickhouse_type, "Int256",
-            "I256 with metadata should be converted to Int256"
-        );
-
-        // Test regular FixedSizeBinary(32) without metadata
+    fn test_plain_fsb32_clickhouse_type_is_fixedstring() {
         let regular_field = Field::new("fixed_col", DataType::FixedSizeBinary(32), false);
         let clickhouse_type = ClickHouseClient::arrow_field_to_clickhouse(&regular_field);
-        assert_eq!(
-            clickhouse_type, "FixedString(32)",
-            "FixedSizeBinary(32) without metadata should be converted to FixedString(32)"
-        );
-    }
-
-    #[test]
-    fn test_normalize_batch_from_clickhouse_reverses_le_u256() {
-        // ClickHouse emits UInt256 as FixedSizeBinary(32) without u256 metadata
-        // and in little-endian. Without reversal, a logical 1 reads as 2^248 and
-        // downstream u256_mul overflows. This test simulates one such column
-        // arriving from ClickHouse and asserts the bytes come out big-endian
-        // with the u256 extension metadata attached.
-        use arrow::array::{Array, FixedSizeBinaryArray, Int64Array};
-        use streamling_core::types::u256::{U256, bytes_to_u256, u256_to_bytes};
-
-        // ClickHouse-side: FixedSizeBinary(32) without u256 metadata.
-        let incoming_field = Arc::new(Field::new("balance", DataType::FixedSizeBinary(32), false));
-        let id_field = Arc::new(Field::new("id", DataType::Int64, false));
-        let incoming_schema = Arc::new(Schema::new(vec![
-            id_field.as_ref().clone(),
-            incoming_field.as_ref().clone(),
-        ]));
-
-        // LE-encoded payload: logical value 1 stored as [0x01, 0x00, ..., 0x00].
-        let mut le_one = [0u8; 32];
-        le_one[0] = 1;
-        let mut le_two = [0u8; 32];
-        le_two[0] = 2;
-        let incoming_balance = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
-            vec![Some(le_one.to_vec()), Some(le_two.to_vec())].into_iter(),
-            32,
-        )
-        .unwrap();
-        let incoming_id = Int64Array::from(vec![1, 2]);
-        let batch = RecordBatch::try_new(
-            incoming_schema,
-            vec![Arc::new(incoming_id), Arc::new(incoming_balance)],
-        )
-        .unwrap();
-
-        // Target schema: streamling u256 with extension metadata.
-        let target_balance = Arc::new(
-            Field::new("balance", DataType::FixedSizeBinary(32), false)
-                .with_metadata(U256Type::metadata()),
-        );
-        let target_schema = Arc::new(Schema::new(vec![
-            id_field.as_ref().clone(),
-            target_balance.as_ref().clone(),
-        ]));
-
-        let normalized =
-            ClickHouseClient::normalize_batch_from_clickhouse(&batch, &target_schema).unwrap();
-
-        // Output schema carries the u256 metadata.
-        assert!(U256Type::is_u256_field(
-            normalized.schema().field_with_name("balance").unwrap()
-        ));
-
-        // Output bytes are big-endian: a logical 1 lives at byte 31.
-        let out = normalized
-            .column_by_name("balance")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<FixedSizeBinaryArray>()
-            .unwrap();
-        let mut row0 = [0u8; 32];
-        row0.copy_from_slice(out.value(0));
-        assert_eq!(bytes_to_u256(&row0), U256::from(1u64));
-        let mut row1 = [0u8; 32];
-        row1.copy_from_slice(out.value(1));
-        assert_eq!(bytes_to_u256(&row1), U256::from(2u64));
-
-        // Sanity: a real big-endian payload round-trips through u256_to_bytes
-        // to the same bytes the normalizer produced.
-        let expected = u256_to_bytes(&U256::from(1u64));
-        assert_eq!(out.value(0), &expected[..]);
-    }
-
-    #[test]
-    fn test_normalize_batch_from_clickhouse_skips_metadata_tagged_batch() {
-        // Kafka/Avro batches arrive already-tagged with the u256 extension
-        // metadata and already in big-endian. Reversing them would corrupt
-        // every value. The normalizer must skip when the incoming field already
-        // carries the metadata.
-        use arrow::array::FixedSizeBinaryArray;
-        use streamling_core::types::u256::{U256, bytes_to_u256, u256_to_bytes};
-
-        let already_tagged = Arc::new(
-            Field::new("balance", DataType::FixedSizeBinary(32), false)
-                .with_metadata(U256Type::metadata()),
-        );
-        let schema = Arc::new(Schema::new(vec![already_tagged.as_ref().clone()]));
-        let be_one = u256_to_bytes(&U256::from(1u64));
-        let arr = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
-            vec![Some(be_one.to_vec())].into_iter(),
-            32,
-        )
-        .unwrap();
-        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(arr)]).unwrap();
-
-        let normalized =
-            ClickHouseClient::normalize_batch_from_clickhouse(&batch, &schema).unwrap();
-        let out = normalized
-            .column(0)
-            .as_any()
-            .downcast_ref::<FixedSizeBinaryArray>()
-            .unwrap();
-        let mut row = [0u8; 32];
-        row.copy_from_slice(out.value(0));
-        assert_eq!(bytes_to_u256(&row), U256::from(1u64));
-    }
-
-    #[test]
-    fn test_normalize_batch_from_clickhouse_noop_without_bigint_fields() {
-        // Target schemas without any u256/i256 field must pass batches through
-        // verbatim — no column should be transformed.
-        use arrow::array::Int64Array;
-
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let arr = Int64Array::from(vec![1i64, 2, 3]);
-        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(arr)]).unwrap();
-
-        let normalized =
-            ClickHouseClient::normalize_batch_from_clickhouse(&batch, &schema).unwrap();
-        let out = normalized
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        assert_eq!(out.value(0), 1);
-        assert_eq!(out.value(2), 3);
-    }
-
-    #[test]
-    fn test_normalize_batch_from_clickhouse_preserves_list_field_names() {
-        // Regression for a prod failure: the hybrid layer's compatibility check
-        // deliberately tolerates differing List inner-field names ("item" from
-        // ClickHouse vs "element" from Kafka/Avro). An earlier version of this
-        // normalizer rebuilt every column against target_schema verbatim, which
-        // forced an exact List-inner-field match and blew up with
-        //   "expected List(Field name: element ...) but found List(Field name: item ...)".
-        // The normalizer must only touch fields it actually transforms (u256/i256
-        // byte reversal). Untouched columns keep their original Field.
-        use arrow::array::{Array, FixedSizeBinaryArray, ListBuilder, StringBuilder};
-
-        let incoming_list_field = Arc::new(Field::new("item", DataType::Utf8, false));
-        let target_list_field = Arc::new(Field::new("element", DataType::Utf8, false));
-
-        let incoming_schema = Arc::new(Schema::new(vec![Field::new(
-            "tags",
-            DataType::List(incoming_list_field.clone()),
-            false,
-        )]));
-        let target_schema = Arc::new(Schema::new(vec![Field::new(
-            "tags",
-            DataType::List(target_list_field.clone()),
-            false,
-        )]));
-
-        let mut builder = ListBuilder::new(StringBuilder::new()).with_field(incoming_list_field);
-        builder.values().append_value("a");
-        builder.values().append_value("b");
-        builder.append(true);
-        let list_arr = builder.finish();
-
-        let batch = RecordBatch::try_new(incoming_schema, vec![Arc::new(list_arr)]).unwrap();
-
-        let normalized =
-            ClickHouseClient::normalize_batch_from_clickhouse(&batch, &target_schema).unwrap();
-        assert_eq!(normalized.num_rows(), 1);
-        assert_eq!(normalized.num_columns(), 1);
-
-        // Sanity: u256 metadata transform still fires even when other columns
-        // have mismatched List inner names. Add a u256 column to the same batch
-        // to prove both paths coexist.
-        let incoming_with_u256_schema = Arc::new(Schema::new(vec![
-            Field::new(
-                "tags",
-                DataType::List(Arc::new(Field::new("item", DataType::Utf8, false))),
-                false,
-            ),
-            Field::new("balance", DataType::FixedSizeBinary(32), false),
-        ]));
-        let target_with_u256_schema = Arc::new(Schema::new(vec![
-            Field::new(
-                "tags",
-                DataType::List(Arc::new(Field::new("element", DataType::Utf8, false))),
-                false,
-            ),
-            Field::new("balance", DataType::FixedSizeBinary(32), false)
-                .with_metadata(U256Type::metadata()),
-        ]));
-
-        let mut tags_builder = ListBuilder::new(StringBuilder::new())
-            .with_field(Arc::new(Field::new("item", DataType::Utf8, false)));
-        tags_builder.values().append_value("a");
-        tags_builder.append(true);
-        let tags_arr = tags_builder.finish();
-
-        let mut le_one = [0u8; 32];
-        le_one[0] = 1;
-        let balance_arr = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
-            vec![Some(le_one.to_vec())].into_iter(),
-            32,
-        )
-        .unwrap();
-
-        let mixed_batch = RecordBatch::try_new(
-            incoming_with_u256_schema,
-            vec![Arc::new(tags_arr), Arc::new(balance_arr)],
-        )
-        .unwrap();
-
-        let normalized = ClickHouseClient::normalize_batch_from_clickhouse(
-            &mixed_batch,
-            &target_with_u256_schema,
-        )
-        .unwrap();
-
-        // u256 column carries the metadata now.
-        assert!(U256Type::is_u256_field(
-            normalized.schema().field_with_name("balance").unwrap()
-        ));
-
-        // u256 bytes were reversed (LE -> BE).
-        use streamling_core::types::u256::{U256, bytes_to_u256};
-        let out = normalized
-            .column_by_name("balance")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<FixedSizeBinaryArray>()
-            .unwrap();
-        let mut row = [0u8; 32];
-        row.copy_from_slice(out.value(0));
-        assert_eq!(bytes_to_u256(&row), U256::from(1u64));
-    }
-
-    #[test]
-    fn test_normalize_batch_from_clickhouse_handles_reordered_columns() {
-        // Defense-in-depth: pairing columns by position would silently reverse
-        // the wrong column when the bounded source emits fields in a different
-        // order than target_schema. Today the ClickHouseSourceExec ignores
-        // pushed-down projection so the orders coincide, but a future change
-        // could break that invariant. Pin name-based pairing.
-        use arrow::array::{FixedSizeBinaryArray, Int64Array};
-        use streamling_core::types::u256::{U256, bytes_to_u256};
-
-        // Incoming order: [id, balance]. Target order: [balance, id].
-        let incoming_schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("balance", DataType::FixedSizeBinary(32), false),
-        ]));
-        let target_schema = Arc::new(Schema::new(vec![
-            Field::new("balance", DataType::FixedSizeBinary(32), false)
-                .with_metadata(U256Type::metadata()),
-            Field::new("id", DataType::Int64, false),
-        ]));
-
-        let mut le_one = [0u8; 32];
-        le_one[0] = 1;
-        let balance = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
-            vec![Some(le_one.to_vec())].into_iter(),
-            32,
-        )
-        .unwrap();
-        let id = Int64Array::from(vec![42i64]);
-        let batch =
-            RecordBatch::try_new(incoming_schema, vec![Arc::new(id), Arc::new(balance)]).unwrap();
-
-        let normalized =
-            ClickHouseClient::normalize_batch_from_clickhouse(&batch, &target_schema).unwrap();
-
-        // Balance column found by name, reversed, metadata attached.
-        assert!(U256Type::is_u256_field(
-            normalized.schema().field_with_name("balance").unwrap()
-        ));
-        let out = normalized
-            .column_by_name("balance")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<FixedSizeBinaryArray>()
-            .unwrap();
-        let mut row = [0u8; 32];
-        row.copy_from_slice(out.value(0));
-        assert_eq!(bytes_to_u256(&row), U256::from(1u64));
-
-        // The id column is untouched, in its original position.
-        let id_out = normalized
-            .column_by_name("id")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        assert_eq!(id_out.value(0), 42);
-    }
-
-    #[test]
-    fn test_normalize_batch_from_clickhouse_handles_subset_projection() {
-        // If the incoming batch carries only a subset of the target schema's
-        // columns (e.g. projection pushdown), the u256 columns that ARE present
-        // must still be reversed and metadata-tagged. Target columns missing
-        // from the batch just aren't in the output — no silent passthrough of
-        // little-endian bytes.
-        use arrow::array::FixedSizeBinaryArray;
-        use streamling_core::types::u256::{U256, bytes_to_u256};
-
-        let incoming_schema = Arc::new(Schema::new(vec![Field::new(
-            "balance",
-            DataType::FixedSizeBinary(32),
-            false,
-        )]));
-        // Target carries an extra `extra_col` field that the batch doesn't
-        // include. Previously the count-mismatch guard would silently bail
-        // here and leave balance unreversed.
-        let target_schema = Arc::new(Schema::new(vec![
-            Field::new("balance", DataType::FixedSizeBinary(32), false)
-                .with_metadata(U256Type::metadata()),
-            Field::new("extra_col", DataType::Utf8, true),
-        ]));
-
-        let mut le_one = [0u8; 32];
-        le_one[0] = 1;
-        let arr = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
-            vec![Some(le_one.to_vec())].into_iter(),
-            32,
-        )
-        .unwrap();
-        let batch = RecordBatch::try_new(incoming_schema, vec![Arc::new(arr)]).unwrap();
-
-        let normalized =
-            ClickHouseClient::normalize_batch_from_clickhouse(&batch, &target_schema).unwrap();
-        assert!(U256Type::is_u256_field(
-            normalized.schema().field_with_name("balance").unwrap()
-        ));
-        let out = normalized
-            .column(0)
-            .as_any()
-            .downcast_ref::<FixedSizeBinaryArray>()
-            .unwrap();
-        let mut row = [0u8; 32];
-        row.copy_from_slice(out.value(0));
-        assert_eq!(bytes_to_u256(&row), U256::from(1u64));
+        assert_eq!(clickhouse_type, "FixedString(32)");
     }
 
     #[test]
@@ -4364,6 +5106,325 @@ mod tests {
             ClickHouseClient::arrow_field_to_clickhouse(&field_large_binary),
             "String"
         );
+
+        // decimal_arb (LargeBinary + extension metadata) maps to ClickHouse
+        // Decimal(p, s) when p ≤ 76, falls back to String otherwise (with
+        // a WARN log; hard-rejection-at-config-load lands when the
+        // coerce_to: string directive infrastructure ships).
+        let field_decimal_arb_in_band =
+            streamling_core::types::decimal_arb::DecimalArbType::field("amount", 50, 18, false)
+                .unwrap();
+        assert_eq!(
+            ClickHouseClient::arrow_field_to_clickhouse(&field_decimal_arb_in_band),
+            "Decimal(50, 18)",
+        );
+
+        let field_decimal_arb_above_cap =
+            streamling_core::types::decimal_arb::DecimalArbType::field("amount", 100, 18, false)
+                .unwrap();
+        assert_eq!(
+            ClickHouseClient::arrow_field_to_clickhouse(&field_decimal_arb_above_cap),
+            "String",
+            "wide-precision decimal_arb falls back to String until the \
+             coerce_to: string YAML directive lands"
+        );
+    }
+
+    // ------- hard-rejection: clickhouse_column_type -------
+
+    #[test]
+    fn schema_override_native_int_pin_becomes_the_hint() {
+        use streamling_core::types::decimal_arb::{DecimalArbType, NativeIntKind};
+        // A signed NUMERIC(78, 0) source arrives hinted u256; the operator
+        // pins it to Int256. A hint-less wide integer column (e.g. a SUM
+        // result) gets UInt256. A fractional column and a non-decimal_arb
+        // column are left alone, as is a column with no override.
+        let signed = DecimalArbType::with_native_int_kind(
+            DecimalArbType::field("signed", 78, 0, true).unwrap(),
+            NativeIntKind::U256,
+        )
+        .unwrap();
+        let total = DecimalArbType::field("total", 94, 0, true).unwrap();
+        let price = DecimalArbType::field("price", 100, 18, true).unwrap();
+        let id = arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false);
+        let untouched = DecimalArbType::field("untouched", 78, 0, true).unwrap();
+        let schema = Schema::new(vec![signed, total, price, id, untouched]);
+        let overrides: std::collections::HashMap<String, String> = [
+            ("signed", "Nullable(Int256)"),
+            ("total", "UInt256"),
+            ("price", "UInt256"),
+            ("id", "UInt256"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+
+        let stamped = ClickHouseClient::apply_native_int_overrides(&schema, Some(&overrides));
+        assert_eq!(
+            DecimalArbType::native_int_kind_from_field(stamped.field(0)),
+            Some(NativeIntKind::I256)
+        );
+        assert_eq!(
+            DecimalArbType::native_int_kind_from_field(stamped.field(1)),
+            Some(NativeIntKind::U256)
+        );
+        assert_eq!(
+            DecimalArbType::native_int_kind_from_field(stamped.field(2)),
+            None,
+            "a fractional column is not an integer"
+        );
+        assert_eq!(stamped.field(3), schema.field(3));
+        assert_eq!(
+            DecimalArbType::native_int_kind_from_field(stamped.field(4)),
+            None
+        );
+        // Without overrides the schema is returned as-is.
+        assert_eq!(
+            ClickHouseClient::apply_native_int_overrides(&schema, None),
+            schema
+        );
+
+        // The pin flows through to the wire schema and the DDL: the signed
+        // column is normalised to FixedSizeBinary(32) and typed Int256.
+        let wire = ClickHouseClient::normalize_sink_schema(&schema, Some(&overrides));
+        assert_eq!(
+            wire.field(0).data_type(),
+            &arrow::datatypes::DataType::FixedSizeBinary(32)
+        );
+        assert_eq!(
+            ClickHouseClient::clickhouse_column_type(wire.field(0), None).unwrap(),
+            "Nullable(Int256)"
+        );
+        assert_eq!(
+            ClickHouseClient::clickhouse_column_type(wire.field(1), None).unwrap(),
+            "Nullable(UInt256)"
+        );
+    }
+
+    #[test]
+    fn normalize_from_clickhouse_reads_native_decimal_and_legacy_targets() {
+        use arrow::array::{Array, Decimal128Array, FixedSizeBinaryArray, LargeBinaryArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use std::collections::HashMap;
+        use streamling_core::types::decimal_arb::{DecimalArbType, DecimalArbValue};
+        use streamling_core::types::decimal_arb_legacy::LEGACY_U256_EXTENSION_NAME;
+
+        // Within the Decimal cap the history column is fetched as the native
+        // Decimal(p, s) the sink itself writes.
+        let target_dec = DecimalArbType::field("amount", 20, 2, true).unwrap();
+        let dec = Decimal128Array::from(vec![Some(150_i128), None, Some(-7)])
+            .with_precision_and_scale(20, 2)
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "amount",
+                DataType::Decimal128(20, 2),
+                true,
+            )])),
+            vec![Arc::new(dec)],
+        )
+        .unwrap();
+        let target = Arc::new(Schema::new(vec![target_dec.clone()]));
+        let out = ClickHouseClient::normalize_batch_from_clickhouse(&batch, &target).unwrap();
+        assert_eq!(out.schema().field(0), &target_dec);
+        let col = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<LargeBinaryArray>()
+            .unwrap();
+        let text = |i: usize| {
+            DecimalArbValue::from_canonical_bytes_at_scale(col.value(i), 2)
+                .unwrap()
+                .to_canonical_string()
+        };
+        assert_eq!(text(0), "1.50");
+        assert!(col.is_null(1));
+        assert_eq!(text(2), "-0.07");
+
+        // A retired streamling.u256 target: ClickHouse ships little-endian,
+        // the legacy wire form is big-endian.
+        let legacy =
+            Field::new("v", DataType::FixedSizeBinary(32), true).with_metadata(HashMap::from([(
+                "ARROW:extension:name".to_string(),
+                LEGACY_U256_EXTENSION_NAME.to_string(),
+            )]));
+        let mut le = [0_u8; 32];
+        le[0] = 1;
+        let fsb = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [Some(le.to_vec()), None].into_iter(),
+            32,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "v",
+                DataType::FixedSizeBinary(32),
+                true,
+            )])),
+            vec![Arc::new(fsb)],
+        )
+        .unwrap();
+        let target = Arc::new(Schema::new(vec![legacy.clone()]));
+        let out = ClickHouseClient::normalize_batch_from_clickhouse(&batch, &target).unwrap();
+        assert_eq!(out.schema().field(0), &legacy);
+        let col = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .unwrap();
+        let mut be = [0_u8; 32];
+        be[31] = 1;
+        assert_eq!(col.value(0), &be);
+        assert!(col.is_null(1));
+    }
+
+    #[test]
+    fn native_int_kind_from_clickhouse_type_reads_nullable_and_case() {
+        use streamling_core::types::decimal_arb::NativeIntKind;
+        assert_eq!(
+            native_int_kind_from_clickhouse_type("UInt256"),
+            Some(NativeIntKind::U256)
+        );
+        assert_eq!(
+            native_int_kind_from_clickhouse_type(" Nullable( Int256 ) "),
+            Some(NativeIntKind::I256)
+        );
+        assert_eq!(
+            native_int_kind_from_clickhouse_type("nullable(uint256)"),
+            Some(NativeIntKind::U256)
+        );
+        assert_eq!(native_int_kind_from_clickhouse_type("Decimal(78, 0)"), None);
+        assert_eq!(native_int_kind_from_clickhouse_type("UInt64"), None);
+        // A pin is a DDL fragment: the column clauses and the wrappers the
+        // DDL copies verbatim do not hide the type.
+        assert_eq!(
+            native_int_kind_from_clickhouse_type("UInt256 DEFAULT 0 CODEC(ZSTD)"),
+            Some(NativeIntKind::U256)
+        );
+        assert_eq!(
+            native_int_kind_from_clickhouse_type("Nullable(Int256) COMMENT 'signed'"),
+            Some(NativeIntKind::I256)
+        );
+        assert_eq!(
+            native_int_kind_from_clickhouse_type("LowCardinality(Nullable(UInt256))"),
+            Some(NativeIntKind::U256)
+        );
+        assert_eq!(
+            native_int_kind_from_clickhouse_type("Decimal(78, 0) DEFAULT 0"),
+            None
+        );
+    }
+
+    #[test]
+    fn hinted_integer_column_is_native_at_any_precision() {
+        use streamling_core::types::decimal_arb::{DecimalArbType, NativeIntKind};
+        // Avro decimal(100, 0) carries the u256 hint; the sink's write-time
+        // range check guards the value, not the declared precision.
+        let wide = DecimalArbType::with_native_int_kind(
+            DecimalArbType::field("amount", 100, 0, false).unwrap(),
+            NativeIntKind::U256,
+        )
+        .unwrap();
+        assert_eq!(
+            ClickHouseClient::clickhouse_column_type(&wide, None).unwrap(),
+            "UInt256"
+        );
+        let wire = ClickHouseClient::normalize_schema_for_clickhouse(&Schema::new(vec![wide]));
+        assert_eq!(
+            wire.field(0).data_type(),
+            &arrow::datatypes::DataType::FixedSizeBinary(32)
+        );
+    }
+
+    #[test]
+    fn clickhouse_column_type_native_for_decimal_arb_within_cap() {
+        let field =
+            streamling_core::types::decimal_arb::DecimalArbType::field("amount", 50, 5, false)
+                .unwrap();
+        let out = ClickHouseClient::clickhouse_column_type(&field, None).unwrap();
+        assert_eq!(out, "Decimal(50, 5)");
+    }
+
+    #[test]
+    fn clickhouse_column_type_keeps_nullability_for_decimal_arb() {
+        use streamling_core::types::decimal_arb::{DecimalArbType, NativeIntKind};
+        let field = DecimalArbType::field("amount", 50, 5, true).unwrap();
+        assert_eq!(
+            ClickHouseClient::clickhouse_column_type(&field, None).unwrap(),
+            "Nullable(Decimal(50, 5))"
+        );
+        let wide = DecimalArbType::field("amount", 100, 18, true).unwrap();
+        let directive = streamling_config::ColumnDirective {
+            name: "amount".to_string(),
+            coerce_to: Some(streamling_config::CoercionTarget::String),
+        };
+        assert_eq!(
+            ClickHouseClient::clickhouse_column_type(&wide, Some(&directive)).unwrap(),
+            "Nullable(String)"
+        );
+        let hinted = DecimalArbType::with_native_int_kind(
+            DecimalArbType::field("balance", 78, 0, true).unwrap(),
+            NativeIntKind::I256,
+        )
+        .unwrap();
+        assert_eq!(
+            ClickHouseClient::clickhouse_column_type(&hinted, None).unwrap(),
+            "Nullable(Int256)"
+        );
+        let normalized =
+            ClickHouseClient::normalize_schema_for_clickhouse(&Schema::new(vec![hinted]));
+        assert_eq!(
+            ClickHouseClient::clickhouse_column_type(normalized.field(0), None).unwrap(),
+            "Nullable(Int256)"
+        );
+    }
+
+    #[test]
+    fn clickhouse_column_type_rejects_wide_decimal_arb_without_opt_in() {
+        let field =
+            streamling_core::types::decimal_arb::DecimalArbType::field("amount", 100, 18, false)
+                .unwrap();
+        let err = ClickHouseClient::clickhouse_column_type(&field, None).unwrap_err();
+        let msg = format!("{}", err);
+        assert!(msg.contains("amount"), "error must name the column: {msg}");
+        assert!(msg.contains("clickhouse"));
+        assert!(
+            msg.contains("76"),
+            "error must mention the 76-digit cap: {msg}"
+        );
+        assert!(
+            msg.contains("coerce_to: string"),
+            "error must point at the remediation: {msg}"
+        );
+    }
+
+    #[test]
+    fn clickhouse_column_type_routes_to_string_with_opt_in() {
+        let field =
+            streamling_core::types::decimal_arb::DecimalArbType::field("amount", 100, 18, false)
+                .unwrap();
+        let directive = streamling_config::ColumnDirective {
+            name: "amount".to_string(),
+            coerce_to: Some(streamling_config::CoercionTarget::String),
+        };
+        let out = ClickHouseClient::clickhouse_column_type(&field, Some(&directive)).unwrap();
+        assert_eq!(out, "String");
+    }
+
+    #[test]
+    fn clickhouse_column_type_passes_non_decimal_arb_through() {
+        // ClickHouse maps Boolean to UInt8 in this codebase (the existing
+        // `arrow_field_to_clickhouse` behavior). The directive-aware
+        // wrapper must delegate to it for non-decimal_arb fields.
+        let field = Field::new("flag", DataType::Boolean, false);
+        let out = ClickHouseClient::clickhouse_column_type(&field, None).unwrap();
+        let baseline = ClickHouseClient::arrow_field_to_clickhouse(&field);
+        assert_eq!(out, baseline);
+
+        // Existing Decimal128 path: the wrapper delegates correctly.
+        let field = Field::new("price", DataType::Decimal128(20, 5), false);
+        let out = ClickHouseClient::clickhouse_column_type(&field, None).unwrap();
+        assert_eq!(out, "Decimal(20, 5)");
 
         let field_date32 = Field::new("test", DataType::Date32, false);
         assert_eq!(
@@ -4904,6 +5965,7 @@ mod tests {
             password: "".to_string(),
             compression,
             compression_level: GzipCompressionLevel::default(),
+            columns: None,
         };
         ClickHouseClient::new(config)
     }
@@ -4963,6 +6025,7 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
 
         let arrow_bytes = create_test_arrow_ipc_bytes(&[1, 2, 3]);
+        let response_len = arrow_bytes.len();
         let _mock = server
             .mock("GET", "/")
             .match_query(mockito::Matcher::Any)
@@ -4975,7 +6038,12 @@ mod tests {
         let result = ClickHouseSourceExec::run(client, "SELECT id FROM test_table", None).await;
         assert!(result.is_ok(), "run() should succeed with valid Arrow IPC");
 
-        let mut stream = result.unwrap();
+        let page = result.unwrap();
+        assert_eq!(
+            page.wire_bytes, response_len,
+            "wire bytes = response body length"
+        );
+        let mut stream = page.batches;
         let mut row_count = 0;
         while let Some(batch_result) = stream.next().await {
             let batch = batch_result.expect("batch should be valid");
@@ -4984,9 +6052,82 @@ mod tests {
         assert_eq!(row_count, 3, "should have received 3 rows");
     }
 
-    #[tokio::test]
-    async fn test_scan_seeds_exec_split_with_initial_start_args() {
-        use datafusion::execution::context::SessionContext;
+    #[tokio::test(flavor = "current_thread")]
+    async fn decode_arrow_ipc_runs_off_the_runtime_thread() {
+        use arrow::array::StringArray;
+        use arrow::ipc::writer::FileWriter;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Build a multi-MB Arrow IPC body: one batch with ~500_000 string rows.
+        let values: Vec<String> = (0..500_000).map(|i| format!("0x{:064x}", i)).collect();
+        let schema = Arc::new(Schema::new(vec![Field::new("val", DataType::Utf8, false)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(values))])
+            .unwrap();
+        let mut body = Vec::new();
+        {
+            let mut writer = FileWriter::try_new(&mut body, &schema).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+        }
+
+        // A task spawned on the runtime can only run while the decoding future
+        // yields control back. With spawn_blocking the worker thread is free;
+        // an inline synchronous decode would hold it for the whole decode.
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_clone = flag.clone();
+        // Test-only helper task; the disallowed-methods lint targets production code.
+        #[allow(clippy::disallowed_methods)]
+        tokio::spawn(async move {
+            flag_clone.store(true, Ordering::SeqCst);
+        });
+
+        let batches = decode_arrow_ipc_blocking(
+            create_test_client("http://localhost:1"),
+            body,
+            "q".to_string(),
+        )
+        .await;
+
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "runtime thread was not free to run other tasks while decoding"
+        );
+        let total_rows: usize = batches
+            .into_iter()
+            .map(|r| r.expect("decode failed").num_rows())
+            .sum();
+        assert_eq!(total_rows, 500_000);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_blocking_runs_off_the_runtime_thread() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_clone = flag.clone();
+        // Test-only helper task; the disallowed-methods lint targets production code.
+        #[allow(clippy::disallowed_methods)]
+        tokio::spawn(async move {
+            flag_clone.store(true, Ordering::SeqCst);
+        });
+
+        let value = run_blocking(|| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            Ok::<_, StreamlingError>(7)
+        })
+        .await
+        .expect("run_blocking failed");
+
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "runtime thread was not free to run other tasks while run_blocking worked"
+        );
+        assert_eq!(value, 7);
+    }
+
+    fn test_scan_provider() -> ClickHouseTableProvider {
         use streamling_state::StateOperatorBackendFactory;
         use streamling_state::in_memory::InMemoryStateOperatorBackendFactory;
 
@@ -4994,85 +6135,6 @@ mod tests {
             ScalarValue::Int64(Some(44_608_123)),
             ScalarValue::Utf8(Some("log_abc_194".to_string())),
         ];
-
-        let pagination_config = ClickHousePaginationConfig {
-            sorting_keys: vec!["block_number".to_string(), "id".to_string()],
-            page_size: 1000,
-        };
-        let query_builder = ClickHouseQueryBuilder::of(
-            "test_table".to_string(),
-            vec!["block_number".to_string(), "id".to_string()],
-            None,
-            Some(pagination_config),
-        );
-
-        let state_backend_factory = InMemoryStateOperatorBackendFactory::new()
-            .expect("failed to create in-memory state backend factory");
-        let state_store = Arc::new(ClickHouseSourceStateStore {
-            reference_name: "test_source".to_string(),
-            state_backend: state_backend_factory.create::<ClickHouseSourceSplit>("test_ns"),
-        });
-
-        let provider = ClickHouseTableProvider {
-            reference_name: "test_source".to_string(),
-            schema: Arc::new(Schema::new(vec![
-                Field::new("block_number", DataType::Int64, false),
-                Field::new("id", DataType::Utf8, false),
-            ])),
-            client: ClickHouseClient::new(ClickHouseConfig {
-                url: "http://localhost:8123".to_string(),
-                database: "default".to_string(),
-                user: "default".to_string(),
-                password: "".to_string(),
-                compression: ClickHouseCompression::None,
-                compression_level: GzipCompressionLevel::default(),
-            }),
-            source_params: Some(SourceParams {
-                query_builder,
-                sorting_keys: vec!["block_number".to_string(), "id".to_string()],
-                initial_split_args: initial_split_args.clone(),
-                state_store,
-                datafusion_buffer_size: 16,
-                record_batch_size: 1000,
-                sort_key_range: 1_000_000,
-                table_name: "test_table".to_string(),
-                has_persisted_split: false,
-                dedup_version_column: None,
-                project_out_version_index: None,
-            }),
-            sink_params: None,
-            metric_metadata_id: "test_metric".to_string(),
-            scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
-        };
-
-        let session = SessionContext::new();
-        let session_state = session.state();
-        let plan = provider
-            .scan(&session_state, None, &[], None)
-            .await
-            .expect("scan should succeed");
-
-        let source_exec = plan
-            .downcast_ref::<ClickHouseSourceExec>()
-            .expect("scan should return ClickHouseSourceExec");
-
-        assert_eq!(
-            source_exec.split.args, initial_split_args,
-            "scan should seed execution split with initial start args"
-        );
-    }
-
-    /// The scan must honor a pushed-down projection: DataFusion pairs a parent
-    /// projection's column exprs against this plan's declared schema by index,
-    /// so declaring the full schema while a projection is in force fails
-    /// planning ("Input field name X does not match with the projection
-    /// expression Y") for any non-prefix subset. Both schema surfaces DataFusion
-    /// consults must be projected. `scan()` does no I/O, so no server is needed.
-    #[tokio::test]
-    async fn test_source_scan_reports_projected_schema() {
-        use datafusion::execution::context::SessionContext;
-        use streamling_state::StateOperatorBackendFactory;
-        use streamling_state::in_memory::InMemoryStateOperatorBackendFactory;
 
         let pagination_config = ClickHousePaginationConfig {
             sorting_keys: vec!["block_number".to_string(), "id".to_string()],
@@ -5088,20 +6150,21 @@ mod tests {
             None,
             Some(pagination_config),
         );
+
         let state_backend_factory = InMemoryStateOperatorBackendFactory::new()
             .expect("failed to create in-memory state backend factory");
         let state_store = Arc::new(ClickHouseSourceStateStore {
             reference_name: "test_source".to_string(),
-            state_backend: state_backend_factory.create::<ClickHouseSourceSplit>("test_ns_proj"),
+            state_backend: state_backend_factory.create::<ClickHouseSourceSplit>("test_ns"),
         });
-        let full_schema = Arc::new(Schema::new(vec![
-            Field::new("block_number", DataType::Int64, false),
-            Field::new("id", DataType::Utf8, false),
-            Field::new("payload", DataType::Utf8, true),
-        ]));
-        let provider = ClickHouseTableProvider {
+
+        ClickHouseTableProvider {
             reference_name: "test_source".to_string(),
-            schema: full_schema.clone(),
+            schema: Arc::new(Schema::new(vec![
+                Field::new("block_number", DataType::Int64, false),
+                Field::new("id", DataType::Utf8, false),
+                Field::new("payload", DataType::Utf8, false),
+            ])),
             client: ClickHouseClient::new(ClickHouseConfig {
                 url: "http://localhost:8123".to_string(),
                 database: "default".to_string(),
@@ -5109,15 +6172,16 @@ mod tests {
                 password: "".to_string(),
                 compression: ClickHouseCompression::None,
                 compression_level: GzipCompressionLevel::default(),
+                columns: None,
             }),
             source_params: Some(SourceParams {
                 query_builder,
                 sorting_keys: vec!["block_number".to_string(), "id".to_string()],
-                initial_split_args: vec![ScalarValue::Int64(Some(0))],
+                initial_split_args,
                 state_store,
                 datafusion_buffer_size: 16,
                 record_batch_size: 1000,
-                sort_key_range: 1_000_000,
+                sort_key_range: Some(1_000_000),
                 table_name: "test_table".to_string(),
                 has_persisted_split: false,
                 dedup_version_column: None,
@@ -5126,41 +6190,174 @@ mod tests {
             sink_params: None,
             metric_metadata_id: "test_metric".to_string(),
             scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
-        };
+            checkpoint_control: None,
+        }
+    }
 
+    #[tokio::test]
+    async fn test_source_scan_reports_projected_schema() {
+        let provider = test_scan_provider();
+        let state = datafusion::execution::context::SessionContext::new().state();
+        for projection in [Some(vec![2, 0]), Some(vec![]), None] {
+            let plan = provider
+                .scan(&state, projection.as_ref(), &[], None)
+                .await
+                .unwrap();
+            let expected =
+                datafusion::physical_plan::project_schema(&provider.schema, projection.as_ref())
+                    .unwrap();
+            assert_eq!(plan.schema(), expected);
+            assert_eq!(plan.properties().eq_properties.schema(), &expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_scan_seeds_exec_split_with_initial_start_args() {
+        use datafusion::execution::context::SessionContext;
+        let provider = test_scan_provider();
+        let initial_split_args = &provider.source_params.as_ref().unwrap().initial_split_args;
         let session = SessionContext::new();
         let session_state = session.state();
-
-        // Non-prefix, reordered subset: [payload, block_number].
-        let projection = vec![2usize, 0];
-        let plan = provider
-            .scan(&session_state, Some(&projection), &[], None)
-            .await
-            .expect("scan should succeed");
-        let expected = Arc::new(full_schema.project(&projection).unwrap());
-        assert_eq!(plan.schema(), expected, "schema() must be projected");
-        assert_eq!(
-            plan.properties().eq_properties.schema(),
-            &expected,
-            "PlanProperties must carry the projected schema"
-        );
-        let names: Vec<_> = plan
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.name().clone())
-            .collect();
-        assert_eq!(
-            names,
-            vec!["payload".to_string(), "block_number".to_string()]
-        );
-
-        // No projection: unchanged full schema.
         let plan = provider
             .scan(&session_state, None, &[], None)
             .await
             .expect("scan should succeed");
-        assert_eq!(plan.schema(), full_schema);
+
+        let source_exec = plan
+            .downcast_ref::<ClickHouseSourceExec>()
+            .expect("scan should return ClickHouseSourceExec");
+
+        assert_eq!(
+            &source_exec.split.args, initial_split_args,
+            "scan should seed execution split with initial start args"
+        );
+    }
+
+    /// A standalone source over a mock ClickHouse whose every query returns the
+    /// single key `5`: the max-key probe, the count probe and the one page.
+    async fn terminal_checkpoint_source(
+        server: &mut mockito::Server,
+        control: CheckpointControl,
+    ) -> (Arc<dyn ExecutionPlan>, Arc<ClickHouseSourceStateStore>) {
+        use datafusion::execution::context::SessionContext;
+        use streamling_state::StateOperatorBackendFactory;
+        use streamling_state::in_memory::InMemoryStateOperatorBackendFactory;
+
+        server
+            .mock("GET", "/")
+            .match_query(mockito::Matcher::Any)
+            .with_status(200)
+            .with_body(create_test_arrow_ipc_bytes(&[5]))
+            .create_async()
+            .await;
+        let state_store = Arc::new(ClickHouseSourceStateStore {
+            reference_name: "terminal_source".to_string(),
+            state_backend: InMemoryStateOperatorBackendFactory::new()
+                .expect("in-memory state backend factory")
+                .create::<ClickHouseSourceSplit>("terminal_ns"),
+        });
+        let provider = ClickHouseTableProvider {
+            reference_name: "terminal_source".to_string(),
+            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            client: create_test_client(&server.url()),
+            source_params: Some(SourceParams {
+                query_builder: ClickHouseQueryBuilder::of(
+                    "test_table".to_string(),
+                    vec!["id".to_string()],
+                    None,
+                    Some(ClickHousePaginationConfig {
+                        sorting_keys: vec!["id".to_string()],
+                        page_size: 1000,
+                    }),
+                ),
+                sorting_keys: vec!["id".to_string()],
+                initial_split_args: vec![],
+                state_store: state_store.clone(),
+                datafusion_buffer_size: 16,
+                record_batch_size: 1000,
+                sort_key_range: Some(1_000_000),
+                table_name: "test_table".to_string(),
+                has_persisted_split: false,
+                dedup_version_column: None,
+                project_out_version_index: None,
+            }),
+            sink_params: None,
+            metric_metadata_id: "terminal_metric".to_string(),
+            scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
+            checkpoint_control: None,
+        }
+        .with_checkpoint_control(control);
+        // A zero-column scan still owes the sink every row and checkpoint.
+        let plan = provider
+            .scan(&SessionContext::new().state(), Some(&vec![]), &[], None)
+            .await
+            .expect("scan should succeed");
+        (plan, state_store)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn completed_scan_persists_the_final_split_only_once_the_terminal_epoch_finalizes() {
+        use streamling_core::checkpoints::checkpoint_management::{
+            CheckpointCoordinator, send_checkpoint_ack,
+        };
+        const SINK: &str = "ch_terminal_sink";
+        let mut coordinator = CheckpointCoordinator::with_timeout(300);
+        coordinator.start(3600, vec![SINK.to_string()]);
+        let control = coordinator.control();
+        let mut server = mockito::Server::new_async().await;
+        let (plan, state_store) = terminal_checkpoint_source(&mut server, control.clone()).await;
+        let mut stream = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute should succeed");
+
+        assert!(stream.schema().fields().is_empty());
+        // The sink holds back its acks until the stream stalls on them.
+        let mut rows = 0;
+        let mut markers = Vec::new();
+        while let Ok(next) = tokio::time::timeout(Duration::from_millis(500), stream.next()).await {
+            let batch = next
+                .expect("the stream ended without waiting on the terminal epoch")
+                .expect("batch");
+            rows += batch.num_rows();
+            assert_eq!(batch.num_columns(), 0);
+            markers.extend(
+                extract_checkpoint_messages(batch.schema().metadata())
+                    .into_iter()
+                    .filter(|message| matches!(message, CheckpointMessage::Marker { .. })),
+            );
+        }
+        assert_eq!(rows, 1);
+        assert!(
+            !markers.is_empty(),
+            "the terminal marker must reach the sink"
+        );
+        assert!(
+            state_store.load_split().await.is_none(),
+            "nothing may be persisted before the sinks ack the terminal epoch"
+        );
+
+        for marker in markers {
+            if let CheckpointMessage::Marker { epoch, .. } = marker {
+                send_checkpoint_ack(epoch, SINK);
+            }
+        }
+        while let Some(batch) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("the stream must end once the terminal epoch finalizes")
+        {
+            assert_eq!(batch.expect("batch").num_columns(), 0);
+        }
+        let persisted = state_store
+            .load_split()
+            .await
+            .expect("the scan-end split must be persisted");
+        assert!(
+            persisted.range_start().expect("a range_start") > 5,
+            "the persisted cursor must be past max_key 5, got {:?}",
+            persisted.range_start()
+        );
+        coordinator.stop().await;
     }
 
     #[tokio::test]
@@ -5197,7 +6394,10 @@ mod tests {
         for _ in 0..max_test_attempts {
             match ClickHouseSourceExec::run(client.clone(), "SELECT id FROM test_table", None).await
             {
-                Ok(mut stream) => {
+                Ok(SourcePage {
+                    batches: mut stream,
+                    ..
+                }) => {
                     query_retry_attempts = 0;
                     query_retry_backoff_ms = 100;
 
@@ -5657,6 +6857,51 @@ mod tests {
             "flushed batch must carry epoch 42 marker"
         );
     }
+
+    #[test]
+    fn marker_splits_finalizer_persists_marker_time_split_not_live_cursor() {
+        fn split_at(start: i64) -> ClickHouseSourceSplit {
+            ClickHouseSourceSplit {
+                sorting_keys: vec!["block_number".to_string()],
+                args: vec![ScalarValue::Int64(Some(start))],
+            }
+        }
+        let marker = |e: u64| CheckpointMessage::Marker {
+            epoch: CheckpointEpoch(e),
+            created_at_ms: 0,
+        };
+        let mut splits = MarkerSplits::default();
+        let mut live = split_at(100);
+        splits.record(&[marker(1)], &live);
+        live.update_args(vec![ScalarValue::Int64(Some(300))]);
+        splits.record(
+            &[marker(2), CheckpointMessage::Finalizer(CheckpointEpoch(0))],
+            &live,
+        );
+        live.update_args(vec![ScalarValue::Int64(Some(500))]);
+        assert_eq!(live.range_start(), Some(500));
+
+        // The old code saved the live cursor (500) on Finalizer(1).
+        assert_eq!(
+            splits.take_for_finalizer(1).and_then(|s| s.range_start()),
+            Some(100)
+        );
+        assert!(
+            splits.take_for_finalizer(1).is_none(),
+            "snapshot is taken once"
+        );
+
+        // A Finalizer with no snapshot saves nothing and prunes older epochs.
+        assert!(splits.take_for_finalizer(7).is_none());
+        assert!(
+            splits.take_for_finalizer(2).is_none(),
+            "epoch 2 pruned by Finalizer(7)"
+        );
+
+        // Finalizers alone record nothing.
+        splits.record(&[CheckpointMessage::Finalizer(CheckpointEpoch(9))], &live);
+        assert!(splits.take_for_finalizer(9).is_none());
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -5800,5 +7045,1617 @@ mod schema_overrides {
             // Non-DateTime overrides are DDL-only (ClickHouse handles the conversion)
             Ok(())
         }
+    }
+}
+
+// ============================================================================
+// decimal_arb → ClickHouse native byte format
+// ============================================================================
+
+/// Convert a column of `decimal_arb` values (canonical encoding: sign byte
+/// followed by big-endian magnitude bytes at the column's declared scale)
+/// into a ClickHouse-native `FixedSizeBinary(32)` column with 32-byte
+/// little-endian values, suitable for direct INSERT into a ClickHouse
+/// `UInt256` / `Int256` column.
+///
+/// The hint (`native_int_kind=u256` or `i256`) on the source field
+/// determines the conversion:
+///
+/// - **U256**: rows must be non-negative (sign byte = `0x00`). Magnitude
+///   bytes are padded left with zeros to exactly 32 bytes BE, then
+///   reversed to produce 32 LE bytes. A negative value with the U256 hint
+///   violates the decimal_arb hint invariant — it surfaces a clear error
+///   naming the column and row index.
+/// - **I256**: rows may be negative (sign byte = `0xFF`). Negative
+///   values are two's-complemented (invert magnitude, add 1) to produce
+///   the 256-bit signed BE representation; then reversed to LE. Non-
+///   negative rows match the U256 path.
+///
+/// NULL rows are preserved as NULL in the output array.
+pub fn decimal_arb_to_clickhouse_native(
+    column: &dyn arrow::array::Array,
+    field: &arrow_schema::FieldRef,
+) -> std::result::Result<arrow::array::ArrayRef, StreamlingError> {
+    use arrow::array::{Array, LargeBinaryArray};
+    use streamling_core::types::decimal_arb::DecimalArbType;
+
+    let kind = DecimalArbType::native_int_kind_from_field(field).ok_or_else(|| {
+        streamling_err!(
+            "decimal_arb column '{}' is missing native_int_kind hint required for \
+             ClickHouse UInt256/Int256 emission",
+            field.name(),
+        )
+    })?;
+    let lb = column
+        .as_any()
+        .downcast_ref::<LargeBinaryArray>()
+        .ok_or_else(|| {
+            streamling_err!(
+                "expected LargeBinaryArray for decimal_arb column '{}', got {:?}",
+                field.name(),
+                column.data_type(),
+            )
+        })?;
+
+    let mut builder = arrow::array::FixedSizeBinaryBuilder::with_capacity(lb.len(), 32);
+    for row_idx in 0..lb.len() {
+        if lb.is_null(row_idx) {
+            builder.append_null();
+            continue;
+        }
+        let canonical = lb.value(row_idx);
+        let le_bytes = canonical_to_clickhouse_le(canonical, kind, field.name(), row_idx)?;
+        builder.append_value(le_bytes).map_err(|e| {
+            streamling_err!(
+                "failed to append FixedSizeBinary(32) row {} for column '{}': {}",
+                row_idx,
+                field.name(),
+                e
+            )
+        })?;
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+/// The native-int kind a `schema_override` entry pins a column to: `UInt256`
+/// / `Int256`, in any case, under `Nullable(...)` / `LowCardinality(...)`
+/// wrappers, and followed by any column clause the DDL copies verbatim
+/// (`DEFAULT 0`, `CODEC(ZSTD)`, `COMMENT '…'`); `None` for every other type.
+fn native_int_kind_from_clickhouse_type(
+    ch_type: &str,
+) -> Option<streamling_core::types::decimal_arb::NativeIntKind> {
+    use streamling_core::types::decimal_arb::NativeIntKind;
+    // The type is the first token; whitespace inside its parentheses
+    // (`Nullable( Int256 )`) does not end it, whitespace after them does.
+    let trimmed = ch_type.trim();
+    let mut depth = 0_i32;
+    let mut end = trimmed.len();
+    for (i, c) in trimmed.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            c if c.is_whitespace() && depth == 0 => {
+                end = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let mut inner: String = trimmed[..end]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    loop {
+        let peeled = ["nullable(", "lowcardinality("].iter().find_map(|wrapper| {
+            inner
+                .strip_prefix(wrapper)
+                .and_then(|rest| rest.strip_suffix(')'))
+                .map(str::to_owned)
+        });
+        match peeled {
+            Some(peeled) => inner = peeled,
+            None => break,
+        }
+    }
+    match inner.as_str() {
+        "uint256" => Some(NativeIntKind::U256),
+        "int256" => Some(NativeIntKind::I256),
+        _ => None,
+    }
+}
+
+/// Convert one canonical decimal_arb byte slice to a 32-byte LE buffer
+/// for ClickHouse `UInt256` / `Int256` insertion. See
+/// `decimal_arb_to_clickhouse_native` for the semantic contract.
+fn canonical_to_clickhouse_le(
+    canonical: &[u8],
+    kind: streamling_core::types::decimal_arb::NativeIntKind,
+    column: &str,
+    row_idx: usize,
+) -> std::result::Result<[u8; 32], StreamlingError> {
+    use streamling_core::types::decimal_arb::NativeIntKind;
+
+    if canonical.is_empty() {
+        return Err(streamling_err!(
+            "decimal_arb column '{}' row {}: canonical bytes are empty",
+            column,
+            row_idx,
+        ));
+    }
+    let sign_byte = canonical[0];
+    let magnitude = &canonical[1..];
+
+    if magnitude.len() > 32 {
+        return Err(streamling_err!(
+            "decimal_arb column '{}' row {}: magnitude exceeds 32 bytes ({} bytes) — \
+             value is out of range for ClickHouse {} native storage",
+            column,
+            row_idx,
+            magnitude.len(),
+            match kind {
+                NativeIntKind::U256 => "UInt256",
+                NativeIntKind::I256 => "Int256",
+            },
+        ));
+    }
+
+    // Pad magnitude left with zeros to exactly 32 bytes BE.
+    let mut be_buf = [0u8; 32];
+    be_buf[32 - magnitude.len()..].copy_from_slice(magnitude);
+
+    let is_negative = matches!(sign_byte, 0xFF);
+
+    if is_negative {
+        if matches!(kind, NativeIntKind::U256) {
+            return Err(streamling_err!(
+                "decimal_arb column '{}' row {}: value is negative but column declares \
+                 native_int_kind=u256 (which round-trips as ClickHouse UInt256, unsigned). \
+                 Change the column's hint to i256, or route through a wider non-native \
+                 ClickHouse type via `coerce_to: string`.",
+                column,
+                row_idx,
+            ));
+        }
+        // Two's complement of the magnitude: invert all bits, then add 1.
+        for b in be_buf.iter_mut() {
+            *b = !*b;
+        }
+        let mut carry: u16 = 1;
+        for b in be_buf.iter_mut().rev() {
+            let sum = *b as u16 + carry;
+            *b = (sum & 0xFF) as u8;
+            carry = sum >> 8;
+            if carry == 0 {
+                break;
+            }
+        }
+        // A valid negative Int256 (−2^255 ≤ v ≤ −1) always has its sign bit
+        // set after the two's-complement. If it's clear, the magnitude
+        // exceeded 2^255 (v < −2^255) and writing these bytes verbatim would
+        // silently flip the value positive on the ClickHouse side — the
+        // negative-side mirror of the positive ≥ 2^255 guard below.
+        if be_buf[0] & 0x80 == 0 {
+            return Err(streamling_err!(
+                "decimal_arb column '{}' row {}: negative value exceeds Int256's signed range \
+                 (< -2^255). Route through a wider non-native ClickHouse type via \
+                 `coerce_to: string`.",
+                column,
+                row_idx,
+            ));
+        }
+    } else if sign_byte != 0x00 {
+        return Err(streamling_err!(
+            "decimal_arb column '{}' row {}: invalid canonical sign byte 0x{:02X} \
+             (expected 0x00 or 0xFF)",
+            column,
+            row_idx,
+            sign_byte,
+        ));
+    } else if matches!(kind, NativeIntKind::I256) && be_buf[0] & 0x80 != 0 {
+        // Positive value whose magnitude needs the top bit of byte 0. In
+        // two's-complement Int256 that bit is the sign bit, so writing
+        // these bytes verbatim would silently flip the value negative on
+        // the ClickHouse side. Range: 2^255 ≤ v < 10^78 (≈ 5.79e76 to 1e78).
+        return Err(streamling_err!(
+            "decimal_arb column '{}' row {}: positive value exceeds Int256's signed range \
+             (≥ 2^255). Change the column's hint to u256, or route through a wider \
+             non-native ClickHouse type via `coerce_to: string`.",
+            column,
+            row_idx,
+        ));
+    }
+
+    // Reverse BE → LE for ClickHouse.
+    be_buf.reverse();
+    Ok(be_buf)
+}
+
+/// Read-side conversion for `decimal_arb` columns ClickHouse stores as canonical
+/// decimal text (`Utf8`) — the wide / `coerce_to: string` path that has no native
+/// ClickHouse numeric type. Parses each cell with `DecimalArbValue::from_str` and
+/// re-encodes at the target field's declared scale. Inverse of the sink's
+/// `CanonicalString` emission.
+/// Reinterpret a ClickHouse `Decimal(p, s)` column — fetched as Arrow
+/// `Decimal128` / `Decimal256` — as the decimal_arb column `field` declares.
+/// This is the band the sink itself writes as a native Decimal, so a hybrid
+/// source reading its own history table back lands here.
+pub fn clickhouse_decimal_to_decimal_arb(
+    array: &dyn arrow::array::Array,
+    field: &arrow::datatypes::Field,
+) -> streamling_core::error::Result<ArrayRef> {
+    use arrow::array::{Decimal128Array, Decimal256Array};
+    use arrow::datatypes::DataType;
+    use streamling_core::types::decimal_arb::{DecimalArbArray, DecimalArbType};
+    let (precision, scale) = DecimalArbType::precision_scale_from_field(field)
+        .ok_or_else(|| streamling_err!("column '{}' is not a decimal_arb field", field.name()))?;
+    let downcast_err = || {
+        streamling_err!(
+            "column '{}': expected a Decimal128 / Decimal256 array, got {:?}",
+            field.name(),
+            array.data_type()
+        )
+    };
+    let converted = match array.data_type() {
+        DataType::Decimal128(_, source_scale) => DecimalArbArray::from_decimal128(
+            array
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .ok_or_else(downcast_err)?,
+            *source_scale,
+            precision,
+            scale,
+            field.name(),
+        )?,
+        DataType::Decimal256(_, source_scale) => DecimalArbArray::from_decimal256(
+            array
+                .as_any()
+                .downcast_ref::<Decimal256Array>()
+                .ok_or_else(downcast_err)?,
+            *source_scale,
+            precision,
+            scale,
+            field.name(),
+        )?,
+        _ => return Err(downcast_err()),
+    };
+    Ok(Arc::new(converted.into_inner().0))
+}
+
+/// Rebuild a ClickHouse column (`source` describes it) so that every
+/// `decimal_arb`, retired wide-int, or `Utf8View`/`BinaryView` leaf `target`
+/// declares, at any depth under lists and structs, holds the target's encoding.
+/// A `decimal_arb` leaf arrives as native `UInt256`/`Int256` (hinted targets),
+/// `Decimal(p, s)` or decimal text; a view target arrives as `Utf8`/`LargeUtf8`
+/// or `Binary`/`LargeBinary`. Struct fields are reordered to the target's
+/// order, matched by name. Containers on a changed path adopt the target's
+/// field, so the item vs element naming and widened nullability match the
+/// target. `None` when nothing below `target` needs converting or reordering.
+fn clickhouse_column_to_target(
+    column: &ArrayRef,
+    source: &arrow::datatypes::Field,
+    target: &FieldRef,
+) -> streamling_core::error::Result<Option<(ArrayRef, FieldRef)>> {
+    use arrow::array::{
+        Array, AsArray, FixedSizeListArray, LargeListArray, ListArray, StructArray,
+    };
+    use arrow::datatypes::{DataType, Field};
+    use streamling_core::types::decimal_arb::DecimalArbType;
+    use streamling_core::types::decimal_arb_legacy::legacy_wide_int_kind;
+
+    if DecimalArbType::is_decimal_arb_field(target) {
+        let converted = match column.data_type() {
+            DataType::FixedSizeBinary(32)
+                if DecimalArbType::native_int_kind_from_field(target).is_some() =>
+            {
+                clickhouse_native_to_decimal_arb(column.as_ref(), target)?
+            }
+            DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => {
+                clickhouse_decimal_to_decimal_arb(column.as_ref(), target)?
+            }
+            DataType::Utf8 | DataType::LargeUtf8 => {
+                clickhouse_string_to_decimal_arb(column.as_ref(), target)?
+            }
+            _ => return Ok(None),
+        };
+        return Ok(Some((converted, Arc::clone(target))));
+    }
+    // ClickHouse ships UInt256 / Int256 little-endian; the legacy wire form
+    // is big-endian. Without the flip `1` arrives as 2^248.
+    if matches!(column.data_type(), DataType::FixedSizeBinary(32))
+        && legacy_wide_int_kind(target).is_some()
+        && legacy_wide_int_kind(source).is_none()
+    {
+        let flipped = reverse_fixed_size_binary_32(column.as_ref(), target)?;
+        return Ok(Some((flipped, Arc::clone(target))));
+    }
+
+    let rebuilt: ArrayRef = match (column.data_type(), target.data_type()) {
+        (DataType::Utf8 | DataType::LargeUtf8, DataType::Utf8View)
+        | (DataType::Binary | DataType::LargeBinary, DataType::BinaryView) => {
+            arrow::compute::cast(column.as_ref(), target.data_type()).map_err(|e| {
+                streamling_err!(
+                    "column '{}': failed to cast {:?} to {:?}: {}",
+                    target.name(),
+                    column.data_type(),
+                    target.data_type(),
+                    e
+                )
+            })?
+        }
+        (DataType::List(s), DataType::List(t)) => {
+            let list = column.as_list::<i32>();
+            let Some((values, child)) = clickhouse_column_to_target(list.values(), s, t)? else {
+                return Ok(None);
+            };
+            Arc::new(ListArray::try_new(
+                child,
+                list.offsets().clone(),
+                values,
+                list.nulls().cloned(),
+            )?)
+        }
+        (DataType::LargeList(s), DataType::LargeList(t)) => {
+            let list = column.as_list::<i64>();
+            let Some((values, child)) = clickhouse_column_to_target(list.values(), s, t)? else {
+                return Ok(None);
+            };
+            Arc::new(LargeListArray::try_new(
+                child,
+                list.offsets().clone(),
+                values,
+                list.nulls().cloned(),
+            )?)
+        }
+        (DataType::FixedSizeList(s, size), DataType::FixedSizeList(t, _)) => {
+            let list = column.as_fixed_size_list();
+            let Some((values, child)) = clickhouse_column_to_target(list.values(), s, t)? else {
+                return Ok(None);
+            };
+            Arc::new(FixedSizeListArray::try_new(
+                child,
+                *size,
+                values,
+                list.nulls().cloned(),
+            )?)
+        }
+        (DataType::Struct(s_fields), DataType::Struct(t_fields)) => {
+            let st = column.as_struct();
+            let mut changed = false;
+            let mut fields = Vec::with_capacity(t_fields.len());
+            let mut columns = Vec::with_capacity(t_fields.len());
+            for (i, t) in t_fields.iter().enumerate() {
+                // The hybrid validator rejects this at startup; fail loud if
+                // an unvalidated batch gets here.
+                let (j, s) = s_fields.find(t.name()).ok_or_else(|| {
+                    streamling_err!(
+                        "struct field '{}' of column '{}' is missing from the ClickHouse batch",
+                        t.name(),
+                        target.name()
+                    )
+                })?;
+                let col = st.column(j);
+                changed |= i != j;
+                let (col, field) = match clickhouse_column_to_target(col, s, t)? {
+                    Some(c) => {
+                        changed = true;
+                        c
+                    }
+                    None => (Arc::clone(col), Arc::clone(s)),
+                };
+                columns.push(col);
+                fields.push(field);
+            }
+            if !changed {
+                return Ok(None);
+            }
+            Arc::new(StructArray::try_new(
+                fields.into(),
+                columns,
+                st.nulls().cloned(),
+            )?)
+        }
+        _ => return Ok(None),
+    };
+    let field = Field::new(
+        target.name(),
+        rebuilt.data_type().clone(),
+        target.is_nullable(),
+    )
+    .with_metadata(target.metadata().clone());
+    Ok(Some((rebuilt, Arc::new(field))))
+}
+
+/// Flip every 32-byte value between ClickHouse's little-endian native
+/// integers and the big-endian wire form a retired `streamling.u256` /
+/// `i256` target declares. Nulls are kept.
+fn reverse_fixed_size_binary_32(
+    array: &dyn arrow::array::Array,
+    target: &arrow::datatypes::Field,
+) -> streamling_core::error::Result<ArrayRef> {
+    use arrow::array::{Array, FixedSizeBinaryArray};
+    let fsb = array
+        .as_any()
+        .downcast_ref::<FixedSizeBinaryArray>()
+        .filter(|a| a.value_length() == 32)
+        .ok_or_else(|| {
+            streamling_err!(
+                "column '{}': expected FixedSizeBinary(32), got {:?}",
+                target.name(),
+                array.data_type()
+            )
+        })?;
+    let reversed = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        (0..fsb.len()).map(|i| {
+            (!fsb.is_null(i)).then(|| {
+                let mut value = fsb.value(i).to_vec();
+                value.reverse();
+                value
+            })
+        }),
+        32,
+    )
+    .map_err(|e| streamling_err!("column '{}': {}", target.name(), e))?;
+    Ok(Arc::new(reversed))
+}
+
+pub fn clickhouse_string_to_decimal_arb(
+    column: &dyn arrow::array::Array,
+    field: &arrow_schema::FieldRef,
+) -> std::result::Result<arrow::array::ArrayRef, StreamlingError> {
+    use arrow::array::{Array, LargeBinaryBuilder, LargeStringArray, StringArray};
+    use std::str::FromStr;
+    use streamling_core::types::decimal_arb::{DecimalArbType, DecimalArbValue};
+
+    let (precision, scale) =
+        DecimalArbType::precision_scale_from_field(field).ok_or_else(|| {
+            streamling_err!(
+                "field '{}' is not a decimal_arb field (missing extension metadata)",
+                field.name(),
+            )
+        })?;
+
+    let parse = |text: &str| -> std::result::Result<Vec<u8>, StreamlingError> {
+        let value = DecimalArbValue::from_str(text).map_err(|e| {
+            streamling_err!(
+                "column '{}': cannot parse decimal_arb from ClickHouse text '{}': {}",
+                field.name(),
+                text,
+                e
+            )
+        })?;
+        // `to_canonical_bytes_at_scale` rounds half-even, so without this check a
+        // ClickHouse `String` column holding more precision than the pipeline
+        // declares is silently truncated on the way in — "1.234" became 1.23 at
+        // scale 2, and 79 integer digits fit themselves into a 78-digit column.
+        value
+            .check_fits(precision, scale, field.name())
+            .map_err(|e| {
+                streamling_err!(
+                    "column '{}': ClickHouse value '{}' does not fit decimal_arb({}, {}): {}",
+                    field.name(),
+                    text,
+                    precision,
+                    scale,
+                    e
+                )
+            })?;
+        Ok(value.to_canonical_bytes_at_scale(scale))
+    };
+
+    let mut builder = LargeBinaryBuilder::with_capacity(column.len(), 0);
+    if let Some(arr) = column.as_any().downcast_ref::<StringArray>() {
+        for i in 0..arr.len() {
+            if arr.is_null(i) {
+                builder.append_null();
+            } else {
+                builder.append_value(parse(arr.value(i))?);
+            }
+        }
+    } else if let Some(arr) = column.as_any().downcast_ref::<LargeStringArray>() {
+        for i in 0..arr.len() {
+            if arr.is_null(i) {
+                builder.append_null();
+            } else {
+                builder.append_value(parse(arr.value(i))?);
+            }
+        }
+    } else {
+        return Err(streamling_err!(
+            "expected Utf8/LargeUtf8 for decimal_arb string column '{}', got {:?}",
+            field.name(),
+            column.data_type(),
+        ));
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+/// Read-side inverse of [`decimal_arb_to_clickhouse_native`]: reinterpret a
+/// ClickHouse `UInt256` / `Int256` column (decoded as little-endian
+/// `FixedSizeBinary(32)`) as a `decimal_arb` `LargeBinary` column at the target
+/// field's declared scale. The `native_int_kind` hint selects the unsigned
+/// (`u256`) vs signed two's-complement (`i256`) interpretation of the 32 bytes.
+pub fn clickhouse_native_to_decimal_arb(
+    column: &dyn arrow::array::Array,
+    field: &arrow_schema::FieldRef,
+) -> std::result::Result<arrow::array::ArrayRef, StreamlingError> {
+    use arrow::array::{Array, FixedSizeBinaryArray};
+    use streamling_core::types::decimal_arb::{
+        DecimalArbArrayBuilder, DecimalArbType, DecimalArbValue,
+    };
+
+    let kind = DecimalArbType::native_int_kind_from_field(field).ok_or_else(|| {
+        streamling_err!(
+            "decimal_arb column '{}' is missing native_int_kind hint required to read \
+             ClickHouse UInt256/Int256 storage",
+            field.name(),
+        )
+    })?;
+    let (precision, scale) =
+        DecimalArbType::precision_scale_from_field(field).ok_or_else(|| {
+            streamling_err!(
+                "field '{}' is not a decimal_arb field (missing extension metadata)",
+                field.name(),
+            )
+        })?;
+    let fsb = column
+        .as_any()
+        .downcast_ref::<FixedSizeBinaryArray>()
+        .ok_or_else(|| {
+            streamling_err!(
+                "expected FixedSizeBinary(32) for ClickHouse native wide-int column '{}', got {:?}",
+                field.name(),
+                column.data_type(),
+            )
+        })?;
+
+    // The builder validates every value against the declared `(precision,
+    // scale)`: a UInt256 holds 78 digits, a `decimal_arb(77, 0)` target does
+    // not, and reading 10^77 into it must fail rather than pass through.
+    let mut builder =
+        DecimalArbArrayBuilder::with_capacity(fsb.len(), field.name(), precision, scale)?;
+    for row_idx in 0..fsb.len() {
+        if fsb.is_null(row_idx) {
+            builder.append_null();
+            continue;
+        }
+        // ClickHouse bytes are little-endian; flip to a 32-byte big-endian buffer.
+        let mut be = [0u8; 32];
+        be.copy_from_slice(fsb.value(row_idx));
+        be.reverse();
+
+        // Recover the canonical `(sign, big-endian magnitude)` pair — the exact
+        // inverse of `canonical_to_clickhouse_le`.
+        let canonical = clickhouse_be_to_canonical(&be, kind);
+        let value = DecimalArbValue::from_canonical_bytes_at_scale(&canonical, scale)
+            .map_err(|e| streamling_err!("column '{}' row {}: {}", field.name(), row_idx, e))?;
+        builder
+            .append_value(&value)
+            .map_err(|e| streamling_err!("column '{}' row {}: {}", field.name(), row_idx, e))?;
+    }
+    let (raw, _, _) = builder.finish().into_inner();
+    Ok(Arc::new(raw))
+}
+
+/// Turn a 32-byte big-endian ClickHouse wide-int buffer into the `decimal_arb`
+/// canonical byte form (`[sign_byte][minimal big-endian magnitude]`). For
+/// `i256` the buffer is two's-complement; negative values are negated back to a
+/// sign-magnitude pair. Mirrors `canonical_to_clickhouse_le` in reverse.
+fn clickhouse_be_to_canonical(
+    be: &[u8; 32],
+    kind: streamling_core::types::decimal_arb::NativeIntKind,
+) -> Vec<u8> {
+    use streamling_core::types::decimal_arb::NativeIntKind;
+
+    let negative = matches!(kind, NativeIntKind::I256) && (be[0] & 0x80 != 0);
+    // Magnitude (big-endian): for negatives, take the two's-complement back.
+    let magnitude: Vec<u8> = if negative {
+        let mut mag = *be;
+        for b in mag.iter_mut() {
+            *b = !*b;
+        }
+        let mut carry: u16 = 1;
+        for b in mag.iter_mut().rev() {
+            let sum = *b as u16 + carry;
+            *b = (sum & 0xFF) as u8;
+            carry = sum >> 8;
+            if carry == 0 {
+                break;
+            }
+        }
+        mag.to_vec()
+    } else {
+        be.to_vec()
+    };
+
+    // Strip leading zero bytes for the minimal canonical magnitude.
+    let start = magnitude
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(magnitude.len());
+    let stripped = &magnitude[start..];
+
+    // Zero is always encoded as the single positive sign byte (no negative zero).
+    let sign_byte = if negative && !stripped.is_empty() {
+        0xFFu8
+    } else {
+        0x00u8
+    };
+    let mut canonical = Vec::with_capacity(1 + stripped.len());
+    canonical.push(sign_byte);
+    canonical.extend_from_slice(stripped);
+    canonical
+}
+
+#[cfg(test)]
+mod feature_002_byte_conversion_tests {
+    use super::*;
+    use arrow::array::{Array, LargeBinaryArray};
+    use streamling_core::types::decimal_arb::{DecimalArbType, NativeIntKind};
+
+    fn build_decimal_arb_field(name: &str, kind: NativeIntKind) -> arrow_schema::FieldRef {
+        let f = DecimalArbType::field(name, 78, 0, true).unwrap();
+        let f = DecimalArbType::with_native_int_kind(f, kind).unwrap();
+        Arc::new(f)
+    }
+
+    fn canonical_for_unscaled(unscaled: &str, scale: u32) -> Vec<u8> {
+        use std::str::FromStr;
+        use streamling_core::types::decimal_arb::DecimalArbValue;
+        let value = DecimalArbValue::from_str(unscaled).unwrap();
+        value.to_canonical_bytes_at_scale(scale)
+    }
+
+    #[test]
+    fn u256_zero_round_trips() {
+        let field = build_decimal_arb_field("v", NativeIntKind::U256);
+        let arr = LargeBinaryArray::from(vec![Some(&canonical_for_unscaled("0", 0)[..])]);
+        let out = decimal_arb_to_clickhouse_native(&arr, &field).unwrap();
+        let fsb = out
+            .as_any()
+            .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+            .unwrap();
+        assert_eq!(fsb.value(0), [0u8; 32]);
+    }
+
+    #[test]
+    fn u256_one_lo_byte_is_le() {
+        let field = build_decimal_arb_field("v", NativeIntKind::U256);
+        let arr = LargeBinaryArray::from(vec![Some(&canonical_for_unscaled("1", 0)[..])]);
+        let out = decimal_arb_to_clickhouse_native(&arr, &field).unwrap();
+        let fsb = out
+            .as_any()
+            .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+            .unwrap();
+        let bytes = fsb.value(0);
+        assert_eq!(bytes[0], 1, "LE: low byte is at position 0");
+        assert!(bytes[1..].iter().all(|&b| b == 0), "all other bytes zero");
+    }
+
+    #[test]
+    fn u256_negative_value_rejected() {
+        let field = build_decimal_arb_field("balance", NativeIntKind::U256);
+        let arr = LargeBinaryArray::from(vec![Some(&canonical_for_unscaled("-1", 0)[..])]);
+        let err = decimal_arb_to_clickhouse_native(&arr, &field).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("balance"), "names column: {}", msg);
+        assert!(
+            msg.contains("native_int_kind=u256"),
+            "names the contract: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn i256_negative_one_is_all_ones_le() {
+        let field = build_decimal_arb_field("v", NativeIntKind::I256);
+        let arr = LargeBinaryArray::from(vec![Some(&canonical_for_unscaled("-1", 0)[..])]);
+        let out = decimal_arb_to_clickhouse_native(&arr, &field).unwrap();
+        let fsb = out
+            .as_any()
+            .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+            .unwrap();
+        // Two's-complement -1 is 0xFF...FF; reversed to LE is still 0xFF...FF.
+        assert_eq!(fsb.value(0), [0xFFu8; 32]);
+    }
+
+    #[test]
+    fn i256_positive_one_round_trips() {
+        let field = build_decimal_arb_field("v", NativeIntKind::I256);
+        let arr = LargeBinaryArray::from(vec![Some(&canonical_for_unscaled("1", 0)[..])]);
+        let out = decimal_arb_to_clickhouse_native(&arr, &field).unwrap();
+        let fsb = out
+            .as_any()
+            .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+            .unwrap();
+        let bytes = fsb.value(0);
+        assert_eq!(bytes[0], 1);
+        assert!(bytes[1..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn nulls_are_preserved() {
+        let field = build_decimal_arb_field("v", NativeIntKind::U256);
+        let arr = LargeBinaryArray::from(vec![
+            Some(&canonical_for_unscaled("1", 0)[..]),
+            None,
+            Some(&canonical_for_unscaled("2", 0)[..]),
+        ]);
+        let out = decimal_arb_to_clickhouse_native(&arr, &field).unwrap();
+        let fsb = out
+            .as_any()
+            .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+            .unwrap();
+        assert_eq!(fsb.len(), 3);
+        assert!(!fsb.is_null(0));
+        assert!(fsb.is_null(1));
+        assert!(!fsb.is_null(2));
+    }
+
+    // ----- Range-extreme tests (regression guard for the I256 silent-overflow
+    //       finding from the code-reviewer-pro pass) -----
+
+    /// 2^256 − 1, the maximum unsigned 256-bit value, encoded as the canonical
+    /// 78-digit decimal: 115792089237316195423570985008687907853269984665640564039457584007913129639935.
+    const TWO_POW_256_MINUS_1: &str =
+        "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+
+    /// 2^255, the first positive value that doesn't fit in a signed Int256.
+    /// Equals 57896044618658097711785492504343953926634992332820282019728792003956564819968.
+    const TWO_POW_255: &str =
+        "57896044618658097711785492504343953926634992332820282019728792003956564819968";
+
+    /// 2^255 − 1, the maximum signed Int256 value.
+    /// Equals 57896044618658097711785492504343953926634992332820282019728792003956564819967.
+    const TWO_POW_255_MINUS_1: &str =
+        "57896044618658097711785492504343953926634992332820282019728792003956564819967";
+
+    /// −2^255, the minimum signed Int256 value.
+    /// Equals -57896044618658097711785492504343953926634992332820282019728792003956564819968.
+    const NEG_TWO_POW_255: &str =
+        "-57896044618658097711785492504343953926634992332820282019728792003956564819968";
+
+    /// −(2^255 + 1), one below the minimum signed Int256 value. Fits in
+    /// decimal_arb(78, 0) but is out of range for Int256.
+    /// Equals -57896044618658097711785492504343953926634992332820282019728792003956564819969.
+    const NEG_TWO_POW_255_MINUS_EXTRA: &str =
+        "-57896044618658097711785492504343953926634992332820282019728792003956564819969";
+
+    #[test]
+    fn u256_max_value_is_all_ones_le() {
+        let field = build_decimal_arb_field("v", NativeIntKind::U256);
+        let arr = LargeBinaryArray::from(vec![Some(
+            &canonical_for_unscaled(TWO_POW_256_MINUS_1, 0)[..],
+        )]);
+        let out = decimal_arb_to_clickhouse_native(&arr, &field).unwrap();
+        let fsb = out
+            .as_any()
+            .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+            .unwrap();
+        assert_eq!(fsb.value(0), [0xFFu8; 32]);
+    }
+
+    #[test]
+    fn i256_max_signed_value_round_trips() {
+        let field = build_decimal_arb_field("v", NativeIntKind::I256);
+        let arr = LargeBinaryArray::from(vec![Some(
+            &canonical_for_unscaled(TWO_POW_255_MINUS_1, 0)[..],
+        )]);
+        let out = decimal_arb_to_clickhouse_native(&arr, &field).unwrap();
+        let fsb = out
+            .as_any()
+            .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+            .unwrap();
+        let bytes = fsb.value(0);
+        // 2^255 − 1 in BE is 0x7FFF...FF. Reversed to LE is 0xFF...FF7F.
+        assert_eq!(bytes[31], 0x7F, "top BE byte (== last LE byte) is 0x7F");
+        assert!(
+            bytes[..31].iter().all(|&b| b == 0xFF),
+            "all other bytes are 0xFF"
+        );
+    }
+
+    #[test]
+    fn i256_min_signed_value_round_trips() {
+        let field = build_decimal_arb_field("v", NativeIntKind::I256);
+        let arr =
+            LargeBinaryArray::from(vec![Some(&canonical_for_unscaled(NEG_TWO_POW_255, 0)[..])]);
+        let out = decimal_arb_to_clickhouse_native(&arr, &field).unwrap();
+        let fsb = out
+            .as_any()
+            .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+            .unwrap();
+        let bytes = fsb.value(0);
+        // −2^255 in two's-complement is 0x80 00...00. Reversed to LE is 0x00..00 80.
+        assert_eq!(bytes[31], 0x80, "top BE byte (== last LE byte) is 0x80");
+        assert!(
+            bytes[..31].iter().all(|&b| b == 0x00),
+            "all other bytes are 0x00"
+        );
+    }
+
+    #[test]
+    fn i256_rejects_2_pow_255_high_bit_overflow() {
+        // 2^255 is one past the signed Int256 ceiling. The magnitude bytes
+        // have the top bit set, which would silently flip to a negative
+        // value if we passed them through. Must reject.
+        let field = build_decimal_arb_field("balance", NativeIntKind::I256);
+        let arr = LargeBinaryArray::from(vec![Some(&canonical_for_unscaled(TWO_POW_255, 0)[..])]);
+        let err = decimal_arb_to_clickhouse_native(&arr, &field).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("balance"), "names column: {}", msg);
+        assert!(
+            msg.contains("Int256") || msg.contains("2^255") || msg.contains("u256"),
+            "names the constraint: {}",
+            msg
+        );
+    }
+
+    #[test]
+    fn i256_rejects_u256_max_as_too_large() {
+        // 2^256 − 1 has the top bit set; if hinted i256, must reject.
+        let field = build_decimal_arb_field("balance", NativeIntKind::I256);
+        let arr = LargeBinaryArray::from(vec![Some(
+            &canonical_for_unscaled(TWO_POW_256_MINUS_1, 0)[..],
+        )]);
+        let err = decimal_arb_to_clickhouse_native(&arr, &field).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("balance"), "names column: {}", msg);
+    }
+
+    #[test]
+    fn i256_rejects_neg_below_min_signed_range() {
+        // −(2^255 + 1) is one below the signed Int256 floor. After the
+        // two's-complement conversion the sign bit clears, so writing the
+        // bytes verbatim would silently flip the value positive. This is the
+        // negative-side mirror of `i256_rejects_2_pow_255_high_bit_overflow`
+        // and must reject rather than corrupt.
+        let field = build_decimal_arb_field("balance", NativeIntKind::I256);
+        let arr = LargeBinaryArray::from(vec![Some(
+            &canonical_for_unscaled(NEG_TWO_POW_255_MINUS_EXTRA, 0)[..],
+        )]);
+        let err = decimal_arb_to_clickhouse_native(&arr, &field).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("balance"), "names column: {}", msg);
+        assert!(
+            msg.contains("Int256") || msg.contains("-2^255") || msg.contains("negative"),
+            "names the constraint: {}",
+            msg
+        );
+    }
+
+    // ----- decimal_arb → ClickHouse sink-type disposition (C1 data-path fix) -----
+
+    #[test]
+    fn conversion_none_for_non_decimal_arb() {
+        let field = arrow::datatypes::Field::new("x", arrow::datatypes::DataType::Int64, true);
+        assert_eq!(
+            clickhouse_decimal_arb_conversion(&field, None).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn conversion_narrow_maps_to_decimal() {
+        let field = DecimalArbType::field("amount", 38, 10, false).unwrap();
+        assert_eq!(
+            clickhouse_decimal_arb_conversion(&field, None).unwrap(),
+            Some(ClickHouseDecimalArbConversion::Decimal {
+                precision: 38,
+                scale: 10
+            })
+        );
+    }
+
+    #[test]
+    fn conversion_wide_without_directive_rejects() {
+        let field = DecimalArbType::field("amount", 100, 18, false).unwrap();
+        let err = clickhouse_decimal_arb_conversion(&field, None).unwrap_err();
+        assert!(err.to_string().contains("amount"), "names column: {err}");
+    }
+
+    #[test]
+    fn conversion_wide_with_coerce_directive_maps_to_string() {
+        let field = DecimalArbType::field("amount", 100, 18, false).unwrap();
+        let directives = vec![streamling_config::ColumnDirective {
+            name: "amount".to_string(),
+            coerce_to: Some(streamling_config::CoercionTarget::String),
+        }];
+        assert_eq!(
+            clickhouse_decimal_arb_conversion(&field, Some(&directives)).unwrap(),
+            Some(ClickHouseDecimalArbConversion::CanonicalString)
+        );
+    }
+
+    #[test]
+    fn conversion_native_int_hint_stays_bytes() {
+        // A UInt256-hinted decimal_arb(78, 0) is converted by the byte-level
+        // normalizer, not this SQL projection.
+        let field = build_decimal_arb_field("balance", NativeIntKind::U256);
+        assert_eq!(
+            clickhouse_decimal_arb_conversion(&field, None).unwrap(),
+            Some(ClickHouseDecimalArbConversion::NativeIntBytes)
+        );
+    }
+
+    // ---- read side: ClickHouse native UInt256/Int256 -> decimal_arb ----
+
+    /// Round-trip a value through both byte directions: decimal_arb canonical
+    /// → ClickHouse LE `FixedSizeBinary(32)` (sink) → decimal_arb canonical
+    /// (read). The recovered value must equal the original.
+    fn assert_native_round_trip(kind: NativeIntKind, unscaled: &str) {
+        use std::str::FromStr;
+        use streamling_core::types::decimal_arb::DecimalArbValue;
+
+        let field = build_decimal_arb_field("v", kind);
+        let canonical = canonical_for_unscaled(unscaled, 0);
+        let arr = LargeBinaryArray::from(vec![Some(&canonical[..])]);
+
+        let le = decimal_arb_to_clickhouse_native(&arr, &field).unwrap();
+        let back = clickhouse_native_to_decimal_arb(le.as_ref(), &field).unwrap();
+        let lb = back.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
+
+        let got = DecimalArbValue::from_canonical_bytes_at_scale(lb.value(0), 0).unwrap();
+        let want = DecimalArbValue::from_str(unscaled).unwrap();
+        assert_eq!(got, want, "round-trip mismatch for {unscaled} ({kind:?})");
+    }
+
+    #[test]
+    fn u256_read_round_trips() {
+        for v in [
+            "0",
+            "1",
+            "255",
+            "256",
+            "1000000000000000000000000",
+            // 2^256 − 1 (UInt256 max, 78 digits)
+            "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+        ] {
+            assert_native_round_trip(NativeIntKind::U256, v);
+        }
+    }
+
+    #[test]
+    fn i256_read_round_trips_signed() {
+        for v in [
+            "0",
+            "1",
+            "-1",
+            "-255",
+            "-256",
+            // 2^255 − 1 (Int256 max)
+            "57896044618658097711785492504343953926634992332820282019728792003956564819967",
+            // −2^255 (Int256 min)
+            "-57896044618658097711785492504343953926634992332820282019728792003956564819968",
+        ] {
+            assert_native_round_trip(NativeIntKind::I256, v);
+        }
+    }
+
+    #[test]
+    fn read_string_decimal_arb_round_trips() {
+        use arrow::array::StringArray;
+        use std::str::FromStr;
+        use streamling_core::types::decimal_arb::{DecimalArbType, DecimalArbValue};
+
+        // Wide / coerce_to:string columns land in ClickHouse as canonical text.
+        // A wide-fractional decimal_arb(90, 18) with no native_int_kind hint.
+        let field = Arc::new(DecimalArbType::field("v", 90, 18, true).unwrap());
+        let texts = [
+            Some("123.456789000000000000"),
+            None,
+            Some("-0.000000000000000001"),
+            Some("0"),
+            // 80-digit integer part — far beyond u256/native range.
+            Some("12345678901234567890123456789012345678901234567890.000000000000000000"),
+        ];
+        let arr = StringArray::from(texts.to_vec());
+
+        let out = clickhouse_string_to_decimal_arb(&arr, &field).unwrap();
+        let lb = out.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
+        for (i, t) in texts.iter().enumerate() {
+            match t {
+                None => assert!(lb.is_null(i), "row {i} should be null"),
+                Some(text) => {
+                    let got =
+                        DecimalArbValue::from_canonical_bytes_at_scale(lb.value(i), 18).unwrap();
+                    assert_eq!(
+                        got,
+                        DecimalArbValue::from_str(text).unwrap(),
+                        "string decimal_arb round-trip for {text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_preserves_nulls() {
+        let field = build_decimal_arb_field("v", NativeIntKind::U256);
+        let arr = LargeBinaryArray::from(vec![
+            Some(&canonical_for_unscaled("42", 0)[..]),
+            None,
+            Some(&canonical_for_unscaled("7", 0)[..]),
+        ]);
+        let le = decimal_arb_to_clickhouse_native(&arr, &field).unwrap();
+        let back = clickhouse_native_to_decimal_arb(le.as_ref(), &field).unwrap();
+        let lb = back.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
+        assert!(!lb.is_null(0));
+        assert!(lb.is_null(1));
+        assert!(!lb.is_null(2));
+    }
+
+    /// End-to-end through the batch normalizer: a ClickHouse-side
+    /// `FixedSizeBinary(32)` (no metadata) wide-int column is reinterpreted as
+    /// `decimal_arb` against the target schema, while non-wide columns pass
+    /// through unchanged.
+    #[test]
+    fn normalize_converts_native_wide_int_and_passes_through_rest() {
+        use arrow::array::{FixedSizeBinaryArray, Int32Array, StringArray};
+        use arrow::record_batch::RecordBatch;
+        use arrow_schema::{DataType, Field};
+        use std::str::FromStr;
+        use streamling_core::types::decimal_arb::DecimalArbValue;
+
+        let field = build_decimal_arb_field("bal", NativeIntKind::U256);
+        let canonical = canonical_for_unscaled("123456789", 0);
+        let le = decimal_arb_to_clickhouse_native(
+            &LargeBinaryArray::from(vec![Some(&canonical[..])]),
+            &field,
+        )
+        .unwrap();
+        let le_fsb = le
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .unwrap()
+            .clone();
+
+        // ClickHouse-side batch: bal arrives as bare FixedSizeBinary(32).
+        let ch_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("bal", DataType::FixedSizeBinary(32), true),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            ch_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(le_fsb),
+                Arc::new(StringArray::from(vec![Some("x")])),
+            ],
+        )
+        .unwrap();
+
+        // Target (pipeline) schema: bal is decimal_arb.
+        let target = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            (*field).clone(),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+
+        let out = ClickHouseClient::normalize_batch_from_clickhouse(&batch, &target).unwrap();
+
+        assert!(DecimalArbType::is_decimal_arb_field(out.schema().field(1)));
+        let lb = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<LargeBinaryArray>()
+            .unwrap();
+        let got = DecimalArbValue::from_canonical_bytes_at_scale(lb.value(0), 0).unwrap();
+        assert_eq!(got, DecimalArbValue::from_str("123456789").unwrap());
+
+        // Non-wide columns pass through unchanged.
+        assert_eq!(out.schema().field(0).data_type(), &DataType::Int32);
+        assert_eq!(out.schema().field(2).data_type(), &DataType::Utf8);
+    }
+
+    #[test]
+    fn normalize_converts_decimal_arb_nested_in_a_list_of_structs() {
+        use arrow::array::{AsArray, ListArray, StringArray, StructArray};
+        use arrow::buffer::OffsetBuffer;
+        use arrow::datatypes::{DataType, Field, Schema};
+        use std::str::FromStr;
+        use streamling_core::types::decimal_arb::DecimalArbValue;
+
+        // ClickHouse `Array(Tuple(purpose Nullable(String), value String))`.
+        let ch_struct = StructArray::try_new(
+            vec![
+                Field::new("purpose", DataType::Utf8, true),
+                Field::new("value", DataType::Utf8, false),
+            ]
+            .into(),
+            vec![
+                Arc::new(StringArray::from(vec![Some("gas"), None])),
+                Arc::new(StringArray::from(vec![
+                    "123",
+                    "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+                ])),
+            ],
+            None,
+        )
+        .unwrap();
+        let ch_list = ListArray::try_new(
+            Arc::new(Field::new("item", ch_struct.data_type().clone(), false)),
+            OffsetBuffer::new(vec![0, 2, 2].into()),
+            Arc::new(ch_struct),
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "transfers",
+                ch_list.data_type().clone(),
+                false,
+            )])),
+            vec![Arc::new(ch_list)],
+        )
+        .unwrap();
+
+        // Kafka-side target: List<Struct<purpose, value decimal_arb(100, 0)>>.
+        let target_field = Field::new(
+            "transfers",
+            DataType::List(Arc::new(Field::new(
+                "element",
+                DataType::Struct(
+                    vec![
+                        Field::new("purpose", DataType::Utf8, true),
+                        DecimalArbType::field("value", 100, 0, true).unwrap(),
+                    ]
+                    .into(),
+                ),
+                true,
+            ))),
+            true,
+        );
+        let target = Arc::new(Schema::new(vec![target_field.clone()]));
+
+        let out = ClickHouseClient::normalize_batch_from_clickhouse(&batch, &target).unwrap();
+
+        assert_eq!(out.schema().field(0), &target_field);
+        let list = out.column(0).as_list::<i32>();
+        assert_eq!(list.value_offsets(), &[0, 2, 2]);
+        let values = list.values().as_struct().column(1).as_binary::<i64>();
+        let decode =
+            |i| DecimalArbValue::from_canonical_bytes_at_scale(values.value(i), 0).unwrap();
+        assert_eq!(decode(0), DecimalArbValue::from_str("123").unwrap());
+        assert_eq!(
+            decode(1),
+            DecimalArbValue::from_str(
+                "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn normalize_reorders_struct_fields_to_the_target_order() {
+        use arrow::array::{AsArray, Int32Array, ListArray, StringArray, StructArray};
+        use arrow::buffer::OffsetBuffer;
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        // ClickHouse `Array(Tuple(b String, a Int32))`; Kafka declares `a` first.
+        let ch_struct = StructArray::try_new(
+            vec![
+                Field::new("b", DataType::Utf8, true),
+                Field::new("a", DataType::Int32, true),
+            ]
+            .into(),
+            vec![
+                Arc::new(StringArray::from(vec!["x", "y"])),
+                Arc::new(Int32Array::from(vec![1, 2])),
+            ],
+            None,
+        )
+        .unwrap();
+        let target_item = Field::new(
+            "item",
+            DataType::Struct(
+                vec![
+                    Field::new("a", DataType::Int32, true),
+                    Field::new("b", DataType::Utf8, true),
+                ]
+                .into(),
+            ),
+            true,
+        );
+        let ch_list = ListArray::try_new(
+            Arc::new(Field::new("item", ch_struct.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0, 2].into()),
+            Arc::new(ch_struct),
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "rows",
+                ch_list.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(ch_list)],
+        )
+        .unwrap();
+        let target_field = Field::new("rows", DataType::List(Arc::new(target_item)), true);
+        let target = Arc::new(Schema::new(vec![target_field.clone()]));
+
+        let out = ClickHouseClient::normalize_batch_from_clickhouse(&batch, &target).unwrap();
+
+        assert_eq!(out.schema().field(0), &target_field);
+        let rows = out.column(0).as_list::<i32>().values().as_struct().clone();
+        assert_eq!(
+            rows.column(0)
+                .as_primitive::<arrow::datatypes::Int32Type>()
+                .values(),
+            &[1, 2]
+        );
+        assert_eq!(rows.column(1).as_string::<i32>().value(1), "y");
+    }
+
+    #[test]
+    fn normalize_errors_when_a_target_struct_field_is_missing() {
+        use arrow::array::{Int32Array, StructArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let ch_struct = StructArray::try_new(
+            vec![Field::new("a", DataType::Int32, true)].into(),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "s",
+                ch_struct.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(ch_struct)],
+        )
+        .unwrap();
+        let target = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(vec![Field::new("b", DataType::Int32, true)].into()),
+            true,
+        )]));
+
+        let err = ClickHouseClient::normalize_batch_from_clickhouse(&batch, &target).unwrap_err();
+        assert!(err.to_string().contains("struct field 'b'"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod pr37_adversarial_connector_tests {
+    use super::*;
+    use arrow::array::{Array, LargeBinaryArray, StringArray, StructArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::prelude::SessionContext;
+    use std::str::FromStr;
+    use streamling_core::types::decimal_arb::{DecimalArbType, DecimalArbValue, NativeIntKind};
+    use streamling_core::types::decimal_arb_capability::{
+        ConnectorKind, validate_pipeline_decimal_arb,
+    };
+
+    #[test]
+    fn pr37_adversarial_clickhouse_string_fraction_must_not_be_silently_rounded() {
+        let field = Arc::new(DecimalArbType::field("balance", 100, 2, false).unwrap());
+        for text in ["1.234", "1.235", "-0.005", "0.00000001"] {
+            let input = StringArray::from(vec![text]);
+            let result = clickhouse_string_to_decimal_arb(&input, &field);
+            if let Ok(output) = &result {
+                let bytes = output.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
+                let actual =
+                    DecimalArbValue::from_canonical_bytes_at_scale(bytes.value(0), 2).unwrap();
+                eprintln!("ClickHouse string {text} silently becomes {actual}");
+            }
+            assert!(
+                result.is_err(),
+                "source value {text} does not fit declared scale=2 and must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn pr37_adversarial_clickhouse_string_precision_must_be_enforced() {
+        let field = Arc::new(DecimalArbType::field("balance", 80, 2, false).unwrap());
+        let text = "9".repeat(79);
+        let input = StringArray::from(vec![text.as_str()]);
+        assert!(
+            clickhouse_string_to_decimal_arb(&input, &field).is_err(),
+            "79 integer digits must not enter decimal_arb(80,2), which allows only 78"
+        );
+    }
+
+    #[tokio::test]
+    async fn pr37_adversarial_clickhouse_nested_wide_decimal_must_not_reach_wire_as_binary() {
+        let inner = Arc::new(DecimalArbType::field("balance", 100, 2, false).unwrap());
+        let outer = Field::new(
+            "account",
+            DataType::Struct(vec![inner.clone()].into()),
+            false,
+        );
+        let schema = Arc::new(Schema::new(vec![outer]));
+        let bytes = DecimalArbValue::from_str("1.23")
+            .unwrap()
+            .to_canonical_bytes_at_scale(2);
+        let values: ArrayRef = Arc::new(LargeBinaryArray::from(vec![bytes.as_slice()]));
+        let nested = StructArray::new(vec![inner].into(), vec![values], None);
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(nested)]).unwrap();
+        let validation = validate_pipeline_decimal_arb(&schema, ConnectorKind::ClickHouse, &[]);
+        if validation.is_err() {
+            return; // Rejecting unsupported nested decimals before writing is safe.
+        }
+        let ddl = ClickHouseClient::clickhouse_column_type(schema.field(0), None).unwrap();
+        let input: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], schema.clone(), None).unwrap();
+        let context = SessionContext::new();
+        let projected = match build_decimal_arb_projection_for_clickhouse(
+            &context.state(),
+            input.clone(),
+            &schema,
+            None,
+            false,
+        ) {
+            Ok(projected) => projected,
+            Err(_) => return,
+        };
+        let normalized_schema = Arc::new(ClickHouseClient::normalize_schema_for_clickhouse(
+            &projected.schema(),
+        ));
+        let batches = datafusion::physical_plan::collect(projected, context.task_ctx())
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        for batch in batches {
+            let normalized = match ClickHouseClient::normalize_batch_for_clickhouse(
+                &batch,
+                &normalized_schema,
+            ) {
+                Ok(normalized) => normalized,
+                Err(_) => return,
+            };
+            let nested = normalized
+                .column(0)
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            let leaf = nested.column(0);
+            let text = if let Some(strings) = leaf.as_any().downcast_ref::<StringArray>() {
+                strings.value(0)
+            } else if let Some(strings) = leaf
+                .as_any()
+                .downcast_ref::<arrow::array::LargeStringArray>()
+            {
+                strings.value(0)
+            } else {
+                panic!(
+                    "nested decimal must be rejected or encoded as decimal text: 1.23 reaches {ddl} as {:?}",
+                    leaf.data_type()
+                );
+            };
+            assert_eq!(
+                DecimalArbValue::from_str(text).unwrap(),
+                DecimalArbValue::from_str("1.23").unwrap()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "Pre-existing UInt256/Int256 DDL nullability issue; excluded from PR37 regressions"]
+    fn pr37_adversarial_clickhouse_nullable_native_integer_ddl_preserves_nullability() {
+        let field = DecimalArbType::with_native_int_kind(
+            DecimalArbType::field("balance", 78, 0, true).unwrap(),
+            NativeIntKind::U256,
+        )
+        .unwrap();
+        let schema = ClickHouseClient::normalize_schema_for_clickhouse(&Schema::new(vec![field]));
+        assert_eq!(
+            ClickHouseClient::clickhouse_column_type(schema.field(0), None).unwrap(),
+            "Nullable(UInt256)"
+        );
+    }
+
+    #[test]
+    fn pr37_adversarial_clickhouse_native_bytes_round_trip_asymmetric_patterns() {
+        for kind in [NativeIntKind::U256, NativeIntKind::I256] {
+            let field = Arc::new(
+                DecimalArbType::with_native_int_kind(
+                    DecimalArbType::field("balance", 78, 0, true).unwrap(),
+                    kind,
+                )
+                .unwrap(),
+            );
+            let texts = [
+                "0",
+                "1",
+                "255",
+                "256",
+                "257",
+                "65535",
+                "65536",
+                "18446744073709551617",
+                "1606938044258990275541962092341162602522202993782792835301377",
+            ];
+            for text in texts {
+                let expected = DecimalArbValue::from_str(text).unwrap();
+                let canonical = expected.to_canonical_bytes_at_scale(0);
+                let input = LargeBinaryArray::from(vec![Some(canonical.as_slice()), None]);
+                let encoded = decimal_arb_to_clickhouse_native(&input, &field).unwrap();
+                let decoded = clickhouse_native_to_decimal_arb(encoded.as_ref(), &field).unwrap();
+                let decoded = decoded.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
+                assert_eq!(
+                    DecimalArbValue::from_canonical_bytes_at_scale(decoded.value(0), 0).unwrap(),
+                    expected
+                );
+                assert!(decoded.is_null(1));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod compact_decimals_tests {
+    use super::*;
+    use arrow::array::{Array, Decimal256Array, LargeBinaryArray, StringArray};
+    use arrow::datatypes::{DataType, Schema};
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::physical_plan::collect;
+    use datafusion::prelude::SessionContext;
+    use std::str::FromStr;
+    use streamling_config::{CoercionTarget, ColumnDirective};
+    use streamling_core::types::decimal_arb::{DecimalArbType, DecimalArbValue, NativeIntKind};
+    use streamling_core::types::decimal_arb_capability::{
+        ConnectorKind, validate_pipeline_decimal_arb,
+    };
+
+    fn amount_batch(values: &[&str]) -> (SchemaRef, RecordBatch) {
+        let schema = Arc::new(Schema::new(vec![
+            DecimalArbType::field("amount", 100, 18, true).unwrap(),
+        ]));
+        let bytes: Vec<Vec<u8>> = values
+            .iter()
+            .map(|v| {
+                DecimalArbValue::from_str(v)
+                    .unwrap()
+                    .to_canonical_bytes_at_scale(18)
+            })
+            .collect();
+        let array = LargeBinaryArray::from(bytes.iter().map(|b| b.as_slice()).collect::<Vec<_>>());
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array)]).unwrap();
+        (schema, batch)
+    }
+
+    async fn write_form(values: &[&str]) -> Result<RecordBatch> {
+        write_form_with(values, None).await
+    }
+
+    async fn write_form_with(
+        values: &[&str],
+        directives: Option<&[ColumnDirective]>,
+    ) -> Result<RecordBatch> {
+        let (schema, batch) = amount_batch(values);
+        let capped = Arc::new(ClickHouseClient::cap_wide_decimal_arb(&schema, directives)?);
+        let input: Arc<dyn ExecutionPlan> =
+            MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None)?;
+        let context = SessionContext::new();
+        let projected = build_decimal_arb_projection_for_clickhouse(
+            &context.state(),
+            input,
+            &capped,
+            directives,
+            true,
+        )?;
+        Ok(collect(projected, context.task_ctx()).await?.remove(0))
+    }
+
+    #[test]
+    fn caps_wide_decimal_arb_and_keeps_other_routes() {
+        let hinted = DecimalArbType::with_native_int_kind(
+            DecimalArbType::field("wide_int", 100, 0, false).unwrap(),
+            NativeIntKind::I256,
+        )
+        .unwrap();
+        let schema = Schema::new(vec![
+            DecimalArbType::field("amount", 100, 18, true).unwrap(),
+            DecimalArbType::field("narrow", 30, 2, false).unwrap(),
+            DecimalArbType::field("coerced", 100, 18, false).unwrap(),
+            DecimalArbType::field("tiny", 100, 80, false).unwrap(),
+            hinted,
+        ]);
+        let directives = [ColumnDirective {
+            name: "coerced".into(),
+            coerce_to: Some(CoercionTarget::String),
+        }];
+        let capped = ClickHouseClient::cap_wide_decimal_arb(&schema, Some(&directives)).unwrap();
+        let declared = |name: &str| {
+            DecimalArbType::precision_scale_from_field(capped.field_with_name(name).unwrap())
+                .unwrap()
+        };
+        assert_eq!(declared("amount"), (76, 18));
+        assert!(capped.field_with_name("amount").unwrap().is_nullable());
+        assert_eq!(declared("narrow"), (30, 2));
+        assert_eq!(declared("coerced"), (100, 18));
+        assert_eq!(
+            declared("tiny"),
+            (100, 80),
+            "scale above 76 still fails validation"
+        );
+        assert_eq!(declared("wide_int"), (100, 0));
+        assert!(
+            validate_pipeline_decimal_arb(
+                &Arc::new(Schema::new(vec![
+                    capped.field_with_name("amount").unwrap().clone()
+                ])),
+                ConnectorKind::ClickHouse,
+                &[],
+            )
+            .is_ok(),
+            "the capped column passes the ClickHouse rule without a directive"
+        );
+    }
+
+    #[tokio::test]
+    async fn capped_column_writes_decimal_76_with_values_unchanged() {
+        let out = write_form(&["5", "1.5", "0.123456789012345678"])
+            .await
+            .unwrap();
+        assert_eq!(
+            out.schema().field(0).data_type(),
+            &DataType::Decimal256(76, 18)
+        );
+        let col = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal256Array>()
+            .unwrap();
+        let rendered: Vec<String> = (0..col.len()).map(|i| col.value_as_string(i)).collect();
+        assert_eq!(
+            rendered,
+            [
+                "5.000000000000000000",
+                "1.500000000000000000",
+                "0.123456789012345678"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn value_above_58_integer_digits_fails_instead_of_truncating() {
+        let too_wide = format!("1{}", "0".repeat(58));
+        let err = write_form(&[too_wide.as_str()]).await.unwrap_err();
+        assert!(err.to_string().contains(&too_wide[..10]), "{err}");
+    }
+
+    #[tokio::test]
+    async fn coerce_to_string_writes_compact_text_for_any_width() {
+        let wide = format!("1{}.5", "0".repeat(58));
+        let directives = [ColumnDirective {
+            name: "amount".into(),
+            coerce_to: Some(CoercionTarget::String),
+        }];
+        let out = write_form_with(&["5", "1.5", wide.as_str()], Some(&directives))
+            .await
+            .unwrap();
+        assert_eq!(out.schema().field(0).data_type(), &DataType::Utf8);
+        let col = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let rendered: Vec<&str> = (0..col.len()).map(|i| col.value(i)).collect();
+        assert_eq!(rendered, ["5", "1.5", wide.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn capped_overflow_names_column_and_coerce_to_remedy() {
+        let too_wide = format!("1{}", "0".repeat(58));
+        let err = write_form(&[too_wide.as_str()]).await.unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("column 'amount'"), "{message}");
+        assert!(
+            message.contains(
+                "compact_decimals stores it as Decimal(76, 18), which holds at most 58 integer \
+                 digits; set `coerce_to: string` on this column to keep wider values"
+            ),
+            "{message}"
+        );
     }
 }

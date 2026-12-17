@@ -4,6 +4,7 @@ name: streamling-release
 #   - Builds release-optimized binaries for linux, macOS and Windows.
 #   - Publishes a GitHub release tagged from the `streamling` crate version.
 #   - Publishes every workspace crate to crates.io.
+#   - Optionally publishes npm packages after registry setup (RFC 0005).
 #
 # Trigger:
 #   gh workflow run streamling-release.yml --ref main
@@ -11,6 +12,12 @@ name: streamling-release
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_npm:
+        description: "Publish CLI packages to npm (requires registry setup per RFC 0005)"
+        type: boolean
+        default: false
+        required: false
 
 permissions:
   contents: read
@@ -37,30 +44,26 @@ jobs:
     runs-on: blacksmith-8vcpu-ubuntu-2204
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-      RUSTC_WRAPPER: sccache
-      SCCACHE_CACHE_SIZE: "10G"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Configure Rust toolchain
-        uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.90.0
+        uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.96.1
         with:
-          toolchain: 1.90.0
+          toolchain: 1.96.1
           components: clippy, rustfmt
-      - name: Install sccache
-        uses: taiki-e/install-action@1ed6d7be6168f6c9046541087ff549b6bc581fdf # v2
+      # kache setup mirrors streamling.yml (see the comment there).
+      - name: Setup kache
+        uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
         with:
-          tool: sccache
-      - name: Set SCCACHE_DIR env
-        run: echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> $GITHUB_ENV
-      - name: Prepare sccache dir
-        run: mkdir -p "$SCCACHE_DIR"
-      - name: Cache sccache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ env.SCCACHE_DIR }}
-          key: sccache-release-${{ runner.os }}-1.90.0-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            sccache-release-${{ runner.os }}-1.90.0-
+          version: v0.28.1
+          s3-bucket: github-action-kache
+          s3-endpoint: https://t3.storage.dev
+          s3-region: auto
+          s3-access-key-id: ${{ secrets.KACHE_TIGRIS_ACCESS_KEY_ID }}
+          s3-secret-access-key: ${{ secrets.KACHE_TIGRIS_SECRET_ACCESS_KEY }}
+          manifest-key: streamling-check-test
+          cache-c-cpp: "true"
+          pr-comment: "false"
       - name: Setup rust cache
         uses: useblacksmith/rust-cache@f53e7f127245d2a269b3d90879ccf259876842d5 # v3
         with:
@@ -80,7 +83,6 @@ jobs:
           RUST_LOG: info
           CARGO_INCREMENTAL: 0
           CARGO_PROFILE_TEST_DEBUG: 0
-          RUSTC_WRAPPER: sccache
         timeout-minutes: 15
 
   # Resolve the release version/tag from the `streamling` crate and refuse to
@@ -94,9 +96,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Configure Rust toolchain
-        uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.90.0
+        uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.96.1
         with:
-          toolchain: 1.90.0
+          toolchain: 1.96.1
       - name: Resolve version from Cargo metadata
         id: resolve
         run: |
@@ -153,28 +155,22 @@ jobs:
           key: release-opt-bin-${{ matrix.os }}-${{ matrix.arch }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}
       - name: Configure Rust toolchain
         if: steps.bin-cache.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.90.0
+        uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.96.1
         with:
-          toolchain: 1.90.0
-      - name: Install sccache
+          toolchain: 1.96.1
+      - name: Setup kache
         if: steps.bin-cache.outputs.cache-hit != 'true'
-        uses: taiki-e/install-action@1ed6d7be6168f6c9046541087ff549b6bc581fdf # v2
+        uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
         with:
-          tool: sccache
-      - name: Set SCCACHE_DIR env
-        if: steps.bin-cache.outputs.cache-hit != 'true'
-        run: echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> $GITHUB_ENV
-      - name: Prepare sccache dir
-        if: steps.bin-cache.outputs.cache-hit != 'true'
-        run: mkdir -p "$SCCACHE_DIR"
-      - name: Cache sccache
-        if: steps.bin-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ env.SCCACHE_DIR }}
-          key: sccache-release-opt-${{ matrix.os }}-${{ matrix.arch }}-1.90.0-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            sccache-release-opt-${{ matrix.os }}-${{ matrix.arch }}-1.90.0-
+          version: v0.28.1
+          s3-bucket: github-action-kache
+          s3-endpoint: https://t3.storage.dev
+          s3-region: auto
+          s3-access-key-id: ${{ secrets.KACHE_TIGRIS_ACCESS_KEY_ID }}
+          s3-secret-access-key: ${{ secrets.KACHE_TIGRIS_SECRET_ACCESS_KEY }}
+          manifest-key: streamling-release-opt-${{ matrix.arch }}
+          cache-c-cpp: "true"
+          pr-comment: "false"
       - name: Setup rust cache
         if: steps.bin-cache.outputs.cache-hit != 'true'
         uses: useblacksmith/rust-cache@f53e7f127245d2a269b3d90879ccf259876842d5 # v3
@@ -187,13 +183,11 @@ jobs:
         run: cargo build --profile release-optimized --locked
         env:
           CARGO_INCREMENTAL: 0
-          RUSTC_WRAPPER: sccache
-          SCCACHE_CACHE_SIZE: "10G"
           LIBZ_SYS_STATIC: 1
           PKG_CONFIG_ALL_STATIC: 1
-      - name: Show sccache stats
+      - name: Show kache stats
         if: steps.bin-cache.outputs.cache-hit != 'true'
-        run: sccache --show-stats || true
+        run: kache stats || true
       - name: Upload release binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -212,7 +206,7 @@ jobs:
           - runner: macos-15-intel
             os: darwin
             arch: x86_64
-          - runner: macos-14
+          - runner: macos-15
             os: darwin
             arch: aarch64
     env:
@@ -227,9 +221,9 @@ jobs:
           key: release-opt-bin-${{ matrix.os }}-${{ matrix.arch }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}
       - name: Configure Rust toolchain
         if: steps.bin-cache.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.90.0
+        uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.96.1
         with:
-          toolchain: 1.90.0
+          toolchain: 1.96.1
       - name: Setup rust cache
         if: steps.bin-cache.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
@@ -272,9 +266,9 @@ jobs:
           key: release-opt-bin-${{ matrix.os }}-${{ matrix.arch }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}
       - name: Configure Rust toolchain
         if: steps.bin-cache.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.90.0
+        uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.96.1
         with:
-          toolchain: 1.90.0
+          toolchain: 1.96.1
       - name: Setup rust cache
         if: steps.bin-cache.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
@@ -378,9 +372,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Configure Rust toolchain
-        uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.90.0
+        uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.96.1
         with:
-          toolchain: 1.90.0
+          toolchain: 1.96.1
       - name: Setup rust cache
         uses: useblacksmith/rust-cache@f53e7f127245d2a269b3d90879ccf259876842d5 # v3
         with:
@@ -420,3 +414,56 @@ jobs:
             fi
             echo "::endgroup::"
           done
+
+  # ==========================================================================
+  # Stage and publish @streamling/cli and platform binary packages to npm.
+  # Supports npm Trusted Publishing (OIDC) by default, or secrets.NPM_TOKEN.
+  # ==========================================================================
+  publish-npm:
+    if: inputs.publish_npm
+    needs: [version, build-release-linux, build-release-macos, build-release-windows, publish-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Run npm packaging tests
+        run: node --test npm/test/*.test.mjs
+      - name: Download all binary artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-binary-*-*
+          path: release-artifacts/
+      - name: Stage npm packages
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          node npm/scripts/stage-packages.mjs \
+            --version "${VERSION}" \
+            --artifacts-dir release-artifacts \
+            --out-dir "${RUNNER_TEMP}/streamling-npm-stage"
+      - name: Smoke test staged npm CLI
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: node npm/scripts/smoke-test.mjs "${RUNNER_TEMP}/streamling-npm-stage" "$VERSION"
+      - name: Publish and verify packages on npm
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${NPM_TOKEN}" ]]; then
+            export NODE_AUTH_TOKEN="${NPM_TOKEN}"
+            printf '//registry.npmjs.org/:_authToken=%s\n' "${NODE_AUTH_TOKEN}" > "${HOME}/.npmrc"
+            chmod 600 "${HOME}/.npmrc"
+            node npm/scripts/publish-packages.mjs \
+              --staged-dir "${RUNNER_TEMP}/streamling-npm-stage"
+          else
+            (cd /tmp && npm install -g "npm@^11.5.1")
+            node npm/scripts/publish-packages.mjs \
+              --staged-dir "${RUNNER_TEMP}/streamling-npm-stage" \
+              --provenance
+          fi

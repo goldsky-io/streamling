@@ -1,6 +1,6 @@
 [package]
 name = "streamling-e2e"
-version = "0.4.0"
+version = "0.6.0"
 edition = "2021"
 description = "End-to-end tests for streamling"
 license-file.workspace = true
@@ -30,6 +30,7 @@ rdkafka = { version = "0.37", features = ["ssl"] }
 
 # Avro encoding for Kafka messages
 apache-avro = { version = "0.17", default-features = false }
+num-bigint = "0.4"
 schema_registry_converter = { version = "4.3.0", features = ["avro"] }
 
 # AWS SDK (for SQS ElasticMQ tests).
@@ -65,5 +66,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
-# Tests use the library, so dev-dependencies are minimal
+flate2 = "1.0"
+tar = "0.4"
+sha2 = "0.10"
+base64 = "0.22.1"
 

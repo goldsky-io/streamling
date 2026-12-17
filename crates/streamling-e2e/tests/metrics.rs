@@ -35,19 +35,12 @@ async fn setup_with_prometheus() -> Result<TestContext> {
 async fn test_basic_metrics_emission() {
     let ctx = match setup_with_prometheus().await {
         Ok(ctx) => ctx,
-        Err(e) => {
-            eprintln!("Skipping test - could not create context: {}", e);
-            return;
-        }
+        Err(e) => panic!("Failed to create test context: {}", e),
     };
 
-    // Skip if Prometheus is not available
     let prometheus = match &ctx.prometheus {
         Some(p) => p,
-        None => {
-            eprintln!("Skipping test - Prometheus not configured");
-            return;
-        }
+        None => panic!("Prometheus should be available"),
     };
 
     let total_records = 25u64;
@@ -172,18 +165,12 @@ sinks:
 async fn test_checkpoint_metrics_emission() {
     let ctx = match setup_with_prometheus().await {
         Ok(ctx) => ctx,
-        Err(e) => {
-            eprintln!("Skipping test - could not create context: {}", e);
-            return;
-        }
+        Err(e) => panic!("Failed to create test context: {}", e),
     };
 
     let prometheus = match &ctx.prometheus {
         Some(p) => p,
-        None => {
-            eprintln!("Skipping test - Prometheus not configured");
-            return;
-        }
+        None => panic!("Prometheus should be available"),
     };
 
     let total_records = 50u64;
@@ -327,18 +314,12 @@ sinks:
 async fn test_metrics_with_instance_id() {
     let ctx = match setup_with_prometheus().await {
         Ok(ctx) => ctx,
-        Err(e) => {
-            eprintln!("Skipping test - could not create context: {}", e);
-            return;
-        }
+        Err(e) => panic!("Failed to create test context: {}", e),
     };
 
     let prometheus = match &ctx.prometheus {
         Some(p) => p,
-        None => {
-            eprintln!("Skipping test - Prometheus not configured");
-            return;
-        }
+        None => panic!("Prometheus should be available"),
     };
 
     let total_records = 10u64;
@@ -433,18 +414,12 @@ sinks:
 async fn test_kafka_lag_reports_zero_when_caught_up() {
     let ctx = match setup_with_prometheus().await {
         Ok(ctx) => ctx,
-        Err(e) => {
-            eprintln!("Skipping test - could not create context: {}", e);
-            return;
-        }
+        Err(e) => panic!("Failed to create test context: {}", e),
     };
 
     let prometheus = match &ctx.prometheus {
         Some(p) => p,
-        None => {
-            eprintln!("Skipping test - Prometheus not configured");
-            return;
-        }
+        None => panic!("Prometheus should be available"),
     };
 
     let total_records = 10u64;
@@ -525,15 +500,12 @@ sinks:
     );
 }
 
-// =====================================================================
-// Event-time freshness metrics (Unit 5)
-// =====================================================================
-
-/// Kafka source with `telemetry.event_time` configured: assert the
-/// watermark gauge reports max(timestamp)*1000 and the lag histogram
-/// receives one observation per produced record.
+/// Two replicas of one pipeline share a consumer group over a 4-partition
+/// topic. After the second replica joins and the group rebalances, each
+/// partition's lag must be reported by exactly one replica — the one that owns
+/// it now — and the first replica must stop reporting the partitions it lost.
 #[tokio::test]
-async fn test_event_time_metrics_kafka_source() {
+async fn test_kafka_lag_reported_only_by_owning_replica_after_rebalance() {
     let ctx = match setup_with_prometheus().await {
         Ok(ctx) => ctx,
         Err(e) => {
@@ -548,6 +520,146 @@ async fn test_event_time_metrics_kafka_source() {
             eprintln!("Skipping test - Prometheus not configured");
             return;
         }
+    };
+
+    let kafka = ctx
+        .create_kafka_topic_with_partitions("lag_rebalance", 4)
+        .await
+        .expect("Failed to create topic");
+    kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+    let records: Vec<TestRecord> = (1..=40)
+        .map(|i| TestRecord {
+            id: i,
+            data: format!("data_{}", i),
+            timestamp: 1000 + i,
+        })
+        .collect();
+    kafka
+        .produce_avro_records_keyed(&records, |r| r.id.to_string())
+        .await
+        .expect("Failed to produce records");
+
+    let pipeline_yaml = |replica: &str| {
+        format!(
+            r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {}
+    primary_key: id
+    telemetry:
+      labels:
+        replica: {}
+
+transforms: {{}}
+
+sinks:
+  blackhole_sink:
+    type: blackhole
+    from: kafka_source
+"#,
+            kafka.topic, replica
+        )
+    };
+    let opts = || {
+        // An upper bound only: the test drops both runs once it has observed them.
+        PipelineOpts::new()
+            .timeout(std::time::Duration::from_secs(300))
+            .env("STREAMLING__KAFKA_SOURCE__LAG_REPORT_INTERVAL_MS", "1000")
+    };
+
+    let instance = &ctx.test_id;
+    // Series that received a sample in the last 5s: Prometheus keeps
+    // returning a series that stopped being pushed for its 5m lookback.
+    let fresh = |selector: &str| {
+        format!(
+            "(timestamp(streamling_kafka_consumer_messages_lag{{instance=\"{instance}\"{selector}}}) > time() - 5)"
+        )
+    };
+    let count = |query: String| async move {
+        prometheus
+            .query_count(&query)
+            .await
+            .expect("Failed to query lag metric")
+    };
+    // (partitions reported by a, by b, partitions reported at all, max
+    // replicas reporting one partition)
+    let observe = || async {
+        (
+            count(format!("count({})", fresh(r#",replica="a""#))).await,
+            count(format!("count({})", fresh(r#",replica="b""#))).await,
+            count(format!("count(count by (partition) ({}))", fresh(""))).await,
+            count(format!("max(count by (partition) ({}))", fresh(""))).await,
+        )
+    };
+    // Polls `observe` until `done` holds; returns the last observation.
+    let wait_for = |done: fn(&Observation) -> bool| async move {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+        loop {
+            let observation = observe().await;
+            if done(&observation) || tokio::time::Instant::now() > deadline {
+                return observation;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    };
+    type Observation = (Option<u64>, Option<u64>, Option<u64>, Option<u64>);
+
+    let (yaml_a, yaml_b) = (pipeline_yaml("a"), pipeline_yaml("b"));
+    // Dropping a run future kills its process.
+    let replica_a = ctx.run_pipeline_with_opts(&yaml_a, opts());
+    tokio::pin!(replica_a);
+
+    let alone = tokio::select! {
+        exit = &mut replica_a => panic!("replica a exited early: {exit:?}"),
+        observation = wait_for(|o| o.0 == Some(4)) => observation,
+    };
+    assert_eq!(alone.0, Some(4), "replica a alone owns every partition");
+
+    let replica_b = ctx.run_pipeline_with_opts(&yaml_b, opts());
+    tokio::pin!(replica_b);
+    let rebalanced = tokio::select! {
+        exit = &mut replica_a => panic!("replica a exited early: {exit:?}"),
+        exit = &mut replica_b => panic!("replica b exited early: {exit:?}"),
+        // Rebalances settle over several ticks; wait for the end state and
+        // let the asserts below report the last observation if it never comes.
+        observation = wait_for(|o| *o == (Some(2), Some(2), Some(4), Some(1))) => observation,
+    };
+
+    let (a_partitions, b_partitions, partitions, reporters_per_partition) = rebalanced;
+    assert_eq!(partitions, Some(4), "every partition reports lag");
+    assert_eq!(
+        reporters_per_partition,
+        Some(1),
+        "each partition's lag is reported by one replica only"
+    );
+    assert_eq!(
+        (a_partitions, b_partitions),
+        (Some(2), Some(2)),
+        "each replica reports only the partitions it owns after the rebalance"
+    );
+}
+
+// =====================================================================
+// Event-time freshness metrics (Unit 5)
+// =====================================================================
+
+/// Kafka source with `telemetry.event_time` configured: assert the
+/// watermark gauge reports max(timestamp)*1000 and the lag histogram
+/// receives one observation per produced record.
+#[tokio::test]
+async fn test_event_time_metrics_kafka_source() {
+    let ctx = match setup_with_prometheus().await {
+        Ok(ctx) => ctx,
+        Err(e) => panic!("Failed to create test context: {}", e),
+    };
+
+    let prometheus = match &ctx.prometheus {
+        Some(p) => p,
+        None => panic!("Prometheus should be available"),
     };
 
     let total_records = 10u64;
@@ -654,18 +766,12 @@ sinks:
 async fn test_event_time_metrics_pre_filter_observation() {
     let ctx = match setup_with_prometheus().await {
         Ok(ctx) => ctx,
-        Err(e) => {
-            eprintln!("Skipping test - could not create context: {}", e);
-            return;
-        }
+        Err(e) => panic!("Failed to create test context: {}", e),
     };
 
     let prometheus = match &ctx.prometheus {
         Some(p) => p,
-        None => {
-            eprintln!("Skipping test - Prometheus not configured");
-            return;
-        }
+        None => panic!("Prometheus should be available"),
     };
 
     let total_records = 10u64;
@@ -760,10 +866,11 @@ sinks:
     );
 }
 
-/// Backwards-compat: pipeline without `telemetry` configured emits no
-/// event-time series. R11 — strictly additive.
+/// `input_rows` counts the rows that enter a node. A source counts its rows
+/// before its `filter:` (all 10 were pulled in), but a transform below that
+/// source must count only the rows the filter lets through (4).
 #[tokio::test]
-async fn test_event_time_metrics_absent_when_not_configured() {
+async fn test_transform_input_rows_count_post_filter_rows() {
     let ctx = match setup_with_prometheus().await {
         Ok(ctx) => ctx,
         Err(e) => {
@@ -771,13 +878,128 @@ async fn test_event_time_metrics_absent_when_not_configured() {
             return;
         }
     };
-
     let prometheus = match &ctx.prometheus {
         Some(p) => p,
         None => {
             eprintln!("Skipping test - Prometheus not configured");
             return;
         }
+    };
+
+    let total_records = 10u64;
+    let post_filter_records = 4u64; // ids 7, 8, 9, 10 pass `id > 6`
+
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+    let records: Vec<TestRecord> = (1..=total_records as i64)
+        .map(|i| TestRecord {
+            id: i,
+            data: format!("data_{}", i),
+            timestamp: 1_700_000_000 + i,
+        })
+        .collect();
+    ctx.kafka
+        .produce_avro_records(&records)
+        .await
+        .expect("Failed to produce records");
+
+    let pipeline_yaml = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {}
+    primary_key: id
+    filter: "id > 6"
+
+transforms:
+  sql_transform:
+    type: sql
+    sql: "SELECT id, data, _gs_op FROM kafka_source"
+    primary_key: id
+
+sinks:
+  postgres_sink:
+    type: postgres
+    from: sql_transform
+    table: test_transform_input_rows_post_filter
+    schema: public
+    on_conflict: update
+"#,
+        ctx.kafka_topic
+    );
+
+    let status = ctx
+        .run_pipeline_with_opts(
+            &pipeline_yaml,
+            PipelineOpts::new().record_limit(post_filter_records),
+        )
+        .await
+        .expect("Failed to run pipeline");
+    assert!(status.success(), "Pipeline should complete successfully");
+
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+    let source_input = prometheus
+        .query_count(
+            &streamling_e2e::resources::PrometheusResource::input_rows_query(
+                "kafka_source",
+                Some(&ctx.test_id),
+            ),
+        )
+        .await
+        .expect("Failed to query source input rows");
+    assert_eq!(
+        source_input,
+        Some(total_records),
+        "source input_rows counts every row pulled in, before the filter"
+    );
+
+    let source_output = prometheus
+        .query_count(
+            &streamling_e2e::resources::PrometheusResource::output_rows_query(
+                "kafka_source",
+                Some(&ctx.test_id),
+            ),
+        )
+        .await
+        .expect("Failed to query source output rows");
+    assert_eq!(
+        source_output,
+        Some(post_filter_records),
+        "source output_rows counts the rows after its filter"
+    );
+
+    let transform_input = prometheus
+        .query_count(
+            &streamling_e2e::resources::PrometheusResource::input_rows_query(
+                "sql_transform",
+                Some(&ctx.test_id),
+            ),
+        )
+        .await
+        .expect("Failed to query transform input rows");
+    assert_eq!(
+        transform_input,
+        Some(post_filter_records),
+        "transform input_rows must count only the rows the source filter lets through"
+    );
+}
+
+/// Backwards-compat: pipeline without `telemetry` configured emits no
+/// event-time series. R11 — strictly additive.
+#[tokio::test]
+async fn test_event_time_metrics_absent_when_not_configured() {
+    let ctx = match setup_with_prometheus().await {
+        Ok(ctx) => ctx,
+        Err(e) => panic!("Failed to create test context: {}", e),
+    };
+
+    let prometheus = match &ctx.prometheus {
+        Some(p) => p,
+        None => panic!("Prometheus should be available"),
     };
 
     let total_records = 5u64;
@@ -862,18 +1084,12 @@ sinks:
 async fn test_event_time_metrics_misconfigured_column_logs_once_and_skips() {
     let ctx = match setup_with_prometheus().await {
         Ok(ctx) => ctx,
-        Err(e) => {
-            eprintln!("Skipping test - could not create context: {}", e);
-            return;
-        }
+        Err(e) => panic!("Failed to create test context: {}", e),
     };
 
     let prometheus = match &ctx.prometheus {
         Some(p) => p,
-        None => {
-            eprintln!("Skipping test - Prometheus not configured");
-            return;
-        }
+        None => panic!("Prometheus should be available"),
     };
 
     let total_records = 5u64;
@@ -975,18 +1191,12 @@ sinks:
 async fn test_event_time_metrics_across_source_transform_and_sink() {
     let ctx = match setup_with_prometheus().await {
         Ok(ctx) => ctx,
-        Err(e) => {
-            eprintln!("Skipping test - could not create context: {}", e);
-            return;
-        }
+        Err(e) => panic!("Failed to create test context: {}", e),
     };
 
     let prometheus = match &ctx.prometheus {
         Some(p) => p,
-        None => {
-            eprintln!("Skipping test - Prometheus not configured");
-            return;
-        }
+        None => panic!("Prometheus should be available"),
     };
 
     let total_records = 5u64;
@@ -1116,18 +1326,12 @@ sinks:
 async fn test_yaml_telemetry_labels_appear_on_emitted_metrics() {
     let ctx = match setup_with_prometheus().await {
         Ok(ctx) => ctx,
-        Err(e) => {
-            eprintln!("Skipping test - could not create context: {}", e);
-            return;
-        }
+        Err(e) => panic!("Failed to create test context: {}", e),
     };
 
     let prometheus = match &ctx.prometheus {
         Some(p) => p,
-        None => {
-            eprintln!("Skipping test - Prometheus not configured");
-            return;
-        }
+        None => panic!("Prometheus should be available"),
     };
 
     let total_records = 10u64;

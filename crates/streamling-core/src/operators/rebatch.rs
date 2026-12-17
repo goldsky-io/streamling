@@ -119,10 +119,12 @@ impl ExecutionPlan for RebatchExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let max_batch_bytes = crate::session::max_batch_bytes(&context);
         let data = self.inner.execute(partition, context)?;
         let schema = data.schema();
 
         let accumulator = AsyncBatchAccumulator::new(self.batch_size, self.batch_flush_interval)
+            .with_max_batch_bytes(max_batch_bytes)
             .with_name(self.name.clone())
             .with_flush_stagger(
                 partition,

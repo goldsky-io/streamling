@@ -189,7 +189,7 @@ where
         if let Some(remaining) = signal.remaining_budget() {
             if remaining.is_zero() {
                 warn!(
-                    "{} abandoned after {} attempt(s): shutdown budget exhausted",
+                    "{} abandoned after {} attempt(s): retry budget exhausted",
                     operation_name, attempt
                 );
                 return RetryOutcome::Cancelled(CancelReason::BudgetExhausted);
@@ -285,7 +285,7 @@ where
         if let Some(remaining) = signal.remaining_budget() {
             if remaining.is_zero() {
                 warn!(
-                    "{} abandoned after {} attempt(s): shutdown budget exhausted",
+                    "{} abandoned after {} attempt(s): retry budget exhausted",
                     operation_name, attempt
                 );
                 return Err(err);

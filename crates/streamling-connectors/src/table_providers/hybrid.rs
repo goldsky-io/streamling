@@ -3,11 +3,11 @@ use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::table_providers::clickhouse::{ClickHouseClient, ClickHouseTableProvider};
+use crate::table_providers::clickhouse::{ClickHouseClient, ClickHouseTableProvider, run_blocking};
 use crate::table_providers::kafka::KafkaSourceTableProvider;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
-use datafusion::arrow::array::{RecordBatch, RecordBatchOptions};
+use datafusion::arrow::array::{RecordBatch, RecordBatchOptions, new_null_array};
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -19,20 +19,22 @@ use serde::{Deserialize, Serialize};
 use streamling_config::AppConfig;
 use streamling_core::checkpoints::channels::{subscribe_with_id, unsubscribe};
 use streamling_core::checkpoints::checkpoint_management::{
-    CHECKPOINT_COORDINATOR_CHANNEL, CheckpointControl, CheckpointMessage,
-    enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages, now_ms,
+    CHECKPOINT_COORDINATOR_CHANNEL, CheckpointControl, CheckpointEpoch, CheckpointMessage,
+    enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages, last_marker_epoch, now_ms,
 };
 use streamling_core::data::COLUMN_NAME_OP;
-use streamling_core::error::ResultExt;
+use streamling_core::error::{ResultExt, StreamlingError};
 use streamling_core::operators::wrapping::WrappingSourceTableProvider;
 use streamling_core::session::SessionManager;
 use streamling_core::side_output::{SourceSideOutput, SupportsSideOutputs};
 use streamling_core::telemetry::provider::{
     metric_key, metric_key_hybrid_src_bounded, metric_key_hybrid_src_unbounded,
 };
+use streamling_core::telemetry::task_wait::{ReservedMeter, TaskWaitMeter};
 use streamling_core::topology::{
     HybridBoundedSource, HybridOffsetTable, HybridUnboundedSource, Telemetry,
 };
+use streamling_core::utils::parse_primary_key_columns;
 use streamling_core::{streamling_err, streamling_user_bail};
 use streamling_state::{StateKey, StateOperatorBackend, StateOperatorBackendFactory};
 use tokio::sync::RwLock;
@@ -120,7 +122,7 @@ pub struct HybridSourceState {
 /// State Transitions:
 /// - INITIAL -> BOUNDED[0]: Automatic on creation
 /// - BOUNDED[i] -> BOUNDED[i+1]: When bounded source stream ends
-/// - BOUNDED[N] -> UNBOUNDED: When last bounded source stream ends (optionally fetches offsets via offset_provider)
+/// - BOUNDED[N] -> UNBOUNDED: When last bounded source stream ends (seeds the offsets snapshotted via offset_provider before BOUNDED[N] started)
 /// - UNBOUNDED -> FINISHED: When unbounded stream ends (typically runs indefinitely)
 #[derive(Clone, Debug)]
 pub struct HybridSourceConfig {
@@ -137,6 +139,10 @@ pub struct HybridTableProvider {
     schema: SchemaRef,
     state_backend: Arc<dyn StateOperatorBackend<HybridSourceState>>,
     pub state: Arc<RwLock<HybridSourceState>>,
+    /// The phase the persisted state names. It trails `state.current_phase`
+    /// until a Finalizer covers the finished phase's tail. The lock also
+    /// serializes state writes.
+    committed_phase: Arc<tokio::sync::Mutex<usize>>,
     reference_name: String,
     session_manager: SessionManager,
     /// Control handle for the checkpoint coordinator. When set, this source
@@ -214,6 +220,7 @@ impl HybridTableProvider {
             schema,
             state_backend,
             state: Arc::new(RwLock::new(initial_state)),
+            committed_phase: Arc::default(),
             reference_name,
             session_manager,
             checkpoint_control: None,
@@ -252,15 +259,19 @@ impl HybridTableProvider {
         bounded_sources: Vec<HybridBoundedSource>,
         unbounded_source: HybridUnboundedSource,
         offset_table: Option<HybridOffsetTable>,
+        // Column names the pipeline keys records on (parsed on ',' like the
+        // ClickHouse source). An absent nullable bounded column that is a key
+        // column must fail the build rather than backfill NULL keys.
+        primary_key: Option<String>,
         app_config: &AppConfig,
         state_backend_factory: &impl StateOperatorBackendFactory,
         session_manager: SessionManager,
         // The same `Telemetry` is forwarded to both inner phases (bounded
         // ClickHouse + unbounded Kafka). The user is responsible for
         // choosing a column name that exists in both schemas; if it doesn't
-        // exist on one side, that phase's `EventTimeReader` will warn-once
-        // per R5a and the other phase keeps emitting normally. Each inner
-        // phase emits under its own `metric_key_hybrid_src_*` suffix (R9),
+        // exist on one side, that phase's `EventTimeReader` warns once and
+        // the other phase keeps emitting normally. Each inner
+        // phase emits under its own `metric_key_hybrid_src_*` suffix,
         // so bounded vs unbounded series are tag-distinguishable downstream.
         telemetry: Option<&Telemetry>,
         // One scope covers the hybrid's own helper tasks and both inner
@@ -275,6 +286,8 @@ impl HybridTableProvider {
         let mut bounded_table_providers = Vec::new();
 
         let application_id = app_config.application_id.clone();
+        // Both phases count the rows they pull in as the hybrid node's input.
+        let input_rows_id = Some(metric_key(&application_id, &reference_name));
 
         let unbounded_source_topic = unbounded_source.topic.clone();
         let unbounded_table_provider: Arc<dyn TableProvider> =
@@ -319,12 +332,15 @@ impl HybridTableProvider {
                         })?
                         .with_scope(scope.clone()),
                     );
-                    Arc::new(WrappingSourceTableProvider::new(
-                        kafka_table_provider,
-                        metric_key_hybrid_src_unbounded(&application_id, reference_name.as_str()),
-                        None,
-                        telemetry,
-                    ))
+                    Arc::new(
+                        WrappingSourceTableProvider::new(
+                            kafka_table_provider,
+                            metric_key_hybrid_src_unbounded(&application_id, &reference_name),
+                            None,
+                            telemetry,
+                        )
+                        .with_input_rows_id(input_rows_id.clone()),
+                    )
                 }
                 _ => {
                     return Err(streamling_core::streamling_user_err!(
@@ -338,6 +354,13 @@ impl HybridTableProvider {
         let schema_adapter = ClickHouseSchemaAdapter {
             client: ClickHouseClient::new(app_config.clickhouse_source.connection.clone()),
         };
+        let primary_key_columns: Vec<String> = primary_key
+            .as_deref()
+            .map(parse_primary_key_columns)
+            .unwrap_or_default()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         for (idx, bounded_source) in bounded_sources.into_iter().enumerate() {
             match bounded_source.source_type.as_str() {
                 "clickhouse" => {
@@ -359,10 +382,11 @@ impl HybridTableProvider {
                         unbounded_columns.len(),
                         unbounded_columns
                     );
-                    let columns = Some(
-                        schema_adapter
-                            .get_columns(bounded_source.table_name.as_str(), &unbounded_schema)?,
-                    );
+                    let columns = Some(schema_adapter.get_columns(
+                        bounded_source.table_name.as_str(),
+                        &unbounded_schema,
+                        &primary_key_columns,
+                    )?);
                     let clickhouse_provider = Arc::new(
                         ClickHouseTableProvider::new_source(
                             reference_name.clone(),
@@ -383,16 +407,20 @@ impl HybridTableProvider {
                         clickhouse_provider.schema()
                     );
 
-                    let provider_with_telemetry = Arc::new(WrappingSourceTableProvider::new(
-                        clickhouse_provider,
-                        metric_key_hybrid_src_bounded(
-                            &application_id,
-                            reference_name.as_str(),
-                            idx,
-                        ),
-                        None, // We shouldn't need it here since the whole thing is nested under one wrapping provider.
-                        telemetry,
-                    ));
+                    let provider_with_telemetry = Arc::new(
+                        WrappingSourceTableProvider::new(
+                            clickhouse_provider,
+                            metric_key_hybrid_src_bounded(
+                                &application_id,
+                                reference_name.as_str(),
+                                idx,
+                            ),
+                            None, // We shouldn't need it here since the whole thing is nested under one wrapping provider.
+                            telemetry,
+                        )
+                        // The ClickHouse exec counts its input rows on the hybrid node itself.
+                        .with_input_rows_id(None),
+                    );
                     bounded_table_providers.push(provider_with_telemetry as Arc<dyn TableProvider>);
                 }
                 _ => {
@@ -459,21 +487,17 @@ impl HybridTableProvider {
                 .fields()
                 .iter()
                 .filter(|field| field.name() != COLUMN_NAME_OP)
-                .map(|field| (field.name().clone(), field.data_type().clone()))
+                .cloned()
                 .collect::<Vec<_>>()
         };
 
         let bounded_fields = get_fields(&bounded_schema);
         let unbounded_fields = get_fields(&unbounded_schema);
 
-        let bounded_column_names: Vec<String> = bounded_fields
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect();
-        let unbounded_column_names: Vec<String> = unbounded_fields
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect();
+        let bounded_column_names: Vec<String> =
+            bounded_fields.iter().map(|f| f.name().clone()).collect();
+        let unbounded_column_names: Vec<String> =
+            unbounded_fields.iter().map(|f| f.name().clone()).collect();
         debug!(
             "Hybrid source schema validation - bounded source columns ({}): {:?}",
             bounded_column_names.len(),
@@ -485,28 +509,79 @@ impl HybridTableProvider {
             unbounded_column_names
         );
 
-        for (col_name, col_type) in &unbounded_fields {
-            match bounded_fields.iter().find(|(name, _)| name == col_name) {
-                Some((_, bounded_type)) => {
-                    if !Self::is_compatible_data_type(bounded_type, col_type) {
+        for unbounded_field in &unbounded_fields {
+            match bounded_fields
+                .iter()
+                .find(|f| f.name() == unbounded_field.name())
+            {
+                Some(bounded_field) => {
+                    let compatible = Self::is_compatible_data_type(
+                        bounded_field.data_type(),
+                        unbounded_field.data_type(),
+                    ) || Self::clickhouse_reads_as_decimal_arb(
+                        bounded_field.data_type(),
+                        unbounded_field,
+                    );
+                    if !compatible {
                         streamling_user_bail!(
                             "column '{}' type mismatch: bounded source has {:?}, unbounded source has {:?}",
-                            col_name,
-                            bounded_type,
-                            col_type
+                            unbounded_field.name(),
+                            bounded_field.data_type(),
+                            unbounded_field.data_type()
                         );
                     }
                 }
+                // HybridSourceExec fills it with nulls during bounded phases.
+                None if unbounded_field.is_nullable() => {}
                 None => {
                     streamling_user_bail!(
                         "unbounded source column '{}' not found in bounded source",
-                        col_name
+                        unbounded_field.name()
                     );
                 }
             }
         }
 
         Ok(unbounded_schema)
+    }
+
+    /// A bounded ClickHouse column whose unbounded (target) field is
+    /// `decimal_arb` is fetched in one of three encodings, each reinterpreted
+    /// into decimal_arb by `normalize_batch_from_clickhouse`:
+    /// - native `UInt256`/`Int256` → Arrow `FixedSizeBinary(32)` (only when the
+    ///   target carries a `native_int_kind` hint),
+    /// - native `Decimal(p, s)` → Arrow `Decimal128`/`Decimal256` (the band
+    ///   within the Decimal cap, which the sink itself writes that way), or
+    /// - canonical decimal text → `Utf8`/`LargeUtf8` (the wide / `coerce_to:
+    ///   string` path that has no native ClickHouse numeric type).
+    ///
+    /// Each is compatible with the `decimal_arb` `LargeBinary` target.
+    fn clickhouse_reads_as_decimal_arb(
+        bounded_type: &arrow_schema::DataType,
+        unbounded_field: &Field,
+    ) -> bool {
+        use arrow_schema::DataType;
+        use streamling_core::types::decimal_arb::DecimalArbType;
+        if !DecimalArbType::is_decimal_arb_field(unbounded_field) {
+            return false;
+        }
+        match bounded_type {
+            DataType::FixedSizeBinary(32) => {
+                DecimalArbType::native_int_kind_from_field(unbounded_field).is_some()
+            }
+            DataType::Decimal128(_, _) | DataType::Decimal256(_, _) => true,
+            DataType::Utf8 | DataType::LargeUtf8 => true,
+            _ => false,
+        }
+    }
+
+    /// A bounded field can back the unbounded one: the same type up to list
+    /// child names, or a ClickHouse encoding of a `decimal_arb` leaf. A
+    /// non-nullable bounded field fits a nullable unbounded one, not the reverse.
+    fn is_compatible_field(bounded: &Field, unbounded: &Field) -> bool {
+        (!bounded.is_nullable() || unbounded.is_nullable())
+            && (Self::is_compatible_data_type(bounded.data_type(), unbounded.data_type())
+                || Self::clickhouse_reads_as_decimal_arb(bounded.data_type(), unbounded))
     }
 
     fn is_compatible_data_type(
@@ -520,28 +595,31 @@ impl HybridTableProvider {
         }
 
         match (bounded_type, unbounded_type) {
+            (DataType::Utf8 | DataType::LargeUtf8, DataType::Utf8View)
+            | (DataType::Binary | DataType::LargeBinary, DataType::BinaryView) => true,
+            // Nested field names can differ (for example "item" vs "element"):
+            // Arrow/DataFusion producers label list children differently even
+            // when the list semantics are identical.
             (DataType::List(bounded_field), DataType::List(unbounded_field))
             | (DataType::LargeList(bounded_field), DataType::LargeList(unbounded_field)) => {
-                // Safe to ignore nested field names (for example "item" vs "element"):
-                // Arrow/DataFusion producers can label list children differently even when
-                // the list semantics are identical. We still require matching child
-                // nullability and recursively compatible element types.
-                bounded_field.is_nullable() == unbounded_field.is_nullable()
-                    && Self::is_compatible_data_type(
-                        bounded_field.data_type(),
-                        unbounded_field.data_type(),
-                    )
+                Self::is_compatible_field(bounded_field, unbounded_field)
             }
             (
                 DataType::FixedSizeList(bounded_field, bounded_size),
                 DataType::FixedSizeList(unbounded_field, unbounded_size),
             ) => {
                 bounded_size == unbounded_size
-                    && bounded_field.is_nullable() == unbounded_field.is_nullable()
-                    && Self::is_compatible_data_type(
-                        bounded_field.data_type(),
-                        unbounded_field.data_type(),
-                    )
+                    && Self::is_compatible_field(bounded_field, unbounded_field)
+            }
+            // Fields match by name: Kafka and ClickHouse can order struct
+            // fields differently, and the bounded read reorders them.
+            (DataType::Struct(bounded_fields), DataType::Struct(unbounded_fields)) => {
+                bounded_fields.len() == unbounded_fields.len()
+                    && unbounded_fields.iter().all(|unbounded_field| {
+                        bounded_fields
+                            .find(unbounded_field.name())
+                            .is_some_and(|(_, b)| Self::is_compatible_field(b, unbounded_field))
+                    })
             }
             _ => false,
         }
@@ -557,6 +635,7 @@ impl HybridTableProvider {
             .await
         {
             Ok(Some(saved_state)) => {
+                *self.committed_phase.lock().await = saved_state.current_phase;
                 let mut state = self.state.write().await;
                 *state = saved_state;
                 info!("Loaded hybrid source state: {:?}", *state);
@@ -579,7 +658,7 @@ impl HybridTableProvider {
 
     /// Best-effort recovery when the hybrid state key is absent.
     ///
-    /// Order, matching docs/hybrid-source-state.allium:
+    /// Order, matching docs/rfcs/hybrid-source-state.allium:
     ///   1. If unbounded offsets are persisted AND cover every configured
     ///      partition, recover directly to the unbounded phase.
     ///   2. Else, scan bounded_sources from highest index to lowest and
@@ -616,7 +695,7 @@ impl HybridTableProvider {
         // expensive `offset_provider.get_offsets()` call would only be used
         // to confirm a foregone "fall through". Skipping it here means cold
         // starts incur one ClickHouse offset query (the one in
-        // `advance_to_next_phase`), not two.
+        // `snapshot_unbounded_offsets`), not two.
         let kafka_has_any_state = match kafka_provider {
             Some(kp) => kp.has_any_persisted_offset().await,
             None => false,
@@ -687,7 +766,7 @@ impl HybridTableProvider {
     ///
     /// Caveat: today's keying lets multiple ClickHouse bounded phases
     /// under the same hybrid reference_name overwrite each other's state
-    /// (docs/hybrid-source-state.allium BoundedResumeContract /
+    /// (docs/rfcs/hybrid-source-state.allium BoundedResumeContract /
     /// StateKeyUniqueness; migration tracked as an open question there).
     /// In such topologies "has persisted state" reflects only the last
     /// writer; this probe still returns the highest index that downcasts
@@ -723,9 +802,40 @@ impl HybridTableProvider {
         self.save_state().await
     }
 
+    /// Persist the live state as is. Only for load-time recovery, before any
+    /// data is in flight.
     async fn save_state(&self) -> DataFusionResult<()> {
-        let state = self.state.read().await;
-        info!("Saving hybrid source state: {:?}", *state);
+        let mut committed = self.committed_phase.lock().await;
+        let state = self.state.read().await.clone();
+        *committed = state.current_phase;
+        self.put_state(state).await
+    }
+
+    /// Persist the phase advance through `phase` once a Finalizer covers the
+    /// finished phase's tail. Cumulative: a lower phase is a no-op.
+    pub async fn commit_phase(&self, phase: usize) -> DataFusionResult<()> {
+        let mut committed = self.committed_phase.lock().await;
+        if phase <= *committed {
+            return Ok(());
+        }
+        *committed = phase;
+        self.persist_committed(phase).await
+    }
+
+    async fn persist_committed(&self, phase: usize) -> DataFusionResult<()> {
+        let unbounded_offsets = self.state.read().await.unbounded_offsets.clone();
+        self.put_state(HybridSourceState {
+            current_phase: phase,
+            completed_phases: (0..self.config.bounded_sources.len())
+                .map(|i| i < phase)
+                .collect(),
+            unbounded_offsets,
+        })
+        .await
+    }
+
+    async fn put_state(&self, state: HybridSourceState) -> DataFusionResult<()> {
+        info!("Saving hybrid source state: {:?}", state);
 
         let key = StateKey(format!("hybrid_source_{}_v1", self.reference_name));
         let backoffs = [
@@ -808,6 +918,49 @@ impl HybridTableProvider {
         Ok(wrapping_table_provider.get_inner())
     }
 
+    /// Record the offset provider's position before the final bounded phase
+    /// starts scanning, for `advance_to_next_phase` to seed the unbounded
+    /// source from.
+    ///
+    /// The bounded scan fixes its upper bound when it starts, while the
+    /// archive keeps ingesting from the unbounded topic. A position read at
+    /// the handoff is ahead of that bound, and the rows in between would be
+    /// read by neither phase. A position read before the scan starts is at or
+    /// behind the bound; the unbounded phase re-reads the overlap.
+    ///
+    /// A persisted snapshot is kept across restarts: the resumed scan's bound
+    /// can only be higher than the one the snapshot was taken for.
+    ///
+    /// Job mode never runs the unbounded phase, so it takes no snapshot.
+    pub async fn snapshot_unbounded_offsets(&self) -> DataFusionResult<()> {
+        let Some(offset_provider) = &self.config.offset_provider else {
+            return Ok(());
+        };
+        if self.config.job_mode {
+            return Ok(());
+        }
+
+        let mut state = self.state.write().await;
+        if state.current_phase + 1 != self.config.bounded_sources.len()
+            || state.unbounded_offsets.is_some()
+        {
+            return Ok(());
+        }
+
+        let offsets = offset_provider.get_offsets().await?;
+        info!(
+            "Hybrid source '{}': unbounded offset snapshot before bounded phase {}: {:?}",
+            self.reference_name, state.current_phase, offsets
+        );
+        state.unbounded_offsets = Some(offsets);
+        drop(state);
+        // The snapshot predates the final scan, so it is safe to persist with
+        // any committed phase; the in-memory phase may not be acked yet.
+        let committed = self.committed_phase.lock().await;
+        self.persist_committed(*committed).await
+    }
+
+    /// Advance in memory only; `commit_phase` makes the advance durable.
     pub async fn advance_to_next_phase(&self) -> DataFusionResult<()> {
         let mut state = self.state.write().await;
         let from_phase = state.current_phase;
@@ -825,20 +978,17 @@ impl HybridTableProvider {
 
         if state.current_phase == self.config.bounded_sources.len()
             && !self.config.job_mode
-            && let Some(offset_provider) = &self.config.offset_provider
+            && self.config.offset_provider.is_some()
         {
-            // Only fetch/seed offsets when actually transitioning to the
-            // unbounded phase. In job_mode the unbounded phase never runs, so
-            // this ClickHouse max-offset query + Kafka seed is wasted work and a
-            // stall/hang vector under load (it blocks advance_to_next_phase,
-            // which the hybrid execute loop must return from before it can break
-            // and end the source stream). Skip it; the bounded source's own
-            // cursor is already persisted via its checkpoint Finalizer.
-            let offsets = offset_provider.get_offsets().await?;
-            state.unbounded_offsets = Some(offsets.clone());
+            let offsets = state.unbounded_offsets.clone().ok_or_else(|| {
+                streamling_err!(
+                    "hybrid source '{}': no unbounded offset snapshot at the handoff",
+                    self.reference_name
+                )
+            })?;
 
-            // Seed the Kafka source's state backend with the offsets from ClickHouse
-            // so that the Kafka consumer will start from the correct position
+            // Seed the Kafka source's state backend so the consumer starts
+            // from the snapshot position.
             if let Some(wrapping_provider) = self
                 .config
                 .unbounded_source
@@ -851,8 +1001,7 @@ impl HybridTableProvider {
                 info!("Seeded Kafka offsets: {:?}", offsets);
             }
         }
-        drop(state);
-        self.save_state().await
+        Ok(())
     }
 
     pub async fn get_current_execution_stream(
@@ -865,63 +1014,13 @@ impl HybridTableProvider {
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let current_source = self.get_current_source().await?;
         let session_state = self.session_manager.session_state();
-        let inner_projection = translate_projection(
-            &self.reference_name,
-            &self.schema,
-            &current_source.schema(),
-            projection.as_ref(),
-        )?;
+        let source_projection =
+            project_onto_source(projection.as_ref(), &self.schema, &current_source.schema());
         let plan = current_source
-            .scan(&session_state, inner_projection.as_ref(), filters, limit)
+            .scan(&session_state, source_projection.as_ref(), filters, limit)
             .await?;
         plan.execute(partition, context)
     }
-}
-
-/// Re-express a projection pushed against the hybrid schema in an inner
-/// phase's own index space, matching columns by name.
-///
-/// Phase schemas are validated against the hybrid schema by NAME only
-/// (`validate_schemas`), so a phase may be a permutation of it: the ClickHouse
-/// SELECT always appends `_gs_op` last, while a Kafka payload that carries its
-/// own `_gs_op` keeps it in place. Pushing hybrid indices through untranslated
-/// would make any phase that honors the projection select the wrong columns.
-fn translate_projection(
-    reference_name: &str,
-    hybrid_schema: &Schema,
-    inner_schema: &Schema,
-    projection: Option<&Vec<usize>>,
-) -> DataFusionResult<Option<Vec<usize>>> {
-    let Some(indices) = projection else {
-        return Ok(None);
-    };
-    indices
-        .iter()
-        .map(|&i| {
-            let name = hybrid_schema.fields().get(i).map(|f| f.name()).ok_or_else(|| {
-                DataFusionError::from(streamling_err!(
-                    "hybrid source '{}': projection index {} is out of range for a {}-column schema",
-                    reference_name,
-                    i,
-                    hybrid_schema.fields().len()
-                ))
-            })?;
-            inner_schema.index_of(name).map_err(|_| {
-                DataFusionError::from(streamling_err!(
-                    "hybrid source '{}': column '{}' is missing from the current phase schema \
-                     (phase columns: {:?})",
-                    reference_name,
-                    name,
-                    inner_schema
-                        .fields()
-                        .iter()
-                        .map(|f| f.name().as_str())
-                        .collect::<Vec<_>>()
-                ))
-            })
-        })
-        .collect::<DataFusionResult<Vec<usize>>>()
-        .map(Some)
 }
 
 #[async_trait]
@@ -944,14 +1043,10 @@ impl TableProvider for HybridTableProvider {
         self.load_state().await?;
 
         let current_source = self.get_current_source().await?;
-        let inner_projection = translate_projection(
-            &self.reference_name,
-            &self.schema,
-            &current_source.schema(),
-            projection,
-        )?;
+        let source_projection =
+            project_onto_source(projection, &self.schema, &current_source.schema());
         let inner_plan = current_source
-            .scan(state, inner_projection.as_ref(), filters, limit)
+            .scan(state, source_projection.as_ref(), filters, limit)
             .await?;
 
         Ok(Arc::new(HybridSourceExec::new(
@@ -1014,28 +1109,51 @@ impl HybridSourceExec {
     }
 }
 
+/// Re-express a projection over the hybrid schema as indices into `source`'s
+/// schema, matched by name. Hybrid columns the source does not declare are
+/// dropped; `align_batch_to_schema` fills them with nulls.
+fn project_onto_source(
+    projection: Option<&Vec<usize>>,
+    hybrid: &SchemaRef,
+    source: &SchemaRef,
+) -> Option<Vec<usize>> {
+    let projection = projection?;
+    let same_shape = hybrid.fields().len() == source.fields().len()
+        && hybrid
+            .fields()
+            .iter()
+            .zip(source.fields())
+            .all(|(a, b)| a.name() == b.name());
+    if same_shape {
+        return Some(projection.clone());
+    }
+    let mapped: Vec<usize> = projection
+        .iter()
+        .filter_map(|&i| source.index_of(hybrid.field(i).name()).ok())
+        .collect();
+    // A projection that selects only columns the source lacks would map to a
+    // zero-column projection, which inner sources may reject; scanning
+    // unprojected lets `align_batch_to_schema` do the reshape and null-fill.
+    if mapped.is_empty() {
+        return None;
+    }
+    Some(mapped)
+}
+
 /// Align a batch to `target` by selecting the target's columns by NAME.
 ///
-/// The hybrid exec declares `target` (the hybrid schema with the pushed-down
-/// projection applied) as its output, but inner phases are only validated
-/// against the hybrid schema by name, so a phase batch may legitimately be a
-/// permutation or a superset of it:
+/// The phase may emit extra columns or order them differently. In particular,
+/// ClickHouse places `_gs_op` last even when Kafka carries it mid-schema.
+/// Keep each phase's field types for the subsequent normalization step.
 ///
-/// - the ClickHouse SELECT is generated from the Kafka schema but always moves
-///   `_gs_op` last, while a Kafka payload that carries its own `_gs_op` keeps
-///   it in place — so even with `projection == None` the two phases can
-///   disagree on column order;
-/// - a phase that does not honor the pushed-down projection emits its full
-///   column set, i.e. a superset of `target`;
-/// - a pushed projection need not be a prefix, so positional pairing against a
-///   full-width batch reads the wrong arrays.
-///
-/// Name-based selection is insensitive to all three. Only names and order are
-/// normalized: each column keeps the phase's own `Field` (nullability, List
-/// child names, u256 metadata) — the u256 normalizer downstream pairs by name
-/// and tolerates those differences on purpose. `RecordBatch::project` preserves
-/// schema metadata, so checkpoint markers riding on the batch survive.
-fn align_batch_to_schema(batch: &RecordBatch, target: &SchemaRef) -> DataFusionResult<RecordBatch> {
+/// A nullable target column that `source` (the phase's declared schema) does
+/// not have at all — e.g. a Kafka field the ClickHouse dataset dropped — is
+/// filled with nulls. Any other missing column is an error.
+fn align_batch_to_schema(
+    batch: &RecordBatch,
+    target: &SchemaRef,
+    source: &SchemaRef,
+) -> DataFusionResult<RecordBatch> {
     let batch_schema = batch.schema();
     // Fast path: already the exact target shape (names, in order).
     if batch_schema.fields().len() == target.fields().len()
@@ -1051,23 +1169,52 @@ fn align_batch_to_schema(batch: &RecordBatch, target: &SchemaRef) -> DataFusionR
     let indices = target
         .fields()
         .iter()
-        .map(|field| {
-            batch_schema.index_of(field.name()).map_err(|_| {
-                DataFusionError::from(streamling_err!(
-                    "hybrid source: column '{}' required by the query is missing from an \
-                     inner phase batch (batch columns: {:?})",
-                    field.name(),
-                    batch_schema
-                        .fields()
-                        .iter()
-                        .map(|f| f.name().as_str())
-                        .collect::<Vec<_>>()
-                ))
-            })
+        .map(|field| match batch_schema.index_of(field.name()) {
+            Ok(idx) => Ok(Some(idx)),
+            Err(_) if field.is_nullable() && source.index_of(field.name()).is_err() => Ok(None),
+            Err(_) => Err(DataFusionError::from(streamling_err!(
+                "hybrid source: column '{}' required by the query is missing from an \
+                 inner phase batch (batch columns: {:?})",
+                field.name(),
+                batch_schema
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().as_str())
+                    .collect::<Vec<_>>()
+            ))),
         })
-        .collect::<DataFusionResult<Vec<usize>>>()?;
+        .collect::<DataFusionResult<Vec<Option<usize>>>>()?;
 
-    batch.project(&indices).map_err(Into::into)
+    if indices.iter().all(Option::is_some) {
+        let indices: Vec<usize> = indices.into_iter().flatten().collect();
+        return batch.project(&indices).map_err(Into::into);
+    }
+
+    let mut fields = Vec::with_capacity(indices.len());
+    let mut columns = Vec::with_capacity(indices.len());
+    for (target_field, idx) in target.fields().iter().zip(indices) {
+        match idx {
+            Some(idx) => {
+                fields.push(batch_schema.fields()[idx].clone());
+                columns.push(batch.column(idx).clone());
+            }
+            None => {
+                fields.push(target_field.clone());
+                columns.push(new_null_array(target_field.data_type(), batch.num_rows()));
+            }
+        }
+    }
+    // Keep the batch metadata: checkpoint markers ride on it.
+    let schema = Arc::new(Schema::new_with_metadata(
+        fields,
+        batch_schema.metadata().clone(),
+    ));
+    RecordBatch::try_new_with_options(
+        schema,
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(Into::into)
 }
 
 impl DisplayAs for HybridSourceExec {
@@ -1125,6 +1272,10 @@ impl ExecutionPlan for HybridSourceExec {
         let schema = self.schema();
         let builder = RecordBatchReceiverStreamBuilder::new(schema.clone(), 16);
         let tx = builder.tx();
+        // Each phase source claims the node's meter when it executes; reserve
+        // it now so the wrapper never times the phases' channel as `starved`.
+        // This driver's own work (normalize) and edge sends are the node's too.
+        let reserved_meter = TaskWaitMeter::reserve(&context);
         let provider = self.provider.clone();
         let context_clone = context.clone();
         let projection = self.projection.clone();
@@ -1171,6 +1322,9 @@ impl ExecutionPlan for HybridSourceExec {
         // to stay responsive to shutdown (same pattern as
         // `ClickHouseSourceExec::execute`'s `checkpointing_task`).
         let pending_for_drain = pending_markers.clone();
+        let commits: Arc<Mutex<PhaseCommits>> = Arc::default();
+        let commits_for_drain = commits.clone();
+        let provider_for_drain = provider.clone();
         let scope = provider.scope.clone();
         let forwarder_handle = scope.spawn(async move {
             loop {
@@ -1183,6 +1337,19 @@ impl ExecutionPlan for HybridSourceExec {
                     _ = forwarder_shutdown_rx.changed() => break,
                     res = recv => match res {
                         Ok(Ok(msg)) => {
+                            if let CheckpointMessage::Finalizer(epoch) = &msg {
+                                let phase = commits_for_drain.lock().expect("phase commits mutex poisoned").finalized(epoch.0);
+                                if let Some(phase) = phase
+                                    && let Err(e) = provider_for_drain.commit_phase(phase).await
+                                {
+                                    // The next Finalizer cannot retry this phase, so
+                                    // a restart replays its tail (duplicates only).
+                                    error!(
+                                        "Hybrid source '{}': persisting phase {} failed: {:?}",
+                                        provider_for_drain.reference_name, phase, e
+                                    );
+                                }
+                            }
                             if matches!(
                                 msg,
                                 CheckpointMessage::Marker { .. }
@@ -1238,9 +1405,8 @@ impl ExecutionPlan for HybridSourceExec {
         // loop below falls through to the terminal-checkpoint path. Without
         // this the loop would block indefinitely in `stream.next()` on a live
         // topic and never observe the signal. Bounded-phase (ClickHouse)
-        // streams have no equivalent stop hook — the forwarding loop below
-        // selects on the shutdown watch instead, and the ClickHouse scan also
-        // checks the signal between pages.
+        // streams need no stop hook: the scan checks the signal between pages
+        // and ends its own stream.
         let shutdown_watcher_handle = shutdown_rx.clone().map(|mut sd| {
             let provider_for_shutdown = provider.clone();
             let ref_name = reference_name_for_spawn.clone();
@@ -1272,13 +1438,18 @@ impl ExecutionPlan for HybridSourceExec {
                     executing_phase >= provider.config.bounded_sources.len();
 
                 let current_source_result = provider.get_current_source().await;
-                let _current_source = match current_source_result {
-                    Ok(source) => source,
+                let current_source_schema = match current_source_result {
+                    Ok(source) => source.schema(),
                     Err(e) => {
-                        let _ = tx.send(Err(e)).await;
+                        let _ = reserved_meter.send(tx.send(Err(e))).await;
                         break 'outer;
                     }
                 };
+
+                if let Err(e) = provider.snapshot_unbounded_offsets().await {
+                    let _ = reserved_meter.send(tx.send(Err(e))).await;
+                    break 'outer;
+                }
 
                 let stream_result = provider
                     .get_current_execution_stream(
@@ -1293,92 +1464,61 @@ impl ExecutionPlan for HybridSourceExec {
                 let mut stream = match stream_result {
                     Ok(s) => s,
                     Err(e) => {
-                        let _ = tx.send(Err(e)).await;
+                        let _ = reserved_meter.send(tx.send(Err(e))).await;
                         break 'outer;
                     }
                 };
 
-                // Forward batches until the inner stream ends — or, during a
-                // BOUNDED phase, until the process-wide shutdown signal flips.
-                // The select on the shutdown watch is what makes bounded
-                // (ClickHouse) phases shutdown-aware: the watcher task above
-                // only stops the Kafka unbounded source, and the post-loop
-                // check below only runs after the stream ends, so without
-                // this arm a SIGTERM during a long bounded scan would sit in
-                // `stream.next()` until the scan finished and the watchdog
-                // force-exited instead of draining. Ending a bounded stream
-                // early is safe: nothing past the last emitted batch is
-                // checkpoint-covered, so a restart resumes from the last
-                // finalized cursor. The unbounded (Kafka) phase is exempt on
-                // purpose — its source observes the signal itself and drains
-                // the in-flight batch before ending its stream, which this
-                // loop must keep consuming.
-                let mut shutdown_for_stream = shutdown_rx.clone();
-                let mut shutdown_watch_dead = false;
-                loop {
-                    let next = match (&mut shutdown_for_stream, shutdown_watch_dead) {
-                        (Some(sd), false) if !is_executing_unbounded => {
-                            if *sd.borrow() {
-                                info!(
-                                    "Hybrid source '{}': shutdown requested; ending bounded stream early",
-                                    reference_name_for_spawn,
-                                );
-                                break;
-                            }
-                            tokio::select! {
-                                biased;
-                                changed = sd.changed() => {
-                                    // On a real change the next iteration sees
-                                    // borrow()==true and breaks; a closed
-                                    // sender means no shutdown signal exists,
-                                    // so stop watching rather than spin.
-                                    shutdown_watch_dead = changed.is_err();
-                                    continue;
-                                }
-                                n = stream.next() => n,
-                            }
-                        }
-                        _ => stream.next().await,
-                    };
-                    let Some(batch_result) = next else {
-                        break;
-                    };
+                // Forward batches until the inner stream ends. On shutdown the
+                // inner source ends it itself: the ClickHouse scan stops at the
+                // next page boundary, and the Kafka unbounded phase is stopped
+                // by the watcher above and drains its in-flight batch. This
+                // loop must keep consuming until then rather than break on the
+                // signal: the bounded source's cursor already covers every
+                // batch it has produced, so a batch dropped here is never
+                // delivered, yet the terminal checkpoint persists a cursor past
+                // it and the restart skips those rows.
+                while let Some(batch_result) = stream.next().await {
                     match batch_result {
                         Ok(batch) => {
-                            // Phase batches may be a permutation or superset of
-                            // the declared (projected) schema — see
-                            // `align_batch_to_schema` — so align each batch by
-                            // name before anything downstream sees it.
-                            let batch = match align_batch_to_schema(&batch, &schema_for_main) {
+                            let schema_clone = schema_for_main.clone();
+                            let source_schema_clone = current_source_schema.clone();
+                            let normalized = match reserved_meter.work(run_blocking(move || {
+                                // Align names and fill any absent nullable fields
+                                // before converting values to Kafka's types.
+                                let batch = align_batch_to_schema(
+                                    &batch,
+                                    &schema_clone,
+                                    &source_schema_clone,
+                                )?;
+                                // Bounded sources (ClickHouse) emit decimal_arb values as
+                                // native ints, Decimal or text, and may order struct fields
+                                // differently. Convert those leaves, at any depth, and
+                                // reorder struct fields to the target schema.
+                                // No-op for sources that already match (e.g. Kafka/Avro).
+                                ClickHouseClient::normalize_batch_from_clickhouse(
+                                    &batch,
+                                    &schema_clone,
+                                )
+                            }))
+                            .await
+                            {
                                 Ok(b) => b,
                                 Err(e) => {
-                                    let _ = tx.send(Err(e)).await;
-                                    break 'outer;
-                                }
-                            };
-                            // Bounded sources (ClickHouse) emit u256/i256 columns as
-                            // FixedSizeBinary(32) without extension metadata and in
-                            // little-endian. Reverse the bytes and adopt the target
-                            // schema's metadata so downstream arithmetic UDFs (which
-                            // assume big-endian + metadata) see correct values.
-                            // No-op for sources that already match (e.g. Kafka/Avro).
-                            let normalized = match ClickHouseClient::normalize_batch_from_clickhouse(
-                                &batch,
-                                &schema_for_main,
-                            ) {
-                                Ok(b) => b,
-                                Err(e) => {
-                                    let _ = tx.send(Err(e)).await;
+                                    let _ = reserved_meter.send(tx.send(Err(e))).await;
                                     break 'outer;
                                 }
                             };
                             let merged = merge_pending_markers(normalized, &pending_for_main);
-                            if tx.send(Ok(merged)).await.is_err() {
+                            commits.lock().expect("phase commits mutex poisoned").sent(last_marker_epoch(
+                                &extract_checkpoint_messages(merged.schema().metadata()),
+                            ));
+                            if reserved_meter.send(tx.send(Ok(merged))).await.is_err() {
                                 break 'outer;
                             }
                         }
                         Err(e) => {
-                            let _ = tx.send(Err(e)).await;
+                            let _ = reserved_meter.send(tx.send(Err(e))).await;
                             break 'outer;
                         }
                     }
@@ -1391,13 +1531,15 @@ impl ExecutionPlan for HybridSourceExec {
                 // into the next iteration of the loop and the next inner
                 // source's `execute()` runs, any marker that arrived in this
                 // window is invisible to the data stream forever.
-                flush_pending_to_synth_batch(
+                let flushed = flush_pending_to_synth_batch(
                     &pending_for_main,
                     &schema_for_synth,
                     &tx,
+                    &reserved_meter,
                     &reference_name_for_spawn,
                 )
                 .await;
+                commits.lock().expect("phase commits mutex poisoned").sent(flushed);
 
                 let shutdown_requested =
                     shutdown_rx.as_ref().map(|rx| *rx.borrow()).unwrap_or(false);
@@ -1424,7 +1566,8 @@ impl ExecutionPlan for HybridSourceExec {
                             &pending_for_main,
                             &schema_for_synth,
                             &tx,
-                            &reference_name_for_spawn,
+                            &reserved_meter,
+                            &provider,
                         )
                         .await;
                     }
@@ -1447,7 +1590,8 @@ impl ExecutionPlan for HybridSourceExec {
                             &pending_for_main,
                             &schema_for_synth,
                             &tx,
-                            &reference_name_for_spawn,
+                            &reserved_meter,
+                            &provider,
                         )
                         .await;
                     }
@@ -1459,6 +1603,7 @@ impl ExecutionPlan for HybridSourceExec {
                         let state = provider.state.read().await;
                         let now_unbounded =
                             state.current_phase >= provider.config.bounded_sources.len();
+                        commits.lock().expect("phase commits mutex poisoned").phase_ended(state.current_phase);
                         drop(state);
 
                         if now_unbounded && provider.config.job_mode {
@@ -1476,7 +1621,8 @@ impl ExecutionPlan for HybridSourceExec {
                                     &pending_for_main,
                                     &schema_for_synth,
                                     &tx,
-                                    &reference_name_for_spawn,
+                                    &reserved_meter,
+                                    &provider,
                                 )
                                 .await;
                             }
@@ -1490,11 +1636,10 @@ impl ExecutionPlan for HybridSourceExec {
                     Err(e) => {
                         error!(
                             "Hybrid source '{}': advance_to_next_phase failed; \
-                             hybrid state may not have persisted the phase advance. \
-                             The next restart will probe per-phase state for recovery: {:?}",
+                             the next restart resumes the last committed phase: {:?}",
                             provider.reference_name, e
                         );
-                        let _ = tx.send(Err(e)).await;
+                        let _ = reserved_meter.send(tx.send(Err(e))).await;
                         break 'outer;
                     }
                 }
@@ -1510,6 +1655,7 @@ impl ExecutionPlan for HybridSourceExec {
                 &pending_for_main,
                 &schema_for_synth,
                 &tx,
+                &reserved_meter,
                 &reference_name_for_spawn,
             )
             .await;
@@ -1536,6 +1682,41 @@ impl ExecutionPlan for HybridSourceExec {
         });
 
         Ok(builder.build())
+    }
+}
+
+/// Holds each finished phase until a Finalizer covers its tail. A Marker sent
+/// before the tail can be acked before the tail is, so only a Finalizer for an
+/// epoch above every Marker sent by then qualifies.
+#[derive(Default)]
+struct PhaseCommits {
+    last_sent_marker: Option<u64>,
+    /// (phase reached, highest Marker epoch sent when the previous one ended)
+    pending: Vec<(usize, Option<u64>)>,
+}
+
+impl PhaseCommits {
+    fn sent(&mut self, marker: Option<CheckpointEpoch>) {
+        if let Some(CheckpointEpoch(epoch)) = marker {
+            self.last_sent_marker = self.last_sent_marker.max(Some(epoch));
+        }
+    }
+
+    fn phase_ended(&mut self, reached: usize) {
+        self.pending.push((reached, self.last_sent_marker));
+    }
+
+    /// The highest phase whose advance epoch `finalized` covers, if any.
+    fn finalized(&mut self, finalized: u64) -> Option<usize> {
+        let covered = |floor: &Option<u64>| floor.is_none_or(|f| finalized > f);
+        let phase = self
+            .pending
+            .iter()
+            .filter(|(_, floor)| covered(floor))
+            .map(|(phase, _)| *phase)
+            .max();
+        self.pending.retain(|(_, floor)| !covered(floor));
+        phase
     }
 }
 
@@ -1570,7 +1751,7 @@ impl ExecutionPlan for HybridSourceExec {
 /// helper is a strict additive safety net. Lock is held only long
 /// enough to drain.
 fn merge_pending_markers(
-    batch: RecordBatch,
+    mut batch: RecordBatch,
     pending: &Arc<Mutex<Vec<CheckpointMessage>>>,
 ) -> RecordBatch {
     let drained: Vec<CheckpointMessage> = {
@@ -1585,7 +1766,7 @@ fn merge_pending_markers(
     let mut seen_marker = HashSet::new();
     let mut seen_finalizer = HashSet::new();
     let mut combined = Vec::with_capacity(existing.len() + drained.len());
-    for msg in existing.into_iter().chain(drained.iter().cloned()) {
+    for msg in existing.into_iter().chain(drained) {
         let keep = match &msg {
             CheckpointMessage::Marker { epoch, .. } => seen_marker.insert(epoch.0),
             CheckpointMessage::Finalizer(epoch) => seen_finalizer.insert(epoch.0),
@@ -1596,38 +1777,9 @@ fn merge_pending_markers(
         }
     }
 
-    let mut md = batch.schema().metadata().clone();
-    enrich_batch_metadata_with_checkpoints(&mut md, &combined);
-    let new_schema = Arc::new(Schema::new_with_metadata(
-        batch.schema().fields().clone(),
-        md,
-    ));
-    // Carry the row count explicitly: a projection that prunes every column
-    // (e.g. a literal-only transform) yields batches with rows but no columns,
-    // and `try_new` cannot infer a row count from zero columns — it would fail
-    // on every data batch and strand the buffered markers until phase end.
-    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-    match RecordBatch::try_new_with_options(new_schema, batch.columns().to_vec(), &options) {
-        Ok(merged) => merged,
-        Err(e) => {
-            // Re-queue the drained markers so the next merge or the final
-            // synthetic flush gets another shot at attaching them. Without
-            // this, a transient try_new failure would silently lose every
-            // hybrid-buffered Marker for this batch. Note: a retry on the
-            // very next batch will likely fail for the same reason (same
-            // schema shape); the recovery point is typically the final
-            // synthetic flush in `flush_pending_to_synth_batch`, which uses
-            // `RecordBatch::new_empty` and cannot fail.
-            warn!(
-                "Hybrid source: failed to rebuild batch with merged markers \
-                 ({} marker(s) requeued for next successful attach or final flush): {}",
-                drained.len(),
-                e
-            );
-            pending.lock().unwrap().extend(drained);
-            batch
-        }
-    }
+    // Updating only the metadata preserves row counts even for zero columns.
+    enrich_batch_metadata_with_checkpoints(batch.schema_metadata_mut(), &combined);
+    batch
 }
 
 // The finalize-timeout bound lives in `streamling_core::shutdown`
@@ -1661,8 +1813,10 @@ async fn emit_terminal_checkpoint(
     pending: &Arc<Mutex<Vec<CheckpointMessage>>>,
     schema_for_synth: &SchemaRef,
     tx: &tokio::sync::mpsc::Sender<DataFusionResult<RecordBatch>>,
-    reference_name: &str,
+    meter: &ReservedMeter,
+    provider: &HybridTableProvider,
 ) {
+    let reference_name = provider.reference_name.as_str();
     let terminal = control.begin_terminal_checkpoint();
 
     pending
@@ -1672,10 +1826,11 @@ async fn emit_terminal_checkpoint(
             epoch: terminal.clone(),
             created_at_ms: now_ms(),
         });
-    flush_pending_to_synth_batch(pending, schema_for_synth, tx, reference_name).await;
+    flush_pending_to_synth_batch(pending, schema_for_synth, tx, meter, reference_name).await;
 
     // The send above is buffered and the sinks pull concurrently, so awaiting
-    // here does not block their consumption of the marker batch.
+    // here does not block their consumption of the marker batch. The wait is
+    // in no state: the driver times only inside `ReservedMeter::work`/`send`.
     if !control.await_terminal_finalized_on_completion().await {
         let finalize_timeout = terminal_checkpoint_finalize_timeout();
         // At least one live sink never confirmed its writes. Do NOT emit the
@@ -1708,7 +1863,17 @@ async fn emit_terminal_checkpoint(
         .lock()
         .expect("pending markers mutex poisoned")
         .push(CheckpointMessage::Finalizer(terminal));
-    flush_pending_to_synth_batch(pending, schema_for_synth, tx, reference_name).await;
+    flush_pending_to_synth_batch(pending, schema_for_synth, tx, meter, reference_name).await;
+
+    // The terminal Marker rode after every batch, so its finalization covers
+    // any phase advance still awaiting a Finalizer.
+    let phase = provider.state.read().await.current_phase;
+    if let Err(e) = provider.commit_phase(phase).await {
+        error!(
+            "Hybrid source '{}': persisting phase {} after the terminal checkpoint failed: {:?}",
+            reference_name, phase, e
+        );
+    }
 }
 
 /// Flush any markers currently buffered in `pending` to the downstream
@@ -1728,14 +1893,15 @@ async fn flush_pending_to_synth_batch(
     pending: &Arc<Mutex<Vec<CheckpointMessage>>>,
     schema_for_synth: &SchemaRef,
     tx: &tokio::sync::mpsc::Sender<DataFusionResult<RecordBatch>>,
+    meter: &ReservedMeter,
     reference_name: &str,
-) {
+) -> Option<CheckpointEpoch> {
     let drained: Vec<CheckpointMessage> = {
         let mut g = pending.lock().expect("pending markers mutex poisoned");
         std::mem::take(&mut *g)
     };
     if drained.is_empty() {
-        return;
+        return None;
     }
     // Dedup by epoch within the flush: the terminal path can buffer the same
     // Finalizer twice (once forwarded from the checkpoint channel by the
@@ -1767,7 +1933,7 @@ async fn flush_pending_to_synth_batch(
         md,
     ));
     let synth = RecordBatch::new_empty(synth_schema);
-    if tx.send(Ok(synth)).await.is_err() {
+    if meter.send(tx.send(Ok(synth))).await.is_err() {
         // Downstream already gone. On teardown paths this is expected; on the
         // terminal-checkpoint path it means the Marker/Finalizer batch was
         // dropped and the epoch will not finalize (at-least-once replay covers
@@ -1779,20 +1945,25 @@ async fn flush_pending_to_synth_batch(
             to_flush.len()
         );
     }
+    last_marker_epoch(&to_flush)
 }
 
 struct ClickHouseSchemaAdapter {
     client: ClickHouseClient,
 }
 impl ClickHouseSchemaAdapter {
-    // Returns a list of column expressions that match the target schema.
-    // If a column type doesn't match, it will be cast to the target type.
-    // Extra columns in the ClickHouse table (not in target schema) are automatically
-    // discarded - the ClickHouse table can be a superset of the target schema.
+    /// Returns the ClickHouse SELECT expressions for the target (Kafka) schema.
+    /// Columns whose type differs are cast to the target type. Extra ClickHouse
+    /// columns are not selected. A nullable target column absent from the table
+    /// (e.g. a field the stored dataset dropped) is skipped here and filled with
+    /// nulls by `HybridSourceExec`; a missing non-nullable column, an absent
+    /// primary-key column, or a table sharing no columns with the source schema
+    /// is an error.
     fn get_columns(
         &self,
         table_name: &str,
         target_schema: &SchemaRef,
+        primary_key_columns: &[String],
     ) -> Result<Vec<String>, DataFusionError> {
         let table_schema = self
             .client
@@ -1804,11 +1975,19 @@ impl ClickHouseSchemaAdapter {
                     e
                 )
             })?;
-        let table_fields: HashMap<&str, Arc<Field>> = table_schema
-            .fields()
-            .iter()
-            .map(|f| (f.name().as_str(), f.clone()))
-            .collect();
+        // `SELECT *` omits MATERIALIZED and ALIAS columns, so a name missing
+        // from `table_schema` is not proof of absence: cross-check against
+        // `system.columns` before treating a column as null-fillable.
+        let table_column_names = futures::executor::block_on(
+            self.client.fetch_table_column_names(table_name),
+        )
+        .map_err(|e| {
+            streamling_err!(
+                "failed to list columns of ClickHouse table '{}': {}",
+                table_name,
+                e
+            )
+        })?;
 
         let all_clickhouse_columns: Vec<String> = table_schema
             .fields()
@@ -1823,30 +2002,13 @@ impl ClickHouseSchemaAdapter {
             all_clickhouse_columns
         );
 
-        let mut columns = Vec::with_capacity(target_schema.fields().len());
-        for target_field in target_schema.fields() {
-            // Skip _gs_op as it's a virtual column that ClickHouse query builder adds automatically
-            if target_field.name() == COLUMN_NAME_OP {
-                continue;
-            }
-            let clickhouse_expression = match table_fields.get(target_field.name().as_str()) {
-                Some(table_field) => {
-                    if table_field.data_type() == target_field.data_type() {
-                        format!("`{}`", target_field.name())
-                    } else {
-                        Self::convert_field_type(table_field, target_field)
-                    }
-                }
-                None => {
-                    streamling_user_bail!(
-                        "column '{}' not found in ClickHouse table '{}'",
-                        target_field.name(),
-                        table_name
-                    );
-                }
-            };
-            columns.push(clickhouse_expression);
-        }
+        let columns = Self::select_columns(
+            table_name,
+            &table_schema,
+            target_schema,
+            primary_key_columns,
+            &table_column_names,
+        )?;
         debug!(
             "Hybrid source bounded source (ClickHouse table '{}') selected columns matching unbounded schema ({}): {:?}",
             table_name,
@@ -1856,8 +2018,185 @@ impl ClickHouseSchemaAdapter {
         Ok(columns)
     }
 
+    /// Directive-aware top-level type-mapping entry point for the
+    /// Hybrid connector (ClickHouse-backed).
+    ///
+    /// Mirrors [`ClickHouseClient::clickhouse_column_type`] but tags the
+    /// capability lookup with [`ConnectorKind::Hybrid`] so error messages
+    /// surface the right connector to the user.
+    ///
+    /// Returns:
+    /// - `Ok("Decimal(p, s)")` for `decimal_arb` columns where the
+    ///   declared precision (≤76) fits ClickHouse's native decimal range.
+    /// - `Ok("String")` for wider `decimal_arb` columns when the user has
+    ///   set `coerce_to: string` on this column (an explicit opt-in).
+    /// - `Err(...)` for wider `decimal_arb` columns without the opt-in
+    ///   (the pipeline is rejected at config load with an actionable
+    ///   error naming the column, the destination, the declared
+    ///   `(precision, scale)`, and the remediation hint).
+    /// - For all other types, delegates to
+    ///   [`ClickHouseClient::arrow_field_to_clickhouse`].
+    ///
+    /// Short-circuits before the `LargeBinary` fallback inside
+    /// `arrow_field_to_clickhouse` so wide-precision decimal_arb columns
+    /// never silently route to `String`.
+    ///
+    /// Currently only consumed by unit tests; the pipeline-startup
+    /// validator wiring is a deferred follow-up tracked alongside
+    /// `clickhouse_column_type`.
+    #[allow(dead_code)]
+    pub fn hybrid_column_type(
+        field: &arrow::datatypes::Field,
+        directive: Option<&streamling_config::ColumnDirective>,
+    ) -> std::result::Result<String, StreamlingError> {
+        use streamling_core::types::decimal_arb_capability::{
+            CapabilityResult, ConnectorKind, capability_for_decimal_arb, config_load_error,
+        };
+
+        if let Some((precision, scale)) =
+            streamling_core::types::decimal_arb::DecimalArbType::precision_scale_from_field(field)
+        {
+            use streamling_core::types::decimal_arb::NativeIntKind;
+            let coerce_to_string = directive.map(|d| d.coerces_to_string()).unwrap_or(false);
+            let native_int_kind =
+                streamling_core::types::decimal_arb::DecimalArbType::native_int_kind_from_field(
+                    field,
+                );
+            let ch_type = match capability_for_decimal_arb(
+                ConnectorKind::Hybrid,
+                precision,
+                scale,
+                coerce_to_string,
+                native_int_kind,
+            ) {
+                CapabilityResult::Native => match native_int_kind {
+                    Some(NativeIntKind::U256) if scale == 0 => "UInt256".to_string(),
+                    Some(NativeIntKind::I256) if scale == 0 => "Int256".to_string(),
+                    _ => format!("Decimal({}, {})", precision, scale),
+                },
+                CapabilityResult::OptInOnly(_) => "String".to_string(),
+                CapabilityResult::Reject(reason) => {
+                    return Err(config_load_error(
+                        field.name(),
+                        ConnectorKind::Hybrid,
+                        precision,
+                        scale,
+                        &reason,
+                    ));
+                }
+            };
+            // Same Nullable(...) rule as every other column type.
+            return Ok(ClickHouseClient::nullable_wrapped(field, ch_type));
+        }
+
+        // Non-decimal_arb fields: delegate to the existing ClickHouse
+        // mapping which covers every Arrow type the Hybrid sink supports.
+        Ok(ClickHouseClient::arrow_field_to_clickhouse(field))
+    }
+
+    /// ClickHouse type to CAST a bounded-source column to so it lines up with
+    /// the target (unbounded) field. A `decimal_arb` target carrying a
+    /// `native_int_kind` hint reads through `String`: the hint says how a sink
+    /// *writes* the column, not what the history table holds — a Kafka
+    /// `decimal(100, 0)` stream is hinted `u256` while its ClickHouse history
+    /// may be `Int256`, `Decimal(100, 0)` or `String`, and the `FORMAT Arrow`
+    /// probe cannot tell those apart — and `CAST(x AS UInt256)` on an `Int256`
+    /// column wraps every negative value to 2^256 − |x| inside ClickHouse,
+    /// before a byte reaches us. Decimal text is exact for every numeric
+    /// column type, and `normalize_batch_from_clickhouse` parses it back at
+    /// the target's scale. Every other field keeps the
+    /// `arrow_field_to_clickhouse` mapping: a decimal_arb within the Decimal
+    /// cap reads as `Decimal(p, s)`, a wider one without a hint as `String`.
+    fn clickhouse_read_type(target_field: &Field) -> String {
+        use streamling_core::types::decimal_arb::DecimalArbType;
+        if DecimalArbType::native_int_kind_from_field(target_field).is_some() {
+            return "String".to_string();
+        }
+        ClickHouseClient::arrow_field_to_clickhouse(target_field)
+    }
+
+    fn select_columns(
+        table_name: &str,
+        table_schema: &SchemaRef,
+        target_schema: &SchemaRef,
+        primary_key_columns: &[String],
+        table_column_names: &[String],
+    ) -> Result<Vec<String>, DataFusionError> {
+        let table_fields: HashMap<&str, &Arc<Field>> = table_schema
+            .fields()
+            .iter()
+            .map(|f| (f.name().as_str(), f))
+            .collect();
+
+        let mut columns = Vec::with_capacity(target_schema.fields().len());
+        let mut absent = Vec::new();
+        for target_field in target_schema.fields() {
+            // Skip _gs_op as it's a virtual column that ClickHouse query builder adds automatically
+            if target_field.name() == COLUMN_NAME_OP {
+                continue;
+            }
+            match table_fields.get(target_field.name().as_str()) {
+                Some(table_field) => {
+                    if table_field.data_type() == target_field.data_type() {
+                        columns.push(format!("`{}`", target_field.name()));
+                    } else {
+                        columns.push(Self::convert_field_type(table_field, target_field));
+                    }
+                }
+                None if table_column_names.iter().any(|n| n == target_field.name()) => {
+                    // Present in the table but invisible to the `SELECT *`
+                    // probe: a MATERIALIZED or ALIAS column. The bounded scan
+                    // reads through a `SELECT *` CTE, so it cannot select one
+                    // either — null-filling real data would be silent loss.
+                    streamling_user_bail!(
+                        "column '{}' of ClickHouse table '{}' is a MATERIALIZED or ALIAS column, \
+                         which the bounded scan cannot read; it must be a stored column to be \
+                         backfilled",
+                        target_field.name(),
+                        table_name
+                    );
+                }
+                None if target_field.is_nullable() => {
+                    if primary_key_columns.iter().any(|k| k == target_field.name()) {
+                        streamling_user_bail!(
+                            "column '{}' not found in ClickHouse table '{}' but it is part of the \
+                             source primary_key ({}); backfill rows would carry NULL keys",
+                            target_field.name(),
+                            table_name,
+                            primary_key_columns.join(", ")
+                        );
+                    }
+                    absent.push(target_field.name().as_str());
+                }
+                None => {
+                    streamling_user_bail!(
+                        "column '{}' not found in ClickHouse table '{}' (it is non-nullable in the \
+                         source schema, so it cannot be backfilled with nulls)",
+                        target_field.name(),
+                        table_name
+                    );
+                }
+            }
+        }
+        if !absent.is_empty() {
+            warn!(
+                "Hybrid source: ClickHouse table '{}' lacks nullable source column(s) {:?}; \
+                 they will be null for rows read from the bounded phase",
+                table_name, absent
+            );
+        }
+        if columns.is_empty() {
+            streamling_user_bail!(
+                "ClickHouse table '{}' shares no columns with the source schema; \
+                 there is nothing to backfill",
+                table_name
+            );
+        }
+        Ok(columns)
+    }
+
     fn convert_field_type(table_field: &Field, target_field: &Field) -> String {
-        let mut clickhouse_type = ClickHouseClient::arrow_field_to_clickhouse(target_field);
+        let mut clickhouse_type = Self::clickhouse_read_type(target_field);
         let can_be_nullable = !clickhouse_type.starts_with("Array(")
             && !clickhouse_type.starts_with("Tuple(")
             && !clickhouse_type.starts_with("Map(");
@@ -1901,6 +2240,41 @@ mod tests {
         ]))
     }
 
+    /// A projection that prunes every column yields batches with rows but no
+    /// columns. Hybrid-buffered markers must still attach to them (and not be
+    /// requeued until phase end), so the merge must carry the row count
+    /// explicitly.
+    #[test]
+    fn test_merge_pending_markers_attaches_to_zero_column_batch() {
+        use streamling_core::checkpoints::checkpoint_management::{CheckpointEpoch, now_ms};
+
+        let zero_col = RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(2)),
+        )
+        .expect("zero-column batch with a row count");
+        let pending: Arc<Mutex<Vec<CheckpointMessage>>> =
+            Arc::new(Mutex::new(vec![CheckpointMessage::Marker {
+                epoch: CheckpointEpoch(7),
+                created_at_ms: now_ms(),
+            }]));
+
+        let merged = merge_pending_markers(zero_col, &pending);
+
+        assert_eq!(merged.num_rows(), 2, "row count must survive the re-tag");
+        assert_eq!(merged.num_columns(), 0);
+        let attached = extract_checkpoint_messages(merged.schema().metadata());
+        assert!(
+            matches!(attached.as_slice(), [CheckpointMessage::Marker { epoch, .. }] if epoch.0 == 7),
+            "marker must ride the zero-column batch, got {attached:?}"
+        );
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "marker must not be requeued"
+        );
+    }
+
     /// The terminal path can buffer the same Finalizer twice: once forwarded
     /// from the checkpoint channel by the forwarder task, once pushed inline by
     /// `emit_terminal_checkpoint` after the finalize wait. The synthetic flush
@@ -1931,7 +2305,14 @@ mod tests {
         let schema = create_test_schema();
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
 
-        flush_pending_to_synth_batch(&pending, &schema, &tx, "dedup_test").await;
+        flush_pending_to_synth_batch(
+            &pending,
+            &schema,
+            &tx,
+            &ReservedMeter::default(),
+            "dedup_test",
+        )
+        .await;
 
         let batch = rx
             .recv()
@@ -1953,6 +2334,50 @@ mod tests {
             "duplicate Finalizers for one epoch must collapse"
         );
         assert!(pending.lock().unwrap().is_empty(), "pending fully drained");
+    }
+
+    /// A synthetic checkpoint batch is a send along the edge: time waiting on a
+    /// full channel is the node's `blocked`, like any other output send.
+    #[tokio::test]
+    async fn test_flush_pending_send_wait_is_blocked() {
+        use datafusion::prelude::SessionContext;
+        use streamling_core::checkpoints::checkpoint_management::CheckpointEpoch;
+        use streamling_core::telemetry::node_time::NodeTime;
+        use streamling_core::telemetry::recorder::get_metrics_recorder;
+
+        let recorder = get_metrics_recorder();
+        let blocked = NodeTime::wall(Arc::clone(&recorder), "hybrid::test", "blocked", "down");
+        let (child, _meter) = TaskWaitMeter::install(
+            &SessionContext::new().task_ctx(),
+            recorder,
+            "hybrid::test",
+            Some(Arc::clone(&blocked)),
+        );
+        let meter = TaskWaitMeter::reserve(&child);
+
+        let pending = Arc::new(Mutex::new(vec![CheckpointMessage::Finalizer(
+            CheckpointEpoch(1),
+        )]));
+        let schema = create_test_schema();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.send(Ok(RecordBatch::new_empty(Arc::clone(&schema))))
+            .await
+            .expect("receiver alive");
+
+        let drain = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            rx.recv().await
+        };
+        let (_, _) = tokio::join!(
+            flush_pending_to_synth_batch(&pending, &schema, &tx, &meter, "blocked_test"),
+            drain
+        );
+
+        assert!(
+            blocked.total() >= Duration::from_millis(50),
+            "{:?}",
+            blocked.total()
+        );
     }
 
     async fn create_state_backend(name: &str) -> Arc<dyn StateOperatorBackend<HybridSourceState>> {
@@ -2077,6 +2502,267 @@ mod tests {
         });
 
     #[test]
+    fn clickhouse_reads_as_decimal_arb_accepts_the_native_decimal_band() {
+        use streamling_core::types::decimal_arb::DecimalArbType;
+        // The sink writes a decimal_arb within the Decimal cap as a native
+        // Decimal(p, s); reading that history back must be admitted.
+        let narrow = DecimalArbType::field("amount", 20, 2, true).unwrap();
+        assert!(HybridTableProvider::clickhouse_reads_as_decimal_arb(
+            &DataType::Decimal128(20, 2),
+            &narrow
+        ));
+        assert!(HybridTableProvider::clickhouse_reads_as_decimal_arb(
+            &DataType::Decimal256(76, 18),
+            &narrow
+        ));
+        assert!(!HybridTableProvider::clickhouse_reads_as_decimal_arb(
+            &DataType::Int64,
+            &narrow
+        ));
+    }
+
+    #[test]
+    fn nested_decimal_arb_under_list_of_struct_is_compatible() {
+        use streamling_core::types::decimal_arb::DecimalArbType;
+        // ClickHouse `Array(Tuple(purpose Nullable(String), value String))`
+        // backing a Kafka `List<Struct<purpose, value decimal_arb>>` column.
+        let bounded = DataType::List(Arc::new(Field::new(
+            "item",
+            DataType::Struct(
+                vec![
+                    Field::new("purpose", DataType::Utf8, true),
+                    Field::new("value", DataType::Utf8, false),
+                ]
+                .into(),
+            ),
+            false,
+        )));
+        let unbounded = DataType::List(Arc::new(Field::new(
+            "element",
+            DataType::Struct(
+                vec![
+                    Field::new("purpose", DataType::Utf8, true),
+                    DecimalArbType::field("value", 100, 0, true).unwrap(),
+                ]
+                .into(),
+            ),
+            true,
+        )));
+        assert!(HybridTableProvider::is_compatible_data_type(
+            &bounded, &unbounded
+        ));
+    }
+
+    #[test]
+    fn struct_with_reordered_fields_is_compatible() {
+        // Kafka and ClickHouse can declare struct fields in different orders;
+        // the bounded read reorders them to the unbounded schema.
+        let strukt = |names: [&str; 2]| {
+            DataType::Struct(
+                names
+                    .iter()
+                    .map(|n| Field::new(*n, DataType::Utf8, true))
+                    .collect(),
+            )
+        };
+        assert!(HybridTableProvider::is_compatible_data_type(
+            &strukt(["b", "a"]),
+            &strukt(["a", "b"])
+        ));
+        assert!(!HybridTableProvider::is_compatible_data_type(
+            &strukt(["a", "c"]),
+            &strukt(["a", "b"])
+        ));
+    }
+
+    #[test]
+    fn nullable_bounded_list_item_cannot_back_a_non_nullable_one() {
+        let list =
+            |nullable| DataType::List(Arc::new(Field::new("item", DataType::Utf8, nullable)));
+        assert!(HybridTableProvider::is_compatible_data_type(
+            &list(false),
+            &list(true)
+        ));
+        assert!(!HybridTableProvider::is_compatible_data_type(
+            &list(true),
+            &list(false)
+        ));
+    }
+
+    #[test]
+    fn string_and_binary_bounded_types_back_view_unbounded_types() {
+        assert!(HybridTableProvider::is_compatible_data_type(
+            &DataType::Utf8,
+            &DataType::Utf8View
+        ));
+        assert!(HybridTableProvider::is_compatible_data_type(
+            &DataType::LargeUtf8,
+            &DataType::Utf8View
+        ));
+        assert!(HybridTableProvider::is_compatible_data_type(
+            &DataType::Binary,
+            &DataType::BinaryView
+        ));
+        assert!(HybridTableProvider::is_compatible_data_type(
+            &DataType::LargeBinary,
+            &DataType::BinaryView
+        ));
+        // Nested view target under a list is also compatible.
+        let bounded_list = DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)));
+        let unbounded_list =
+            DataType::List(Arc::new(Field::new("element", DataType::Utf8View, true)));
+        assert!(HybridTableProvider::is_compatible_data_type(
+            &bounded_list,
+            &unbounded_list
+        ));
+        // Reverse direction is not implicitly widened.
+        assert!(!HybridTableProvider::is_compatible_data_type(
+            &DataType::Utf8View,
+            &DataType::Utf8
+        ));
+    }
+
+    #[test]
+    fn hybrid_bounded_batch_normalizes_string_and_binary_to_view() {
+        use arrow::array::{
+            Array, AsArray, BinaryArray, FixedSizeListArray, Int64Array, LargeStringArray,
+            ListBuilder, StringArray, StringBuilder,
+        };
+
+        let mut list_builder = ListBuilder::new(StringBuilder::new());
+        list_builder
+            .values()
+            .append_value("long_nested_topic_value");
+        list_builder.append(true);
+        list_builder.append_null();
+
+        let fsl = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Utf8, true)),
+            2,
+            Arc::new(StringArray::from(vec![
+                Some("fixed_slot_0_long"),
+                Some("fixed_slot_1_long"),
+                None,
+                None,
+            ])),
+            None,
+        )
+        .unwrap();
+
+        let source_schema = Arc::new(Schema::new(vec![
+            Field::new("raw", DataType::Binary, true),
+            Field::new("input", DataType::LargeUtf8, true),
+            Field::new(
+                "tags",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ),
+            Field::new(
+                "pair",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Utf8, true)), 2),
+                true,
+            ),
+            Field::new("extra", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            source_schema,
+            vec![
+                Arc::new(BinaryArray::from_opt_vec(vec![
+                    Some(b"0123456789abcdef".as_slice()),
+                    None,
+                ])),
+                Arc::new(LargeStringArray::from(vec![
+                    Some("0x1234567890abcdef1234567890abcdef"),
+                    None,
+                ])),
+                Arc::new(list_builder.finish()),
+                Arc::new(fsl),
+                Arc::new(Int64Array::from(vec![1, 2])),
+            ],
+        )
+        .unwrap();
+
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("input", DataType::Utf8View, true),
+            Field::new("raw", DataType::BinaryView, true),
+            Field::new(
+                "tags",
+                DataType::List(Arc::new(Field::new("element", DataType::Utf8View, true))),
+                true,
+            ),
+            Field::new(
+                "pair",
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("element", DataType::Utf8View, true)),
+                    2,
+                ),
+                true,
+            ),
+        ]));
+
+        // Exercises the exact two-step path HybridSourceExec runs on every batch.
+        let aligned = align_batch_to_schema(&batch, &target_schema, &batch.schema()).unwrap();
+        let normalized =
+            ClickHouseClient::normalize_batch_from_clickhouse(&aligned, &target_schema).unwrap();
+
+        assert_eq!(normalized.schema(), target_schema);
+        assert_eq!(
+            normalized.column(0).as_string_view().value(0),
+            "0x1234567890abcdef1234567890abcdef"
+        );
+        assert!(normalized.column(0).is_null(1));
+        assert_eq!(
+            normalized.column(1).as_binary_view().value(0),
+            b"0123456789abcdef"
+        );
+        assert!(normalized.column(1).is_null(1));
+
+        let aligned_list = normalized.column(2).as_list::<i32>();
+        assert_eq!(
+            aligned_list.values().as_string_view().value(0),
+            "long_nested_topic_value"
+        );
+        assert!(aligned_list.is_null(1));
+
+        let aligned_pair = normalized.column(3).as_fixed_size_list();
+        assert_eq!(
+            aligned_pair.values().as_string_view().value(0),
+            "fixed_slot_0_long"
+        );
+        assert_eq!(
+            aligned_pair.values().as_string_view().value(1),
+            "fixed_slot_1_long"
+        );
+    }
+
+    #[test]
+    fn clickhouse_read_type_reads_a_hinted_wide_int_as_text() {
+        use streamling_core::types::decimal_arb::{DecimalArbType, NativeIntKind};
+        // The hint says how a sink writes the column; the history table of a
+        // u256-hinted `decimal(100, 0)` stream may well be Int256, and
+        // `CAST(x AS UInt256)` wraps its negatives inside ClickHouse.
+        let hinted = DecimalArbType::with_native_int_kind(
+            DecimalArbType::field("amount", 100, 0, true).unwrap(),
+            NativeIntKind::U256,
+        )
+        .unwrap();
+        assert_eq!(
+            ClickHouseSchemaAdapter::clickhouse_read_type(&hinted),
+            "String"
+        );
+        let narrow = DecimalArbType::field("amount", 76, 18, true).unwrap();
+        assert_eq!(
+            ClickHouseSchemaAdapter::clickhouse_read_type(&narrow),
+            "Decimal(76, 18)"
+        );
+        let wide = DecimalArbType::field("amount", 100, 18, true).unwrap();
+        assert_eq!(
+            ClickHouseSchemaAdapter::clickhouse_read_type(&wide),
+            "String"
+        );
+    }
+
+    #[test]
     fn convert_field_type_casts_numeric_to_target_type() {
         let source = Field::new("src_block", DataType::UInt64, false);
         let target = Field::new("block", DataType::Int64, false);
@@ -2158,42 +2844,267 @@ mod tests {
         );
     }
 
+    // ------- hard-rejection: hybrid_column_type -------
+
     #[test]
-    fn test_get_columns_skips_gs_op() {
-        // Create a target schema that includes _gs_op (like Kafka source would)
+    fn hybrid_column_type_native_for_decimal_arb_within_cap() {
+        let field =
+            streamling_core::types::decimal_arb::DecimalArbType::field("amount", 50, 5, false)
+                .unwrap();
+        let out = ClickHouseSchemaAdapter::hybrid_column_type(&field, None).unwrap();
+        assert_eq!(out, "Decimal(50, 5)");
+    }
+
+    #[test]
+    fn hybrid_column_type_keeps_nullability_for_decimal_arb() {
+        let field =
+            streamling_core::types::decimal_arb::DecimalArbType::field("amount", 50, 5, true)
+                .unwrap();
+        assert_eq!(
+            ClickHouseSchemaAdapter::hybrid_column_type(&field, None).unwrap(),
+            "Nullable(Decimal(50, 5))"
+        );
+    }
+
+    #[test]
+    fn hybrid_column_type_rejects_wide_decimal_arb_without_opt_in() {
+        let field =
+            streamling_core::types::decimal_arb::DecimalArbType::field("amount", 100, 18, false)
+                .unwrap();
+        let err = ClickHouseSchemaAdapter::hybrid_column_type(&field, None).unwrap_err();
+        let msg = format!("{}", err);
+        assert!(msg.contains("amount"), "error must name the column: {msg}");
+        // ConnectorKind::Hybrid Display is "hybrid"; the Hybrid sink is
+        // ClickHouse-backed so either identifier is acceptable, but at
+        // minimum the connector name must surface to the user.
+        assert!(
+            msg.contains("hybrid") || msg.contains("clickhouse"),
+            "error must identify the connector: {msg}"
+        );
+        assert!(
+            msg.contains("76"),
+            "error must mention the 76-digit cap: {msg}"
+        );
+        assert!(
+            msg.contains("coerce_to: string"),
+            "error must point at the remediation: {msg}"
+        );
+    }
+
+    #[test]
+    fn hybrid_column_type_routes_to_string_with_opt_in() {
+        let field =
+            streamling_core::types::decimal_arb::DecimalArbType::field("amount", 100, 18, false)
+                .unwrap();
+        let directive = streamling_config::ColumnDirective {
+            name: "amount".to_string(),
+            coerce_to: Some(streamling_config::CoercionTarget::String),
+        };
+        let out = ClickHouseSchemaAdapter::hybrid_column_type(&field, Some(&directive)).unwrap();
+        assert_eq!(out, "String");
+    }
+
+    #[test]
+    fn hybrid_column_type_passes_non_decimal_arb_through() {
+        // Hybrid (ClickHouse-backed) maps Boolean to UInt8 via the
+        // existing `arrow_field_to_clickhouse` helper. The directive-aware
+        // wrapper must delegate to it for non-decimal_arb fields.
+        let field = Field::new("flag", DataType::Boolean, false);
+        let out = ClickHouseSchemaAdapter::hybrid_column_type(&field, None).unwrap();
+        let baseline = ClickHouseClient::arrow_field_to_clickhouse(&field);
+        assert_eq!(out, baseline);
+
+        // Existing Decimal128 path: the wrapper delegates correctly.
+        let field = Field::new("price", DataType::Decimal128(20, 5), false);
+        let out = ClickHouseSchemaAdapter::hybrid_column_type(&field, None).unwrap();
+        assert_eq!(out, "Decimal(20, 5)");
+    }
+
+    #[test]
+    fn select_columns_skips_absent_nullable_and_extra_columns() {
+        let table_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("block_number", DataType::UInt64, false),
+            Field::new("insert_time", DataType::Int64, false),
+        ]));
         let target_schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Utf8, false),
             Field::new("block_number", DataType::Int64, false),
-            Field::new(COLUMN_NAME_OP, DataType::Utf8, false), // This should be skipped
-            Field::new("data", DataType::Utf8, false),
+            Field::new(COLUMN_NAME_OP, DataType::Utf8, false),
+            Field::new(
+                "after_evm_transfers",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ),
         ]));
 
-        // Simulate the logic from get_columns() - iterate through target schema fields
-        // and skip _gs_op
-        let mut columns = Vec::with_capacity(target_schema.fields().len());
-        for target_field in target_schema.fields() {
-            // Skip _gs_op as it's a virtual column that ClickHouse query builder adds automatically
-            if target_field.name() == COLUMN_NAME_OP {
-                continue;
-            }
-            columns.push(target_field.name().to_string());
-        }
+        let columns = ClickHouseSchemaAdapter::select_columns(
+            "raw_traces",
+            &table_schema,
+            &target_schema,
+            &[],
+            &[],
+        )
+        .expect("nullable column absent from ClickHouse must not fail");
 
-        // Verify that _gs_op is NOT in the columns list
-        assert!(
-            !columns.contains(&COLUMN_NAME_OP.to_string()),
-            "_gs_op should be skipped and not included in columns list"
-        );
-
-        // Verify that other columns ARE in the list
         assert_eq!(
-            columns.len(),
-            3,
-            "Should have 3 columns (id, block_number, data)"
+            columns,
+            vec![
+                "`id`".to_string(),
+                "CAST(`block_number` AS Int64) AS `block_number`".to_string(),
+            ]
         );
-        assert!(columns.contains(&"id".to_string()));
-        assert!(columns.contains(&"block_number".to_string()));
-        assert!(columns.contains(&"data".to_string()));
+    }
+
+    #[test]
+    fn project_onto_source_maps_by_name_and_drops_absent_columns() {
+        let hybrid = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("name", DataType::Utf8, false),
+            Field::new("after_evm_transfers", DataType::Utf8, true),
+        ]));
+        // Same shape but different order than the hybrid schema.
+        let source = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, false),
+            Field::new("id", DataType::Int32, false),
+        ]));
+
+        // No projection: scan unprojected.
+        assert_eq!(project_onto_source(None, &hybrid, &source), None);
+
+        // Same shape (Kafka phase): projection passes through unchanged.
+        let same_shape = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("name", DataType::Utf8, false),
+            Field::new("after_evm_transfers", DataType::Utf8, true),
+        ]));
+        assert_eq!(
+            project_onto_source(Some(&vec![2, 0]), &hybrid, &same_shape),
+            Some(vec![2, 0])
+        );
+
+        // Reordered source: indices re-expressed by name.
+        assert_eq!(
+            project_onto_source(Some(&vec![2, 0]), &hybrid, &source),
+            Some(vec![1])
+        );
+
+        // Absent hybrid column is dropped from the projection.
+        assert_eq!(
+            project_onto_source(Some(&vec![1, 2]), &hybrid, &source),
+            Some(vec![0])
+        );
+
+        // A projection selecting only absent columns maps to nothing: the
+        // inner scan runs unprojected and align_batch_to_schema fills nulls.
+        assert_eq!(project_onto_source(Some(&vec![2]), &hybrid, &source), None);
+    }
+
+    #[test]
+    fn select_columns_rejects_absent_non_nullable_column() {
+        let table_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("block_number", DataType::Int64, false),
+        ]));
+
+        let err = ClickHouseSchemaAdapter::select_columns(
+            "raw_traces",
+            &table_schema,
+            &target_schema,
+            &[],
+            &[],
+        )
+        .expect_err("a non-nullable column cannot be backfilled with nulls");
+        assert!(
+            err.to_string()
+                .contains("column 'block_number' not found in ClickHouse table 'raw_traces'"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn select_columns_rejects_absent_primary_key_column() {
+        // The column is nullable, so without the key guard it would be
+        // null-filled — unacceptable for a key column feeding sink upserts.
+        let table_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("user_id", DataType::Utf8, true),
+        ]));
+
+        let err = ClickHouseSchemaAdapter::select_columns(
+            "raw_traces",
+            &table_schema,
+            &target_schema,
+            &["user_id".to_string()],
+            &[],
+        )
+        .expect_err("an absent primary-key column cannot be backfilled with nulls");
+        assert!(
+            err.to_string()
+                .contains("column 'user_id' not found in ClickHouse table 'raw_traces'"),
+            "got: {err}"
+        );
+        assert!(err.to_string().contains("primary_key"), "got: {err}");
+    }
+
+    #[test]
+    fn select_columns_rejects_materialized_column() {
+        // Present in system.columns but invisible to the SELECT * probe: a
+        // MATERIALIZED/ALIAS column. Null-filling it would be silent data
+        // loss, and the bounded scan's SELECT * CTE cannot select it either,
+        // so the build must fail loudly.
+        let table_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("region", DataType::Utf8, true),
+        ]));
+
+        let err = ClickHouseSchemaAdapter::select_columns(
+            "raw_traces",
+            &table_schema,
+            &target_schema,
+            &[],
+            &["id".to_string(), "region".to_string()],
+        )
+        .expect_err("a MATERIALIZED/ALIAS column cannot be read by the bounded scan");
+        assert!(
+            err.to_string()
+                .contains("column 'region' of ClickHouse table 'raw_traces' is a MATERIALIZED"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn select_columns_rejects_schema_sharing_no_columns() {
+        // Every target column is nullable and absent: without this guard the
+        // select list is empty and the bounded scan fails opaquely (or reads
+        // an all-NULL backfill) instead of naming the real problem.
+        let table_schema = Arc::new(Schema::new(vec![Field::new(
+            "legacy",
+            DataType::Utf8,
+            false,
+        )]));
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Utf8, true),
+            Field::new(COLUMN_NAME_OP, DataType::Utf8, false),
+            Field::new("b", DataType::Int64, true),
+        ]));
+
+        let err = ClickHouseSchemaAdapter::select_columns(
+            "raw_traces",
+            &table_schema,
+            &target_schema,
+            &[],
+            &[],
+        )
+        .expect_err("a table sharing no columns with the source schema cannot backfill");
+        assert!(
+            err.to_string()
+                .contains("shares no columns with the source schema"),
+            "got: {err}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2238,6 +3149,16 @@ mod tests {
             "bounded1"
         );
 
+        hybrid_provider.snapshot_unbounded_offsets().await.unwrap();
+        assert!(
+            hybrid_provider
+                .state
+                .read()
+                .await
+                .unbounded_offsets
+                .is_none(),
+            "only the final bounded phase takes the snapshot"
+        );
         hybrid_provider.advance_to_next_phase().await.unwrap();
 
         let current_source = hybrid_provider.get_current_source().await.unwrap();
@@ -2249,6 +3170,7 @@ mod tests {
             "bounded2"
         );
 
+        hybrid_provider.snapshot_unbounded_offsets().await.unwrap();
         hybrid_provider.advance_to_next_phase().await.unwrap();
 
         let current_source = hybrid_provider.get_current_source().await.unwrap();
@@ -2776,12 +3698,14 @@ mod tests {
     #[derive(Debug)]
     struct FiniteMockTableProvider {
         schema: SchemaRef,
+        executions: Arc<std::sync::atomic::AtomicU32>,
     }
 
     impl FiniteMockTableProvider {
         fn new() -> Self {
             Self {
                 schema: create_test_schema(),
+                executions: Arc::default(),
             }
         }
     }
@@ -2803,6 +3727,7 @@ mod tests {
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
             Ok(Arc::new(FiniteMockExec {
                 schema: self.schema.clone(),
+                executions: self.executions.clone(),
                 properties: Arc::new(PlanProperties::new(
                     EquivalenceProperties::new(self.schema.clone()),
                     datafusion::physical_plan::Partitioning::UnknownPartitioning(1),
@@ -2817,6 +3742,7 @@ mod tests {
     #[derive(Debug)]
     struct FiniteMockExec {
         schema: SchemaRef,
+        executions: Arc<std::sync::atomic::AtomicU32>,
         properties: Arc<PlanProperties>,
     }
 
@@ -2850,6 +3776,8 @@ mod tests {
             _partition: usize,
             _context: Arc<TaskContext>,
         ) -> DataFusionResult<SendableRecordBatchStream> {
+            self.executions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let schema = self.schema.clone();
             Ok(Box::pin(
                 datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
@@ -2916,13 +3844,181 @@ mod tests {
         );
     }
 
-    /// A bounded phase that declares the hybrid's columns in a different ORDER
-    /// (`[name, id]` vs the hybrid's `[id, name]`), IGNORES the pushed-down
-    /// projection, and emits one full-width batch in its own order. Phase
-    /// schemas are validated by name only, so this is a legal phase — it is
-    /// the shape the ClickHouse phase takes when the Kafka payload carries its
-    /// own `_gs_op` (the ClickHouse SELECT always moves `_gs_op` last), and a
-    /// stricter stand-in for a phase that emits a column superset.
+    /// The wrapper decides once, at `execute`, whether it or the operator
+    /// measures `starved`. Phases claim the meter later, inside the spawned
+    /// task, so the hybrid source must reserve it up front.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_hybrid_source_reserves_the_node_meter_at_execute() {
+        use streamling_core::telemetry::recorder::get_metrics_recorder;
+
+        let config = HybridSourceConfig {
+            bounded_sources: vec![Arc::new(FiniteMockTableProvider::new())],
+            unbounded_source: Arc::new(FiniteMockTableProvider::new()),
+            offset_provider: None,
+            job_mode: true,
+        };
+        let state_backend =
+            create_state_backend("test_hybrid_source_reserves_the_node_meter_at_execute").await;
+        let hybrid_provider = HybridTableProvider::new(
+            "test_reserves_meter".to_string(),
+            config,
+            create_test_schema(),
+            state_backend,
+            SESSION_MANAGER.clone(),
+        )
+        .unwrap();
+        let plan = hybrid_provider
+            .scan(&SESSION_MANAGER.session_state(), None, &[], None)
+            .await
+            .expect("scan should succeed");
+
+        let (context, meter) = TaskWaitMeter::install(
+            &TaskContext::default(),
+            get_metrics_recorder(),
+            "test_reserves_meter",
+            None,
+        );
+        let stream = plan.execute(0, context).expect("execute should succeed");
+        assert!(meter.is_claimed(), "reserved before any phase runs");
+        let _: Vec<_> = stream.collect().await;
+    }
+
+    /// A phase source that claims its node meter and works for 40ms.
+    #[derive(Debug)]
+    struct ClaimingMockProvider;
+
+    #[async_trait]
+    impl TableProvider for ClaimingMockProvider {
+        fn schema(&self) -> SchemaRef {
+            create_test_schema()
+        }
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+        async fn scan(
+            &self,
+            _state: &dyn datafusion::catalog::Session,
+            _projection: Option<&Vec<usize>>,
+            _filters: &[Expr],
+            _limit: Option<usize>,
+        ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+            let schema = create_test_schema();
+            Ok(Arc::new(ClaimingMockExec {
+                properties: Arc::new(PlanProperties::new(
+                    EquivalenceProperties::new(schema.clone()),
+                    datafusion::physical_plan::Partitioning::UnknownPartitioning(1),
+                    datafusion::physical_plan::execution_plan::EmissionType::Final,
+                    datafusion::physical_plan::execution_plan::Boundedness::Bounded,
+                )),
+                schema,
+            }))
+        }
+    }
+
+    #[derive(Debug)]
+    struct ClaimingMockExec {
+        schema: SchemaRef,
+        properties: Arc<PlanProperties>,
+    }
+
+    impl DisplayAs for ClaimingMockExec {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "ClaimingMockExec")
+        }
+    }
+
+    impl ExecutionPlan for ClaimingMockExec {
+        fn name(&self) -> &str {
+            "ClaimingMockExec"
+        }
+        fn schema(&self) -> SchemaRef {
+            self.schema.clone()
+        }
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.properties
+        }
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+        fn execute(
+            &self,
+            _partition: usize,
+            context: Arc<TaskContext>,
+        ) -> DataFusionResult<SendableRecordBatchStream> {
+            let task_wait = TaskWaitMeter::claim(&context);
+            let work = futures::stream::once(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                drop(task_wait);
+            })
+            .filter_map(|()| futures::future::ready(None));
+            Ok(Box::pin(
+                datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                    self.schema.clone(),
+                    work,
+                ),
+            ))
+        }
+    }
+
+    /// Phases run behind their own `WrappingExec`, which must not shadow the
+    /// meter the hybrid reserved: the phase work is the hybrid node's `busy`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_hybrid_phase_work_reaches_the_hybrid_node_meter() {
+        use streamling_core::operators::wrapping::WrappingSourceTableProvider;
+        use streamling_core::telemetry::recorder::get_metrics_recorder;
+
+        let phase = |name: &str| -> Arc<dyn TableProvider> {
+            Arc::new(WrappingSourceTableProvider::new(
+                Arc::new(ClaimingMockProvider),
+                name.to_string(),
+                None,
+                None,
+            ))
+        };
+        let config = HybridSourceConfig {
+            bounded_sources: vec![phase("phase_meter_bounded_0")],
+            unbounded_source: phase("phase_meter_unbounded"),
+            offset_provider: None,
+            job_mode: true,
+        };
+        let state_backend =
+            create_state_backend("test_hybrid_phase_work_reaches_the_hybrid_node_meter").await;
+        let hybrid_provider = HybridTableProvider::new(
+            "phase_meter".to_string(),
+            config,
+            create_test_schema(),
+            state_backend,
+            SESSION_MANAGER.clone(),
+        )
+        .unwrap();
+        let plan = hybrid_provider
+            .scan(&SESSION_MANAGER.session_state(), None, &[], None)
+            .await
+            .expect("scan should succeed");
+
+        let (context, meter) = TaskWaitMeter::install(
+            &TaskContext::default(),
+            get_metrics_recorder(),
+            "phase_meter",
+            None,
+        );
+        let stream = plan.execute(0, context).expect("execute should succeed");
+        let _: Vec<_> = stream.collect().await;
+        let busy = meter.totals().busy;
+        assert!(
+            busy >= Duration::from_millis(40),
+            "the bounded phase's 40ms of work must be the hybrid node's busy, got {busy:?}"
+        );
+    }
+
+    /// A bounded phase that ignores pushdown and emits full rows
+    /// in a different order from the hybrid schema.
     #[derive(Debug)]
     struct ReorderedBatchMockProvider {
         schema: SchemaRef,
@@ -3053,36 +4149,11 @@ mod tests {
             .expect("scan should succeed");
 
         let expected = Arc::new(create_test_schema().project(&projection).unwrap());
-        assert_eq!(
-            plan.schema(),
-            expected,
-            "plan must report the projected schema, not the full provider schema"
-        );
-        // DataFusion derives a parent's output properties from the child's
-        // equivalence properties, so that schema surface must be projected too.
-        assert_eq!(
-            plan.properties().eq_properties.schema(),
-            &expected,
-            "PlanProperties must carry the projected schema as well"
-        );
-        // Building a projection over the scan runs ProjectionMapping::try_new —
-        // the code that raised the production assertion when the child still
-        // declared the full schema (`name` is index 0 of the projected schema
-        // but index 1 of the full one).
-        let exprs: Vec<(Arc<dyn datafusion::physical_expr::PhysicalExpr>, String)> = vec![(
-            Arc::new(datafusion::physical_expr::expressions::Column::new(
-                "name", 0,
-            )),
-            "name".to_string(),
-        )];
-        datafusion::physical_plan::projection::ProjectionExec::try_new(exprs, plan)
-            .expect("a projection over the projected scan must plan");
+        assert_eq!(plan.schema(), expected);
+        assert_eq!(plan.properties().eq_properties.schema(), &expected);
     }
 
-    /// A bounded phase that ignores the pushed-down projection and emits
-    /// full-width batches in its own column order. The hybrid exec must still
-    /// deliver batches whose columns are those of its declared (projected)
-    /// schema, in that order, aligning by name.
+    /// The hybrid exec must align by name even when a phase ignores pushdown.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_execute_with_projection_aligns_reordered_phase_batches() {
         let config = HybridSourceConfig {
@@ -3136,26 +4207,101 @@ mod tests {
         assert!(saw_data, "the bounded phase's batch must be forwarded");
     }
 
-    // ---- Projection-pushdown regression tests beyond the two above: real
-    // DataFusion SQL planning, checkpoint-metadata survival through the
-    // per-batch align, zero-column projections, and the missing-column path.
+    /// Exercise DataFusion's ProjectionMapping and both phase paths. The
+    /// bounded mock returns full reordered rows. MemTable honors pushdown.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_datafusion_sql_projection_plans_and_executes_through_hybrid() {
+        use datafusion::arrow::array::{Int32Array, StringArray};
+        use datafusion::datasource::MemTable;
 
-    /// Bounded mock that IGNORES the pushed-down projection and emits exactly
-    /// one 2-row batch shaped like `emit_schema` (which may carry schema
-    /// metadata, the way checkpoint markers do), while declaring `emit_schema`
-    /// as its own schema.
+        let schema = create_test_schema();
+        let kafka_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![3])),
+                Arc::new(StringArray::from(vec!["c"])),
+            ],
+        )
+        .unwrap();
+        let kafka = MemTable::try_new(schema.clone(), vec![vec![kafka_batch]]).unwrap();
+        let config = HybridSourceConfig {
+            bounded_sources: vec![Arc::new(ReorderedBatchMockProvider::new())],
+            unbounded_source: Arc::new(kafka),
+            offset_provider: None,
+            job_mode: false,
+        };
+        let provider = HybridTableProvider::new(
+            "src".to_string(),
+            config,
+            schema,
+            create_state_backend("sql_projection").await,
+            SESSION_MANAGER.clone(),
+        )
+        .unwrap();
+        // Use Streamling's physical optimizer. The stock DataFusion optimizer
+        // repartitions the bounded mock independently of the next phase.
+        let ctx = SESSION_MANAGER.session_context();
+        ctx.register_table("test_df_sql_projection", Arc::new(provider))
+            .unwrap();
+        let batches = ctx
+            .sql("SELECT upper(name) AS n FROM test_df_sql_projection")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let mut names = Vec::new();
+        for batch in &batches {
+            let column = batch
+                .column_by_name("n")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            names.extend(column.iter().flatten());
+        }
+        assert_eq!(names, ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn align_preserves_metadata_and_row_count_and_rejects_missing_declared_fields() {
+        use datafusion::arrow::array::{Int32Array, StringArray};
+
+        let source = ReorderedBatchMockProvider::new().schema();
+        let mut batch = RecordBatch::try_new(
+            source.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["a"])),
+                Arc::new(Int32Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        batch
+            .schema_metadata_mut()
+            .insert("marker".into(), "7".into());
+        let aligned = align_batch_to_schema(&batch, &create_test_schema(), &source).unwrap();
+        assert_eq!(aligned.schema().fields(), create_test_schema().fields());
+        assert_eq!(aligned.schema().metadata()["marker"], "7");
+        let empty = align_batch_to_schema(&batch, &Arc::new(Schema::empty()), &source).unwrap();
+        assert_eq!((empty.num_columns(), empty.num_rows()), (0, 1));
+        let missing = batch.project(&[0]).unwrap();
+        let err = align_batch_to_schema(&missing, &create_test_schema(), &source).unwrap_err();
+        assert!(err.to_string().contains("column 'id'"));
+    }
+
+    /// A bounded phase shaped like the ClickHouse scan under shutdown: it
+    /// emits one batch, and only once shutdown is requested does it finish its
+    /// in-flight page (ids 2 and 3) and end its stream.
     #[derive(Debug)]
-    struct ShapedMockProvider {
-        /// What the provider CLAIMS (passes HybridTableProvider::new validation).
-        declared_schema: SchemaRef,
-        /// What its batches actually look like.
-        emit_schema: SchemaRef,
+    struct ShutdownGatedMockProvider {
+        schema: SchemaRef,
+        shutdown: tokio::sync::watch::Receiver<bool>,
     }
 
     #[async_trait]
-    impl TableProvider for ShapedMockProvider {
+    impl TableProvider for ShutdownGatedMockProvider {
         fn schema(&self) -> SchemaRef {
-            self.declared_schema.clone()
+            self.schema.clone()
         }
         fn table_type(&self) -> TableType {
             TableType::Base
@@ -3167,10 +4313,11 @@ mod tests {
             _filters: &[Expr],
             _limit: Option<usize>,
         ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-            Ok(Arc::new(ShapedMockExec {
-                schema: self.emit_schema.clone(),
+            Ok(Arc::new(ShutdownGatedMockExec {
+                schema: self.schema.clone(),
+                shutdown: self.shutdown.clone(),
                 properties: Arc::new(PlanProperties::new(
-                    EquivalenceProperties::new(self.emit_schema.clone()),
+                    EquivalenceProperties::new(self.schema.clone()),
                     datafusion::physical_plan::Partitioning::UnknownPartitioning(1),
                     datafusion::physical_plan::execution_plan::EmissionType::Final,
                     datafusion::physical_plan::execution_plan::Boundedness::Bounded,
@@ -3180,20 +4327,21 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct ShapedMockExec {
+    struct ShutdownGatedMockExec {
         schema: SchemaRef,
+        shutdown: tokio::sync::watch::Receiver<bool>,
         properties: Arc<PlanProperties>,
     }
 
-    impl DisplayAs for ShapedMockExec {
+    impl DisplayAs for ShutdownGatedMockExec {
         fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            write!(f, "ShapedMockExec")
+            write!(f, "ShutdownGatedMockExec")
         }
     }
 
-    impl ExecutionPlan for ShapedMockExec {
+    impl ExecutionPlan for ShutdownGatedMockExec {
         fn name(&self) -> &str {
-            "ShapedMockExec"
+            "ShutdownGatedMockExec"
         }
         fn schema(&self) -> SchemaRef {
             self.schema.clone()
@@ -3215,484 +4363,298 @@ mod tests {
             _partition: usize,
             _context: Arc<TaskContext>,
         ) -> DataFusionResult<SendableRecordBatchStream> {
-            use datafusion::arrow::array::{ArrayRef, Int32Array, StringArray};
-            let columns: Vec<ArrayRef> = self
-                .schema
-                .fields()
-                .iter()
-                .map(|f| match f.data_type() {
-                    DataType::Int32 => Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef,
-                    DataType::Utf8 => Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
-                    other => panic!("mock: unsupported type {other:?}"),
-                })
-                .collect();
-            let batch = RecordBatch::try_new(self.schema.clone(), columns).expect("mock batch");
+            use datafusion::arrow::array::{Int32Array, StringArray};
+            let schema = self.schema.clone();
+            let batch = move |id: i32| {
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(Int32Array::from(vec![id])),
+                        Arc::new(StringArray::from(vec![format!("row_{id}")])),
+                    ],
+                )
+                .map_err(DataFusionError::from)
+            };
+            let mut shutdown = self.shutdown.clone();
+            let first = futures::stream::iter(vec![batch(1)]);
+            let rest = futures::stream::once(async move {
+                let _ = shutdown.wait_for(|requested| *requested).await;
+                futures::stream::iter(vec![batch(2), batch(3)])
+            })
+            .flatten();
             Ok(Box::pin(
                 datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
                     self.schema.clone(),
-                    futures::stream::once(async move { Ok(batch) }),
+                    first.chain(rest),
                 ),
             ))
         }
     }
 
-    async fn job_mode_hybrid(name: &str, bounded: Arc<dyn TableProvider>) -> HybridTableProvider {
+    /// Regression: on shutdown during a bounded phase the hybrid stopped
+    /// reading its inner stream at once, dropping batches the bounded source
+    /// had already produced. The ClickHouse source's cursor had advanced past
+    /// them, so the terminal checkpoint persisted a position beyond what any
+    /// sink received and the restarted job skipped those rows. Every batch
+    /// the bounded source emits must be forwarded, and the phase must stay
+    /// incomplete so a restart resumes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_shutdown_during_bounded_phase_forwards_in_flight_batches() {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let config = HybridSourceConfig {
-            bounded_sources: vec![bounded],
+            bounded_sources: vec![Arc::new(ShutdownGatedMockProvider {
+                schema: create_test_schema(),
+                shutdown: shutdown_rx.clone(),
+            })],
             unbounded_source: Arc::new(FiniteMockTableProvider::new()),
             offset_provider: None,
             job_mode: true,
         };
-        let state_backend = create_state_backend(name).await;
-        HybridTableProvider::new(
-            name.to_string(),
+        let state_backend = create_state_backend("test_shutdown_bounded_forwards").await;
+        let hybrid_provider = HybridTableProvider::new(
+            "test_shutdown_bounded_forwards".to_string(),
             config,
             create_test_schema(),
             state_backend,
             SESSION_MANAGER.clone(),
         )
         .unwrap()
-    }
+        .with_shutdown(shutdown_rx);
 
-    /// Go through REAL DataFusion SQL planning, not just `provider.scan()`.
-    /// `upper(name)` keeps a ProjectionExec above the scan, so the projection
-    /// `[1]` is pushed into `scan()` AND `ProjectionMapping::try_new` runs
-    /// against the hybrid exec's declared schema — the production failure
-    /// path. Pre-fix this fails with `Input field name id does not match with
-    /// the projection expression name`.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_datafusion_sql_projection_plans_and_executes_through_hybrid() {
-        let reordered = Arc::new(Schema::new(vec![
-            Field::new("name", DataType::Utf8, false),
-            Field::new("id", DataType::Int32, false),
-        ]));
-        let provider = job_mode_hybrid(
-            "test_df_sql_projection",
-            Arc::new(ShapedMockProvider {
-                declared_schema: reordered.clone(),
-                emit_schema: reordered,
-            }),
-        )
-        .await;
-        let ctx = SESSION_MANAGER.session_context();
-        ctx.register_table("test_df_sql_projection", Arc::new(provider))
-            .expect("register");
-        let df = ctx
-            .sql("SELECT upper(name) AS n FROM test_df_sql_projection")
-            .await
-            .expect("logical plan");
-        let plan = df
-            .create_physical_plan()
-            .await
-            .expect("physical plan must build");
-        let names: Vec<_> = plan
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.name().clone())
-            .collect();
-        assert_eq!(names, vec!["n".to_string()]);
-
-        let stream = plan
-            .execute(0, Arc::new(TaskContext::default()))
-            .expect("execute");
-        let batches: Vec<_> = stream.collect().await;
-        let mut values = Vec::new();
-        for b in batches {
-            let b = b.expect("batch ok");
-            if b.num_rows() == 0 {
-                continue;
-            }
-            let col = b
-                .column(0)
-                .as_any()
-                .downcast_ref::<datafusion::arrow::array::StringArray>()
-                .expect("utf8");
-            for i in 0..b.num_rows() {
-                values.push(col.value(i).to_string());
-            }
-        }
-        assert_eq!(values, vec!["A".to_string(), "B".to_string()]);
-    }
-
-    /// Schema metadata on inner batches (where checkpoint Markers/Finalizers
-    /// ride) must survive `align_batch_to_schema`.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_align_preserves_batch_schema_metadata() {
-        let mut md = HashMap::new();
-        md.insert("test.marker".to_string(), "epoch-7".to_string());
-        let reordered_with_md = Arc::new(Schema::new_with_metadata(
-            vec![
-                Field::new("name", DataType::Utf8, false),
-                Field::new("id", DataType::Int32, false),
-            ],
-            md,
-        ));
-        let provider = job_mode_hybrid(
-            "test_align_metadata",
-            Arc::new(ShapedMockProvider {
-                declared_schema: reordered_with_md.clone(),
-                emit_schema: reordered_with_md,
-            }),
-        )
-        .await;
         let session_state = SESSION_MANAGER.session_state();
-        let projection = vec![1usize];
-        let plan = provider
-            .scan(&session_state, Some(&projection), &[], None)
-            .await
-            .expect("scan");
-        let stream = plan
-            .execute(0, Arc::new(TaskContext::default()))
-            .expect("execute");
-        let batches: Vec<_> = stream.collect().await;
-        let mut saw = false;
-        for b in batches {
-            let b = b.expect("batch ok");
-            if b.num_rows() == 0 {
-                continue;
-            }
-            saw = true;
-            assert_eq!(b.num_columns(), 1);
-            assert_eq!(b.schema().field(0).name(), "name");
-            assert_eq!(
-                b.schema().metadata().get("test.marker").map(String::as_str),
-                Some("epoch-7"),
-                "schema metadata must survive align (checkpoint markers live there)"
-            );
-        }
-        assert!(saw);
-    }
-
-    /// Zero-column projection (`Some(vec![])`): the declared schema has no
-    /// fields and the aligned batch must keep its row count.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_empty_projection_keeps_row_count() {
-        let reordered = Arc::new(Schema::new(vec![
-            Field::new("name", DataType::Utf8, false),
-            Field::new("id", DataType::Int32, false),
-        ]));
-        let provider = job_mode_hybrid(
-            "test_empty_projection",
-            Arc::new(ShapedMockProvider {
-                declared_schema: reordered.clone(),
-                emit_schema: reordered,
-            }),
-        )
-        .await;
-        let session_state = SESSION_MANAGER.session_state();
-        let projection: Vec<usize> = vec![];
-        let plan = provider
-            .scan(&session_state, Some(&projection), &[], None)
-            .await
-            .expect("scan");
-        assert_eq!(plan.schema().fields().len(), 0);
-        let stream = plan
-            .execute(0, Arc::new(TaskContext::default()))
-            .expect("execute");
-        let batches: Vec<_> = stream.collect().await;
-        let mut saw = false;
-        for b in batches {
-            let b = b.expect("batch ok");
-            if b.num_rows() == 0 {
-                continue;
-            }
-            saw = true;
-            assert_eq!(b.num_columns(), 0);
-            assert_eq!(b.num_rows(), 2);
-        }
-        assert!(saw, "the 2-row batch must be forwarded with zero columns");
-    }
-
-    /// A bounded phase whose batches carry FEWER columns than its declared
-    /// schema must surface a clear error and end the stream, not hang.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_missing_column_in_phase_batch_errors_and_terminates() {
-        let narrow = Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, false)]));
-        let provider = job_mode_hybrid(
-            "test_missing_column",
-            Arc::new(ShapedMockProvider {
-                declared_schema: create_test_schema(),
-                emit_schema: narrow,
-            }),
-        )
-        .await;
-        let session_state = SESSION_MANAGER.session_state();
-        let plan = provider
+        let plan = hybrid_provider
             .scan(&session_state, None, &[], None)
             .await
-            .expect("scan");
-        let stream = plan
-            .execute(0, Arc::new(TaskContext::default()))
-            .expect("execute");
-        let batches = tokio::time::timeout(Duration::from_secs(15), stream.collect::<Vec<_>>())
-            .await
-            .expect("stream must terminate after the align error");
-        let errs: Vec<String> = batches
-            .iter()
-            .filter_map(|r| r.as_ref().err().map(|e| e.to_string()))
-            .collect();
-        assert!(
-            errs.iter()
-                .any(|e| e.contains("column 'id'") && e.contains("missing")),
-            "expected a clear missing-column error, got: {errs:?}"
-        );
-    }
-
-    /// An unbounded phase that HONORS the pushed-down projection (like the real
-    /// Kafka source): it declares the projected schema and emits one batch
-    /// shaped exactly like it.
-    #[derive(Debug)]
-    struct ProjectingMockProvider {
-        schema: SchemaRef,
-    }
-
-    #[async_trait]
-    impl TableProvider for ProjectingMockProvider {
-        fn schema(&self) -> SchemaRef {
-            self.schema.clone()
-        }
-        fn table_type(&self) -> TableType {
-            TableType::Base
-        }
-        async fn scan(
-            &self,
-            _state: &dyn datafusion::catalog::Session,
-            projection: Option<&Vec<usize>>,
-            _filters: &[Expr],
-            _limit: Option<usize>,
-        ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-            let schema = datafusion::physical_plan::project_schema(&self.schema, projection)?;
-            Ok(Arc::new(ShapedMockExec {
-                schema: schema.clone(),
-                properties: Arc::new(PlanProperties::new(
-                    EquivalenceProperties::new(schema),
-                    datafusion::physical_plan::Partitioning::UnknownPartitioning(1),
-                    datafusion::physical_plan::execution_plan::EmissionType::Final,
-                    datafusion::physical_plan::execution_plan::Boundedness::Bounded,
-                )),
-            }))
-        }
-    }
-
-    /// Production phase shape under a projection: a bounded phase that ignores
-    /// the projection and emits full-width, reordered batches, followed
-    /// (job_mode=false) by an unbounded phase that honors it and emits
-    /// already-projected batches. Both must reach the consumer shaped like
-    /// the declared projected schema — the first through the by-name path,
-    /// the second through the fast path.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_execute_with_projection_across_ignoring_and_honoring_phases() {
-        let config = HybridSourceConfig {
-            bounded_sources: vec![Arc::new(ReorderedBatchMockProvider::new())],
-            unbounded_source: Arc::new(ProjectingMockProvider {
-                schema: create_test_schema(),
-            }),
-            offset_provider: None,
-            job_mode: false,
-        };
-        let state_backend = create_state_backend("test_execute_projection_two_phases").await;
-        let hybrid_provider = HybridTableProvider::new(
-            "test_execute_projection_two_phases".to_string(),
-            config,
-            create_test_schema(),
-            state_backend,
-            SESSION_MANAGER.clone(),
-        )
-        .unwrap();
-
-        let session_state = SESSION_MANAGER.session_state();
-        let projection = vec![1usize]; // just "name"
-        let plan = hybrid_provider
-            .scan(&session_state, Some(&projection), &[], None)
-            .await
             .expect("scan should succeed");
-
-        let stream = plan
+        let mut stream = plan
             .execute(0, Arc::new(TaskContext::default()))
             .expect("execute should succeed");
-        let batches: Vec<_> = stream.collect().await;
 
-        let expected_names = vec!["name".to_string()];
-        let mut data_batches = 0;
-        for batch in batches {
+        let mut ids = Vec::new();
+        while let Some(batch) = stream.next().await {
             let batch = batch.expect("stream batch should not be an error");
-            if batch.num_rows() == 0 {
-                continue; // synthetic marker-flush batches
-            }
-            data_batches += 1;
-            let names: Vec<_> = batch
-                .schema()
-                .fields()
-                .iter()
-                .map(|f| f.name().clone())
-                .collect();
-            assert_eq!(names, expected_names);
             let col = batch
                 .column(0)
                 .as_any()
-                .downcast_ref::<datafusion::arrow::array::StringArray>()
-                .expect("projected column must be the utf8 'name' column");
-            assert_eq!(col.value(0), "a");
-            assert_eq!(col.value(1), "b");
+                .downcast_ref::<datafusion::arrow::array::Int32Array>()
+                .expect("id column must be Int32");
+            ids.extend(col.iter().flatten());
+            if ids == [1] {
+                shutdown_tx.send(true).expect("shutdown receiver alive");
+            }
         }
+
         assert_eq!(
-            data_batches, 2,
-            "one data batch from the bounded phase and one from the unbounded phase"
+            ids,
+            vec![1, 2, 3],
+            "batches produced after shutdown were dropped"
         );
         let state = hybrid_provider.state.read().await;
-        assert!(
-            state.current_phase >= hybrid_provider.config.bounded_sources.len(),
-            "should have reached the unbounded phase"
+        assert_eq!(
+            state.current_phase, 0,
+            "shutdown must not advance the phase"
+        );
+        assert_eq!(
+            state.completed_phases,
+            vec![false],
+            "an interrupted bounded phase must not be marked complete"
         );
     }
 
-    /// With NO projection in force, a phase whose column order is a
-    /// permutation of the hybrid schema (the `_gs_op`-mid-schema case) must
-    /// still be delivered in hybrid order — pre-alignment the batch was
-    /// forwarded as-is and every positional consumer read swapped arrays.
+    /// The Kafka schema may carry a nullable field the ClickHouse dataset
+    /// dropped (Arbitrum's `after_evm_transfers`). Building the hybrid source
+    /// must succeed and bounded-phase batches must carry that column as nulls,
+    /// both with and without a projection that selects it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_execute_without_projection_reorders_permuted_phase_batch() {
-        let config = HybridSourceConfig {
-            bounded_sources: vec![Arc::new(ReorderedBatchMockProvider::new())],
-            unbounded_source: Arc::new(FiniteMockTableProvider::new()),
-            offset_provider: None,
-            job_mode: true,
-        };
-        let state_backend = create_state_backend("test_execute_no_projection_reorder").await;
-        let hybrid_provider = HybridTableProvider::new(
-            "test_execute_no_projection_reorder".to_string(),
-            config,
+    async fn test_execute_fills_kafka_only_nullable_column_with_nulls() {
+        use datafusion::arrow::array::{Array, StringArray};
+
+        let transfers_type = DataType::List(Arc::new(Field::new("element", DataType::Utf8, true)));
+        let hybrid_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("name", DataType::Utf8, false),
+            Field::new("after_evm_transfers", transfers_type.clone(), true),
+        ]));
+
+        // "missing_only" selects just the Kafka-only column: the mapped
+        // source projection is empty, so the inner scan runs unprojected and
+        // the null-fill path supplies the column alone.
+        for (label, projection) in [
+            ("full", None),
+            ("projected", Some(vec![2usize, 1])),
+            ("missing_only", Some(vec![2usize])),
+        ] {
+            let config = HybridSourceConfig {
+                bounded_sources: vec![Arc::new(ReorderedBatchMockProvider::new())],
+                unbounded_source: Arc::new(FiniteMockTableProvider {
+                    schema: hybrid_schema.clone(),
+                    executions: Arc::default(),
+                }),
+                offset_provider: None,
+                job_mode: true,
+            };
+            let name = format!("test_fill_missing_nullable_{label}");
+            let hybrid_provider = HybridTableProvider::new(
+                name.clone(),
+                config,
+                hybrid_schema.clone(),
+                create_state_backend(&name).await,
+                SESSION_MANAGER.clone(),
+            )
+            .expect("a nullable Kafka-only column must not fail schema validation");
+
+            let session_state = SESSION_MANAGER.session_state();
+            let plan = hybrid_provider
+                .scan(&session_state, projection.as_ref(), &[], None)
+                .await
+                .expect("scan should succeed");
+            let expected_schema = match &projection {
+                Some(p) => Arc::new(hybrid_schema.project(p).unwrap()),
+                None => hybrid_schema.clone(),
+            };
+
+            let batches: Vec<_> = plan
+                .execute(0, Arc::new(TaskContext::default()))
+                .expect("execute should succeed")
+                .collect()
+                .await;
+            let mut saw_data = false;
+            for batch in batches {
+                let batch = batch.expect("stream batch should not be an error");
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                saw_data = true;
+                let batch_schema = batch.schema();
+                let names: Vec<&str> = batch_schema
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().as_str())
+                    .collect();
+                let expected_names: Vec<&str> = expected_schema
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().as_str())
+                    .collect();
+                assert_eq!(names, expected_names, "[{label}] column order");
+
+                let transfers = batch.column_by_name("after_evm_transfers").unwrap();
+                assert_eq!(transfers.data_type(), &transfers_type, "[{label}]");
+                assert_eq!(transfers.null_count(), 2, "[{label}] filled with nulls");
+                if let Some(names_col) = batch.column_by_name("name") {
+                    let names = names_col.as_any().downcast_ref::<StringArray>().unwrap();
+                    assert_eq!((names.value(0), names.value(1)), ("a", "b"), "[{label}]");
+                }
+            }
+            assert!(
+                saw_data,
+                "[{label}] the bounded phase's batch must be forwarded"
+            );
+        }
+    }
+
+    /// The bounded phase's last batches are still queued downstream when its
+    /// stream ends. Persisting the advance then lets a restart skip that
+    /// unacked tail, so it is persisted only on a Finalizer for a Marker that
+    /// rode a batch after the tail.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_phase_advance_persists_only_after_post_tail_finalizer() {
+        use datafusion::arrow::array::{Int32Array, StringArray};
+        use streamling_core::checkpoints::channels::send;
+        use streamling_core::checkpoints::checkpoint_management::CheckpointEpoch;
+
+        // Far above the epochs other tests broadcast on the shared channel.
+        let pre_tail = CheckpointEpoch(7_000_001);
+        let mut md = HashMap::new();
+        enrich_batch_metadata_with_checkpoints(
+            &mut md,
+            &[CheckpointMessage::Marker {
+                epoch: pre_tail.clone(),
+                created_at_ms: now_ms(),
+            }],
+        );
+        let bounded_schema = Arc::new(create_test_schema().as_ref().clone().with_metadata(md));
+        let tail = RecordBatch::try_new(
+            bounded_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["tail"])),
+            ],
+        )
+        .unwrap();
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let state_backend = create_state_backend("test_advance_after_finalizer").await;
+        let provider = HybridTableProvider::new(
+            "test_advance_after_finalizer".to_string(),
+            HybridSourceConfig {
+                bounded_sources: vec![Arc::new(
+                    datafusion::datasource::MemTable::try_new(bounded_schema, vec![vec![tail]])
+                        .unwrap(),
+                )],
+                unbounded_source: Arc::new(ShutdownGatedMockProvider {
+                    schema: create_test_schema(),
+                    shutdown: shutdown_rx,
+                }),
+                offset_provider: None,
+                job_mode: false,
+            },
             create_test_schema(),
-            state_backend,
+            state_backend.clone(),
             SESSION_MANAGER.clone(),
         )
         .unwrap();
 
-        let session_state = SESSION_MANAGER.session_state();
-        let plan = hybrid_provider
-            .scan(&session_state, None, &[], None)
+        let plan = provider
+            .scan(&SESSION_MANAGER.session_state(), None, &[], None)
             .await
-            .expect("scan should succeed");
-        let stream = plan
-            .execute(0, Arc::new(TaskContext::default()))
-            .expect("execute should succeed");
-        let batches: Vec<_> = stream.collect().await;
-
-        let mut saw_data = false;
-        for batch in batches {
-            let batch = batch.expect("stream batch should not be an error");
-            if batch.num_rows() == 0 {
-                continue;
-            }
-            saw_data = true;
-            let names: Vec<_> = batch
-                .schema()
-                .fields()
-                .iter()
-                .map(|f| f.name().clone())
-                .collect();
-            assert_eq!(names, vec!["id".to_string(), "name".to_string()]);
-            let ids = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<datafusion::arrow::array::Int32Array>()
-                .expect("column 0 must be the Int32 'id' column, not the swapped 'name'");
-            assert_eq!(ids.values().to_vec(), vec![1, 2]);
-            let names = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<datafusion::arrow::array::StringArray>()
-                .expect("column 1 must be the utf8 'name' column");
-            assert_eq!(names.value(0), "a");
-            assert_eq!(names.value(1), "b");
+            .unwrap();
+        let mut stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+        // The bounded tail, then the unbounded phase's first batch.
+        for _ in 0..2 {
+            stream.next().await.expect("a batch").unwrap();
         }
-        assert!(saw_data);
-    }
+        assert_eq!(provider.state.read().await.current_phase, 1);
 
-    /// Hybrid-schema indices must be re-expressed in each phase's own index
-    /// space by name: the ClickHouse SELECT moves `_gs_op` last, so a Kafka
-    /// payload that carries `_gs_op` mid-schema makes the phases permutations
-    /// of each other.
-    #[test]
-    fn test_translate_projection_maps_hybrid_indices_to_phase_indices_by_name() {
-        let hybrid = Schema::new(vec![
-            Field::new("id", DataType::Int32, false),
-            Field::new(COLUMN_NAME_OP, DataType::Utf8, false),
-            Field::new("name", DataType::Utf8, false),
-        ]);
-        let clickhouse_phase = Schema::new(vec![
-            Field::new("id", DataType::Int32, false),
-            Field::new("name", DataType::Utf8, false),
-            Field::new(COLUMN_NAME_OP, DataType::Utf8, false),
-        ]);
-
-        // [name, _gs_op] in hybrid space is [2, 1]; in the phase it is [1, 2].
-        let translated = translate_projection("src", &hybrid, &clickhouse_phase, Some(&vec![2, 1]))
-            .expect("translation should succeed");
-        assert_eq!(translated, Some(vec![1, 2]));
-
-        // Identity phase (Kafka == hybrid) is a no-op mapping.
-        let identity = translate_projection("src", &hybrid, &hybrid, Some(&vec![2, 0]))
-            .expect("translation should succeed");
-        assert_eq!(identity, Some(vec![2, 0]));
-
-        // No projection stays None.
+        let persisted_phase = || async {
+            state_backend
+                .get(StateKey(
+                    "hybrid_source_test_advance_after_finalizer_v1".to_string(),
+                ))
+                .await
+                .unwrap()
+                .map(|s| s.current_phase)
+        };
         assert_eq!(
-            translate_projection("src", &hybrid, &clickhouse_phase, None).unwrap(),
-            None
+            persisted_phase().await,
+            Some(0),
+            "the advance must not be durable while the tail is unacked"
         );
 
-        // A phase missing a projected column is a clear error, not a wrong index.
-        let narrow = Schema::new(vec![Field::new("id", DataType::Int32, false)]);
-        let err = translate_projection("src", &hybrid, &narrow, Some(&vec![2]))
-            .expect_err("missing column must error")
-            .to_string();
-        assert!(
-            err.contains("'name'"),
-            "error should name the column, got: {err}"
-        );
-
-        // Out-of-range hybrid index is a clear error too.
-        let err = translate_projection("src", &hybrid, &clickhouse_phase, Some(&vec![7]))
-            .expect_err("out-of-range index must error")
-            .to_string();
-        assert!(err.contains("out of range"), "got: {err}");
-    }
-
-    /// A projection that prunes every column yields batches with rows but no
-    /// columns. Hybrid-buffered markers must still attach to them (and not be
-    /// requeued until phase end), so the merge must carry the row count
-    /// explicitly.
-    #[test]
-    fn test_merge_pending_markers_attaches_to_zero_column_batch() {
-        use streamling_core::checkpoints::checkpoint_management::{CheckpointEpoch, now_ms};
-
-        let zero_col = RecordBatch::try_new_with_options(
-            Arc::new(Schema::empty()),
-            vec![],
-            &RecordBatchOptions::new().with_row_count(Some(2)),
+        send(
+            CHECKPOINT_COORDINATOR_CHANNEL,
+            CheckpointMessage::Finalizer(pre_tail),
         )
-        .expect("zero-column batch with a row count");
-        let pending: Arc<Mutex<Vec<CheckpointMessage>>> =
-            Arc::new(Mutex::new(vec![CheckpointMessage::Marker {
-                epoch: CheckpointEpoch(7),
-                created_at_ms: now_ms(),
-            }]));
-
-        let merged = merge_pending_markers(zero_col, &pending);
-
-        assert_eq!(merged.num_rows(), 2, "row count must survive the re-tag");
-        assert_eq!(merged.num_columns(), 0);
-        let attached = extract_checkpoint_messages(merged.schema().metadata());
-        assert!(
-            matches!(attached.as_slice(), [CheckpointMessage::Marker { epoch, .. }] if epoch.0 == 7),
-            "marker must ride the zero-column batch, got {attached:?}"
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        assert_eq!(
+            persisted_phase().await,
+            Some(0),
+            "a Finalizer for a Marker ahead of the tail does not cover the tail"
         );
-        assert!(
-            pending.lock().unwrap().is_empty(),
-            "marker must not be requeued"
-        );
+
+        send(
+            CHECKPOINT_COORDINATOR_CHANNEL,
+            CheckpointMessage::Finalizer(CheckpointEpoch(7_000_002)),
+        )
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while persisted_phase().await != Some(1) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a post-tail Finalizer must persist the advance"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3741,6 +4703,162 @@ mod tests {
         );
     }
 
+    /// An archive whose Kafka position moves forward each time the bounded
+    /// scan starts, as a live archive does while a scan runs.
+    #[derive(Debug)]
+    struct ArchiveIngestingDuringScan {
+        scans_started: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    #[async_trait]
+    impl OffsetProvider for ArchiveIngestingDuringScan {
+        async fn get_offsets(&self) -> DataFusionResult<HashMap<i32, u32>> {
+            let position = self.scans_started.load(std::sync::atomic::Ordering::SeqCst);
+            Ok(HashMap::from([(0, position)]))
+        }
+    }
+
+    /// BDA-3880: the unbounded phase must start from the archive position
+    /// read before the bounded scan started. Rows archived during the scan
+    /// sit above the scan's upper bound; a position read at the handoff
+    /// skips them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_unbounded_offsets_are_snapshotted_before_final_bounded_scan() {
+        let bounded = FiniteMockTableProvider::new();
+        let offset_provider = ArchiveIngestingDuringScan {
+            scans_started: bounded.executions.clone(),
+        };
+
+        let config = HybridSourceConfig {
+            bounded_sources: vec![Arc::new(bounded)],
+            unbounded_source: Arc::new(FiniteMockTableProvider::new()),
+            offset_provider: Some(Arc::new(offset_provider)),
+            job_mode: false,
+        };
+
+        let hybrid_provider = HybridTableProvider::new(
+            "test_snapshot_before_scan".to_string(),
+            config,
+            create_test_schema(),
+            create_state_backend("test_snapshot_before_scan").await,
+            SESSION_MANAGER.clone(),
+        )
+        .unwrap();
+
+        let session_state = SESSION_MANAGER.session_state();
+        let plan = hybrid_provider
+            .scan(&session_state, None, &[], None)
+            .await
+            .expect("scan should succeed");
+        let batches: Vec<_> = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute should succeed")
+            .collect()
+            .await;
+        for batch in &batches {
+            assert!(batch.is_ok(), "stream batch should not be an error");
+        }
+
+        let state = hybrid_provider.state.read().await;
+        assert_eq!(state.current_phase, 1, "should have reached unbounded");
+        assert_eq!(
+            state.unbounded_offsets,
+            Some(HashMap::from([(0, 0)])),
+            "unbounded phase must start from the pre-scan archive position"
+        );
+    }
+
+    fn single_bounded_hybrid(
+        offset_provider: Arc<dyn OffsetProvider>,
+        state_backend: Arc<dyn StateOperatorBackend<HybridSourceState>>,
+    ) -> HybridTableProvider {
+        HybridTableProvider::new(
+            "test_hybrid".to_string(),
+            HybridSourceConfig {
+                bounded_sources: vec![Arc::new(MockTableProvider::new("bounded1".to_string()))],
+                unbounded_source: Arc::new(MockTableProvider::new("unbounded".to_string())),
+                offset_provider: Some(offset_provider),
+                job_mode: false,
+            },
+            create_test_schema(),
+            state_backend,
+            SESSION_MANAGER.clone(),
+        )
+        .unwrap()
+    }
+
+    /// A restart mid-scan must keep the snapshot taken before the scan first
+    /// started: the archive position read at restart is ahead of rows the
+    /// scan has already passed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_persisted_snapshot_is_kept_across_restart() {
+        let state_backend = create_state_backend("test_persisted_snapshot_is_kept").await;
+
+        let first_run = single_bounded_hybrid(
+            Arc::new(MockOffsetProvider::new(HashMap::from([(0, 10)]))),
+            state_backend.clone(),
+        );
+        first_run.load_state().await.unwrap();
+        first_run.snapshot_unbounded_offsets().await.unwrap();
+
+        let restarted = single_bounded_hybrid(
+            Arc::new(MockOffsetProvider::new(HashMap::from([(0, 99)]))),
+            state_backend,
+        );
+        restarted.load_state().await.unwrap();
+        restarted.snapshot_unbounded_offsets().await.unwrap();
+
+        assert_eq!(
+            restarted.state.read().await.unbounded_offsets,
+            Some(HashMap::from([(0, 10)]))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_snapshot_propagates_offset_provider_failure() {
+        let hybrid_provider = single_bounded_hybrid(
+            Arc::new(FailingOffsetProvider),
+            create_state_backend("test_snapshot_propagates_failure").await,
+        );
+
+        let err = hybrid_provider
+            .snapshot_unbounded_offsets()
+            .await
+            .expect_err("a failed snapshot must not let the bounded scan start");
+        assert!(
+            err.to_string().contains("injected offset provider failure"),
+            "got: {err}"
+        );
+        assert!(
+            hybrid_provider
+                .state
+                .read()
+                .await
+                .unbounded_offsets
+                .is_none()
+        );
+    }
+
+    /// Without a snapshot the handoff has no safe Kafka position; it must
+    /// fail instead of reading the provider's current position.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_handoff_without_snapshot_is_an_error() {
+        let hybrid_provider = single_bounded_hybrid(
+            Arc::new(MockOffsetProvider::new(HashMap::from([(0, 10)]))),
+            create_state_backend("test_handoff_without_snapshot").await,
+        );
+
+        let err = hybrid_provider
+            .advance_to_next_phase()
+            .await
+            .expect_err("handoff must require the snapshot");
+        assert!(
+            err.to_string()
+                .contains("no unbounded offset snapshot at the handoff"),
+            "got: {err}"
+        );
+    }
+
     use streamling_state::testing::{FailCondition, FailableStateBackend};
 
     // ========================================================================
@@ -3785,10 +4903,19 @@ mod tests {
         )
         .unwrap();
 
-        let result = hybrid_provider.advance_to_next_phase().await;
+        // The snapshot's own save hits the same injected fault, so set it
+        // in memory: the handoff needs it.
+        hybrid_provider.state.write().await.unbounded_offsets =
+            Some(HashMap::from([(0, 1000), (1, 2000)]));
+
+        hybrid_provider.advance_to_next_phase().await.unwrap();
+        let err = hybrid_provider
+            .commit_phase(1)
+            .await
+            .expect_err("save_state should fail due to injected fault");
         assert!(
-            result.is_err(),
-            "save_state should fail due to injected fault"
+            err.to_string().contains("state backend error"),
+            "expected the save_state failure, got: {err}"
         );
 
         // FM6: in-memory phase advanced despite save failure
@@ -3863,6 +4990,7 @@ mod tests {
 
         // Advance through bounded to unbounded
         hybrid_provider.advance_to_next_phase().await.unwrap();
+        hybrid_provider.commit_phase(1).await.unwrap();
         let state = hybrid_provider.state.read().await;
         assert_eq!(state.current_phase, 1, "should be in unbounded phase");
         drop(state);
@@ -3955,8 +5083,9 @@ mod tests {
         )
         .unwrap();
 
-        // advance_to_next_phase should succeed because retry recovers
-        let result = hybrid_provider.advance_to_next_phase().await;
+        // The commit should succeed because retry recovers
+        hybrid_provider.advance_to_next_phase().await.unwrap();
+        let result = hybrid_provider.commit_phase(1).await;
         assert!(
             result.is_ok(),
             "should succeed after retry: {:?}",
@@ -4011,7 +5140,8 @@ mod tests {
         )
         .unwrap();
 
-        let result = hybrid_provider.advance_to_next_phase().await;
+        hybrid_provider.advance_to_next_phase().await.unwrap();
+        let result = hybrid_provider.commit_phase(1).await;
         assert!(
             result.is_err(),
             "should fail after all retry attempts exhausted"
@@ -4161,6 +5291,10 @@ mod tests {
         .unwrap();
 
         provider.load_state().await.unwrap();
+        provider
+            .snapshot_unbounded_offsets()
+            .await
+            .expect("job_mode must not call the offset provider for a snapshot");
         // Advance past the single bounded phase (0 -> 1 == bounded_sources.len()),
         // the unbounded transition. In job_mode it must skip the offset provider.
         let result = provider.advance_to_next_phase().await;
