@@ -144,16 +144,41 @@ async fn process_checkpoint_messages_with_truncation(
     }
 }
 
-/// Execute an INSERT/UPSERT for a single slice of a RecordBatch
+/// The PostgreSQL protocol sends the bind-parameter count as a 16-bit
+/// integer: one statement takes at most this many values.
+const MAX_BIND_PARAMS: usize = u16::MAX as usize;
+
+/// Zero-copy row slices of `batch` that each bind at most [`MAX_BIND_PARAMS`]
+/// values, for a statement that binds `params_per_row` values per row.
+fn bind_limited_slices(
+    batch: &RecordBatch,
+    params_per_row: usize,
+) -> impl Iterator<Item = RecordBatch> + '_ {
+    let rows_per_slice = (MAX_BIND_PARAMS / params_per_row.max(1)).max(1);
+    (0..batch.num_rows())
+        .step_by(rows_per_slice)
+        .map(move |start| batch.slice(start, rows_per_slice.min(batch.num_rows() - start)))
+}
+
+/// Execute an INSERT/UPSERT for the rows of a RecordBatch, one statement per
+/// bind-limited slice.
 async fn execute_insert_slice(
+    context: &BatchProcessorContext,
+    batch: &RecordBatch,
+    epoch_for_rows: Option<u64>,
+) -> streamling_core::error::Result<()> {
+    let params_per_row = context.column_indices.len() + usize::from(epoch_for_rows.is_some());
+    for slice in bind_limited_slices(batch, params_per_row) {
+        execute_insert_statement(context, &slice, epoch_for_rows).await?;
+    }
+    Ok(())
+}
+
+async fn execute_insert_statement(
     context: &BatchProcessorContext,
     slice: &RecordBatch,
     epoch_for_rows: Option<u64>,
 ) -> streamling_core::error::Result<()> {
-    if slice.num_rows() == 0 {
-        return Ok(());
-    }
-
     let query = PostgresQueryBuilder::build_complete_upsert_query(
         &context.schema_name,
         &context.table,
@@ -192,15 +217,22 @@ async fn execute_insert_slice(
     .await
 }
 
-/// Execute a DELETE for a single slice of a RecordBatch
+/// Execute a DELETE for the rows of a RecordBatch, one statement per
+/// bind-limited slice.
 async fn execute_delete_slice(
+    context: &BatchProcessorContext,
+    batch: &RecordBatch,
+) -> streamling_core::error::Result<()> {
+    for slice in bind_limited_slices(batch, context.primary_key_indices.len()) {
+        execute_delete_statement(context, &slice).await?;
+    }
+    Ok(())
+}
+
+async fn execute_delete_statement(
     context: &BatchProcessorContext,
     slice: &RecordBatch,
 ) -> streamling_core::error::Result<()> {
-    if slice.num_rows() == 0 {
-        return Ok(());
-    }
-
     // Same casts as the INSERT path: a text-bound key (UInt64, Decimal,
     // decimal_arb) needs `::numeric(p, s)` or Postgres rejects the statement.
     let cast_map = PostgresQueryBuilder::build_cast_map(
@@ -436,6 +468,21 @@ mod tests {
 
         assert!(result.is_ok());
         assert!(result.unwrap());
+    }
+
+    #[test]
+    fn bind_limited_slices_cover_every_row_within_the_limit() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from((0..20_000).collect::<Vec<i64>>())) as ArrayRef],
+        )
+        .unwrap();
+        let sizes: Vec<usize> = bind_limited_slices(&batch, 7)
+            .map(|slice| slice.num_rows())
+            .collect();
+        assert_eq!(sizes, vec![9_362, 9_362, 1_276]);
+        assert!(bind_limited_slices(&batch.slice(0, 0), 7).next().is_none());
     }
 
     #[tokio::test]

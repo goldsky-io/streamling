@@ -4,6 +4,7 @@
 //! Ported from crates/streamling/tests/pipeline_postgres_sink.rs
 
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::time::Duration;
 use streamling_e2e::{init_tracing, PipelineOpts, TestContext};
 
@@ -226,6 +227,90 @@ sinks:
         .await
         .expect("Failed to query count");
     assert_eq!(count, 18, "Should have 18 records after multiple batches");
+}
+
+/// A batch with more than 65,535 values (rows x columns, or rows x key
+/// columns for a DELETE) does not fit in one PostgreSQL statement, and a
+/// composite-key DELETE of thousands of rows must not exceed the Postgres
+/// stack depth limit.
+#[tokio::test]
+async fn test_large_batches_with_composite_key() {
+    init_tracing();
+
+    let ctx = TestContext::new()
+        .await
+        .expect("Failed to create test context");
+
+    let names: Vec<String> = (0..10).map(|i| format!("c{i}")).collect();
+    let fields: Vec<String> = names
+        .iter()
+        .map(|name| format!(r#"{{"name": "{name}", "type": "long"}}"#))
+        .collect();
+    ctx.kafka
+        .register_schema(&format!(
+            r#"{{"type": "record", "name": "WideRecord", "fields": [{}]}}"#,
+            fields.join(", ")
+        ))
+        .await
+        .expect("Failed to register schema");
+
+    let record = |row: i64| -> BTreeMap<String, i64> {
+        names.iter().map(|name| (name.clone(), row)).collect()
+    };
+    let inserts: Vec<_> = (0..20_000).map(record).collect();
+    let deletes: Vec<_> = (0..10_000).map(record).collect();
+    ctx.kafka
+        .produce_avro_records(&inserts)
+        .await
+        .expect("Failed to produce records");
+    ctx.kafka
+        .produce_avro_records_with_op(&deletes, "d")
+        .await
+        .expect("Failed to produce delete records");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: c0,c1,c2,c3,c4,c5,c6
+
+transforms: {{}}
+
+sinks:
+  pg_sink:
+    type: postgres
+    from: kafka_source
+    table: test_large_batches
+    schema: public
+    primary_key: c0,c1,c2,c3,c4,c5,c6
+    on_conflict: update
+    batch_size: 10000
+    batch_flush_interval: 30s
+"#,
+        topic = ctx.kafka_topic,
+    );
+
+    let status = ctx
+        .run_pipeline(&pipeline, 30_000)
+        .await
+        .expect("Streamling execution failed");
+    assert!(status.success());
+
+    let count = ctx
+        .postgres
+        .count("SELECT COUNT(*) FROM public.test_large_batches WHERE c0 >= 10000 AND c0 = c9")
+        .await
+        .expect("Failed to query count");
+    assert_eq!(count, 10_000);
+    let count = ctx
+        .postgres
+        .count("SELECT COUNT(*) FROM public.test_large_batches")
+        .await
+        .expect("Failed to query count");
+    assert_eq!(count, 10_000);
 }
 
 // ============================================================================

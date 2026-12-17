@@ -291,7 +291,6 @@ impl PostgresQueryBuilder {
             .map(|c| format!(r#""{}""#, c))
             .collect();
 
-        // Build WHERE clause conditions: (pk1, pk2, ...) IN (($1, $2, ...), ($3, $4, ...), ...)
         let mut placeholder_num = 1;
         let mut values = Vec::new();
 
@@ -307,15 +306,33 @@ impl PostgresQueryBuilder {
                     ph
                 })
                 .collect();
-            values.push(format!("({})", row_placeholders.join(", ")));
+            values.push(row_placeholders.join(", "));
         }
 
-        let pk_tuple = format!("({})", quoted_pk_columns.join(", "));
-        let values_clause = values.join(", ");
+        // A scalar IN list plans as `= ANY(...)` with an index scan.
+        if let [column] = quoted_pk_columns.as_slice() {
+            return format!(
+                r#"DELETE FROM "{schema}"."{table}" WHERE {column} IN ({})"#,
+                values.join(", ")
+            );
+        }
 
+        // A composite key joins a VALUES list, not `(pk1, pk2) IN ((..), ..)`:
+        // Postgres expands a row IN list into one nested comparison per row,
+        // and a few thousand rows exceed its stack depth limit.
+        let rows: Vec<String> = values.iter().map(|row| format!("({row})")).collect();
+        let key_match: Vec<String> = quoted_pk_columns
+            .iter()
+            .map(|c| format!(r#""_gs_target".{c} = "_gs_keys".{c}"#))
+            .collect();
+
+        // Both sides get aliases, so a table named like the keys alias
+        // cannot collide with it.
         format!(
-            r#"DELETE FROM "{}"."{}" WHERE {} IN ({})"#,
-            schema, table, pk_tuple, values_clause
+            r#"DELETE FROM "{schema}"."{table}" AS "_gs_target" USING (VALUES {}) AS "_gs_keys" ({}) WHERE {}"#,
+            rows.join(", "),
+            quoted_pk_columns.join(", "),
+            key_match.join(" AND ")
         )
     }
 }
@@ -347,7 +364,7 @@ mod tests {
         assert_eq!(
             query,
             format!(
-                r#"DELETE FROM "public"."t" WHERE ("id", "amount") IN (($1::{id_cast}, $2::{amount_cast}), ($3::{id_cast}, $4::{amount_cast}))"#
+                r#"DELETE FROM "public"."t" AS "_gs_target" USING (VALUES ($1::{id_cast}, $2::{amount_cast}), ($3::{id_cast}, $4::{amount_cast})) AS "_gs_keys" ("id", "amount") WHERE "_gs_target"."id" = "_gs_keys"."id" AND "_gs_target"."amount" = "_gs_keys"."amount""#
             )
         );
     }
@@ -361,7 +378,7 @@ mod tests {
         let pk = vec!["id".to_string()];
         let cast_map = PostgresQueryBuilder::build_cast_map(&schema, &pk, PgTypeOptions::default());
         let query = PostgresQueryBuilder::build_delete_query("public", "t", &pk, 1, &cast_map);
-        assert_eq!(query, r#"DELETE FROM "public"."t" WHERE ("id") IN (($1))"#);
+        assert_eq!(query, r#"DELETE FROM "public"."t" WHERE "id" IN ($1)"#);
     }
 
     #[test]
@@ -637,7 +654,7 @@ mod tests {
         );
         assert_eq!(
             delete,
-            r#"DELETE FROM "public"."t" WHERE ("camelCase") IN (($1))"#
+            r#"DELETE FROM "public"."t" WHERE "camelCase" IN ($1)"#
         );
     }
 
