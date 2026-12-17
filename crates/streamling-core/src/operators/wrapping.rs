@@ -2281,21 +2281,78 @@ mod tests {
             let reordered = batch.project(&[1, 0]).unwrap();
             let provider = Arc::new(IgnoresProjection(live_table(reordered)));
             let plan = scan(provider, Some(vec![1])).await;
-            assert_eq!(plan.schema().field(0).name(), "id");
+            let expected = batch.project(&[0]).unwrap();
+            assert_eq!(plan.schema().fields(), expected.schema().fields());
             let batches = run(plan).await;
-            assert_eq!(batches[0].num_columns(), 1);
-            assert_eq!(batches[0].column(0), batch.column(0));
+            assert_eq!(batches[0].schema().fields(), expected.schema().fields());
+            assert_eq!(batches[0].columns(), expected.columns());
             assert_eq!(
                 delivered(&batches),
                 vec![Some(Tokens::from([("app::blocks".to_string(), 9_000)]))]
             );
         }
 
-        #[test]
-        fn event_time_keeps_schema_order_ahead_of_synthesized_columns() {
+        /// Records the projection the wrapper pushes down.
+        #[derive(Debug)]
+        struct RecordsProjection(Arc<dyn TableProvider>, Mutex<Option<Vec<usize>>>);
+
+        #[async_trait]
+        impl TableProvider for RecordsProjection {
+            fn schema(&self) -> SchemaRef {
+                self.0.schema()
+            }
+            fn table_type(&self) -> TableType {
+                self.0.table_type()
+            }
+            async fn scan(
+                &self,
+                state: &dyn Session,
+                projection: Option<&Vec<usize>>,
+                filters: &[Expr],
+                limit: Option<usize>,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                *self.1.lock().unwrap() = projection.cloned();
+                self.0.scan(state, projection, filters, limit).await
+            }
+        }
+
+        #[tokio::test]
+        async fn event_time_keeps_schema_order_ahead_of_synthesized_columns() {
             // `[id, block_timestamp, _gs_op]`, queried as `SELECT id, _gs_op`.
-            assert_eq!(projection_with(&[0, 2], 1), Some(vec![0, 1, 2]));
-            assert_eq!(projection_with(&[0], 1), Some(vec![0, 1]));
+            let base = blocks(&[3, 9, 5]);
+            let schema = Arc::new(Schema::new(vec![
+                base.schema().field(0).clone(),
+                base.schema().field(1).clone(),
+                Field::new("_gs_op", DataType::Utf8, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                schema,
+                vec![
+                    base.column(0).clone(),
+                    base.column(1).clone(),
+                    Arc::new(datafusion::arrow::array::StringArray::from(vec![
+                        "c", "c", "u",
+                    ])),
+                ],
+            )
+            .unwrap();
+            let provider = Arc::new(RecordsProjection(
+                live_table(batch.clone()),
+                Mutex::new(None),
+            ));
+            let plan = scan(provider.clone(), Some(vec![0, 2])).await;
+            assert_eq!(*provider.1.lock().unwrap(), Some(vec![0, 1, 2]));
+
+            // Telemetry leaves the output exactly as the requested projection.
+            let expected = batch.project(&[0, 2]).unwrap();
+            assert_eq!(plan.schema().fields(), expected.schema().fields());
+            let batches = run(plan).await;
+            assert_eq!(batches[0].schema().fields(), expected.schema().fields());
+            assert_eq!(batches[0].columns(), expected.columns());
+            assert_eq!(
+                delivered(&batches),
+                vec![Some(Tokens::from([("app::blocks".to_string(), 9_000)]))]
+            );
             assert_eq!(projection_with(&[0, 1], 1), None);
         }
 
