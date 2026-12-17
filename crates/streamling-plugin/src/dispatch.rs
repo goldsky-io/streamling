@@ -417,6 +417,11 @@ impl SourcePluginDispatcher {
                 }
             };
             if let Err(e) = result {
+                // The host's only Terminate is already consumed; draining would
+                // wait for another that never comes.
+                if host_terminated.load(Ordering::SeqCst) {
+                    return Err(e);
+                }
                 return drain_discard_after_failure(
                     &self.channels,
                     &runtime,
@@ -1272,27 +1277,76 @@ mod tests {
         );
     }
 
-    /// Endless source whose checkpoint finalizer fails, recording whether the
-    /// output channel was full when it ran.
-    struct FailingFinalizerSource {
+    /// Endless source whose checkpoint finalizer (and optionally terminate)
+    /// fails, recording whether the output channel was full when a failing
+    /// hook ran.
+    struct FailingHooksSource {
         running: AtomicBool,
+        fail_terminate: bool,
         output: PluginChannel,
-        finalized_on_full_output: AtomicBool,
+        failed_on_full_output: AtomicBool,
+        failed: tokio::sync::Notify,
+    }
+
+    impl FailingHooksSource {
+        fn new(output: PluginChannel, fail_terminate: bool) -> Self {
+            Self {
+                running: AtomicBool::new(true),
+                fail_terminate,
+                output,
+                failed_on_full_output: AtomicBool::new(false),
+                failed: tokio::sync::Notify::new(),
+            }
+        }
+
+        fn fail(&self, message: &str) -> Result<(), PluginError> {
+            self.failed_on_full_output
+                .store(self.output.sender.is_full(), Ordering::SeqCst);
+            self.failed.notify_one();
+            Err(PluginError::Execution(message.to_string()))
+        }
+
+        /// Waits for a failing hook, then asserts it ran while output was
+        /// full. The host has not read output, so only the batch send's retry
+        /// callback can have run it.
+        async fn assert_failed_on_full_output(&self) {
+            tokio::time::timeout(Duration::from_secs(5), self.failed.notified())
+                .await
+                .expect("the dispatcher must run the failing hook");
+            assert!(
+                self.failed_on_full_output.load(Ordering::SeqCst),
+                "the hook must run from the full-output retry callback"
+            );
+        }
+    }
+
+    fn fill_output(channels: &PluginChannels) {
+        while channels
+            .output
+            .sender
+            .try_send(NonExhaustive::new(PluginMsg::CheckpointMarker {
+                epoch: crate::ffi::PluginCheckpointEpoch(0),
+            }))
+            .is_ok()
+        {}
     }
 
     #[async_trait]
-    impl SupportsGracefulShutdown for FailingFinalizerSource {
+    impl SupportsGracefulShutdown for FailingHooksSource {
         fn is_running(&self) -> bool {
             self.running.load(Ordering::SeqCst)
         }
         async fn terminate(&self) -> Result<(), PluginError> {
             self.running.store(false, Ordering::SeqCst);
+            if self.fail_terminate {
+                return self.fail("cleanup failed");
+            }
             Ok(())
         }
     }
 
     #[async_trait]
-    impl SourcePlugin for FailingFinalizerSource {
+    impl SourcePlugin for FailingHooksSource {
         async fn initialize(&self) -> Result<(), PluginError> {
             Ok(())
         }
@@ -1312,9 +1366,7 @@ mod tests {
             &self,
             _epoch: crate::api::CheckpointEpoch,
         ) -> Result<(), PluginError> {
-            self.finalized_on_full_output
-                .store(self.output.sender.is_full(), Ordering::SeqCst);
-            Err(PluginError::Execution("offset commit failed".to_string()))
+            self.fail("offset commit failed")
         }
     }
 
@@ -1325,14 +1377,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn source_finalizer_failure_on_full_output_is_reported() {
         let channels = make_channels();
-        while channels
-            .output
-            .sender
-            .try_send(NonExhaustive::new(PluginMsg::CheckpointMarker {
-                epoch: crate::ffi::PluginCheckpointEpoch(0),
-            }))
-            .is_ok()
-        {}
+        fill_output(&channels);
         for msg in [
             PluginMsg::Init,
             PluginMsg::CheckpointFinalizer {
@@ -1341,32 +1386,13 @@ mod tests {
         ] {
             channels.input.sender.send(NonExhaustive::new(msg)).unwrap();
         }
-        let source = Arc::new(FailingFinalizerSource {
-            running: AtomicBool::new(true),
-            output: channels.output.clone(),
-            finalized_on_full_output: AtomicBool::new(false),
-        });
+        let source = Arc::new(FailingHooksSource::new(channels.output.clone(), false));
         let plugin: Arc<dyn SourcePlugin> = source.clone();
         let dispatcher = SourcePluginDispatcher::new(channels.clone(), plugin);
         let runtime = DirectTokioProxy::new().into_async_runtime_obj();
         let running = tokio::spawn(async move { dispatcher.start(runtime).await });
 
-        // The finalizer is consumed by the full-channel retry path, before the
-        // host reads any output.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !channels.input.receiver.is_empty() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the dispatcher must consume the finalizer");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        // Output is full and the host has not read it, so only the batch
-        // send's retry callback can have run the finalizer.
-        assert!(
-            source.finalized_on_full_output.load(Ordering::SeqCst),
-            "the finalizer must run from the full-output retry callback"
-        );
+        source.assert_failed_on_full_output().await;
 
         let message = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -1398,6 +1424,31 @@ mod tests {
             .unwrap()
             .expect_err("the finalizer error must surface at exit");
         assert!(err.to_string().contains("offset commit failed"), "{err}");
+    }
+
+    /// The host sends Terminate once. If the full-output retry callback
+    /// consumes it and cleanup fails, the dispatcher must return the error
+    /// instead of draining for a second Terminate.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn source_terminate_failure_on_full_output_returns_error() {
+        let channels = make_channels();
+        fill_output(&channels);
+        for msg in [PluginMsg::Init, PluginMsg::Terminate] {
+            channels.input.sender.send(NonExhaustive::new(msg)).unwrap();
+        }
+        let source = Arc::new(FailingHooksSource::new(channels.output.clone(), true));
+        let plugin: Arc<dyn SourcePlugin> = source.clone();
+        let dispatcher = SourcePluginDispatcher::new(channels.clone(), plugin);
+        let runtime = DirectTokioProxy::new().into_async_runtime_obj();
+        let running = tokio::spawn(async move { dispatcher.start(runtime).await });
+
+        source.assert_failed_on_full_output().await;
+        let err = tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("the dispatcher must not wait for a second Terminate")
+            .unwrap()
+            .expect_err("the cleanup error must surface");
+        assert!(err.to_string().contains("cleanup failed"), "{err}");
     }
 
     #[tokio::test]
