@@ -8,6 +8,7 @@ use crate::operators::scan_sharing::{BroadcastingExec, SharedSourceHandle, Share
 use crate::session::{get_streamling_config, get_streamling_config_from_session};
 use crate::side_output::{SourceSideOutput, SupportsSideOutputs};
 use crate::telemetry::EventTimeReader;
+use crate::telemetry::delivery;
 use crate::telemetry::node_time::{BankedCount, NodeTime, OwnWork};
 use crate::telemetry::recorder::{MetricsRecorder, get_metrics_recorder};
 use crate::telemetry::startup;
@@ -257,6 +258,12 @@ impl WrappingSourceTableProvider {
         input_rows_id: Option<String>,
         suppress_backpressure: bool,
     ) -> Arc<dyn ExecutionPlan> {
+        // A bounded scan (hybrid backfill phase, table scan) is not live delivery.
+        if let Some(instrumentation) = &event_time_instrumentation
+            && inner_exec.properties().boundedness.is_unbounded()
+        {
+            delivery::register_source(reference_name, Arc::clone(&instrumentation.watermark_state));
+        }
         let below_filter = Self::wrap_below_filter(
             inner_exec,
             reference_name,
@@ -2017,6 +2024,58 @@ mod tests {
             Some("block_timestamp"),
             "telemetry must round-trip through with_exprs_and_inputs",
         );
+    }
+
+    #[test]
+    fn only_unbounded_source_scans_track_delivery_latency() {
+        use crate::telemetry::recorder::test_support;
+        use datafusion::catalog::streaming::StreamingTable;
+        use datafusion::physical_plan::streaming::PartitionStream;
+
+        #[derive(Debug)]
+        struct Live(SchemaRef);
+        impl PartitionStream for Live {
+            fn schema(&self) -> &SchemaRef {
+                &self.0
+            }
+            fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+                Box::pin(RecordBatchStreamAdapter::new(
+                    self.0.clone(),
+                    futures::stream::empty(),
+                ))
+            }
+        }
+
+        let _guard = test_support::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        test_support::init_recorder_with_sources_and_sink(
+            &["delivery_live", "delivery_backfill"],
+            "delivery_out",
+        );
+        let telemetry = telemetry_event_time_seconds("block_timestamp");
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let scan = |provider: Arc<dyn TableProvider>, name: &str| {
+            let wrapped = WrappingSourceTableProvider::new(
+                provider,
+                name.to_string(),
+                None,
+                Some(&telemetry),
+            );
+            futures::executor::block_on(wrapped.scan(&state, None, &[], None)).unwrap();
+        };
+
+        let schema = test_schema();
+        let live = StreamingTable::try_new(schema.clone(), vec![Arc::new(Live(schema.clone()))])
+            .unwrap()
+            .with_infinite_table(true);
+        scan(Arc::new(live), "delivery_live");
+        let backfill = MemTable::try_new(schema, vec![vec![test_batch()]]).unwrap();
+        scan(Arc::new(backfill), "delivery_backfill");
+
+        assert!(delivery::is_tracked("delivery_live"));
+        assert!(!delivery::is_tracked("delivery_backfill"));
     }
 
     #[test]

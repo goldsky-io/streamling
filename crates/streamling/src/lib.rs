@@ -3273,6 +3273,10 @@ impl Streamling {
         }
         process_startup.end_phase(startup::PLAN, plan_at);
 
+        // A job only backfills: its deliveries are not live delivery latency.
+        if self.app_config.job_mode {
+            streamling_core::telemetry::delivery::disable();
+        }
         // Start checkpoint coordinator only if not in dry_run mode
         if !dry_run {
             checkpoint_coordinator.start(

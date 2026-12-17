@@ -1,4 +1,5 @@
 use crate::checkpoints::channels::{SubscriberId, send, subscribe_with_id, unsubscribe};
+use crate::telemetry::delivery;
 use crate::telemetry::recorder::{
     ControlPlaneMetricsRecorder, MetricsRecorder, get_control_plane_metrics_recorder,
 };
@@ -946,6 +947,7 @@ impl CheckpointCoordinator {
                         );
 
                         let mut finalized_epoch_duration = None;
+                        let mut first_ack = false;
 
                         // Only lock for the brief state modification
                         {
@@ -960,6 +962,7 @@ impl CheckpointCoordinator {
                                             vec![("sink_id", sink_id.as_str())],
                                         );
 
+                                        first_ack = true;
                                         let acked_sinks = HashSet::from([sink_id.clone()]);
                                         let ack_count = acked_sinks.len() as u32;
                                         info!(
@@ -1000,7 +1003,7 @@ impl CheckpointCoordinator {
                                             vec![("sink_id", sink_id.as_str())],
                                         );
 
-                                        acked_sinks.insert(sink_id.clone());
+                                        first_ack = acked_sinks.insert(sink_id.clone());
                                         let ack_count = acked_sinks.len() as u32;
                                         info!(
                                             "Epoch {} ack {}/{} from '{}' (age {:?})",
@@ -1045,6 +1048,10 @@ impl CheckpointCoordinator {
                                     CheckpointMessage::Finalizer(epoch.clone()),
                                 );
                             }
+                        }
+
+                        if first_ack {
+                            delivery::record_ack(&epoch, &sink_id);
                         }
 
                         if let Some(epoch_duration) = finalized_epoch_duration {
@@ -1214,6 +1221,8 @@ impl CheckpointCoordinator {
                 };
 
                 record_in_flight_gauge(&epochs, &metrics_recorder);
+                // Before the broadcast, so every row behind a snapshot is ahead of the marker.
+                delivery::snapshot_epoch(&new_epoch);
 
                 info!("Sending checkpoint with epoch: {}", new_epoch.0);
                 match send(
@@ -1747,6 +1756,59 @@ mod tests {
         }
 
         coordinator.stop().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    #[allow(clippy::await_holding_lock)]
+    async fn test_delayed_sink_ack_records_delivery_lag_per_source() {
+        use crate::telemetry::delivery::{DELIVERY_LAG, register_source};
+        use crate::telemetry::recorder::test_support;
+        let _guard = test_support::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        test_support::init_recorder_with_sources_and_sink(
+            &["coord_fast_src", "coord_slow_src"],
+            "coord_delayed_sink",
+        );
+        let now = now_ms();
+        let watermark = |ms: u64| Arc::new(std::sync::Mutex::new(Some(ms)));
+        register_source("coord_fast_src", watermark(now - 1_000));
+        register_source("coord_slow_src", watermark(now - 60_000));
+
+        let (receiver, subscriber) = subscribe_with_id(CHECKPOINT_COORDINATOR_CHANNEL);
+        let mut coordinator = CheckpointCoordinator::with_timeout(300);
+        coordinator.start(1, vec!["coord_delayed_sink".to_string()]);
+        let epoch = tokio::task::spawn_blocking(move || {
+            loop {
+                if let CheckpointMessage::Marker { epoch, .. } = receiver
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("the producer mints an epoch every second")
+                {
+                    return epoch;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, subscriber);
+
+        let samples = |id| test_support::histogram_samples(DELIVERY_LAG, id, "coord_delayed_sink");
+        // The sink is still writing: nothing is delivered yet.
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(samples("coord_fast_src").1, 0);
+
+        send_checkpoint_ack(epoch.clone(), "coord_delayed_sink");
+        send_checkpoint_ack(epoch, "coord_delayed_sink");
+        sleep(Duration::from_millis(300)).await;
+        coordinator.stop().await;
+
+        let (fast_sum, fast_count) = samples("coord_fast_src");
+        let (slow_sum, slow_count) = samples("coord_slow_src");
+        assert_eq!((fast_count, slow_count), (1, 1));
+        // Block time to ack, including the sink's delay.
+        assert!((1_500..10_000).contains(&fast_sum), "{fast_sum}");
+        assert!((60_500..70_000).contains(&slow_sum), "{slow_sum}");
     }
 
     #[tokio::test]
