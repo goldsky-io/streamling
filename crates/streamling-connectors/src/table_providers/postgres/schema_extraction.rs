@@ -167,6 +167,52 @@ pub fn extract_value_from_array(array: &Arc<dyn Array>, index: usize) -> Result<
 
             timestamp_format::format_timestamp(timestamp_seconds, nanos)?
         }
+        DataType::Time32(unit) | DataType::Time64(unit) => {
+            use datafusion::arrow::datatypes::{
+                Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
+                Time64NanosecondType, TimeUnit,
+            };
+            let (value, units_per_second): (i64, i64) = match unit {
+                TimeUnit::Second => (
+                    array.as_primitive::<Time32SecondType>().value(index).into(),
+                    1,
+                ),
+                TimeUnit::Millisecond => (
+                    array
+                        .as_primitive::<Time32MillisecondType>()
+                        .value(index)
+                        .into(),
+                    1_000,
+                ),
+                TimeUnit::Microsecond => (
+                    array.as_primitive::<Time64MicrosecondType>().value(index),
+                    1_000_000,
+                ),
+                TimeUnit::Nanosecond => (
+                    array.as_primitive::<Time64NanosecondType>().value(index),
+                    1_000_000_000,
+                ),
+            };
+            // PostgreSQL `time` spans 00:00:00 to 24:00:00 inclusive.
+            if !(0..=86_400 * units_per_second).contains(&value) {
+                return Err(streamling_err!(
+                    "{:?} value {value} is outside 00:00:00..=24:00:00 for PostgreSQL time",
+                    array.data_type()
+                )
+                .into());
+            }
+            let seconds = value / units_per_second;
+            // PostgreSQL `time` keeps microseconds and rounds extra input digits,
+            // which turns 23:59:59.9999995 into 24:00:00. Truncate instead, like
+            // the timestamp branch does.
+            let micros = (value % units_per_second) * 1_000_000 / units_per_second;
+            format!(
+                "{:02}:{:02}:{:02}.{micros:06}",
+                seconds / 3_600,
+                seconds % 3_600 / 60,
+                seconds % 60
+            )
+        }
         // Same rendering as the bind path: the unscaled integer with the
         // decimal point inserted at `scale`. `format!("{}", unscaled)` wrote
         // `1234` for a `Decimal128(10, 2)` holding 12.34.
@@ -335,6 +381,139 @@ mod tests {
         (0..array.len())
             .map(|i| extract_value_from_array(&array, i).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn test_time_extraction_every_unit() {
+        use datafusion::arrow::array::{
+            Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+            Time64NanosecondArray,
+        };
+        let s = |v: &str| Some(v.to_string());
+
+        assert_eq!(
+            values(Arc::new(Time32SecondArray::from(vec![
+                Some(0),
+                Some(86_399),
+                None
+            ]))),
+            vec![s("00:00:00.000000"), s("23:59:59.000000"), None]
+        );
+        assert_eq!(
+            values(Arc::new(Time32MillisecondArray::from(vec![
+                Some(0),
+                Some(86_399_999),
+                None
+            ]))),
+            vec![s("00:00:00.000000"), s("23:59:59.999000"), None]
+        );
+        assert_eq!(
+            values(Arc::new(Time64MicrosecondArray::from(vec![
+                Some(0),
+                Some(86_399_999_999),
+                None
+            ]))),
+            vec![s("00:00:00.000000"), s("23:59:59.999999"), None]
+        );
+        // Sub-microsecond digits are truncated, never rounded up to 24:00:00.
+        assert_eq!(
+            values(Arc::new(Time64NanosecondArray::from(vec![
+                Some(0),
+                Some(86_399_999_999_000),
+                Some(86_399_999_999_999),
+                None
+            ]))),
+            vec![
+                s("00:00:00.000000"),
+                s("23:59:59.999999"),
+                s("23:59:59.999999"),
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn test_time_out_of_range_is_an_error() {
+        use datafusion::arrow::array::Time64NanosecondArray;
+        let array: Arc<dyn Array> = Arc::new(Time64NanosecondArray::from(vec![-1]));
+        assert!(extract_value_from_array(&array, 0).is_err());
+    }
+
+    /// PostgreSQL `time` accepts exactly one full day as `24:00:00`.
+    #[test]
+    fn test_time_full_day_is_24_00_00() {
+        use datafusion::arrow::array::{
+            Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+            Time64NanosecondArray,
+        };
+        let day = Some("24:00:00.000000".to_string());
+        assert_eq!(
+            values(Arc::new(Time32SecondArray::from(vec![86_400]))),
+            vec![day.clone()]
+        );
+        assert_eq!(
+            values(Arc::new(Time32MillisecondArray::from(vec![86_400_000]))),
+            vec![day.clone()]
+        );
+        assert_eq!(
+            values(Arc::new(Time64MicrosecondArray::from(vec![86_400_000_000]))),
+            vec![day.clone()]
+        );
+        assert_eq!(
+            values(Arc::new(Time64NanosecondArray::from(vec![
+                86_400_000_000_000
+            ]))),
+            vec![day]
+        );
+    }
+
+    /// Values outside `0..=86400 s` must fail, including ones that wrap
+    /// around a 32-bit seconds count back into the day.
+    #[test]
+    fn test_time_outside_one_day_is_an_error() {
+        use datafusion::arrow::array::{
+            Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+            Time64NanosecondArray,
+        };
+        const WRAP_S: i64 = (1 << 32) + 3_600;
+        let cases: Vec<Arc<dyn Array>> = vec![
+            Arc::new(Time32SecondArray::from(vec![
+                -1,
+                86_401,
+                i32::MAX,
+                i32::MIN,
+            ])),
+            Arc::new(Time32MillisecondArray::from(vec![
+                -1,
+                86_400_001,
+                i32::MAX,
+                i32::MIN,
+            ])),
+            Arc::new(Time64MicrosecondArray::from(vec![
+                -1,
+                86_400_000_001,
+                WRAP_S * 1_000_000,
+                i64::MAX,
+                i64::MIN,
+            ])),
+            Arc::new(Time64NanosecondArray::from(vec![
+                -1,
+                86_400_000_000_001,
+                WRAP_S * 1_000_000_000,
+                i64::MAX,
+                i64::MIN,
+            ])),
+        ];
+        for array in cases {
+            for i in 0..array.len() {
+                let got = extract_value_from_array(&array, i);
+                assert!(
+                    got.is_err(),
+                    "{:?}[{i}] should be an error, got {got:?}",
+                    array.data_type()
+                );
+            }
+        }
     }
 
     #[test]
