@@ -3926,12 +3926,16 @@ impl TableProvider for KafkaSinkTableProvider {
             self.compact_decimals,
         ));
         let metric_metadata_id = self.metric_metadata_id.clone();
-        let wrapper_data_sink = Arc::new(WrappingDataSink::new(
-            kafka_sink,
-            metric_metadata_id.clone(),
-            self.primary_key.clone().filter(|_| self.deduplicate),
-            self.telemetry.as_ref(),
-        ));
+        // Acks follow a producer flush that reported no delivery error.
+        let wrapper_data_sink = Arc::new(
+            WrappingDataSink::new(
+                kafka_sink,
+                metric_metadata_id.clone(),
+                self.primary_key.clone().filter(|_| self.deduplicate),
+                self.telemetry.as_ref(),
+            )
+            .with_delivery_tracking(true),
+        );
         Ok(Arc::new(ParallelSinkExec::new(
             input,
             wrapper_data_sink,

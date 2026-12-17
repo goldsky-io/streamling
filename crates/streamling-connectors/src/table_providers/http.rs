@@ -322,21 +322,126 @@ impl TableProvider for HttpTableProvider {
             self.source_name.clone(),
             self.metric_metadata_id.clone(),
         )?);
-        let telemetry_data_sink = WrappingDataSink::new(
-            http_sink,
-            self.metric_metadata_id.clone(),
-            None,
-            self.telemetry.as_ref(),
+        // A webhook skipping errors acks requests the destination refused.
+        let telemetry_data_sink = Arc::new(
+            WrappingDataSink::new(
+                http_sink,
+                self.metric_metadata_id.clone(),
+                None,
+                self.telemetry.as_ref(),
+            )
+            .with_delivery_tracking(!self.skip_on_error.unwrap_or(false)),
         );
-        let telemetry_data_sink = Arc::new(if self.skip_on_error.unwrap_or(false) {
-            telemetry_data_sink.without_delivery_tracking()
-        } else {
-            telemetry_data_sink
-        });
         Ok(Arc::new(ParallelSinkExec::new(
             input,
             telemetry_data_sink,
             get_reference_name_from_metric_key(&self.metric_metadata_id),
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::prelude::SessionContext;
+    use std::collections::HashMap;
+    use streamling_core::checkpoints::checkpoint_management::{
+        CheckpointEpoch, CheckpointMessage, enrich_batch_metadata_with_checkpoints,
+    };
+    use streamling_core::telemetry::delivery::{Tokens, sealed_tokens, with_tokens};
+
+    /// Writes one stamped batch carrying the marker of `epoch` through a webhook
+    /// sink built from this configuration, against a destination answering
+    /// `status`, and returns the tokens the sink's ack of `epoch` would record.
+    async fn tokens_sealed_for_ack(
+        name: &str,
+        skip_on_error: Option<bool>,
+        status: usize,
+        epoch: u64,
+    ) -> Option<Tokens> {
+        let mut server = mockito::Server::new_async().await;
+        let requests = server
+            .mock("POST", "/")
+            .with_status(status)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+
+        let mut metadata = HashMap::new();
+        enrich_batch_metadata_with_checkpoints(
+            &mut metadata,
+            &[CheckpointMessage::Marker {
+                epoch: CheckpointEpoch(epoch),
+                created_at_ms: 0,
+            }],
+        );
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("_gs_op", DataType::Utf8, false),
+            ],
+            metadata,
+        ));
+        let batch = with_tokens(
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![1i64])),
+                    Arc::new(StringArray::from(vec!["i"])),
+                ],
+            )
+            .unwrap(),
+            &Tokens::from([("app::blocks".to_string(), 1_000)]),
+        );
+        let input = MemorySourceConfig::try_new_exec(&[vec![batch]], schema.clone(), None).unwrap();
+
+        let provider = HttpTableProvider::new(
+            ExternalHttpHandlerConfig {
+                trigger_max_count: 1,
+                operator_timeout_sec: 5,
+                buffer_size: 1,
+                block_private_destinations: false,
+                allowed_private_hosts: Vec::new(),
+            },
+            server.url(),
+            None,
+            None,
+            None,
+            skip_on_error,
+            false,
+            schema,
+            None,
+            "blocks".to_string(),
+            format!("app::{name}"),
+            None,
+        );
+        let ctx = SessionContext::new();
+        let plan = provider
+            .insert_into(&ctx.state(), input, InsertOp::Append)
+            .await
+            .unwrap();
+        datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .unwrap();
+        requests.assert_async().await;
+        sealed_tokens(&CheckpointEpoch(epoch), name)
+    }
+
+    /// A webhook skipping errors acks an epoch whose request the destination
+    /// refused, so that ack records no delivery; a webhook that only acks
+    /// accepted requests records its rows' delivery.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn webhook_records_delivery_only_when_its_ack_means_accepted() {
+        assert_eq!(
+            tokens_sealed_for_ack("webhook_skipping_errors", Some(true), 400, 9_200_001).await,
+            None
+        );
+        assert_eq!(
+            tokens_sealed_for_ack("webhook_accepting", None, 200, 9_200_002).await,
+            Some(Tokens::from([("app::blocks".to_string(), 1_000)]))
+        );
     }
 }

@@ -1205,8 +1205,7 @@ pub struct WrappingDataSink {
     /// (source processing + all transforms + batch-flush behavior ahead of
     /// this point in the plan).
     event_time_instrumentation: Option<EventTimeInstrumentation>,
-    /// Whether an acked write means its rows reached the destination; see
-    /// [`Self::without_delivery_tracking`].
+    /// See [`Self::with_delivery_tracking`].
     tracks_delivery: bool,
 }
 
@@ -1222,15 +1221,23 @@ impl WrappingDataSink {
             reference_name,
             primary_key,
             event_time_instrumentation: EventTimeInstrumentation::from_telemetry(telemetry),
-            tracks_delivery: true,
+            tracks_delivery: false,
         }
     }
 
-    /// Record no delivery latency for a sink that acks writes whose rows it
-    /// dropped (a webhook skipping errors).
-    pub fn without_delivery_tracking(mut self) -> Self {
-        self.tracks_delivery = false;
+    /// Record block-to-delivery latency at this sink's acks. Pass `true` only
+    /// when the sink and its write mode guarantee that an ack means the
+    /// destination accepted every row the sink received for that epoch: no
+    /// write mode that skips, drops, or no-ops a row while still acking.
+    /// Sinks that never opt in record nothing.
+    pub fn with_delivery_tracking(mut self, acks_mean_accepted: bool) -> Self {
+        self.tracks_delivery = acks_mean_accepted;
         self
+    }
+
+    /// Whether this sink records block-to-delivery latency at its acks.
+    pub fn tracks_delivery(&self) -> bool {
+        self.tracks_delivery
     }
 
     /// The sink's `reference_name` (metric_key form `"{app}::{name}"`). The
@@ -3827,8 +3834,7 @@ mod tests {
         )
     }
 
-    /// A webhook skipping errors acks epochs whose rows it dropped, so its acks
-    /// record no delivery; a sink that writes every row it acks does.
+    /// Only a sink that opts in records delivery at its acks.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn sink_acks_record_delivery_only_when_the_ack_means_written() {
@@ -3839,13 +3845,13 @@ mod tests {
         test_support::init_recorder_with_nodes(&["delivery_written_src", "delivery_skipped_src"]);
 
         let written = delivery_samples(
-            recording_sink("delivery_written_sink"),
+            recording_sink("delivery_written_sink").with_delivery_tracking(true),
             "delivery_written_src",
             9_100_001,
         )
         .await;
         let skipped = delivery_samples(
-            recording_sink("delivery_skipped_sink").without_delivery_tracking(),
+            recording_sink("delivery_skipped_sink"),
             "delivery_skipped_src",
             9_100_002,
         )

@@ -9,7 +9,8 @@
 //! them into that epoch, and the sink's first ack of the epoch records
 //! `ack time - token` on `delivery_lag` once per source. An epoch the sink never
 //! acks records nothing, and neither does a source none of whose rows reached
-//! the sink in that epoch.
+//! the sink in that epoch. Only sinks whose ack means the destination accepted
+//! every row they received collect tokens (`WrappingDataSink::with_delivery_tracking`).
 //!
 //! Bounded scans (hybrid backfill phases, table scans) do not stamp, and job
 //! mode disables stamping for the whole process.
@@ -206,6 +207,15 @@ impl SinkDeliveries {
             sealed.pop_first();
         }
     }
+}
+
+/// The tokens `sink_id` sealed into `epoch` that its ack would record.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn sealed_tokens(epoch: &CheckpointEpoch, sink_id: &str) -> Option<Tokens> {
+    SEALED
+        .lock()
+        .get(&(epoch.clone(), sink_id.to_string()))
+        .cloned()
 }
 
 /// `(source, lag_ms)` for each source `sink_id`'s ack of `epoch` delivered.
