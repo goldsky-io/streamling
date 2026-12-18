@@ -2095,50 +2095,47 @@ impl ExecutionPlan for KafkaSourceExec {
             );
 
             let seek_at = StdInstant::now();
-            let partitions_to_seek = if kafka_topic_partition_list_to_seek.count() > 0 {
-                // One info! summary so the multi-partition case doesn't dump
-                // N info! lines on startup; per-partition targets stay at
-                // debug! since this fires once per pipeline lifetime.
-                info!(
-                    "Seeking {} partitions of topic '{}' from persisted state",
-                    kafka_topic_partition_list_to_seek.count(),
-                    topic
+            // Every assigned partition is seeked: to its persisted offset, else
+            // to `start_at`. The startup wait above consumed one message, so a
+            // partition left unseeked would skip that message.
+            let target_offset = match start_at.as_deref() {
+                Some("latest") => Offset::End,
+                _ => Offset::Beginning, // "earliest" or default
+            };
+            let mut partitions_to_seek = consumer
+                .assignment()
+                .streamling_with_context(|| format!("failed to get consumer assignment (topic: {})", topic))?;
+            partitions_to_seek
+                .set_all_offsets(target_offset)
+                .streamling_with_context(|| format!("failed to set offsets to {:?} (topic: {})", target_offset, topic))?;
+            for topic_partition in kafka_topic_partition_list_to_seek.elements() {
+                debug!(
+                    "Seeking to topic: {}, partition: {}, offset: {:?}",
+                    topic_partition.topic(),
+                    topic_partition.partition(),
+                    topic_partition.offset()
                 );
-                for topic_partition in kafka_topic_partition_list_to_seek.elements() {
-                    debug!(
-                        "Seeking to topic: {}, partition: {}, offset: {}",
+                partitions_to_seek
+                    .set_partition_offset(
                         topic_partition.topic(),
                         topic_partition.partition(),
-                        topic_partition.offset().to_raw().unwrap()
-                    );
-                }
-
+                        topic_partition.offset(),
+                    )
+                    .streamling_with_context(|| format!("failed to set the persisted offset (topic: {})", topic))?;
+            }
+            // One info! summary so the multi-partition case doesn't dump N
+            // info! lines on startup.
+            info!(
+                "Seeking {} partitions of topic '{}' from persisted state, {} to {:?}",
+                kafka_topic_partition_list_to_seek.count(),
+                topic,
+                partitions_to_seek.count() - kafka_topic_partition_list_to_seek.count(),
+                target_offset
+            );
+            if kafka_topic_partition_list_to_seek.count() > 0 {
                 // if the seek succeeds, the offsets from the state were committed
-                committed_offsets = Some(kafka_topic_partition_list_to_seek.clone());
-                kafka_topic_partition_list_to_seek
-            } else {
-                // No offsets found in the state backend, so we need to seek to the configured
-                // starting position (earliest/latest) for all assigned partitions
-                let target_offset = match start_at.as_deref() {
-                    Some("latest") => Offset::End,
-                    _ => Offset::Beginning, // "earliest" or default
-                };
-
-                debug!(
-                    "No state found, seeking all partitions to {:?}",
-                    target_offset
-                );
-
-                // Get the current assignment and set all partitions to the target offset
-                let mut assignment = consumer
-                    .assignment()
-                    .streamling_with_context(|| format!("failed to get consumer assignment (topic: {})", topic))?;
-
-                assignment
-                    .set_all_offsets(target_offset)
-                    .streamling_with_context(|| format!("failed to set offsets to {:?} (topic: {})", target_offset, topic))?;
-                assignment
-            };
+                committed_offsets = Some(kafka_topic_partition_list_to_seek);
+            }
 
             let shutdown = streamling_core::shutdown::subscribe();
             if let Err(e) = task_wait

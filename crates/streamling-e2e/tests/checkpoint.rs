@@ -1492,17 +1492,23 @@ async fn test_kafka_unseeded_partition_next_to_a_seeded_one_reads_from_earliest(
 
     let state_table = format!("unseeded_state_{}", ctx.test_id.replace("-", "_"));
     let application_id = format!("unseeded_{}", ctx.test_id);
-    ctx.postgres
-        .execute(&format!(
-            "CREATE SCHEMA IF NOT EXISTS streamling; \
-             CREATE TABLE streamling.{state_table} (namespace TEXT, key TEXT, data JSONB NOT NULL, \
-             created_at TIMESTAMPTZ DEFAULT NOW(), PRIMARY KEY(namespace, key)); \
-             INSERT INTO streamling.{state_table} (namespace, key, data) VALUES \
+    for sql in [
+        "CREATE SCHEMA IF NOT EXISTS streamling".to_string(),
+        format!(
+            "CREATE TABLE streamling.{state_table} (namespace TEXT, key TEXT, data JSONB NOT NULL, \
+             created_at TIMESTAMPTZ DEFAULT NOW(), PRIMARY KEY(namespace, key))"
+        ),
+        format!(
+            "INSERT INTO streamling.{state_table} (namespace, key, data) VALUES \
              ('{application_id}', 'kafka_source:{topic}:{seeded}', '{{\"offset\": 0, \"updated_at\": 0}}')",
             topic = topic.topic,
-        ))
-        .await
-        .expect("Failed to seed state");
+        ),
+    ] {
+        ctx.postgres
+            .execute(&sql)
+            .await
+            .expect("Failed to seed state");
+    }
 
     let pipeline = format!(
         r#"
