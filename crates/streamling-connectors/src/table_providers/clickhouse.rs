@@ -80,7 +80,7 @@ static CLICKHOUSE_ERROR_RE: Lazy<Regex> =
 
 mod query_builder;
 mod range_controller;
-use query_builder::{ClickHousePaginationConfig, ClickHouseQueryBuilder};
+use query_builder::{ClickHousePaginationConfig, ClickHouseQueryBuilder, index_bypass_eligible};
 use range_controller::RangeController;
 
 fn scalar_to_i128(value: &ScalarValue) -> Option<i128> {
@@ -374,6 +374,15 @@ fn matching_close_paren(engine_full: &str, open: usize) -> Option<usize> {
     None
 }
 
+/// The `ignore_data_skipping_indices` value for a source: the configured
+/// `prefix_like_ignored_indexes`, only when `filter` is eligible for it.
+fn ignored_indexes_for(configured: Option<&str>, filter: Option<&str>) -> Option<String> {
+    configured
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && filter.is_some_and(index_bypass_eligible))
+        .map(str::to_string)
+}
+
 #[derive(Clone, Debug)]
 pub struct ClickHouseTableProvider {
     reference_name: String,
@@ -619,7 +628,12 @@ impl ClickHouseTableProvider {
         let database_name = config.connection.database.clone();
         let page_size = config.page_size.unwrap_or(Self::DEFAULT_PAGE_SIZE);
         let sort_key_range_config = config.sort_key_range;
-        let client = ClickHouseClient::new(config.connection.clone());
+        let ignored_indexes = ignored_indexes_for(
+            config.prefix_like_ignored_indexes.as_deref(),
+            filter.as_deref(),
+        );
+        let client =
+            ClickHouseClient::new(config.connection.clone()).with_ignored_indexes(ignored_indexes);
 
         // Infer the ReplacingMergeTree version column from engine_full so the
         // scan can deduplicate by max version (keyed on the table's ORDER BY),
@@ -763,6 +777,12 @@ impl ClickHouseTableProvider {
             Some(pagination_config),
         );
         query_builder.set_is_deleted_column(inferred_is_deleted_column.clone());
+        if client.ignored_indexes.is_some() {
+            info!(
+                "[{}] filter has a single-token prefix LIKE; ignoring skipping indexes {:?}",
+                reference_name, client.ignored_indexes
+            );
+        }
         let state_store = Arc::new(ClickHouseSourceStateStore {
             reference_name: reference_name.clone(),
             state_backend,
@@ -2590,6 +2610,8 @@ pub struct ClickHouseClient {
     http_client: reqwest::Client,
     compression: ClickHouseCompression,
     compression_level: GzipCompressionLevel,
+    /// Sent as `ignore_data_skipping_indices` with every query when set.
+    ignored_indexes: Option<String>,
 }
 
 impl ClickHouseClient {
@@ -2613,7 +2635,13 @@ impl ClickHouseClient {
             http_client: SHARED_HTTP_CLIENT.clone(),
             compression,
             compression_level,
+            ignored_indexes: None,
         }
+    }
+
+    pub fn with_ignored_indexes(mut self, ignored_indexes: Option<String>) -> Self {
+        self.ignored_indexes = ignored_indexes;
+        self
     }
 
     pub async fn send_query(
@@ -2628,6 +2656,9 @@ impl ClickHouseClient {
             .header(Self::DATABASE_HEADER, &self.creds.database)
             .query(&[(Self::ARROW_STRING_AS_STRING, "1")])
             .timeout(Duration::from_secs(Self::DEFAULT_TIMEOUT_SECS));
+        if let Some(indexes) = &self.ignored_indexes {
+            request = request.query(&[("ignore_data_skipping_indices", indexes)]);
+        }
 
         request = match method {
             reqwest::Method::POST => request.body(query.to_string()),
@@ -6214,6 +6245,189 @@ mod tests {
             persisted.range_start()
         );
         coordinator.stop().await;
+    }
+
+    fn create_test_arrow_ipc_utf8(value: &str) -> Vec<u8> {
+        use arrow::array::StringArray;
+        use arrow::ipc::writer::FileWriter;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec![value]))],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut writer = FileWriter::try_new(&mut buf, &schema).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        buf
+    }
+
+    /// Builds a source through `new_source` with `prefix_like_ignored_indexes`
+    /// set to `configured` and runs it against a mock ClickHouse table `test_table`
+    /// with the single key `id = 5`. Returns every query sent, with its
+    /// `ignore_data_skipping_indices` setting.
+    async fn source_queries_with(
+        configured: Option<&str>,
+        filter: &str,
+    ) -> Vec<(String, Option<String>)> {
+        use datafusion::execution::context::SessionContext;
+        use streamling_core::checkpoints::checkpoint_management::CheckpointCoordinator;
+        use streamling_state::StateOperatorBackendFactory;
+        use streamling_state::in_memory::InMemoryStateOperatorBackendFactory;
+
+        fn param(request: &mockito::Request, name: &str) -> Option<String> {
+            reqwest::Url::parse(&format!("http://h{}", request.path_and_query()))
+                .expect("request url")
+                .query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.into_owned())
+        }
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/")
+            .match_query(mockito::Matcher::Any)
+            .match_request({
+                let seen = seen.clone();
+                move |request| {
+                    seen.lock().unwrap().push((
+                        param(request, "query").unwrap_or_default(),
+                        param(request, "ignore_data_skipping_indices"),
+                    ));
+                    true
+                }
+            })
+            .with_status(200)
+            .with_body_from_request(|request| {
+                let query = param(request, "query").unwrap_or_default();
+                if query.contains("SELECT engine_full FROM system.tables") {
+                    create_test_arrow_ipc_utf8("MergeTree")
+                } else if query.contains("SELECT sorting_key FROM system.tables") {
+                    create_test_arrow_ipc_utf8("id")
+                } else {
+                    create_test_arrow_ipc_bytes(&[5])
+                }
+            })
+            .create_async()
+            .await;
+
+        let config = ClickHouseSourceConfig {
+            connection: ClickHouseConfig {
+                url: server.url(),
+                database: "test_db".to_string(),
+                user: "default".to_string(),
+                password: "".to_string(),
+                compression: ClickHouseCompression::None,
+                compression_level: GzipCompressionLevel::default(),
+                columns: None,
+            },
+            page_size: Some(1000),
+            // unset, so the scan runs the up-front count probe
+            sort_key_range: None,
+            prefix_like_ignored_indexes: configured.map(str::to_string),
+        };
+        let provider = tokio::task::block_in_place(|| {
+            ClickHouseTableProvider::new_source(
+                "ignored_indexes_source".to_string(),
+                "ignored_indexes_metric".to_string(),
+                "test_table",
+                config,
+                None,
+                Some(filter.to_string()),
+                None,
+                InMemoryStateOperatorBackendFactory::new()
+                    .expect("in-memory state backend factory")
+                    .create::<ClickHouseSourceSplit>("ignored_indexes_ns"),
+                16,
+                1000,
+            )
+        })
+        .expect("new_source should succeed");
+
+        let mut coordinator = CheckpointCoordinator::with_timeout(300);
+        coordinator.start(3600, vec!["ignored_indexes_sink".to_string()]);
+        let plan = provider
+            .with_checkpoint_control(coordinator.control())
+            .scan(&SessionContext::new().state(), None, &[], None)
+            .await
+            .expect("scan should succeed");
+        let mut stream = plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute should succeed");
+        // The scan stalls on the terminal epoch's ack once every query has run.
+        while let Ok(Some(batch)) =
+            tokio::time::timeout(Duration::from_millis(500), stream.next()).await
+        {
+            batch.expect("batch");
+        }
+        drop(stream);
+        coordinator.stop().await;
+        let queries = std::mem::take(&mut *seen.lock().unwrap());
+        assert!(
+            queries
+                .iter()
+                .any(|(q, _)| q.starts_with("SELECT count() FROM test_table WHERE")),
+            "no count probe: {queries:?}"
+        );
+        assert!(
+            queries
+                .iter()
+                .any(|(q, _)| q.starts_with("WITH t AS") && q.contains(filter)),
+            "no page query: {queries:?}"
+        );
+        queries
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn configured_ignored_indexes_reach_every_query_of_an_eligible_source() {
+        let queries = source_queries_with(Some("topics_text_idx"), "topics LIKE 'abc%'").await;
+        assert!(
+            queries
+                .iter()
+                .all(|(_, ignored)| ignored.as_deref() == Some("topics_text_idx")),
+            "{queries:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn queries_carry_no_ignored_indexes_unless_configured_and_eligible() {
+        for (configured, filter) in [
+            (None, "topics LIKE 'abc%'"),
+            (
+                Some("topics_text_idx"),
+                "topics LIKE 'abc%' AND hasPhrase(topics, 'abc def')",
+            ),
+            (Some("topics_text_idx"), "topics LIKE 'abc%' || 'x'"),
+        ] {
+            let queries = source_queries_with(configured, filter).await;
+            assert!(
+                queries.iter().all(|(_, ignored)| ignored.is_none()),
+                "{filter}: {queries:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ignored_indexes_apply_only_to_eligible_filters() {
+        let eligible = Some("block_number > 1 AND topics LIKE '0xab%'");
+        assert_eq!(
+            ignored_indexes_for(Some(" topics_text_idx "), eligible).as_deref(),
+            Some("topics_text_idx")
+        );
+        assert_eq!(ignored_indexes_for(None, eligible), None);
+        assert_eq!(ignored_indexes_for(Some(" "), eligible), None);
+        for filter in [
+            None,
+            Some("block_number > 1"),
+            Some("topics LIKE '0xab%' AND hasPhrase(topics, 'ab cd')"),
+        ] {
+            assert_eq!(ignored_indexes_for(Some("topics_text_idx"), filter), None);
+        }
     }
 
     #[tokio::test]
