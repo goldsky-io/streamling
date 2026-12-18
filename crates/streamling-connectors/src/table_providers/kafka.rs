@@ -422,6 +422,30 @@ impl TopicPartition {
     }
 }
 
+/// Where each assigned partition starts: its persisted offset, else
+/// `start_at`. Every partition is listed: the startup wait consumes one
+/// message to get the assignment, and only a seek rewinds it.
+///
+/// The persisted state is the only source of truth. A broker-committed group
+/// offset is ignored: the group name is stable across pipelines of one name,
+/// and the state is cleared with the pipeline while the group is not.
+fn startup_seek_list(
+    assignment: &KafkaTopicPartitionList,
+    persisted: &KafkaTopicPartitionList,
+    start_at: Option<&str>,
+) -> rdkafka::error::KafkaResult<KafkaTopicPartitionList> {
+    let unseeded = match start_at {
+        Some("latest") => Offset::End,
+        _ => Offset::Beginning, // "earliest" or default
+    };
+    let mut list = assignment.clone();
+    list.set_all_offsets(unseeded)?;
+    for tp in persisted.elements() {
+        list.set_partition_offset(tp.topic(), tp.partition(), tp.offset())?;
+    }
+    Ok(list)
+}
+
 fn partition_state_key(reference_name: &str, topic: &str, partition: i32) -> String {
     format!("{}:{}:{}", reference_name, topic, partition)
 }
@@ -2083,6 +2107,7 @@ impl ExecutionPlan for KafkaSourceExec {
                 assignment_wait,
                 &metric_metadata_id,
             );
+            let assignment_at_startup = kafka_topic_partition_list.clone();
             let kafka_topic_partition_list_to_seek = Self::find_offsets_in_state_backend(
                 state_backend.clone(),
                 reference_name.clone(),
@@ -2095,50 +2120,33 @@ impl ExecutionPlan for KafkaSourceExec {
             );
 
             let seek_at = StdInstant::now();
-            let partitions_to_seek = if kafka_topic_partition_list_to_seek.count() > 0 {
-                // One info! summary so the multi-partition case doesn't dump
-                // N info! lines on startup; per-partition targets stay at
-                // debug! since this fires once per pipeline lifetime.
-                info!(
-                    "Seeking {} partitions of topic '{}' from persisted state",
-                    kafka_topic_partition_list_to_seek.count(),
-                    topic
-                );
-                for topic_partition in kafka_topic_partition_list_to_seek.elements() {
-                    debug!(
-                        "Seeking to topic: {}, partition: {}, offset: {}",
-                        topic_partition.topic(),
-                        topic_partition.partition(),
-                        topic_partition.offset().to_raw().unwrap()
-                    );
-                }
-
-                // if the seek succeeds, the offsets from the state were committed
-                committed_offsets = Some(kafka_topic_partition_list_to_seek.clone());
-                kafka_topic_partition_list_to_seek
-            } else {
-                // No offsets found in the state backend, so we need to seek to the configured
-                // starting position (earliest/latest) for all assigned partitions
-                let target_offset = match start_at.as_deref() {
-                    Some("latest") => Offset::End,
-                    _ => Offset::Beginning, // "earliest" or default
-                };
-
+            let partitions_to_seek = startup_seek_list(
+                &assignment_at_startup,
+                &kafka_topic_partition_list_to_seek,
+                start_at.as_deref(),
+            )
+            .streamling_with_context(|| format!("failed to build the startup seek list (topic: {})", topic))?;
+            for topic_partition in partitions_to_seek.elements() {
                 debug!(
-                    "No state found, seeking all partitions to {:?}",
-                    target_offset
+                    "Seeking to topic: {}, partition: {}, offset: {:?}",
+                    topic_partition.topic(),
+                    topic_partition.partition(),
+                    topic_partition.offset()
                 );
-
-                // Get the current assignment and set all partitions to the target offset
-                let mut assignment = consumer
-                    .assignment()
-                    .streamling_with_context(|| format!("failed to get consumer assignment (topic: {})", topic))?;
-
-                assignment
-                    .set_all_offsets(target_offset)
-                    .streamling_with_context(|| format!("failed to set offsets to {:?} (topic: {})", target_offset, topic))?;
-                assignment
-            };
+            }
+            // One info! summary so the multi-partition case doesn't dump N
+            // info! lines on startup.
+            info!(
+                "Seeking {} partitions of topic '{}' from persisted state, {} to start_at {:?}",
+                kafka_topic_partition_list_to_seek.count(),
+                topic,
+                partitions_to_seek.count() - kafka_topic_partition_list_to_seek.count(),
+                start_at
+            );
+            if kafka_topic_partition_list_to_seek.count() > 0 {
+                // if the seek succeeds, the offsets from the state were committed
+                committed_offsets = Some(kafka_topic_partition_list_to_seek);
+            }
 
             let shutdown = streamling_core::shutdown::subscribe();
             if let Err(e) = task_wait
@@ -3942,6 +3950,55 @@ impl TableProvider for KafkaSinkTableProvider {
 
 #[cfg(test)]
 mod tests {
+    fn offsets(list: &KafkaTopicPartitionList) -> Vec<(i32, Offset)> {
+        let mut out: Vec<(i32, Offset)> = list
+            .elements()
+            .iter()
+            .map(|tp| (tp.partition(), tp.offset()))
+            .collect();
+        out.sort_by_key(|(p, _)| *p);
+        out
+    }
+
+    fn assignment(partitions: &[i32]) -> KafkaTopicPartitionList {
+        let mut list = KafkaTopicPartitionList::new();
+        for p in partitions {
+            list.add_partition("t", *p);
+        }
+        list
+    }
+
+    #[test]
+    fn startup_seek_list_covers_every_assigned_partition() {
+        let mut persisted = KafkaTopicPartitionList::new();
+        persisted
+            .add_partition_offset("t", 1, Offset::Offset(42))
+            .unwrap();
+        for (start_at, unseeded) in [
+            (None, Offset::Beginning),
+            (Some("earliest"), Offset::Beginning),
+            (Some("latest"), Offset::End),
+        ] {
+            let list = startup_seek_list(&assignment(&[0, 1, 2]), &persisted, start_at).unwrap();
+            assert_eq!(
+                offsets(&list),
+                [(0, unseeded), (1, Offset::Offset(42)), (2, unseeded)],
+                "start_at {start_at:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_seek_list_without_state_starts_every_partition_at_start_at() {
+        let list = startup_seek_list(
+            &assignment(&[0, 1]),
+            &KafkaTopicPartitionList::new(),
+            Some("latest"),
+        )
+        .unwrap();
+        assert_eq!(offsets(&list), [(0, Offset::End), (1, Offset::End)]);
+    }
+
     #[test]
     fn avro_schemas_differ_sees_a_logical_type() {
         // `Schema::eq` is Parsing-Canonical-Form equality and ignores
