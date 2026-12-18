@@ -2554,7 +2554,20 @@ impl Streamling {
                         postgres.update_where.as_ref(),
                         postgres.conditional_upsert_column.as_deref(),
                         &source_schema,
-                    );
+                        &reference_name,
+                    )?;
+                    if let Some(column) = &postgres.conditional_upsert_column {
+                        info!(
+                            "postgres sink '{}': conditional_upsert_column '{}' {}",
+                            reference_name,
+                            column,
+                            if dedup_version_column.is_some() {
+                                "applies"
+                            } else {
+                                "is not in the sink input and has no effect"
+                            }
+                        );
+                    }
 
                     let pk_metadata_opt = pk_registry.track_primary_key_for_transform_or_sink(
                         primary_key_opt,

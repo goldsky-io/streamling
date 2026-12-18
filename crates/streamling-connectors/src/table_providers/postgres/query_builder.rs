@@ -43,22 +43,32 @@ pub fn validate_update_where(
 /// `conditional_upsert_column` is applied: a column the input has becomes a
 /// `>=` condition (unless `update_where` already names it) and the version
 /// that deduplication keeps the highest of. A column the input lacks changes
-/// nothing.
+/// nothing. The column must be an integer: deduplication compares the values
+/// after the Postgres projection, which turns wide numbers into text.
 pub fn apply_conditional_upsert_column(
     update_where: Option<&BTreeMap<String, String>>,
     conditional_upsert_column: Option<&str>,
     schema: &SchemaRef,
-) -> (Option<BTreeMap<String, String>>, Option<String>) {
-    match conditional_upsert_column.filter(|column| schema.index_of(column).is_ok()) {
-        Some(column) => {
-            let mut conditions = update_where.cloned().unwrap_or_default();
-            conditions
-                .entry(column.to_string())
-                .or_insert_with(|| ">=".to_string());
-            (Some(conditions), Some(column.to_string()))
-        }
-        None => (update_where.cloned(), None),
+    sink_name: &str,
+) -> Result<(Option<BTreeMap<String, String>>, Option<String>)> {
+    let Some(field) =
+        conditional_upsert_column.and_then(|column| schema.field_with_name(column).ok())
+    else {
+        return Ok((update_where.cloned(), None));
+    };
+    if !field.data_type().is_integer() {
+        streamling_user_bail!(
+            "conditional_upsert_column validation failed for sink '{}': column '{}' is {}, not an integer",
+            sink_name,
+            field.name(),
+            field.data_type()
+        );
     }
+    let mut conditions = update_where.cloned().unwrap_or_default();
+    conditions
+        .entry(field.name().clone())
+        .or_insert_with(|| ">=".to_string());
+    Ok((Some(conditions), Some(field.name().clone())))
 }
 
 /// Build INSERT ... ON CONFLICT UPDATE SQL query
@@ -1117,6 +1127,37 @@ mod tests {
 
         assert!(query.contains("DO NOTHING"));
         assert!(!query.contains("WHERE"));
+    }
+
+    #[test]
+    fn conditional_upsert_column_applies_only_to_an_integer_column_present() {
+        use arrow_schema::Schema;
+        use std::sync::Arc;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("vid", DataType::Int64, false),
+            Field::new("amount", DataType::Utf8, false),
+        ]));
+        let user = BTreeMap::from([("vid".to_string(), ">".to_string())]);
+
+        let (conditions, version) =
+            apply_conditional_upsert_column(None, Some("vid"), &schema, "s").unwrap();
+        assert_eq!(
+            conditions,
+            Some(BTreeMap::from([("vid".to_string(), ">=".to_string())]))
+        );
+        assert_eq!(version.as_deref(), Some("vid"));
+
+        let (conditions, _) =
+            apply_conditional_upsert_column(Some(&user), Some("vid"), &schema, "s").unwrap();
+        assert_eq!(conditions, Some(user.clone()));
+
+        let (conditions, version) =
+            apply_conditional_upsert_column(Some(&user), Some("block"), &schema, "s").unwrap();
+        assert_eq!((conditions, version), (Some(user), None));
+
+        assert!(apply_conditional_upsert_column(None, Some("amount"), &schema, "s").is_err());
     }
 
     #[test]
