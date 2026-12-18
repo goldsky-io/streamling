@@ -661,6 +661,12 @@ The PostgreSQL sink allows writing data to PostgreSQL tables. It create sink tab
 When a `primary_key` is set, each batch is collapsed to the latest row per key before writing; set `deduplicate: false`
 to disable that (see `Batch Deduplication` below).
 
+`conditional_upsert_column: <integer column>` (Mirror's `conditionalUpsertColumn`, e.g. `vid`): when the sink input
+has the column, each batch keeps the row with its highest value per key instead of the latest row (ties go to the later
+row, deletes included), an upsert changes a stored row only when the value is not lower, and a delete removes a stored row
+only when its value is not higher. When the input lacks the
+column, the option has no effect.
+
 Sample configuration:
 
 ```yaml
