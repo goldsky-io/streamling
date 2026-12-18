@@ -171,23 +171,26 @@ impl TableProvider for PostgresSinkTableProvider {
         let adjusted_input =
             build_projection_for_postgres(state, input.clone(), &input_schema, self.type_options)?;
 
-        let postgres_sink = Arc::new(PostgresSinkExec::new(
-            self.config.clone(),
-            adjusted_input.schema(), // Transformed schema
-            input_schema.clone(),    // Original schema for type detection
-            self.schema_name.clone(),
-            self.table.clone(),
-            self.num_records_before_stop,
-            self.primary_key.clone(),
-            self.metric_metadata_id.clone(),
-            self.on_conflict.clone(),
-            self.update_where.clone(),
-            self.append_only_mode,
-            self.checkpoint_truncation,
-            self.type_options,
-            self.reference_name.clone(),
-            self.parallelism,
-        ));
+        let postgres_sink = Arc::new(
+            PostgresSinkExec::new(
+                self.config.clone(),
+                adjusted_input.schema(), // Transformed schema
+                input_schema.clone(),    // Original schema for type detection
+                self.schema_name.clone(),
+                self.table.clone(),
+                self.num_records_before_stop,
+                self.primary_key.clone(),
+                self.metric_metadata_id.clone(),
+                self.on_conflict.clone(),
+                self.update_where.clone(),
+                self.append_only_mode,
+                self.checkpoint_truncation,
+                self.type_options,
+                self.reference_name.clone(),
+                self.parallelism,
+            )
+            .with_version_column(self.dedup_version_column.clone()),
+        );
 
         let wrapper_sink = Arc::new(
             WrappingDataSink::new(
@@ -225,6 +228,7 @@ pub struct PostgresSinkExec {
     metric_metadata_id: String,
     on_conflict: String,
     update_where: Option<BTreeMap<String, String>>,
+    version_column: Option<String>,
     append_only_mode: bool,
     checkpoint_truncation: bool,
     type_options: PgTypeOptions,
@@ -270,6 +274,7 @@ impl PostgresSinkExec {
             metric_metadata_id,
             on_conflict,
             update_where,
+            version_column: None,
             append_only_mode,
             checkpoint_truncation,
             type_options,
@@ -277,6 +282,12 @@ impl PostgresSinkExec {
             records_processed: Arc::new(Mutex::new(0u64)),
             connection: tokio::sync::OnceCell::new(),
         }
+    }
+
+    /// The sink's `conditional_upsert_column`, which guards deletes.
+    pub fn with_version_column(mut self, version_column: Option<String>) -> Self {
+        self.version_column = version_column;
+        self
     }
 }
 
@@ -384,6 +395,12 @@ impl DataSink for PostgresSinkExec {
             original_schema: self.original_schema.clone(),
             on_conflict: self.on_conflict.clone(),
             update_where: self.update_where.clone(),
+            version_column: self.version_column.as_ref().and_then(|name| {
+                self.schema
+                    .index_of(name)
+                    .ok()
+                    .map(|index| (name.clone(), index))
+            }),
             append_only_mode: self.append_only_mode,
             checkpoint_truncation: self.checkpoint_truncation,
             type_options: self.type_options,

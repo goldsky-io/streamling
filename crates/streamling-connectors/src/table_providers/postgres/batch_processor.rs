@@ -64,6 +64,9 @@ pub struct BatchProcessorContext {
     pub original_schema: SchemaRef,
     pub on_conflict: String,
     pub update_where: Option<BTreeMap<String, String>>,
+    /// `conditional_upsert_column` and its index in the batch: a delete
+    /// removes only a stored row whose version is not newer.
+    pub version_column: Option<(String, usize)>,
     pub append_only_mode: bool,
     pub checkpoint_truncation: bool,
     /// The sink's `compact_decimals` and `native_arrays` options, which
@@ -223,7 +226,9 @@ async fn execute_delete_slice(
     context: &BatchProcessorContext,
     batch: &RecordBatch,
 ) -> streamling_core::error::Result<()> {
-    for slice in bind_limited_slices(batch, context.primary_key_indices.len()) {
+    let params_per_row =
+        context.primary_key_indices.len() + usize::from(context.version_column.is_some());
+    for slice in bind_limited_slices(batch, params_per_row) {
         execute_delete_statement(context, &slice).await?;
     }
     Ok(())
@@ -246,7 +251,17 @@ async fn execute_delete_statement(
         &context.primary_key_columns,
         slice.num_rows(),
         &cast_map,
+        context
+            .version_column
+            .as_ref()
+            .map(|(name, _)| name.as_str()),
     );
+    let bound_indices: Vec<usize> = context
+        .primary_key_indices
+        .iter()
+        .copied()
+        .chain(context.version_column.as_ref().map(|(_, index)| *index))
+        .collect();
 
     let columns: Vec<_> = (0..slice.num_columns())
         .map(|i| slice.column(i).clone())
@@ -262,7 +277,7 @@ async fn execute_delete_statement(
         &context.pool,
         &query,
         &columns,
-        &context.primary_key_indices,
+        &bound_indices,
         slice.num_rows(),
         &sink_ctx,
         context.client_statement_timeout,
@@ -453,6 +468,7 @@ mod tests {
             original_schema: schema.clone(),
             on_conflict: "update".to_string(),
             update_where: None,
+            version_column: None,
             append_only_mode: false,
             checkpoint_truncation: false,
             type_options: PgTypeOptions::default(),
@@ -510,6 +526,7 @@ mod tests {
             original_schema: schema,
             on_conflict: "update".to_string(),
             update_where: None,
+            version_column: None,
             append_only_mode: false,
             checkpoint_truncation: false,
             type_options: PgTypeOptions::default(),

@@ -45,12 +45,15 @@ pub fn validate_update_where(
 /// that deduplication keeps the highest of. A column the input lacks changes
 /// nothing. The column must be an integer: deduplication compares the values
 /// after the Postgres projection, which turns wide numbers into text.
+/// The `update_where` and the dedup version column of a sink.
+pub type ConditionalUpsert = (Option<BTreeMap<String, String>>, Option<String>);
+
 pub fn apply_conditional_upsert_column(
     update_where: Option<&BTreeMap<String, String>>,
     conditional_upsert_column: Option<&str>,
     schema: &SchemaRef,
     sink_name: &str,
-) -> Result<(Option<BTreeMap<String, String>>, Option<String>)> {
+) -> Result<ConditionalUpsert> {
     let Some(field) =
         conditional_upsert_column.and_then(|column| schema.field_with_name(column).ok())
     else {
@@ -311,6 +314,7 @@ impl PostgresQueryBuilder {
         primary_key_columns: &[String],
         num_rows: usize,
         cast_map: &std::collections::HashMap<String, Option<String>>,
+        version_column: Option<&str>,
     ) -> String {
         if primary_key_columns.is_empty() {
             // Without primary key, we can't safely delete - this shouldn't happen
@@ -322,15 +326,21 @@ impl PostgresQueryBuilder {
             .iter()
             .map(|c| format!(r#""{}""#, c))
             .collect();
+        // The version is bound after the keys, in the order the caller binds.
+        let bound_columns: Vec<&str> = primary_key_columns
+            .iter()
+            .map(String::as_str)
+            .chain(version_column)
+            .collect();
 
         let mut placeholder_num = 1;
         let mut values = Vec::new();
 
         for _ in 0..num_rows {
-            let row_placeholders: Vec<String> = primary_key_columns
+            let row_placeholders: Vec<String> = bound_columns
                 .iter()
                 .map(|column| {
-                    let ph = match cast_map.get(column).and_then(|cast| cast.as_deref()) {
+                    let ph = match cast_map.get(*column).and_then(|cast| cast.as_deref()) {
                         Some(cast_type) => format!("${}::{}", placeholder_num, cast_type),
                         None => format!("${}", placeholder_num),
                     };
@@ -342,7 +352,7 @@ impl PostgresQueryBuilder {
         }
 
         // A scalar IN list plans as `= ANY(...)` with an index scan.
-        if let [column] = quoted_pk_columns.as_slice() {
+        if let ([column], None) = (quoted_pk_columns.as_slice(), version_column) {
             return format!(
                 r#"DELETE FROM "{schema}"."{table}" WHERE {column} IN ({})"#,
                 values.join(", ")
@@ -353,17 +363,24 @@ impl PostgresQueryBuilder {
         // Postgres expands a row IN list into one nested comparison per row,
         // and a few thousand rows exceed its stack depth limit.
         let rows: Vec<String> = values.iter().map(|row| format!("({row})")).collect();
-        let key_match: Vec<String> = quoted_pk_columns
+        let mut key_match: Vec<String> = quoted_pk_columns
             .iter()
             .map(|c| format!(r#""_gs_target".{c} = "_gs_keys".{c}"#))
             .collect();
+        let mut alias_columns = quoted_pk_columns;
+        // A delete removes only a stored version that is not newer than its own.
+        if let Some(version) = version_column {
+            let version = format!(r#""{version}""#);
+            key_match.push(format!(r#""_gs_target".{version} <= "_gs_keys".{version}"#));
+            alias_columns.push(version);
+        }
 
         // Both sides get aliases, so a table named like the keys alias
         // cannot collide with it.
         format!(
             r#"DELETE FROM "{schema}"."{table}" AS "_gs_target" USING (VALUES {}) AS "_gs_keys" ({}) WHERE {}"#,
             rows.join(", "),
-            quoted_pk_columns.join(", "),
+            alias_columns.join(", "),
             key_match.join(" AND ")
         )
     }
@@ -392,7 +409,8 @@ mod tests {
         let amount_cast = cast_map["amount"]
             .clone()
             .expect("Decimal128 binds as text");
-        let query = PostgresQueryBuilder::build_delete_query("public", "t", &pk, 2, &cast_map);
+        let query =
+            PostgresQueryBuilder::build_delete_query("public", "t", &pk, 2, &cast_map, None);
         assert_eq!(
             query,
             format!(
@@ -409,8 +427,26 @@ mod tests {
             Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let pk = vec!["id".to_string()];
         let cast_map = PostgresQueryBuilder::build_cast_map(&schema, &pk, PgTypeOptions::default());
-        let query = PostgresQueryBuilder::build_delete_query("public", "t", &pk, 1, &cast_map);
+        let query =
+            PostgresQueryBuilder::build_delete_query("public", "t", &pk, 1, &cast_map, None);
         assert_eq!(query, r#"DELETE FROM "public"."t" WHERE "id" IN ($1)"#);
+    }
+
+    #[test]
+    fn test_build_delete_query_with_version_column_keeps_newer_rows() {
+        let pk = vec!["id".to_string()];
+        let query = PostgresQueryBuilder::build_delete_query(
+            "public",
+            "t",
+            &pk,
+            2,
+            &std::collections::HashMap::new(),
+            Some("vid"),
+        );
+        assert_eq!(
+            query,
+            r#"DELETE FROM "public"."t" AS "_gs_target" USING (VALUES ($1, $2), ($3, $4)) AS "_gs_keys" ("id", "vid") WHERE "_gs_target"."id" = "_gs_keys"."id" AND "_gs_target"."vid" <= "_gs_keys"."vid""#
+        );
     }
 
     #[test]
@@ -683,6 +719,7 @@ mod tests {
             &pk,
             1,
             &std::collections::HashMap::new(),
+            None,
         );
         assert_eq!(
             delete,
