@@ -23,14 +23,24 @@ use tracing::{debug, warn};
 #[derive(StableAbi, Clone)]
 pub struct PluginOptions(RHashMap<RString, RString>);
 
-// Option values are opaque and may be credentials, so only the names are printed.
+// Option values are opaque and may be credentials, so only loggable ones are printed.
 impl fmt::Debug for PluginOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut names: Vec<&str> = self.0.keys().map(RString::as_str).collect();
-        names.sort_unstable();
-        f.debug_map()
-            .entries(names.into_iter().map(|name| (name, "[REDACTED]")))
-            .finish()
+        let mut options: Vec<(&str, &str)> = self
+            .0
+            .iter()
+            .map(|t| {
+                let name = t.0.as_str();
+                let value = if streamling_config::is_loggable_plugin_option(name) {
+                    t.1.as_str()
+                } else {
+                    "[REDACTED]"
+                };
+                (name, value)
+            })
+            .collect();
+        options.sort_unstable();
+        f.debug_map().entries(options).finish()
     }
 }
 
@@ -578,11 +588,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plugin_options_debug_shows_names_but_not_values() {
-        let options = PluginOptions::new(HashMap::from([(
-            "connection_string".to_string(),
-            "postgres://admin:hunter2@db/data".to_string(),
-        )]));
+    fn plugin_options_debug_shows_loggable_values_only() {
+        let options = PluginOptions::new(HashMap::from([
+            (
+                "connection_string".to_string(),
+                "postgres://admin:hunter2@db/data".to_string(),
+            ),
+            ("start_block".to_string(), "300000000".to_string()),
+        ]));
 
         let logged = format!("{options:?}");
 
@@ -591,5 +604,9 @@ mod tests {
             "name missing: {logged}"
         );
         assert!(!logged.contains("hunter2"), "value leaked: {logged}");
+        assert!(
+            logged.contains(r#""start_block": "300000000""#),
+            "loggable value missing: {logged}"
+        );
     }
 }
