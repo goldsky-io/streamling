@@ -1544,7 +1544,10 @@ sinks:
                 .record_limit(RECORDS as u64)
                 .env("STREAMLING__APPLICATION_ID", &application_id)
                 .env("STREAMLING__STATE_BACKEND__BACKEND_TYPE", "Postgres")
-                .env("STREAMLING__STATE_BACKEND__POSTGRES__HOST", &ctx.postgres.host)
+                .env(
+                    "STREAMLING__STATE_BACKEND__POSTGRES__HOST",
+                    &ctx.postgres.host,
+                )
                 .env(
                     "STREAMLING__STATE_BACKEND__POSTGRES__PORT",
                     ctx.postgres.port.to_string(),
