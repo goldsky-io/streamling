@@ -391,6 +391,87 @@ sinks:
     assert_eq!(count, 100);
 }
 
+/// A stored row is not replaced by an older version that arrives in a later flush.
+#[tokio::test]
+async fn test_conditional_upsert_column_keeps_a_newer_stored_row() {
+    init_tracing();
+
+    let ctx = TestContext::new()
+        .await
+        .expect("Failed to create test context");
+
+    ctx.kafka
+        .register_schema(
+            r#"{"type": "record", "name": "Versioned", "fields": [
+                {"name": "id", "type": "long"},
+                {"name": "vid", "type": "long"},
+                {"name": "value", "type": "long"}
+            ]}"#,
+        )
+        .await
+        .expect("Failed to register schema");
+
+    for sql in [
+        "CREATE TABLE public.test_conditional_upsert_stored (id BIGINT PRIMARY KEY, vid BIGINT, value BIGINT)",
+        "INSERT INTO public.test_conditional_upsert_stored SELECT g, 2, 2 FROM generate_series(0, 99) g",
+    ] {
+        ctx.postgres
+            .execute(sql)
+            .await
+            .expect("Failed to seed the table");
+    }
+
+    let older: Vec<_> = (0..100i64)
+        .map(|id| {
+            BTreeMap::from([
+                ("id".to_string(), id),
+                ("vid".to_string(), 1),
+                ("value".to_string(), 1),
+            ])
+        })
+        .collect();
+    ctx.kafka
+        .produce_avro_records_with_op(&older, "u")
+        .await
+        .expect("Failed to produce records");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  pg_sink:
+    type: postgres
+    from: kafka_source
+    table: test_conditional_upsert_stored
+    schema: public
+    primary_key: id
+    conditional_upsert_column: vid
+"#,
+        topic = ctx.kafka_topic,
+    );
+
+    let status = ctx
+        .run_pipeline(&pipeline, 100)
+        .await
+        .expect("Streamling execution failed");
+    assert!(status.success());
+
+    let count = ctx
+        .postgres
+        .count("SELECT COUNT(*) FROM public.test_conditional_upsert_stored WHERE vid = 2 AND value = 2")
+        .await
+        .expect("Failed to query count");
+    assert_eq!(count, 100);
+}
+
 /// A sink input without the column writes as if the option were not set.
 #[tokio::test]
 async fn test_conditional_upsert_column_absent_from_the_input_is_ignored() {
