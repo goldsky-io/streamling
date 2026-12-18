@@ -655,18 +655,16 @@ pub struct RepartitionExtensionPlanner {}
 impl ExtensionPlanner for RepartitionExtensionPlanner {
     async fn plan_extension(
         &self,
-        planner: &dyn PhysicalPlanner,
+        _planner: &dyn PhysicalPlanner,
         node: &dyn UserDefinedLogicalNode,
         _logical_inputs: &[&LogicalPlan],
-        _physical_inputs: &[Arc<dyn ExecutionPlan>],
+        physical_inputs: &[Arc<dyn ExecutionPlan>],
         session_state: &SessionState,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         let Some(repartition_node) = node.as_any().downcast_ref::<RepartitionNode>() else {
             return Ok(None);
         };
-        let input = planner
-            .create_physical_plan(&repartition_node.input, session_state)
-            .await?;
+        let input = crate::operators::planner::planned_input(physical_inputs, session_state)?;
         let buffer_size = get_streamling_config(session_state)?.internal_buffer_size;
         Ok(Some(plan_repartition(
             input,

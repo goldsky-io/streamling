@@ -208,17 +208,16 @@ pub struct WasmRunnerExtensionPlanner {}
 impl ExtensionPlanner for WasmRunnerExtensionPlanner {
     async fn plan_extension(
         &self,
-        planner: &dyn PhysicalPlanner,
+        _planner: &dyn PhysicalPlanner,
         node: &dyn UserDefinedLogicalNode,
         _logical_inputs: &[&LogicalPlan],
-        _physical_inputs: &[Arc<dyn ExecutionPlan>],
+        physical_inputs: &[Arc<dyn ExecutionPlan>],
         session_state: &SessionState,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         Ok(
             if let Some(wasm_runner_node) = node.as_any().downcast_ref::<WasmRunnerNode>() {
-                let input_physical = planner
-                    .create_physical_plan(&wasm_runner_node.input, session_state)
-                    .await?;
+                let input_physical =
+                    crate::operators::planner::planned_input(physical_inputs, session_state)?;
 
                 let output_schema = wasm_runner_node.get_output_schema()?;
 
