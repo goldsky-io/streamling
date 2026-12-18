@@ -59,6 +59,8 @@ pub struct PostgresSinkTableProvider {
     append_only_mode: bool,
     checkpoint_truncation: bool,
     deduplicate: bool,
+    /// Deduplication keeps the highest value of this column per key.
+    dedup_version_column: Option<String>,
     type_options: PgTypeOptions,
     parallelism: usize,
     telemetry: Option<Telemetry>,
@@ -126,10 +128,16 @@ impl PostgresSinkTableProvider {
             append_only_mode,
             checkpoint_truncation,
             deduplicate: deduplicate.unwrap_or(true),
+            dedup_version_column: None,
             type_options,
             parallelism,
             telemetry,
         }
+    }
+
+    pub fn with_dedup_version_column(mut self, column: Option<String>) -> Self {
+        self.dedup_version_column = column;
+        self
     }
 }
 
@@ -181,16 +189,19 @@ impl TableProvider for PostgresSinkTableProvider {
             self.parallelism,
         ));
 
-        let wrapper_sink = Arc::new(WrappingDataSink::new(
-            postgres_sink,
-            self.metric_metadata_id.clone(),
-            dedup_key(
-                self.primary_key.as_deref(),
-                self.append_only_mode,
-                self.deduplicate,
-            ),
-            self.telemetry.as_ref(),
-        ));
+        let wrapper_sink = Arc::new(
+            WrappingDataSink::new(
+                postgres_sink,
+                self.metric_metadata_id.clone(),
+                dedup_key(
+                    self.primary_key.as_deref(),
+                    self.append_only_mode,
+                    self.deduplicate,
+                ),
+                self.telemetry.as_ref(),
+            )
+            .with_version_column(self.dedup_version_column.clone()),
+        );
 
         Ok(Arc::new(ParallelSinkExec::new(
             adjusted_input,
