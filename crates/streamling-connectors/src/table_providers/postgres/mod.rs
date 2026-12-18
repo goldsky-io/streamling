@@ -59,6 +59,8 @@ pub struct PostgresSinkTableProvider {
     append_only_mode: bool,
     checkpoint_truncation: bool,
     deduplicate: bool,
+    /// Deduplication keeps the highest value of this column per key.
+    dedup_version_column: Option<String>,
     type_options: PgTypeOptions,
     parallelism: usize,
     telemetry: Option<Telemetry>,
@@ -167,10 +169,16 @@ impl PostgresSinkTableProvider {
             append_only_mode,
             checkpoint_truncation,
             deduplicate: deduplicate.unwrap_or(true),
+            dedup_version_column: None,
             type_options,
             parallelism,
             telemetry,
         }
+    }
+
+    pub fn with_dedup_version_column(mut self, column: Option<String>) -> Self {
+        self.dedup_version_column = column;
+        self
     }
 }
 
@@ -204,24 +212,6 @@ impl TableProvider for PostgresSinkTableProvider {
         let adjusted_input =
             build_projection_for_postgres(state, input.clone(), &input_schema, self.type_options)?;
 
-        let postgres_sink = Arc::new(PostgresSinkExec::new(
-            self.config.clone(),
-            adjusted_input.schema(), // Transformed schema
-            input_schema.clone(),    // Original schema for type detection
-            self.schema_name.clone(),
-            self.table.clone(),
-            self.num_records_before_stop,
-            self.primary_key.clone(),
-            self.metric_metadata_id.clone(),
-            self.on_conflict.clone(),
-            self.update_where.clone(),
-            self.append_only_mode,
-            self.checkpoint_truncation,
-            self.type_options,
-            self.reference_name.clone(),
-            self.parallelism,
-        ));
-
         let tracks_delivery = acks_mean_accepted(
             &adjusted_input.schema(),
             self.primary_key.as_deref(),
@@ -230,6 +220,27 @@ impl TableProvider for PostgresSinkTableProvider {
             self.append_only_mode,
             self.checkpoint_truncation,
         );
+        let postgres_sink = Arc::new(
+            PostgresSinkExec::new(
+                self.config.clone(),
+                adjusted_input.schema(), // Transformed schema
+                input_schema.clone(),    // Original schema for type detection
+                self.schema_name.clone(),
+                self.table.clone(),
+                self.num_records_before_stop,
+                self.primary_key.clone(),
+                self.metric_metadata_id.clone(),
+                self.on_conflict.clone(),
+                self.update_where.clone(),
+                self.append_only_mode,
+                self.checkpoint_truncation,
+                self.type_options,
+                self.reference_name.clone(),
+                self.parallelism,
+            )
+            .with_version_column(self.dedup_version_column.clone()),
+        );
+
         let wrapper_sink = Arc::new(
             WrappingDataSink::new(
                 postgres_sink,
@@ -241,7 +252,8 @@ impl TableProvider for PostgresSinkTableProvider {
                 ),
                 self.telemetry.as_ref(),
             )
-            .with_delivery_tracking(tracks_delivery),
+            .with_delivery_tracking(tracks_delivery)
+            .with_version_column(self.dedup_version_column.clone()),
         );
 
         Ok(Arc::new(ParallelSinkExec::new(
@@ -266,6 +278,7 @@ pub struct PostgresSinkExec {
     metric_metadata_id: String,
     on_conflict: String,
     update_where: Option<BTreeMap<String, String>>,
+    version_column: Option<String>,
     append_only_mode: bool,
     checkpoint_truncation: bool,
     type_options: PgTypeOptions,
@@ -311,6 +324,7 @@ impl PostgresSinkExec {
             metric_metadata_id,
             on_conflict,
             update_where,
+            version_column: None,
             append_only_mode,
             checkpoint_truncation,
             type_options,
@@ -318,6 +332,12 @@ impl PostgresSinkExec {
             records_processed: Arc::new(Mutex::new(0u64)),
             connection: tokio::sync::OnceCell::new(),
         }
+    }
+
+    /// The sink's `conditional_upsert_column`, which guards deletes.
+    pub fn with_version_column(mut self, version_column: Option<String>) -> Self {
+        self.version_column = version_column;
+        self
     }
 }
 
@@ -412,6 +432,12 @@ impl DataSink for PostgresSinkExec {
             original_schema: self.original_schema.clone(),
             on_conflict: self.on_conflict.clone(),
             update_where: self.update_where.clone(),
+            version_column: self.version_column.as_ref().and_then(|name| {
+                self.schema
+                    .index_of(name)
+                    .ok()
+                    .map(|index| (name.clone(), index))
+            }),
             append_only_mode: self.append_only_mode,
             checkpoint_truncation: self.checkpoint_truncation,
             type_options: self.type_options,
@@ -557,6 +583,30 @@ mod tests {
         assert!(!tracks_delivery(&cols, Some("id"), "update", Some(gated), false, false).await);
         // Without a key, deletes are dropped.
         assert!(!tracks_delivery(&cols, None, "update", None, false, false).await);
+
+        // `conditional_upsert_column` skips an older version of a stored row.
+        let versioned: SchemaRef = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Utf8, false),
+            arrow_schema::Field::new("vid", arrow_schema::DataType::Int64, false),
+        ]));
+        let (version_gate, _) = query_builder::apply_conditional_upsert_column(
+            None,
+            Some("vid"),
+            &versioned,
+            "pg_sink",
+        )
+        .unwrap();
+        assert!(
+            !tracks_delivery(
+                &["id", "vid", "_gs_op"],
+                Some("id"),
+                "update",
+                version_gate,
+                false,
+                false
+            )
+            .await
+        );
     }
 
     #[test]

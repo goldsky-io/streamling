@@ -20,7 +20,9 @@ use streamling_connectors::table_providers::hybrid::HybridTableProvider;
 use streamling_connectors::table_providers::kafka::{KafkaFormat, KafkaSourceTableProvider};
 use streamling_connectors::table_providers::memory::MemoryTableProvider;
 use streamling_connectors::table_providers::postgres::PostgresSinkTableProvider;
-use streamling_connectors::table_providers::postgres::query_builder::validate_update_where;
+use streamling_connectors::table_providers::postgres::query_builder::{
+    apply_conditional_upsert_column, validate_update_where,
+};
 use streamling_connectors::table_providers::print::PrintTableProvider;
 use streamling_core::checkpoints::checkpoint_management::{
     CheckpointControl, CheckpointCoordinator,
@@ -2550,9 +2552,26 @@ impl Streamling {
                     let batch_size = postgres.batch_size;
                     let primary_key_opt = &postgres.primary_key;
                     let on_conflict = &postgres.on_conflict;
-                    let update_where = &postgres.update_where;
                     let (source_plan, source_schema) =
                         Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                    let (update_where, dedup_version_column) = apply_conditional_upsert_column(
+                        postgres.update_where.as_ref(),
+                        postgres.conditional_upsert_column.as_deref(),
+                        &source_schema,
+                        &reference_name,
+                    )?;
+                    if let Some(column) = &postgres.conditional_upsert_column {
+                        info!(
+                            "postgres sink '{}': conditional_upsert_column '{}' {}",
+                            reference_name,
+                            column,
+                            if dedup_version_column.is_some() {
+                                "applies"
+                            } else {
+                                "is not in the sink input and has no effect"
+                            }
+                        );
+                    }
 
                     let pk_metadata_opt = pk_registry.track_primary_key_for_transform_or_sink(
                         primary_key_opt,
@@ -2561,7 +2580,7 @@ impl Streamling {
                         &source_schema,
                     )?;
 
-                    if let Some(uw) = update_where {
+                    if let Some(uw) = &update_where {
                         validate_update_where(uw, &source_schema, &reference_name)?;
                     }
                     if postgres.native_arrays {
@@ -2587,27 +2606,30 @@ impl Streamling {
                         reference_name, postgres_config
                     );
 
-                    let postgres_sink_provider = Arc::new(PostgresSinkTableProvider::new(
-                        metric_key(&application_id, reference_name.as_str()),
-                        source_schema.clone(),
-                        postgres_config.clone(),
-                        table.clone(),
-                        schema.clone(),
-                        app_config.num_records_before_stop,
-                        pk_metadata_opt.as_ref().map(|pk| pk.to_str()),
-                        on_conflict.clone(),
-                        update_where.clone(),
-                        false, // append_only_mode (normal Postgres sink)
-                        false, // checkpoint_truncation (disabled for normal sink)
-                        postgres.deduplicate,
-                        PgTypeOptions {
-                            compact_decimals: postgres.compact_decimals,
-                            native_arrays: postgres.native_arrays,
-                        },
-                        reference_name.clone(),
-                        postgres.parallelism,
-                        sink_telemetry.clone(),
-                    ));
+                    let postgres_sink_provider = Arc::new(
+                        PostgresSinkTableProvider::new(
+                            metric_key(&application_id, reference_name.as_str()),
+                            source_schema.clone(),
+                            postgres_config.clone(),
+                            table.clone(),
+                            schema.clone(),
+                            app_config.num_records_before_stop,
+                            pk_metadata_opt.as_ref().map(|pk| pk.to_str()),
+                            on_conflict.clone(),
+                            update_where,
+                            false, // append_only_mode (normal Postgres sink)
+                            false, // checkpoint_truncation (disabled for normal sink)
+                            postgres.deduplicate,
+                            PgTypeOptions {
+                                compact_decimals: postgres.compact_decimals,
+                                native_arrays: postgres.native_arrays,
+                            },
+                            reference_name.clone(),
+                            postgres.parallelism,
+                            sink_telemetry.clone(),
+                        )
+                        .with_dedup_version_column(dedup_version_column),
+                    );
 
                     session_manager
                         .register_table(reference_name.as_str(), postgres_sink_provider.clone())?;

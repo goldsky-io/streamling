@@ -760,6 +760,13 @@ pub struct PostgresSink {
     #[serde(default = "default_on_conflict")]
     pub on_conflict: String,
     pub update_where: Option<std::collections::BTreeMap<String, String>>,
+    /// A version column, such as `vid`. When the sink input has it, each
+    /// batch keeps the row with its highest value per key (ties: the later
+    /// row, deletes included), and an upsert changes a row only when the
+    /// value is not lower than the stored one (`>=` in `update_where`). When
+    /// the input lacks it, nothing changes. Matches Mirror's
+    /// `conditionalUpsertColumn` for migrated pipelines.
+    pub conditional_upsert_column: Option<String>,
     /// Write `decimal_arb`, `Decimal128` and `Decimal256` values in their
     /// shortest form: no fractional trailing zeros (`5.000` → `5`, `1.500` →
     /// `1.5`, `0.00` → `0`), into unconstrained `NUMERIC` columns. A table the

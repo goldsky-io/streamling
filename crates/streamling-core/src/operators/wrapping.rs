@@ -17,7 +17,7 @@ use crate::telemetry::task_wait::TaskWaitMeter;
 use crate::telemetry::types::RowCountMeasurementType;
 use crate::telemetry::wake_timed::WakeTimed;
 use crate::topology::Telemetry;
-use crate::utils::dedup::deduplicate_record_batch;
+use crate::utils::dedup::{deduplicate_record_batch, deduplicate_record_batch_by_version};
 use arrow_schema::{Field as ArrowField, Schema as ArrowSchema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -1198,6 +1198,9 @@ pub struct WrappingDataSink {
     inner: Arc<dyn DataSink>,
     reference_name: String,
     primary_key: Option<String>,
+    /// When set, deduplication keeps the row with the highest value of this
+    /// column per key instead of the last row.
+    version_column: Option<String>,
     /// Per-sink event-time freshness instrumentation. `None` when the sink
     /// has no `telemetry.event_time` configured. When `Some`, emits the
     /// watermark gauge and lag histogram observed at sink ingress — the
@@ -1220,6 +1223,7 @@ impl WrappingDataSink {
             inner,
             reference_name,
             primary_key,
+            version_column: None,
             event_time_instrumentation: EventTimeInstrumentation::from_telemetry(telemetry),
             tracks_delivery: false,
         }
@@ -1238,6 +1242,11 @@ impl WrappingDataSink {
     /// Whether this sink records block-to-delivery latency at its acks.
     pub fn tracks_delivery(&self) -> bool {
         self.tracks_delivery
+    }
+
+    pub fn with_version_column(mut self, version_column: Option<String>) -> Self {
+        self.version_column = version_column;
+        self
     }
 
     /// The sink's `reference_name` (metric_key form `"{app}::{name}"`). The
@@ -1273,6 +1282,7 @@ impl DataSink for WrappingDataSink {
             .then(|| SinkDeliveries::new(get_reference_name_from_metric_key(&metric_metadata_id)));
 
         let primary_key = self.primary_key.clone();
+        let version_column = self.version_column.clone();
 
         // `starved`: the sink waiting on upstream, measured like
         // `WrappingExec`'s. `busy`: the sink holding a delivered batch until it
@@ -1344,7 +1354,13 @@ impl DataSink for WrappingDataSink {
                         }
 
                         let deduped_batch = match if let Some(pk) = &primary_key {
-                            deduplicate_record_batch(&batch, pk).map_err(|e| {
+                            match &version_column {
+                                Some(version) => {
+                                    deduplicate_record_batch_by_version(&batch, pk, version, None)
+                                }
+                                None => deduplicate_record_batch(&batch, pk),
+                            }
+                            .map_err(|e| {
                                 DataFusionError::from(crate::streamling_err!(
                                     "deduplication failed: {}",
                                     e
