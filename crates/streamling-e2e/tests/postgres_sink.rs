@@ -313,6 +313,146 @@ sinks:
     assert_eq!(count, 10_000);
 }
 
+/// Graph CDC keys each version by its `vid`, so the versions of one entity
+/// can reach a batch in any order. The newer version must win.
+#[tokio::test]
+async fn test_conditional_upsert_column_keeps_the_highest_version_in_a_batch() {
+    init_tracing();
+
+    let ctx = TestContext::new()
+        .await
+        .expect("Failed to create test context");
+
+    ctx.kafka
+        .register_schema(
+            r#"{"type": "record", "name": "Versioned", "fields": [
+                {"name": "id", "type": "long"},
+                {"name": "vid", "type": "long"},
+                {"name": "value", "type": "long"}
+            ]}"#,
+        )
+        .await
+        .expect("Failed to register schema");
+
+    let version = |id: i64, vid: i64| -> BTreeMap<String, i64> {
+        BTreeMap::from([
+            ("id".to_string(), id),
+            ("vid".to_string(), vid),
+            ("value".to_string(), vid),
+        ])
+    };
+    let newer: Vec<_> = (0..100).map(|id| version(id, 2)).collect();
+    let older: Vec<_> = (0..100).map(|id| version(id, 1)).collect();
+    ctx.kafka
+        .produce_avro_records(&newer)
+        .await
+        .expect("Failed to produce records");
+    ctx.kafka
+        .produce_avro_records_with_op(&older, "u")
+        .await
+        .expect("Failed to produce records");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  pg_sink:
+    type: postgres
+    from: kafka_source
+    table: test_conditional_upsert
+    schema: public
+    primary_key: id
+    conditional_upsert_column: vid
+    batch_size: 1000
+    batch_flush_interval: 30s
+"#,
+        topic = ctx.kafka_topic,
+    );
+
+    let status = ctx
+        .run_pipeline(&pipeline, 100)
+        .await
+        .expect("Streamling execution failed");
+    assert!(status.success());
+
+    let count = ctx
+        .postgres
+        .count("SELECT COUNT(*) FROM public.test_conditional_upsert WHERE vid = 2 AND value = 2")
+        .await
+        .expect("Failed to query count");
+    assert_eq!(count, 100);
+}
+
+/// A sink input without the column writes as if the option were not set.
+#[tokio::test]
+async fn test_conditional_upsert_column_absent_from_the_input_is_ignored() {
+    init_tracing();
+
+    let ctx = TestContext::new()
+        .await
+        .expect("Failed to create test context");
+
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+    let records: Vec<TestRecord> = (0..10)
+        .map(|id| TestRecord {
+            id,
+            value: format!("v{id}"),
+            timestamp: id,
+        })
+        .collect();
+    ctx.kafka
+        .produce_avro_records(&records)
+        .await
+        .expect("Failed to produce records");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  pg_sink:
+    type: postgres
+    from: kafka_source
+    table: test_conditional_upsert_absent
+    schema: public
+    primary_key: id
+    conditional_upsert_column: vid
+"#,
+        topic = ctx.kafka_topic,
+    );
+
+    let status = ctx
+        .run_pipeline(&pipeline, 10)
+        .await
+        .expect("Streamling execution failed");
+    assert!(status.success());
+
+    let count = ctx
+        .postgres
+        .count("SELECT COUNT(*) FROM public.test_conditional_upsert_absent")
+        .await
+        .expect("Failed to query count");
+    assert_eq!(count, 10);
+}
+
 // ============================================================================
 // Scenario 3: JSONB Types
 // ============================================================================
