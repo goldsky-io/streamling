@@ -1178,6 +1178,9 @@ impl TableProvider for ClickHouseTableProvider {
             table_created: tokio::sync::OnceCell::new(),
             records_processed: std::sync::atomic::AtomicU64::new(0),
         });
+        // No delivery tracking: an ack can precede storage, since an
+        // `async_insert` profile answers once the insert is queued, and a
+        // DELETE mutation runs after the ALTER returns.
         let wrapper_sink = Arc::new(WrappingDataSink::new(
             clickhouse_sink,
             self.metric_metadata_id.clone(),
