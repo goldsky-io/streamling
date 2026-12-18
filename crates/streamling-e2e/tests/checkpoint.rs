@@ -1436,80 +1436,41 @@ async fn test_continuous_file_source_resumes_from_checkpoint() {
     );
 }
 
-/// A partition with no state row must start at `starting_offsets` even when
-/// another partition of the same consumer does have one.
-///
-/// The startup wait consumes one message to trigger the assignment. Only the
-/// partitions with a state row were seeked afterwards, so when that message
-/// came from a partition without a row, it was never processed.
-#[tokio::test]
-async fn test_kafka_unseeded_partition_next_to_a_seeded_one_reads_from_earliest() {
-    use rdkafka::consumer::{BaseConsumer, Consumer};
-    use rdkafka::ClientConfig;
-
-    init_tracing();
-
-    let ctx = TestContext::with_options(TestContextOptions::new())
-        .await
-        .expect("Failed to create test context");
-
-    let topic = ctx
-        .create_kafka_topic_with_partitions("unseeded_part", 2)
-        .await
-        .expect("Failed to create topic");
-    topic
-        .register_schema(MARKER_TEST_SCHEMA)
-        .await
-        .expect("Failed to register schema");
-
-    const RECORDS: i64 = 20;
-    let records: Vec<MarkerTestRecord> = (1..=RECORDS)
-        .map(|i| MarkerTestRecord {
-            id: i,
-            value: format!("value_{i}"),
-        })
-        .collect();
-    // One key puts every record on one partition: the unseeded one.
-    topic
-        .produce_avro_records_keyed(&records, |_| "one".to_string())
-        .await
-        .expect("Failed to produce");
-
-    let watermarks: BaseConsumer = ClientConfig::new()
-        .set("bootstrap.servers", &ctx.config.kafka_broker)
-        .create()
-        .expect("Failed to create watermark consumer");
-    let filled: Vec<i32> = (0..2)
-        .filter(|&p| {
-            let (low, high) = watermarks
-                .fetch_watermarks(&topic.topic, p, std::time::Duration::from_secs(10))
-                .expect("Failed to fetch watermarks");
-            high > low
-        })
-        .collect();
-    assert_eq!(filled.len(), 1, "one key must fill exactly one partition");
-    let seeded = 1 - filled[0];
-
-    let state_table = format!("unseeded_state_{}", ctx.test_id.replace("-", "_"));
-    let application_id = format!("unseeded_{}", ctx.test_id);
+/// Creates the state table and seeds one Kafka partition offset for
+/// `kafka_source`, as a migration or an earlier run would have.
+async fn seed_kafka_offset(
+    ctx: &TestContext,
+    state_table: &str,
+    application_id: &str,
+    topic: &str,
+    partition: i32,
+    offset: i64,
+) {
     for sql in [
         "CREATE SCHEMA IF NOT EXISTS streamling".to_string(),
         format!(
-            "CREATE TABLE streamling.{state_table} (namespace TEXT, key TEXT, data JSONB NOT NULL, \
+            "CREATE TABLE IF NOT EXISTS streamling.{state_table} (namespace TEXT, key TEXT, data JSONB NOT NULL, \
              created_at TIMESTAMPTZ DEFAULT NOW(), PRIMARY KEY(namespace, key))"
         ),
         format!(
             "INSERT INTO streamling.{state_table} (namespace, key, data) VALUES \
-             ('{application_id}', 'kafka_source:{topic}:{seeded}', '{{\"offset\": 0, \"updated_at\": 0}}')",
-            topic = topic.topic,
+             ('{application_id}', 'kafka_source:{topic}:{partition}', '{{\"offset\": {offset}, \"updated_at\": 0}}')"
         ),
     ] {
-        ctx.postgres
-            .execute(&sql)
-            .await
-            .expect("Failed to seed state");
+        ctx.postgres.execute(&sql).await.expect("Failed to seed state");
     }
+}
 
+/// Runs `kafka_source` (earliest) into `table` until `records` are read or
+/// 60 s pass, with the Postgres state backend.
+async fn run_seeded_kafka_pipeline(
+    ctx: &TestContext,
+    topic: &str,
+    table: &str,
+    state_table: &str,
+    application_id: &str,
+    records: u64,
+) {
     let pipeline = format!(
         r#"
 sources:
@@ -1525,24 +1486,22 @@ sinks:
   pg_sink:
     type: postgres
     from: kafka_source
-    table: unseeded_output
+    table: {table}
     schema: public
     primary_key: id
     on_conflict: update
     batch_size: 10
     batch_flush_interval: 100ms
-"#,
-        topic = topic.topic,
+"#
     );
-
     // A lost record keeps the run short of its limit until the timeout, so
     // the rows are the verdict, not the exit status.
     let _ = ctx
         .run_pipeline_with_opts(
             &pipeline,
             PipelineOpts::new()
-                .record_limit(RECORDS as u64)
-                .env("STREAMLING__APPLICATION_ID", &application_id)
+                .record_limit(records)
+                .env("STREAMLING__APPLICATION_ID", application_id)
                 .env("STREAMLING__STATE_BACKEND__BACKEND_TYPE", "Postgres")
                 .env(
                     "STREAMLING__STATE_BACKEND__POSTGRES__HOST",
@@ -1558,25 +1517,161 @@ sinks:
                 .env("STREAMLING__STATE_BACKEND__POSTGRES__SSLMODE", "disable")
                 .env(
                     "STREAMLING__STATE_BACKEND__POSTGRES__STATE_TABLE_NAME",
-                    &state_table,
+                    state_table,
                 )
                 .env("STREAMLING__CHECKPOINT_INTERVAL_SEC", "1")
                 .timeout(std::time::Duration::from_secs(60)),
         )
         .await;
+}
 
-    let missing: Vec<(i64,)> = ctx
+async fn written_id_list(ctx: &TestContext, table: &str) -> Vec<i64> {
+    let rows: Vec<(i64,)> = ctx
         .postgres
-        .query(&format!(
-            "SELECT s.id::bigint FROM generate_series(1, {RECORDS}) AS s(id) \
-             LEFT JOIN public.unseeded_output o ON o.id = s.id \
-             WHERE o.id IS NULL ORDER BY s.id"
-        ))
+        .query(&format!("SELECT id FROM public.{table} ORDER BY id"))
         .await
-        .expect("Failed to query missing ids");
-    assert!(
-        missing.is_empty(),
-        "the unseeded partition lost records: {:?}",
-        missing.iter().map(|r| r.0).collect::<Vec<_>>()
+        .expect("Failed to query ids");
+    rows.into_iter().map(|r| r.0).collect()
+}
+
+fn marker_records(ids: std::ops::RangeInclusive<i64>) -> Vec<MarkerTestRecord> {
+    ids.map(|i| MarkerTestRecord {
+        id: i,
+        value: format!("value_{i}"),
+    })
+    .collect()
+}
+
+/// A partition with no state row must start at `starting_offsets` even when
+/// another partition of the same consumer does have one.
+///
+/// The startup wait consumes one message to trigger the assignment. Only the
+/// partitions with a state row were seeked afterwards, so when that message
+/// came from a partition without a row, it was never processed.
+#[tokio::test]
+async fn test_kafka_unseeded_partition_next_to_a_seeded_one_reads_from_earliest() {
+    use rdkafka::consumer::{BaseConsumer, Consumer};
+    use rdkafka::ClientConfig;
+
+    init_tracing();
+    let ctx = TestContext::with_options(TestContextOptions::new())
+        .await
+        .expect("Failed to create test context");
+    let topic = ctx
+        .create_kafka_topic_with_partitions("unseeded_part", 2)
+        .await
+        .expect("Failed to create topic");
+    topic
+        .register_schema(MARKER_TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+
+    // One key puts every record on one partition: the unseeded one.
+    topic
+        .produce_avro_records_keyed(&marker_records(1..=20), |_| "one".to_string())
+        .await
+        .expect("Failed to produce");
+    let watermarks: BaseConsumer = ClientConfig::new()
+        .set("bootstrap.servers", &ctx.config.kafka_broker)
+        .create()
+        .expect("Failed to create watermark consumer");
+    let filled: Vec<i32> = (0..2)
+        .filter(|&p| {
+            let (low, high) = watermarks
+                .fetch_watermarks(&topic.topic, p, std::time::Duration::from_secs(10))
+                .expect("Failed to fetch watermarks");
+            high > low
+        })
+        .collect();
+    assert_eq!(filled.len(), 1, "one key must fill exactly one partition");
+
+    let state_table = format!("unseeded_state_{}", ctx.test_id.replace("-", "_"));
+    let application_id = format!("unseeded_{}", ctx.test_id);
+    seed_kafka_offset(
+        &ctx,
+        &state_table,
+        &application_id,
+        &topic.topic,
+        1 - filled[0],
+        0,
+    )
+    .await;
+    run_seeded_kafka_pipeline(
+        &ctx,
+        &topic.topic,
+        "unseeded_output",
+        &state_table,
+        &application_id,
+        20,
+    )
+    .await;
+
+    assert_eq!(
+        written_id_list(&ctx, "unseeded_output").await,
+        (1..=20).collect::<Vec<i64>>(),
+        "the unseeded partition lost records"
+    );
+}
+
+/// A state offset below the log start resumes at the log start: the consumer
+/// falls back to `starting_offsets` when the seek target is out of range.
+/// A Mirror migration seeds offset 0 for a partition Flink marks EARLIEST.
+#[tokio::test]
+async fn test_kafka_state_offset_below_the_log_start_reads_from_the_log_start() {
+    use rdkafka::admin::{AdminClient, AdminOptions};
+    use rdkafka::client::DefaultClientContext;
+    use rdkafka::{ClientConfig, Offset, TopicPartitionList};
+
+    init_tracing();
+    let ctx = TestContext::with_options(TestContextOptions::new())
+        .await
+        .expect("Failed to create test context");
+    let topic = ctx
+        .create_kafka_topic_with_partitions("below_log_start", 1)
+        .await
+        .expect("Failed to create topic");
+    topic
+        .register_schema(MARKER_TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+    topic
+        .produce_avro_records(&marker_records(1..=10))
+        .await
+        .expect("Failed to produce");
+
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", &ctx.config.kafka_broker)
+        .create()
+        .expect("Failed to create admin client");
+    let mut before = TopicPartitionList::new();
+    before
+        .add_partition_offset(&topic.topic, 0, Offset::Offset(5))
+        .unwrap();
+    let low = admin
+        .delete_records(&before, &AdminOptions::new())
+        .await
+        .expect("Failed to delete records");
+    assert_eq!(
+        low.find_partition(&topic.topic, 0).unwrap().offset(),
+        Offset::Offset(5),
+        "the log must start at offset 5"
+    );
+
+    let state_table = format!("below_start_state_{}", ctx.test_id.replace("-", "_"));
+    let application_id = format!("below_start_{}", ctx.test_id);
+    seed_kafka_offset(&ctx, &state_table, &application_id, &topic.topic, 0, 0).await;
+    run_seeded_kafka_pipeline(
+        &ctx,
+        &topic.topic,
+        "below_start_output",
+        &state_table,
+        &application_id,
+        5,
+    )
+    .await;
+
+    assert_eq!(
+        written_id_list(&ctx, "below_start_output").await,
+        (6..=10).collect::<Vec<i64>>()
     );
 }
