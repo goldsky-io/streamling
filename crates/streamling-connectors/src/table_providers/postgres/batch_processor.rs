@@ -238,11 +238,23 @@ async fn execute_delete_statement(
     context: &BatchProcessorContext,
     slice: &RecordBatch,
 ) -> streamling_core::error::Result<()> {
-    // Same casts as the INSERT path: a text-bound key (UInt64, Decimal,
-    // decimal_arb) needs `::numeric(p, s)` or Postgres rejects the statement.
+    // Same casts as the INSERT path: a text-bound key or version (UInt64,
+    // Decimal, decimal_arb) needs `::numeric(p, s)` or Postgres rejects the
+    // statement.
+    let bound_columns: Vec<String> = context
+        .primary_key_columns
+        .iter()
+        .cloned()
+        .chain(
+            context
+                .version_column
+                .as_ref()
+                .map(|(name, _)| name.clone()),
+        )
+        .collect();
     let cast_map = PostgresQueryBuilder::build_cast_map(
         &context.original_schema,
-        &context.primary_key_columns,
+        &bound_columns,
         context.type_options,
     );
     let query = PostgresQueryBuilder::build_delete_query(

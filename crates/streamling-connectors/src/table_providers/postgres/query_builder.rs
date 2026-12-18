@@ -39,15 +39,16 @@ pub fn validate_update_where(
     Ok(())
 }
 
+/// The `update_where` and the dedup version column of a sink.
+pub type ConditionalUpsert = (Option<BTreeMap<String, String>>, Option<String>);
+
 /// The sink's `update_where` and dedup version column once
 /// `conditional_upsert_column` is applied: a column the input has becomes a
 /// `>=` condition (unless `update_where` already names it) and the version
 /// that deduplication keeps the highest of. A column the input lacks changes
-/// nothing. The column must be an integer: deduplication compares the values
-/// after the Postgres projection, which turns wide numbers into text.
-/// The `update_where` and the dedup version column of a sink.
-pub type ConditionalUpsert = (Option<BTreeMap<String, String>>, Option<String>);
-
+/// nothing. The column must be an integer: deduplication compares values,
+/// and the Postgres projection turns wide numbers (`decimal_arb`, legacy
+/// 256-bit integers) into text.
 pub fn apply_conditional_upsert_column(
     update_where: Option<&BTreeMap<String, String>>,
     conditional_upsert_column: Option<&str>,
@@ -430,6 +431,28 @@ mod tests {
         let query =
             PostgresQueryBuilder::build_delete_query("public", "t", &pk, 1, &cast_map, None);
         assert_eq!(query, r#"DELETE FROM "public"."t" WHERE "id" IN ($1)"#);
+    }
+
+    #[test]
+    fn test_build_delete_query_casts_a_text_bound_version() {
+        use arrow_schema::{Field, Schema, SchemaRef};
+        use std::sync::Arc;
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("vid", DataType::UInt64, false),
+        ]));
+        let bound = vec!["id".to_string(), "vid".to_string()];
+        let cast_map =
+            PostgresQueryBuilder::build_cast_map(&schema, &bound, PgTypeOptions::default());
+        let query = PostgresQueryBuilder::build_delete_query(
+            "public",
+            "t",
+            &bound[..1],
+            1,
+            &cast_map,
+            Some("vid"),
+        );
+        assert!(query.contains("VALUES ($1, $2::numeric(20,0))"), "{query}");
     }
 
     #[test]
