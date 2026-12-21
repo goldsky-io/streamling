@@ -6,6 +6,7 @@ pub mod r#async;
 mod dispatch;
 pub mod egress_guard;
 pub mod ffi;
+pub mod logical_rows;
 pub mod shutdown;
 
 use crate::api::PluginStateBackendFactory;

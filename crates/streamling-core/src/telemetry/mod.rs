@@ -1,4 +1,5 @@
 pub use streamling_plugin::arrow_bytes;
+pub use streamling_plugin::logical_rows;
 pub mod event_time_reader;
 pub mod node_time;
 pub mod provider;
