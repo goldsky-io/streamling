@@ -137,6 +137,40 @@ impl PostgresQueryBuilder {
         }
     }
 
+    /// The columns an upsert writes: `column_names`, plus
+    /// `_gs_checkpoint_epoch` when checkpoint truncation stamps each row.
+    pub fn upsert_columns(column_names: &[String], with_checkpoint_epoch: bool) -> Vec<String> {
+        let mut columns = column_names.to_vec();
+        if with_checkpoint_epoch {
+            columns.push("_gs_checkpoint_epoch".to_string());
+        }
+        columns
+    }
+
+    /// Whether a conflict in [`Self::build_upsert_query`] leaves the existing
+    /// row untouched (`DO NOTHING`): asked for, or nothing but keys to update.
+    fn conflict_does_nothing(
+        column_names: &[String],
+        primary_key_columns: &[String],
+        on_conflict: &str,
+    ) -> bool {
+        on_conflict == "nothing" || column_names.iter().all(|c| primary_key_columns.contains(c))
+    }
+
+    /// Whether every row [`Self::build_upsert_query`] is given is applied. A
+    /// conflict under `DO NOTHING`, or under `DO UPDATE` gated by
+    /// `update_where`, can leave a row unapplied without an error.
+    pub fn upsert_applies_every_row(
+        column_names: &[String],
+        primary_key_columns: &[String],
+        on_conflict: &str,
+        update_where: Option<&BTreeMap<String, String>>,
+    ) -> bool {
+        primary_key_columns.is_empty()
+            || (!Self::conflict_does_nothing(column_names, primary_key_columns, on_conflict)
+                && update_where.is_none_or(BTreeMap::is_empty))
+    }
+
     /// Build INSERT ... ON CONFLICT UPDATE query for batch insert
     ///
     /// Returns (query_string, num_placeholders_per_row)
@@ -183,7 +217,7 @@ impl PostgresQueryBuilder {
             // update, so an `update` conflict must degrade to DO NOTHING —
             // otherwise the SET clause is empty and Postgres rejects the query
             // with "syntax error at end of input".
-            if on_conflict == "nothing" || update_columns.is_empty() {
+            if Self::conflict_does_nothing(column_names, primary_key_columns, on_conflict) {
                 format!(
                     r#"INSERT INTO "{}"."{}" ({}) VALUES {}
                     ON CONFLICT ({}) DO NOTHING"#,
@@ -266,11 +300,8 @@ impl PostgresQueryBuilder {
         checkpoint_epoch: Option<u64>,
         type_options: PgTypeOptions,
     ) -> String {
-        // If checkpoint_epoch is provided, add _gs_checkpoint_epoch to column list
-        let mut column_names_with_epoch = column_names.to_vec();
-        if checkpoint_epoch.is_some() {
-            column_names_with_epoch.push("_gs_checkpoint_epoch".to_string());
-        }
+        let column_names_with_epoch =
+            Self::upsert_columns(column_names, checkpoint_epoch.is_some());
 
         let (query_template, num_placeholders_per_row) = Self::build_upsert_query(
             schema,

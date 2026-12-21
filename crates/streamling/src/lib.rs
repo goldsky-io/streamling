@@ -1261,6 +1261,10 @@ impl Streamling {
         let shutdown_controller =
             streamling_core::shutdown::ShutdownController::new(Self::shutdown_budget());
         let mut checkpoint_sink_names: Vec<String> = Vec::new();
+        // A job only backfills: its deliveries are not live delivery latency.
+        if self.app_config.job_mode {
+            streamling_core::telemetry::delivery::disable();
+        }
 
         let mut pipeline_plans: HashMap<String, LogicalPlan> = HashMap::new();
 

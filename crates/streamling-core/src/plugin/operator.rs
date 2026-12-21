@@ -6,6 +6,7 @@ use crate::checkpoints::checkpoint_management::{
 };
 use crate::plugin::partitioned::{PluginInstance, PluginInstances};
 use crate::plugin::telemetry::process_plugin_metrics;
+use crate::telemetry::delivery;
 use crate::telemetry::recorder::get_metrics_recorder;
 use crate::telemetry::task_wait::TaskWaitMeter;
 use crate::utils::batch::enrich_batch_with_metadata;
@@ -439,6 +440,9 @@ impl ExecutionPlan for PluginExec {
                             }
                         }
 
+                        // The plugin answers each batch with one batch, which may
+                        // rebuild its schema; the answer's rows deliver the input's tokens.
+                        let input_tokens = delivery::tokens(batch.schema().metadata());
                         crate::plugin::send_to_plugin(
                             &plugin_input_sender,
                             NonExhaustive::new(PluginMsg::NextBatch { data: batch.into() }),
@@ -458,6 +462,14 @@ impl ExecutionPlan for PluginExec {
                             match plugin_output_receiver.try_recv().map(|m| m.into_enum())  {
                                 Ok(Ok(PluginMsg::NextBatch { data })) => {
                                     let mut processed_batch: RecordBatch = data.into();
+                                    if let Some(tokens) = &input_tokens
+                                        && processed_batch.num_rows() > 0
+                                    {
+                                        let mut merged = delivery::tokens(processed_batch.schema().metadata())
+                                            .unwrap_or_default();
+                                        delivery::merge_tokens(&mut merged, tokens.clone());
+                                        processed_batch = delivery::with_tokens(processed_batch, &merged);
+                                    }
 
                                     // Attach buffered checkpoint messages to batch metadata
                                     if !checkpoint_buffer.is_empty() {
@@ -855,6 +867,42 @@ mod tests {
                 [MARKER_EPOCH]
             );
         }
+        shut_down(&transform).await;
+    }
+
+    /// A plugin that rebuilds the batch from its output schema still delivers
+    /// the rows' source tokens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn transform_keeps_delivery_tokens_of_its_rows() {
+        let transform = describe("token_transform", &[]);
+        let instances = transform
+            .instantiate(1, Some(source_schema()))
+            .await
+            .unwrap();
+        let tokens = delivery::Tokens::from([("app::blocks".to_string(), 7_000)]);
+        let exec = PluginExec::new(
+            test_plugins::input(vec![vec![delivery::with_tokens(
+                batch(&[1, 2], &[]),
+                &tokens,
+            )]]),
+            transform.output_schema().unwrap(),
+            10,
+            instances,
+            metric_id("token_transform"),
+            crate::shutdown::ComponentScope::detached("test"),
+        );
+        let batches: Vec<RecordBatch> = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .map(|b| b.unwrap())
+            .collect()
+            .await;
+        let delivered: Vec<_> = batches
+            .iter()
+            .filter(|b| b.num_rows() > 0)
+            .map(|b| delivery::tokens(b.schema().metadata()))
+            .collect();
+        assert_eq!(delivered, vec![Some(tokens)]);
         shut_down(&transform).await;
     }
 

@@ -66,6 +66,47 @@ pub struct PostgresSinkTableProvider {
     telemetry: Option<Telemetry>,
 }
 
+/// The destination table's key columns: in append-only mode
+/// `(primary_key…, _gs_op)`.
+fn key_columns(primary_key: Option<&str>, append_only_mode: bool) -> Vec<String> {
+    let mut columns: Vec<String> = primary_key
+        .map(|pk| {
+            parse_primary_key_columns(pk)
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    if append_only_mode {
+        columns.push(COLUMN_NAME_OP.to_string());
+    }
+    columns
+}
+
+/// Whether an ack means every row of `schema` the sink received was applied.
+/// Outside append-only mode a delete needs a key (without one it is dropped);
+/// every insert or update must be applied by the upsert.
+fn acks_mean_accepted(
+    schema: &SchemaRef,
+    primary_key: Option<&str>,
+    on_conflict: &str,
+    update_where: Option<&BTreeMap<String, String>>,
+    append_only_mode: bool,
+    checkpoint_truncation: bool,
+) -> bool {
+    let keys = key_columns(primary_key, append_only_mode);
+    (append_only_mode || !keys.is_empty())
+        && PostgresQueryBuilder::upsert_applies_every_row(
+            &PostgresQueryBuilder::upsert_columns(
+                &ColumnInfo::from_schema(schema, append_only_mode).names,
+                checkpoint_truncation,
+            ),
+            &keys,
+            on_conflict,
+            update_where,
+        )
+}
+
 /// The key each batch is collapsed on before it reaches the sink, or `None`
 /// when deduplication is off.
 ///
@@ -171,6 +212,14 @@ impl TableProvider for PostgresSinkTableProvider {
         let adjusted_input =
             build_projection_for_postgres(state, input.clone(), &input_schema, self.type_options)?;
 
+        let tracks_delivery = acks_mean_accepted(
+            &adjusted_input.schema(),
+            self.primary_key.as_deref(),
+            &self.on_conflict,
+            self.update_where.as_ref(),
+            self.append_only_mode,
+            self.checkpoint_truncation,
+        );
         let postgres_sink = Arc::new(
             PostgresSinkExec::new(
                 self.config.clone(),
@@ -203,6 +252,7 @@ impl TableProvider for PostgresSinkTableProvider {
                 ),
                 self.telemetry.as_ref(),
             )
+            .with_delivery_tracking(tracks_delivery)
             .with_version_column(self.dedup_version_column.clone()),
         );
 
@@ -354,20 +404,7 @@ impl DataSink for PostgresSinkExec {
             })
             .await?;
 
-        // Get primary key columns
-        let mut primary_key_columns: Vec<String> = if let Some(pk_str) = &self.primary_key {
-            parse_primary_key_columns(pk_str)
-                .iter()
-                .map(|s| s.to_string())
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        // For append-only mode, add _gs_op to primary key for composite key
-        if self.append_only_mode {
-            primary_key_columns.push(COLUMN_NAME_OP.to_string());
-        }
+        let primary_key_columns = key_columns(self.primary_key.as_deref(), self.append_only_mode);
 
         // Get column names and indices (conditionally filter out _gs_op based on append_only_mode)
         let column_info = ColumnInfo::from_schema(&self.schema, self.append_only_mode);
@@ -459,6 +496,116 @@ mod tests {
         assert_eq!(
             dedup_key(Some("account,day"), true, true),
             Some("account,day,_gs_op".to_string())
+        );
+    }
+
+    /// Whether the sink `insert_into` builds for this configuration records
+    /// delivery latency at its acks.
+    async fn tracks_delivery(
+        columns: &[&str],
+        primary_key: Option<&str>,
+        on_conflict: &str,
+        update_where: Option<BTreeMap<String, String>>,
+        append_only_mode: bool,
+        checkpoint_truncation: bool,
+    ) -> bool {
+        use arrow_schema::{DataType, Field, Schema};
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::prelude::SessionContext;
+
+        let schema: SchemaRef = Arc::new(Schema::new(
+            columns
+                .iter()
+                .map(|c| Field::new(*c, DataType::Utf8, true))
+                .collect::<Vec<_>>(),
+        ));
+        let config: PostgresSinkConfig = serde_json::from_value(serde_json::json!({
+            "host": "localhost", "port": "5432", "user": "u", "pass": "p", "db": "d",
+            "sslmode": "disable", "batch_flush_interval": "100", "batch_size": 100
+        }))
+        .unwrap();
+        let provider = PostgresSinkTableProvider::new(
+            "app::pg_sink".to_string(),
+            schema.clone(),
+            config,
+            "t".to_string(),
+            "public".to_string(),
+            None,
+            primary_key.map(str::to_string),
+            on_conflict.to_string(),
+            update_where,
+            append_only_mode,
+            checkpoint_truncation,
+            None,
+            PgTypeOptions::default(),
+            "pg_sink".to_string(),
+            None,
+            None,
+        );
+        let ctx = SessionContext::new();
+        let plan = provider
+            .insert_into(
+                &ctx.state(),
+                Arc::new(EmptyExec::new(schema)),
+                InsertOp::Append,
+            )
+            .await
+            .unwrap();
+        plan.downcast_ref::<ParallelSinkExec>()
+            .unwrap()
+            .sink_for(0)
+            .downcast_ref::<WrappingDataSink>()
+            .unwrap()
+            .tracks_delivery()
+    }
+
+    /// Delivery is recorded only when every received row is applied by the
+    /// write its ack covers.
+    #[tokio::test]
+    async fn delivery_is_tracked_only_when_no_write_mode_can_skip_a_row() {
+        let cols = ["id", "value", "_gs_op"];
+        let gated = BTreeMap::from([("value".to_string(), ">".to_string())]);
+
+        let key_only = ["id", "_gs_op"];
+
+        // Upsert that applies every row.
+        assert!(tracks_delivery(&cols, Some("id"), "update", None, false, false).await);
+        // The aggregation landing table, also when its source has only keys:
+        // the checkpoint epoch column is updated on conflict.
+        assert!(tracks_delivery(&cols, Some("id"), "update", None, true, true).await);
+        assert!(tracks_delivery(&key_only, Some("id"), "update", None, true, true).await);
+
+        // ON CONFLICT DO NOTHING drops a conflicting row.
+        assert!(!tracks_delivery(&cols, Some("id"), "nothing", None, false, false).await);
+        // `update` over key-only columns degrades to DO NOTHING.
+        assert!(!tracks_delivery(&key_only, Some("id"), "update", None, false, false).await);
+        // `update_where` can leave a conflicting row unchanged.
+        assert!(!tracks_delivery(&cols, Some("id"), "update", Some(gated), false, false).await);
+        // Without a key, deletes are dropped.
+        assert!(!tracks_delivery(&cols, None, "update", None, false, false).await);
+
+        // `conditional_upsert_column` skips an older version of a stored row.
+        let versioned: SchemaRef = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Utf8, false),
+            arrow_schema::Field::new("vid", arrow_schema::DataType::Int64, false),
+        ]));
+        let (version_gate, _) = query_builder::apply_conditional_upsert_column(
+            None,
+            Some("vid"),
+            &versioned,
+            "pg_sink",
+        )
+        .unwrap();
+        assert!(
+            !tracks_delivery(
+                &["id", "vid", "_gs_op"],
+                Some("id"),
+                "update",
+                version_gate,
+                false,
+                false
+            )
+            .await
         );
     }
 

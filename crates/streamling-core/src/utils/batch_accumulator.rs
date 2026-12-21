@@ -2,6 +2,7 @@ use crate::checkpoints::checkpoint_management::{
     CheckpointMessage, enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages,
     strip_checkpoint_messages,
 };
+use crate::telemetry::delivery;
 use crate::utils::batch::enrich_batch_with_metadata;
 use datafusion::arrow::array::{Array, AsArray, OffsetSizeTrait, RecordBatch};
 use datafusion::arrow::compute::concat_batches;
@@ -332,12 +333,17 @@ pub fn merge_batches(
 
     let mut all_checkpoint_messages: Vec<CheckpointMessage> = Vec::new();
     let mut data_batches: Vec<RecordBatch> = Vec::new();
+    // Only rows deliver: an emptied batch's tokens are dropped.
+    let mut tokens = delivery::Tokens::new();
 
     for batch in &batches {
         let messages = extract_checkpoint_messages(batch.schema().metadata());
         all_checkpoint_messages.extend(messages);
 
         if batch.num_rows() > 0 {
+            if let Some(batch_tokens) = delivery::tokens(batch.schema().metadata()) {
+                delivery::merge_tokens(&mut tokens, batch_tokens);
+            }
             data_batches.push(strip_checkpoint_messages(batch));
         }
     }
@@ -352,7 +358,7 @@ pub fn merge_batches(
             .expect("guaranteed by len == 1 check")
     } else {
         let schema = data_batches[0].schema();
-        concat_batches(&schema, data_batches.iter())?
+        delivery::with_tokens(concat_batches(&schema, data_batches.iter())?, &tokens)
     };
 
     if all_checkpoint_messages.is_empty() {
@@ -1732,6 +1738,27 @@ mod tests {
             messages.len(),
             2,
             "Both checkpoint messages should be preserved"
+        );
+    }
+
+    #[test]
+    fn merge_batches_keeps_delivery_tokens_of_rows_only() {
+        let token = |source: &str, ms: u64| delivery::Tokens::from([(source.to_string(), ms)]);
+        let merged = merge_batches(VecDeque::from([
+            delivery::with_tokens(create_test_batch(2), &token("app::a", 1_000)),
+            delivery::with_tokens(create_test_batch(3), &token("app::b", 2_000)),
+            // A transform emptied this batch: its token delivered nothing.
+            delivery::with_tokens(create_test_batch(0), &token("app::c", 3_000)),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(merged.num_rows(), 5);
+        assert_eq!(
+            delivery::tokens(merged.schema().metadata()),
+            Some(delivery::Tokens::from([
+                ("app::a".to_string(), 1_000),
+                ("app::b".to_string(), 2_000)
+            ]))
         );
     }
 

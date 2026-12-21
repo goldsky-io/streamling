@@ -3,7 +3,9 @@ use crate::telemetry::types::{
     MetricData, RowCountMeasurementType, create_count_with_value, create_gauge_with_value,
     create_time_from_duration,
 };
-use crate::telemetry::{PipelineMetricMetadata, TopologyNodeType, get_global_metric_tags};
+use crate::telemetry::{
+    PipelineMetricMetadata, TopologyNodeType, delivery, get_global_metric_tags,
+};
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::physical_plan::metrics::{Count, MetricValue, MetricsSet};
@@ -1436,6 +1438,17 @@ fn build_metrics_recorder(
             .with_boundaries(duration_boundaries_ms.clone())
             .build(),
     );
+    histogram_registry.insert(
+        String::from(delivery::DELIVERY_LAG),
+        meter
+            .u64_histogram(add_service_prefix(delivery::DELIVERY_LAG))
+            .with_description(
+                "Sink checkpoint ack time - newest event_time the ack delivered from the source, per source and sink_id, milliseconds",
+            )
+            .with_unit("ms")
+            .with_boundaries(delivery::DELIVERY_LAG_BOUNDARIES_MS.to_vec())
+            .build(),
+    );
 
     // Node-wait metric — a monotonic ms counter of a node's time, split by the
     // `state` tag into the starved/busy/blocked triad:
@@ -2057,6 +2070,53 @@ pub(crate) mod test_support {
             }
         }
         (sum, count)
+    }
+
+    /// `(sum, count)` of the `streamling_<name>` histogram for node `id` and
+    /// `sink_id`.
+    pub(crate) fn histogram_samples(name: &str, id: &str, sink_id: &str) -> (u64, u64) {
+        let (mut sum, mut count) = (0u64, 0u64);
+        for_each_histogram_point(name, |dp| {
+            let tag = |key: &str, want: &str| {
+                dp.attributes()
+                    .any(|kv| kv.key.as_str() == key && &*kv.value.as_str() == want)
+            };
+            if tag("id", id) && tag("sink_id", sink_id) {
+                sum += dp.sum();
+                count += dp.count();
+            }
+        });
+        (sum, count)
+    }
+
+    /// Bucket bounds of the `streamling_<name>` histogram, once it has a point.
+    pub(crate) fn histogram_bounds(name: &str) -> Option<Vec<f64>> {
+        let mut bounds = None;
+        for_each_histogram_point(name, |dp| bounds = Some(dp.bounds().collect()));
+        bounds
+    }
+
+    fn for_each_histogram_point(
+        name: &str,
+        mut f: impl FnMut(&opentelemetry_sdk::metrics::data::HistogramDataPoint<u64>),
+    ) {
+        let mut rm = ResourceMetrics::default();
+        harness()
+            .reader
+            .collect(&mut rm)
+            .expect("collect metrics from manual reader");
+        let metric_name = format!("streamling_{name}");
+        for scope in rm.scope_metrics() {
+            for metric in scope.metrics() {
+                if metric.name() != metric_name {
+                    continue;
+                }
+                let AggregatedMetrics::U64(MetricData::Histogram(hist)) = metric.data() else {
+                    continue;
+                };
+                hist.data_points().for_each(&mut f);
+            }
+        }
     }
 
     /// Observations of the `streamling_startup_phase_duration` histogram with
