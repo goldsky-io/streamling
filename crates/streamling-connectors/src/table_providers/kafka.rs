@@ -431,19 +431,98 @@ impl TopicPartition {
 /// and the state is cleared with the pipeline while the group is not.
 fn startup_seek_list(
     assignment: &KafkaTopicPartitionList,
+    unseeded: &KafkaTopicPartitionList,
     persisted: &KafkaTopicPartitionList,
-    start_at: Option<&str>,
 ) -> rdkafka::error::KafkaResult<KafkaTopicPartitionList> {
-    let unseeded = match start_at {
-        Some("latest") => Offset::End,
-        _ => Offset::Beginning, // "earliest" or default
-    };
     let mut list = assignment.clone();
-    list.set_all_offsets(unseeded)?;
-    for tp in persisted.elements() {
+    for tp in unseeded.elements().iter().chain(&persisted.elements()) {
         list.set_partition_offset(tp.topic(), tp.partition(), tp.offset())?;
     }
     Ok(list)
+}
+
+/// Where a partition with no persisted offset starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartAt {
+    Earliest,
+    Latest,
+    /// The first record at or after this time, in epoch milliseconds; the
+    /// end of the partition when it has no such record.
+    Time(i64),
+}
+
+impl StartAt {
+    /// `starting_offsets` as the topology has it; no value is `earliest`.
+    fn parse(text: Option<&str>) -> streamling_core::error::Result<Self> {
+        match text {
+            None | Some("earliest") => Ok(Self::Earliest),
+            Some("latest") => Ok(Self::Latest),
+            Some(text) => text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+                .then(|| text.parse().ok())
+                .flatten()
+                .map(Self::Time)
+                .ok_or_else(|| {
+                    streamling_user_err!(
+                        "Kafka starting offset '{}' is not 'earliest', 'latest' or a time in epoch milliseconds",
+                        text
+                    )
+                }),
+        }
+    }
+
+    /// librdkafka's `auto.offset.reset` has no time, and the client cannot be
+    /// made with a value it refuses. It applies only when a seek target is
+    /// out of range.
+    fn auto_offset_reset(self) -> &'static str {
+        match self {
+            Self::Latest => "latest",
+            Self::Earliest | Self::Time(_) => "earliest",
+        }
+    }
+
+    /// The start of each assigned partition that has no persisted offset.
+    /// `offsets_for_times` is the consumer's lookup: it takes the time in the
+    /// offset field of each partition and returns the offset found there.
+    fn unseeded_offsets(
+        self,
+        assignment: &KafkaTopicPartitionList,
+        persisted: &KafkaTopicPartitionList,
+        offsets_for_times: impl FnOnce(
+            KafkaTopicPartitionList,
+        ) -> rdkafka::error::KafkaResult<KafkaTopicPartitionList>,
+    ) -> rdkafka::error::KafkaResult<KafkaTopicPartitionList> {
+        let time = match self {
+            Self::Earliest | Self::Latest => {
+                let mut list = assignment.clone();
+                list.set_all_offsets(if self == Self::Latest {
+                    Offset::End
+                } else {
+                    Offset::Beginning
+                })?;
+                return Ok(list);
+            }
+            Self::Time(time) => time,
+        };
+        let mut times = KafkaTopicPartitionList::new();
+        for tp in assignment.elements() {
+            if persisted
+                .find_partition(tp.topic(), tp.partition())
+                .is_none()
+            {
+                times.add_partition_offset(tp.topic(), tp.partition(), Offset::Offset(time))?;
+            }
+        }
+        if times.count() == 0 {
+            return Ok(times);
+        }
+        let found = offsets_for_times(times)?;
+        for tp in found.elements() {
+            tp.error()?;
+        }
+        Ok(found)
+    }
 }
 
 fn partition_state_key(reference_name: &str, topic: &str, partition: i32) -> String {
@@ -822,7 +901,7 @@ struct KafkaSourceExec {
     should_enrich_op_column: bool,
     kafka_config: KafkaConfig,
     topic: String,
-    start_at: Option<String>,
+    start_at: StartAt,
     filter: Option<String>,
     cached_properties: Arc<PlanProperties>,
     record_batch_interval_ms: u64,
@@ -890,7 +969,7 @@ impl KafkaSourceExec {
         payload_schema: SchemaRef,
         config: KafkaConfig,
         topic: String,
-        start_at: Option<String>,
+        start_at: StartAt,
         filter: Option<String>,
         decoding: KafkaSourceDecoding,
         should_enrich_op_column: bool,
@@ -1215,7 +1294,7 @@ impl KafkaSourceExec {
 
     fn create_consumer<C: ConsumerContext + 'static>(
         config: &KafkaConfig,
-        starting_offsets: &Option<String>,
+        start_at: StartAt,
         reference_name: &str,
         group_id: &str,
         is_lag_consumer: bool,
@@ -1232,10 +1311,7 @@ impl KafkaSourceExec {
             .set("group.id", group_id)
             .set("enable.auto.commit", "false")
             // .set("debug", "all") // enable for debugging
-            .set(
-                "auto.offset.reset",
-                starting_offsets.as_deref().unwrap_or("earliest"),
-            );
+            .set("auto.offset.reset", start_at.auto_offset_reset());
 
         let kafka_config_optimizer = KafkaConfigOptimizer::new(config);
         kafka_config_optimizer
@@ -1897,7 +1973,7 @@ impl ExecutionPlan for KafkaSourceExec {
         let first_assigned_at = Arc::new(OnceLock::new());
         let consumer = SafeKafkaConsumer::new(Self::create_consumer(
             &self.kafka_config,
-            &self.start_at,
+            self.start_at,
             &self.reference_name,
             &self.group_id,
             false,
@@ -2008,7 +2084,7 @@ impl ExecutionPlan for KafkaSourceExec {
                 .full_schema_projected
                 .field_with_name(COLUMN_NAME_OP)
                 .is_ok();
-        let start_at = self.start_at.clone();
+        let start_at = self.start_at;
         let mut shutdown_rx = self.shutdown_rx.clone();
         let checkpoint_control = self.checkpoint_control.clone();
         let scope = self.scope.clone();
@@ -2024,7 +2100,7 @@ impl ExecutionPlan for KafkaSourceExec {
         let lag_consumer = (partition == 0).then(|| {
             SafeKafkaConsumer::new(Self::create_consumer(
                 &self.kafka_config,
-                &self.start_at,
+                self.start_at,
                 &self.reference_name,
                 &self.lag_group_id,
                 true,
@@ -2120,12 +2196,34 @@ impl ExecutionPlan for KafkaSourceExec {
             );
 
             let seek_at = StdInstant::now();
-            let partitions_to_seek = startup_seek_list(
-                &assignment_at_startup,
-                &kafka_topic_partition_list_to_seek,
-                start_at.as_deref(),
-            )
-            .streamling_with_context(|| format!("failed to build the startup seek list (topic: {})", topic))?;
+            let partitions_to_seek = start_at
+                .unseeded_offsets(
+                    &assignment_at_startup,
+                    &kafka_topic_partition_list_to_seek,
+                    |times| {
+                        block_in_place_if_multi_thread(|| {
+                            consumer.offsets_for_times(
+                                times,
+                                Duration::from_secs(CONSUMER_SEEK_TIMEOUT_SEC),
+                            )
+                        })
+                    },
+                )
+                .and_then(|unseeded| {
+                    startup_seek_list(
+                        &assignment_at_startup,
+                        &unseeded,
+                        &kafka_topic_partition_list_to_seek,
+                    )
+                })
+                .map_err(|e| {
+                    // A broker lookup that fails is retried with the pipeline.
+                    streamling_retriable_err!(
+                        "failed to build the startup seek list (topic: {}): {}",
+                        topic,
+                        e
+                    )
+                })?;
             for topic_partition in partitions_to_seek.elements() {
                 debug!(
                     "Seeking to topic: {}, partition: {}, offset: {:?}",
@@ -2558,7 +2656,7 @@ pub struct KafkaSourceTableProvider {
     metric_metadata_id: String,
     config: KafkaConfig,
     topic: String,
-    start_at: Option<String>, // TODO: use enum
+    start_at: StartAt,
     filter: Option<String>,
     full_schema: SchemaRef,
     payload_schema: SchemaRef,
@@ -2636,6 +2734,7 @@ impl KafkaSourceTableProvider {
         json_schema: Option<BTreeMap<String, String>>,
         parallelism: usize,
     ) -> Result<Self> {
+        let start_at = StartAt::parse(start_at.as_deref())?;
         let (payload_schema, decoding, extracted_primary_key) = match format {
             KafkaFormat::Avro => {
                 if json_schema.is_some() {
@@ -2905,7 +3004,7 @@ impl KafkaSourceTableProvider {
         payload_schema: SchemaRef,
         config: KafkaConfig,
         topic: String,
-        start_at: Option<String>,
+        start_at: StartAt,
         filter: Option<String>,
         decoding: KafkaSourceDecoding,
         should_enrich_op_column: bool,
@@ -3070,7 +3169,7 @@ impl TableProvider for KafkaSourceTableProvider {
             self.payload_schema.clone(),
             self.config.clone(),
             self.topic.clone(),
-            self.start_at.clone(),
+            self.start_at,
             self.filter.clone(),
             self.decoding.clone(),
             self.should_enrich_op_column,
@@ -3979,11 +4078,14 @@ mod tests {
             .add_partition_offset("t", 1, Offset::Offset(42))
             .unwrap();
         for (start_at, unseeded) in [
-            (None, Offset::Beginning),
-            (Some("earliest"), Offset::Beginning),
-            (Some("latest"), Offset::End),
+            (StartAt::Earliest, Offset::Beginning),
+            (StartAt::Latest, Offset::End),
         ] {
-            let list = startup_seek_list(&assignment(&[0, 1, 2]), &persisted, start_at).unwrap();
+            let assignment = assignment(&[0, 1, 2]);
+            let unseeded_list = start_at
+                .unseeded_offsets(&assignment, &persisted, |_| unreachable!())
+                .unwrap();
+            let list = startup_seek_list(&assignment, &unseeded_list, &persisted).unwrap();
             assert_eq!(
                 offsets(&list),
                 [(0, unseeded), (1, Offset::Offset(42)), (2, unseeded)],
@@ -3994,13 +4096,113 @@ mod tests {
 
     #[test]
     fn startup_seek_list_without_state_starts_every_partition_at_start_at() {
-        let list = startup_seek_list(
-            &assignment(&[0, 1]),
-            &KafkaTopicPartitionList::new(),
-            Some("latest"),
-        )
-        .unwrap();
+        let assignment = assignment(&[0, 1]);
+        let persisted = KafkaTopicPartitionList::new();
+        let unseeded = StartAt::Latest
+            .unseeded_offsets(&assignment, &persisted, |_| unreachable!())
+            .unwrap();
+        let list = startup_seek_list(&assignment, &unseeded, &persisted).unwrap();
         assert_eq!(offsets(&list), [(0, Offset::End), (1, Offset::End)]);
+    }
+
+    #[test]
+    fn start_at_is_earliest_latest_or_a_time_in_milliseconds() {
+        assert_eq!(StartAt::parse(None).unwrap(), StartAt::Earliest);
+        assert_eq!(StartAt::parse(Some("earliest")).unwrap(), StartAt::Earliest);
+        assert_eq!(StartAt::parse(Some("latest")).unwrap(), StartAt::Latest);
+        assert_eq!(
+            StartAt::parse(Some("1775825547000")).unwrap(),
+            StartAt::Time(1_775_825_547_000)
+        );
+        for text in [
+            "",
+            "0:100",
+            "-1",
+            "+1",
+            "1.5",
+            "Latest",
+            "99999999999999999999",
+        ] {
+            let error = StartAt::parse(Some(text)).unwrap_err();
+            assert!(!error.is_internal(), "{text}: {error}");
+            assert!(error.to_string().contains(text), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_consumer_with_a_time_start_can_be_made() {
+        let consumer = KafkaSourceExec::create_consumer(
+            &test_kafka_config(),
+            StartAt::Time(1_775_825_547_000),
+            "src",
+            "group",
+            false,
+            DefaultConsumerContext,
+        );
+        drop(SafeKafkaConsumer::new(consumer));
+    }
+
+    /// librdkafka refuses a time as `auto.offset.reset`, and the client
+    /// cannot be made with a value it refuses.
+    #[test]
+    fn auto_offset_reset_is_a_value_librdkafka_takes() {
+        assert_eq!(StartAt::Earliest.auto_offset_reset(), "earliest");
+        assert_eq!(StartAt::Latest.auto_offset_reset(), "latest");
+        assert_eq!(
+            StartAt::Time(1_775_825_547_000).auto_offset_reset(),
+            "earliest"
+        );
+    }
+
+    #[test]
+    fn a_time_start_looks_up_only_the_partitions_without_state() {
+        let assignment = assignment(&[0, 1, 2]);
+        let mut persisted = KafkaTopicPartitionList::new();
+        persisted
+            .add_partition_offset("t", 1, Offset::Offset(42))
+            .unwrap();
+
+        let mut asked = Vec::new();
+        let unseeded = StartAt::Time(1_775_825_547_000)
+            .unseeded_offsets(&assignment, &persisted, |times| {
+                asked = offsets(&times);
+                // Partition 2 has no record at or after the time.
+                let mut found = KafkaTopicPartitionList::new();
+                found.add_partition_offset("t", 0, Offset::Offset(7))?;
+                found.add_partition_offset("t", 2, Offset::End)?;
+                Ok(found)
+            })
+            .unwrap();
+        assert_eq!(
+            asked,
+            [
+                (0, Offset::Offset(1_775_825_547_000)),
+                (2, Offset::Offset(1_775_825_547_000))
+            ]
+        );
+        let list = startup_seek_list(&assignment, &unseeded, &persisted).unwrap();
+        assert_eq!(
+            offsets(&list),
+            [
+                (0, Offset::Offset(7)),
+                (1, Offset::Offset(42)),
+                (2, Offset::End)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_time_start_with_state_for_every_partition_asks_the_broker_nothing() {
+        let assignment = assignment(&[0]);
+        let mut persisted = KafkaTopicPartitionList::new();
+        persisted
+            .add_partition_offset("t", 0, Offset::Offset(42))
+            .unwrap();
+        let unseeded = StartAt::Time(1)
+            .unseeded_offsets(&assignment, &persisted, |_| unreachable!())
+            .unwrap();
+        let list = startup_seek_list(&assignment, &unseeded, &persisted).unwrap();
+        assert_eq!(offsets(&list), [(0, Offset::Offset(42))]);
     }
 
     #[test]
