@@ -2408,16 +2408,38 @@ struct SeededRun {
     hybrid_state: Option<serde_json::Value>,
 }
 
-/// Runs a hybrid pipeline whose first start finds seeded state: the Kafka row
-/// at `SEEDED_KAFKA_OFFSET` and the hybrid row. The source names no
-/// `offset_table`, so the engine looks for `kafka_offsets`.
-async fn run_from_seeded_state(create_offset_table: bool) -> SeededRun {
+/// Which Kafka rows the first start finds.
+#[derive(Clone, Copy, PartialEq)]
+enum SeededKafkaRows {
+    /// A topic with one partition, with a row at `SEEDED_KAFKA_OFFSET`.
+    EveryPartition,
+    /// A topic with two partitions. Every record is on one of them, and only
+    /// the other one has a row.
+    NotThePartitionWithTheRecords,
+}
+
+/// Runs a hybrid pipeline whose first start finds seeded state: the Kafka
+/// rows and the hybrid row. The source names no `offset_table`, so the engine
+/// looks for `kafka_offsets`.
+async fn run_from_seeded_state(create_offset_table: bool, rows: SeededKafkaRows) -> SeededRun {
+    use rdkafka::consumer::{BaseConsumer, Consumer};
+    use rdkafka::ClientConfig;
+
     init_tracing();
 
     let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
         .await
         .expect("Failed to create test context");
     let clickhouse = ctx.clickhouse.as_ref().expect("ClickHouse not initialized");
+    let two_partitions = match rows {
+        SeededKafkaRows::EveryPartition => None,
+        SeededKafkaRows::NotThePartitionWithTheRecords => Some(
+            ctx.create_kafka_topic_with_partitions("seeded_two", 2)
+                .await
+                .expect("Failed to create topic"),
+        ),
+    };
+    let kafka = two_partitions.as_ref().unwrap_or(&ctx.kafka);
 
     clickhouse
         .execute(
@@ -2458,17 +2480,18 @@ async fn run_from_seeded_state(create_offset_table: bool) -> SeededRun {
         clickhouse
             .execute(&format!(
                 "INSERT INTO kafka_offsets VALUES ('{}', 0, {OFFSET_TABLE_OFFSET})",
-                ctx.kafka_topic
+                kafka.topic
             ))
             .await
             .expect("Failed to insert the offset table row");
     }
 
-    ctx.kafka
+    kafka
         .register_schema(TEST_SCHEMA)
         .await
         .expect("Failed to register schema");
-    // One partition, so record `i` is at offset `i`.
+    // One key, so every record is on one partition and record `i` is at
+    // offset `i`.
     let kafka_records: Vec<TestRecord> = (0..SEEDED_KAFKA_RECORDS)
         .map(|i| TestRecord {
             block: 100 + i,
@@ -2477,10 +2500,29 @@ async fn run_from_seeded_state(create_offset_table: bool) -> SeededRun {
             timestamp: 1000 + i,
         })
         .collect();
-    ctx.kafka
-        .produce_avro_records(&kafka_records)
+    kafka
+        .produce_avro_records_keyed(&kafka_records, |_| "one".to_string())
         .await
         .expect("Failed to produce Kafka records");
+    let (seeded_partition, seeded_offset) = match rows {
+        SeededKafkaRows::EveryPartition => (0, SEEDED_KAFKA_OFFSET),
+        SeededKafkaRows::NotThePartitionWithTheRecords => {
+            let watermarks: BaseConsumer = ClientConfig::new()
+                .set("bootstrap.servers", &ctx.config.kafka_broker)
+                .create()
+                .expect("Failed to create watermark consumer");
+            let empty: Vec<i32> = (0..2)
+                .filter(|&p| {
+                    let (low, high) = watermarks
+                        .fetch_watermarks(&kafka.topic, p, std::time::Duration::from_secs(10))
+                        .expect("Failed to fetch watermarks");
+                    high == low
+                })
+                .collect();
+            assert_eq!(empty.len(), 1, "one key must fill exactly one partition");
+            (empty[0], 0)
+        }
+    };
 
     let state_table = format!("hybrid_seeded_{}", ctx.test_id.replace('-', "_"));
     let application_id = format!("hybrid_seeded_{}", ctx.test_id);
@@ -2505,8 +2547,8 @@ async fn run_from_seeded_state(create_offset_table: bool) -> SeededRun {
         .expect("Failed to create the state table");
     let seed = [
         (
-            format!("hybrid_source:{}:0", ctx.kafka_topic),
-            format!(r#"{{"offset":{SEEDED_KAFKA_OFFSET},"updated_at":1800000000000}}"#),
+            format!("hybrid_source:{}:{seeded_partition}", kafka.topic),
+            format!(r#"{{"offset":{seeded_offset},"updated_at":1800000000000}}"#),
         ),
         (
             "hybrid_source_hybrid_source_v1".to_string(),
@@ -2548,16 +2590,16 @@ sinks:
     primary_key: id
     on_conflict: update
 "#,
-        kafka_topic = ctx.kafka_topic,
+        kafka_topic = kafka.topic,
     );
 
     let status = ctx
         .run_pipeline_with_opts(
             &pipeline,
             PipelineOpts::new()
-                // The archive and the Kafka span after the seed have the same
-                // size, so the run stops after either one alone.
-                .record_limit((SEEDED_KAFKA_RECORDS - SEEDED_KAFKA_OFFSET) as u64)
+                // The Kafka records that the seed leaves to read. A run that
+                // reads the archive first puts archive rows in the sink.
+                .record_limit((SEEDED_KAFKA_RECORDS - seeded_offset) as u64)
                 .timeout(std::time::Duration::from_secs(120))
                 .env("STREAMLING__APPLICATION_ID", &application_id)
                 .env("STREAMLING__STATE_BACKEND__BACKEND_TYPE", "Postgres")
@@ -2620,17 +2662,13 @@ fn kafka_ids_from(offset: i64) -> Vec<String> {
         .collect()
 }
 
-fn assert_resumed_in_the_kafka_phase(run: &SeededRun) {
+fn assert_resumed_in_the_kafka_phase(run: &SeededRun, first_offset: i64) {
     assert_eq!(
         run.archive_ids,
         Vec::<String>::new(),
         "a source seeded in its Kafka phase must read no archive row"
     );
-    assert_eq!(
-        run.kafka_ids,
-        kafka_ids_from(SEEDED_KAFKA_OFFSET),
-        "Kafka must start at the seeded offset"
-    );
+    assert_eq!(run.kafka_ids, kafka_ids_from(first_offset));
     let seeded: serde_json::Value = serde_json::from_str(SEEDED_HYBRID_STATE).unwrap();
     assert_eq!(
         run.hybrid_state.as_ref(),
@@ -2644,13 +2682,22 @@ fn assert_resumed_in_the_kafka_phase(run: &SeededRun) {
 /// another position, which the engine must not take.
 #[tokio::test]
 async fn test_hybrid_seeded_kafka_phase_starts_at_the_seeded_offsets() {
-    let run = run_from_seeded_state(true).await;
-    assert_resumed_in_the_kafka_phase(&run);
+    let run = run_from_seeded_state(true, SeededKafkaRows::EveryPartition).await;
+    assert_resumed_in_the_kafka_phase(&run, SEEDED_KAFKA_OFFSET);
 }
 
 /// The same start needs no offset table: the phase change is behind the seed.
 #[tokio::test]
 async fn test_hybrid_seeded_kafka_phase_needs_no_offset_table() {
-    let run = run_from_seeded_state(false).await;
-    assert_resumed_in_the_kafka_phase(&run);
+    let run = run_from_seeded_state(false, SeededKafkaRows::EveryPartition).await;
+    assert_resumed_in_the_kafka_phase(&run, SEEDED_KAFKA_OFFSET);
+}
+
+/// A partition with no Kafka row starts at its first record, also next to a
+/// seeded partition and a seeded hybrid row. A seeder must write a row for
+/// each partition whose earlier records the archive phase delivered.
+#[tokio::test]
+async fn test_hybrid_seeded_kafka_phase_reads_an_unseeded_partition_from_its_start() {
+    let run = run_from_seeded_state(false, SeededKafkaRows::NotThePartitionWithTheRecords).await;
+    assert_resumed_in_the_kafka_phase(&run, 0);
 }
