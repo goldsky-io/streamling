@@ -1540,13 +1540,29 @@ async fn run_clickhouse_pipeline(
     pipeline: &str,
     record_limit: u64,
 ) -> streamling_e2e::Result<std::process::ExitStatus> {
+    ctx.run_pipeline_with_opts(pipeline, clickhouse_opts(ctx, record_limit))
+        .await
+}
+
+/// For a run that is expected to fail: keeps the output of the failed process.
+async fn run_clickhouse_pipeline_raw(
+    ctx: &TestContext,
+    pipeline: &str,
+    record_limit: u64,
+) -> streamling_e2e::StreamlingOutput {
+    ctx.run_pipeline_raw(pipeline, clickhouse_opts(ctx, record_limit))
+        .await
+        .expect("Streamling did not run to its end")
+}
+
+fn clickhouse_opts(ctx: &TestContext, record_limit: u64) -> PipelineOpts {
     let mut opts = PipelineOpts::new()
         .record_limit(record_limit)
         .timeout(std::time::Duration::from_secs(60));
     for (k, v) in clickhouse_env(ctx) {
         opts = opts.env(&k, &v);
     }
-    ctx.run_pipeline_with_opts(pipeline, opts).await
+    opts
 }
 
 /// The version column of a Mirror table is `insert_time DateTime` with no
@@ -1639,11 +1655,19 @@ sinks:
         .expect("Streamling execution failed");
     assert!(status.success(), "Streamling should exit successfully");
 
-    let unversioned = clickhouse
-        .count("SELECT COUNT(*) FROM mirror_out WHERE insert_time = toDateTime(0)")
+    // The stamp is the wall clock in seconds: a zero, a value in
+    // milliseconds or a value ahead of the server clock is outside the window.
+    let stamped_now = clickhouse
+        .count(
+            "SELECT COUNT(*) FROM mirror_out \
+             WHERE insert_time BETWEEN now() - 600 AND now() + 5",
+        )
         .await
-        .expect("Failed to count unversioned rows");
-    assert_eq!(unversioned, 0, "every row must carry a real insert_time");
+        .expect("Failed to count stamped rows");
+    assert_eq!(
+        stamped_now, 5,
+        "the 2 Mirror rows and the 3 new rows carry the current time"
+    );
 
     #[derive(Row, Deserialize, Debug, PartialEq)]
     struct IdValue {
@@ -1667,6 +1691,151 @@ sinks:
             },
         ],
         "the update replaces the Mirror row and the delete hides its key"
+    );
+}
+
+/// Writes 3 rows into a table that exists with the given `insert_time`
+/// column and returns the distinct `insert_time` values, as text.
+async fn insert_time_values_for(insert_time_column: &str) -> Vec<String> {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    let clickhouse = ctx
+        .clickhouse
+        .as_ref()
+        .expect("ClickHouse should be enabled");
+
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+    clickhouse
+        .execute(&format!(
+            "CREATE TABLE own_insert_time (\
+                 id Int64, value String, timestamp Int64, is_deleted UInt8, \
+                 {insert_time_column} \
+             ) ENGINE = ReplacingMergeTree(insert_time, is_deleted) ORDER BY (id)"
+        ))
+        .await
+        .expect("Failed to create the table");
+    let records = three_records();
+    ctx.kafka
+        .produce_avro_records(&records)
+        .await
+        .expect("Failed to produce records");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  ch_sink:
+    type: clickhouse
+    from: kafka_source
+    table: own_insert_time
+    primary_key: id
+"#,
+        topic = ctx.kafka_topic,
+    );
+    let status = run_clickhouse_pipeline(&ctx, &pipeline, records.len() as u64)
+        .await
+        .expect("Streamling execution failed");
+    assert!(status.success(), "Streamling should exit successfully");
+
+    let count = clickhouse
+        .count("SELECT COUNT(*) FROM own_insert_time")
+        .await
+        .expect("Failed to query count");
+    assert_eq!(count, 3, "all rows written");
+    clickhouse
+        .client()
+        .query("SELECT DISTINCT toString(insert_time) FROM own_insert_time")
+        .fetch_all()
+        .await
+        .expect("Failed to read insert_time")
+}
+
+/// Only the Mirror shape of `insert_time` (`DateTime`, no default expression)
+/// is written by the sink. A column the table computes stays with the table.
+#[tokio::test]
+async fn test_insert_time_with_default_is_left_to_the_table() {
+    let values =
+        insert_time_values_for("insert_time DateTime DEFAULT toDateTime('2001-02-03 04:05:06')")
+            .await;
+    assert_eq!(values, ["2001-02-03 04:05:06"]);
+}
+
+#[tokio::test]
+async fn test_materialized_insert_time_is_left_to_the_table() {
+    let values = insert_time_values_for(
+        "insert_time DateTime MATERIALIZED toDateTime('2001-02-03 04:05:06')",
+    )
+    .await;
+    assert_eq!(values, ["2001-02-03 04:05:06"]);
+}
+
+#[tokio::test]
+async fn test_insert_time_of_another_type_is_left_to_the_table() {
+    let values = insert_time_values_for("insert_time DateTime64(3)").await;
+    assert_eq!(values, ["1970-01-01 00:00:00.000"]);
+}
+
+/// With no `primary_key` on the sink and none upstream, the sink has no key.
+#[tokio::test]
+async fn test_sink_without_any_primary_key_is_a_config_error() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+
+transforms: {{}}
+
+sinks:
+  ch_sink:
+    type: clickhouse
+    from: kafka_source
+    table: keyless_out
+"#,
+        topic = ctx.kafka_topic,
+    );
+    let output = run_clickhouse_pipeline_raw(&ctx, &pipeline, 1).await;
+    assert!(!output.status.success(), "Streamling should fail");
+    assert!(
+        output
+            .stderr
+            .contains("has no primary key: set `primary_key` on the sink or on its upstream node"),
+        "the error says how to fix the config: {}",
+        output.stderr
+    );
+    // The log line colours the field name, so match the field without them.
+    let plain = regex::Regex::new("\x1b\\[[0-9;]*m")
+        .expect("valid pattern")
+        .replace_all(&output.stderr, "");
+    assert!(
+        plain.contains("error.internal=false"),
+        "a config mistake is a user error: {plain}"
     );
 }
 
@@ -1746,11 +1915,71 @@ async fn test_existing_table_versioned_by_column_absent_from_input() {
     .expect("Streamling execution failed");
     assert!(status.success(), "Streamling should exit successfully");
 
+    let values: Vec<String> = clickhouse
+        .client()
+        .query("SELECT value FROM version_by_table FINAL ORDER BY id")
+        .fetch_all()
+        .await
+        .expect("Failed to read the final state");
+    assert_eq!(values, ["value_1", "value_2", "value_3"]);
+
+    let versioned_by_table = clickhouse
+        .count(
+            "SELECT COUNT(*) FROM version_by_table \
+             WHERE insert_timestamp BETWEEN now() - 600 AND now()",
+        )
+        .await
+        .expect("Failed to count versioned rows");
+    assert_eq!(versioned_by_table, 3, "the table fills its version column");
+}
+
+/// A version column that neither the input nor the table has is a mistake in
+/// the sink config, also when the table exists.
+#[tokio::test]
+async fn test_existing_table_without_the_version_column_fails() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    let clickhouse = ctx
+        .clickhouse
+        .as_ref()
+        .expect("ClickHouse should be enabled");
+
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+    clickhouse
+        .execute(&VERSION_BY_TABLE_DDL.replace("insert_timestamp", "inserted_at"))
+        .await
+        .expect("Failed to create the table");
+    let records = three_records();
+    ctx.kafka
+        .produce_avro_records(&records)
+        .await
+        .expect("Failed to produce records");
+
+    let output = run_clickhouse_pipeline_raw(
+        &ctx,
+        &version_by_table_pipeline(&ctx.kafka_topic),
+        records.len() as u64,
+    )
+    .await;
+    assert!(!output.status.success(), "Streamling should fail");
+    assert!(
+        output
+            .stderr
+            .contains("version_column_name 'insert_timestamp' was not found"),
+        "the error names the column: {}",
+        output.stderr
+    );
     let count = clickhouse
-        .count("SELECT COUNT(*) FROM version_by_table FINAL")
+        .count("SELECT COUNT(*) FROM version_by_table")
         .await
         .expect("Failed to query count");
-    assert_eq!(count, 3, "all rows written");
+    assert_eq!(count, 0, "no row may be written");
 }
 
 /// When the engine has to create the table, a version column that the input

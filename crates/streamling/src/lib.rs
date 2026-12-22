@@ -2951,6 +2951,13 @@ impl Streamling {
                         reference_name.clone(),
                         &source_schema,
                     )?;
+                    if pk_columns(&pk_metadata_opt).is_empty() {
+                        streamling_user_bail!(
+                            "{} has no primary key: set `primary_key` on the sink or on its upstream node '{}'",
+                            ctx.format(),
+                            from
+                        );
+                    }
 
                     let raw_batch_flush_interval =
                         parse_batch_flush_interval(batch_flush_interval, &ctx.format())?;
