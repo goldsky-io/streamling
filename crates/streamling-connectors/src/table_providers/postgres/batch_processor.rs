@@ -1,4 +1,3 @@
-use arrow_schema::SchemaRef;
 use datafusion::arrow::array::{Array, Int64Array, StringArray};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::Result;
@@ -19,8 +18,9 @@ use streamling_core::utils::arrow::{build_schema_from_columns, safe_take};
 use crate::table_providers::postgres::execution::{
     SinkContext, execute_batch_delete, execute_batch_insert,
 };
-use crate::table_providers::postgres::query_builder::PostgresQueryBuilder;
-use streamling_core::utils::pg::{PgTypeOptions, truncate_finalized_checkpoint_data};
+use crate::table_providers::postgres::query_builder::{CastMap, PostgresQueryBuilder};
+use crate::table_providers::postgres::table_casts::TableCasts;
+use streamling_core::utils::pg::truncate_finalized_checkpoint_data;
 
 /// Filter a RecordBatch to only include rows at the specified indices
 /// Uses safe_take to handle potential overflow with large string/binary arrays
@@ -61,7 +61,9 @@ pub struct BatchProcessorContext {
     pub num_records_before_stop: Option<u64>,
     pub metrics_recorder: Arc<MetricsRecorder>,
     pub metric_metadata_id: String,
-    pub original_schema: SchemaRef,
+    /// The SQL cast of each written column, read again after a failed
+    /// statement.
+    pub casts: Arc<TableCasts>,
     pub on_conflict: String,
     pub update_where: Option<BTreeMap<String, String>>,
     /// `conditional_upsert_column` and its index in the batch: a delete
@@ -69,9 +71,8 @@ pub struct BatchProcessorContext {
     pub version_column: Option<(String, usize)>,
     pub append_only_mode: bool,
     pub checkpoint_truncation: bool,
-    /// The sink's `compact_decimals` and `native_arrays` options, which
-    /// change the SQL cast of a column.
-    pub type_options: PgTypeOptions,
+    /// The sink's `compact_decimals` option.
+    pub compact_decimals: bool,
     pub current_checkpoint_epoch: Arc<Mutex<u64>>,
     /// Client-side bound for a single statement execution; see
     /// `PostgresSinkConfig::client_statement_timeout`.
@@ -182,19 +183,22 @@ async fn execute_insert_statement(
     slice: &RecordBatch,
     epoch_for_rows: Option<u64>,
 ) -> streamling_core::error::Result<()> {
-    let query = PostgresQueryBuilder::build_complete_upsert_query(
-        &context.schema_name,
-        &context.table,
-        &context.column_names,
-        &context.primary_key_columns,
-        slice.num_rows(),
-        Some(&context.original_schema),
-        &context.on_conflict,
-        context.update_where.as_ref(),
-        &context.table,
-        epoch_for_rows,
-        context.type_options,
-    );
+    let num_rows = slice.num_rows();
+    let query_context = context.clone();
+    let build_query = move |cast_map: &CastMap| {
+        PostgresQueryBuilder::build_complete_upsert_query(
+            &query_context.schema_name,
+            &query_context.table,
+            &query_context.column_names,
+            &query_context.primary_key_columns,
+            num_rows,
+            cast_map,
+            &query_context.on_conflict,
+            query_context.update_where.as_ref(),
+            &query_context.table,
+            epoch_for_rows,
+        )
+    };
 
     let columns: Vec<_> = (0..slice.num_columns())
         .map(|i| slice.column(i).clone())
@@ -208,14 +212,15 @@ async fn execute_insert_statement(
 
     execute_batch_insert(
         &context.pool,
-        &query,
+        &context.casts,
+        build_query,
         &columns,
         &context.column_indices,
         slice.num_rows(),
         &sink_ctx,
         epoch_for_rows,
         context.client_statement_timeout,
-        context.type_options.compact_decimals,
+        context.compact_decimals,
     )
     .await
 }
@@ -238,36 +243,23 @@ async fn execute_delete_statement(
     context: &BatchProcessorContext,
     slice: &RecordBatch,
 ) -> streamling_core::error::Result<()> {
-    // Same casts as the INSERT path: a text-bound key or version (UInt64,
-    // Decimal, decimal_arb) needs `::numeric(p, s)` or Postgres rejects the
-    // statement.
-    let bound_columns: Vec<String> = context
-        .primary_key_columns
-        .iter()
-        .cloned()
-        .chain(
-            context
+    // Same casts as the INSERT path: without one Postgres has no operator to
+    // compare a text-bound key or version with its column.
+    let num_rows = slice.num_rows();
+    let query_context = context.clone();
+    let build_query = move |cast_map: &CastMap| {
+        PostgresQueryBuilder::build_delete_query(
+            &query_context.schema_name,
+            &query_context.table,
+            &query_context.primary_key_columns,
+            num_rows,
+            cast_map,
+            query_context
                 .version_column
                 .as_ref()
-                .map(|(name, _)| name.clone()),
+                .map(|(name, _)| name.as_str()),
         )
-        .collect();
-    let cast_map = PostgresQueryBuilder::build_cast_map(
-        &context.original_schema,
-        &bound_columns,
-        context.type_options,
-    );
-    let query = PostgresQueryBuilder::build_delete_query(
-        &context.schema_name,
-        &context.table,
-        &context.primary_key_columns,
-        slice.num_rows(),
-        &cast_map,
-        context
-            .version_column
-            .as_ref()
-            .map(|(name, _)| name.as_str()),
-    );
+    };
     let bound_indices: Vec<usize> = context
         .primary_key_indices
         .iter()
@@ -287,13 +279,14 @@ async fn execute_delete_statement(
 
     execute_batch_delete(
         &context.pool,
-        &query,
+        &context.casts,
+        build_query,
         &columns,
         &bound_indices,
         slice.num_rows(),
         &sink_ctx,
         context.client_statement_timeout,
-        context.type_options.compact_decimals,
+        context.compact_decimals,
     )
     .await
 }
@@ -450,6 +443,19 @@ mod tests {
 
     use std::sync::Arc;
 
+    fn no_casts(pool: &sqlx::PgPool) -> Arc<TableCasts> {
+        Arc::new(TableCasts::new(
+            pool.clone(),
+            "test_schema".to_string(),
+            "test_table".to_string(),
+            vec![],
+            Arc::new(Schema::empty()),
+            Default::default(),
+            "test_sink".to_string(),
+            Duration::from_secs(1),
+        ))
+    }
+
     #[tokio::test]
     async fn test_process_batch_empty_batch() {
         // Test that an empty batch returns Ok(true) and processes checkpoint
@@ -465,6 +471,7 @@ mod tests {
         let pool = sqlx::PgPool::connect_lazy("postgresql://test:test@localhost/test").unwrap();
 
         let context = BatchProcessorContext {
+            casts: no_casts(&pool),
             pool,
             schema_name: "test_schema".to_string(),
             table: "test_table".to_string(),
@@ -477,13 +484,12 @@ mod tests {
             num_records_before_stop: None,
             metrics_recorder: get_metrics_recorder().clone(),
             metric_metadata_id: "test_metric".to_string(),
-            original_schema: schema.clone(),
             on_conflict: "update".to_string(),
             update_where: None,
             version_column: None,
             append_only_mode: false,
             checkpoint_truncation: false,
-            type_options: PgTypeOptions::default(),
+            compact_decimals: false,
             current_checkpoint_epoch: Arc::new(Mutex::new(0)),
             client_statement_timeout: Some(Duration::from_secs(120)),
         };
@@ -518,11 +524,10 @@ mod tests {
         // Verify that BatchProcessorContext can be cloned (required for async closures)
         use streamling_core::telemetry::recorder::get_metrics_recorder;
 
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-
         let pool = sqlx::PgPool::connect_lazy("postgresql://test:test@localhost/test").unwrap();
 
         let context = BatchProcessorContext {
+            casts: no_casts(&pool),
             pool,
             schema_name: "test_schema".to_string(),
             table: "test_table".to_string(),
@@ -535,13 +540,12 @@ mod tests {
             num_records_before_stop: None,
             metrics_recorder: get_metrics_recorder().clone(),
             metric_metadata_id: "test_metric".to_string(),
-            original_schema: schema,
             on_conflict: "update".to_string(),
             update_where: None,
             version_column: None,
             append_only_mode: false,
             checkpoint_truncation: false,
-            type_options: PgTypeOptions::default(),
+            compact_decimals: false,
             current_checkpoint_epoch: Arc::new(Mutex::new(0)),
             client_statement_timeout: Some(Duration::from_secs(120)),
         };

@@ -6,11 +6,13 @@ use streamling_core::retry::{RetryOutcome, retry_forever_with_backoff_until_canc
 use streamling_core::streamling_err;
 use streamling_core::utils::pg::execute_bounded;
 
+use crate::table_providers::postgres::query_builder::CastMap;
+use crate::table_providers::postgres::table_casts::TableCasts;
 use crate::table_providers::postgres::value_binding;
 
 /// Upper bound for a single INSERT/DELETE attempt. Attempts are retried (with
 /// shutdown-aware backoff) on timeout; both operations are idempotent.
-const PER_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+pub(super) const PER_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Context for sink operations, providing identifying information for error messages
 #[derive(Clone)]
@@ -25,9 +27,12 @@ pub struct SinkContext {
 /// in which case it stops between attempts and returns an error so the sink
 /// fails instead of acking a checkpoint for data that was never written.
 /// If checkpoint_epoch is provided, binds the epoch value for each row.
+/// `build_query` makes the statement of each attempt from the current casts,
+/// which a failed attempt reads again from the table.
 pub async fn execute_batch_insert(
     pool: &sqlx::PgPool,
-    query: &str,
+    casts: &Arc<TableCasts>,
+    build_query: impl Fn(&CastMap) -> String + Clone,
     batch_columns: &[Arc<dyn Array>],
     column_indices: &[usize],
     num_rows: usize,
@@ -36,7 +41,7 @@ pub async fn execute_batch_insert(
     client_statement_timeout: Option<Duration>,
     compact_decimals: bool,
 ) -> Result<()> {
-    let query = query.to_string();
+    let casts = Arc::clone(casts);
     let pool = pool.clone();
     let batch_columns: Vec<_> = batch_columns.to_vec();
     let column_indices = column_indices.to_vec();
@@ -49,12 +54,14 @@ pub async fn execute_batch_insert(
     let mut shutdown = streamling_core::shutdown::subscribe();
     let outcome = retry_forever_with_backoff_until_cancelled(
         move || {
-            let query = query.clone();
+            let casts = Arc::clone(&casts);
+            let build_query = build_query.clone();
             let pool = pool.clone();
             let batch_columns = batch_columns.clone();
             let column_indices = column_indices.clone();
             let checkpoint_epoch = checkpoint_epoch;
             async move {
+                let query = build_query(&casts.current());
                 let mut q = sqlx::query(&query);
                 for row_idx in 0..num_rows {
                     for &batch_col_idx in &column_indices {
@@ -81,14 +88,17 @@ pub async fn execute_batch_insert(
                 // fixed per-attempt bound applies. A timed-out attempt
                 // discards its connection and is retried; the upsert is
                 // idempotent.
-                execute_bounded(
+                let result = execute_bounded(
                     &pool,
                     q,
                     Some(client_statement_timeout.unwrap_or(PER_ATTEMPT_TIMEOUT)),
                 )
                 .await
-                .streamling_context("failed to execute INSERT query")?;
-                Ok(())
+                .streamling_context("failed to execute INSERT query");
+                if let Err(error) = &result {
+                    casts.refresh_after(error).await;
+                }
+                result.map(|_| ())
             }
         },
         &operation_name,
@@ -111,7 +121,8 @@ pub async fn execute_batch_insert(
 /// fails instead of acking a checkpoint for a delete that never applied.
 pub async fn execute_batch_delete(
     pool: &sqlx::PgPool,
-    query: &str,
+    casts: &Arc<TableCasts>,
+    build_query: impl Fn(&CastMap) -> String + Clone,
     batch_columns: &[Arc<dyn Array>],
     primary_key_indices: &[usize],
     num_rows: usize,
@@ -119,7 +130,7 @@ pub async fn execute_batch_delete(
     client_statement_timeout: Option<Duration>,
     compact_decimals: bool,
 ) -> Result<()> {
-    let query = query.to_string();
+    let casts = Arc::clone(casts);
     let pool = pool.clone();
     let batch_columns: Vec<_> = batch_columns.to_vec();
     let primary_key_indices = primary_key_indices.to_vec();
@@ -132,11 +143,13 @@ pub async fn execute_batch_delete(
     let mut shutdown = streamling_core::shutdown::subscribe();
     let outcome = retry_forever_with_backoff_until_cancelled(
         move || {
-            let query = query.clone();
+            let casts = Arc::clone(&casts);
+            let build_query = build_query.clone();
             let pool = pool.clone();
             let batch_columns = batch_columns.clone();
             let primary_key_indices = primary_key_indices.clone();
             async move {
+                let query = build_query(&casts.current());
                 let mut q = sqlx::query(&query);
                 for row_idx in 0..num_rows {
                     for &pk_idx in &primary_key_indices {
@@ -155,14 +168,17 @@ pub async fn execute_batch_delete(
                 // See the INSERT path: bound each attempt so a hung connection
                 // can't eat the shutdown budget. Deletes by primary key are
                 // idempotent, so a timed-out attempt is safely retried.
-                execute_bounded(
+                let result = execute_bounded(
                     &pool,
                     q,
                     Some(client_statement_timeout.unwrap_or(PER_ATTEMPT_TIMEOUT)),
                 )
                 .await
-                .streamling_context("failed to execute DELETE query")?;
-                Ok(())
+                .streamling_context("failed to execute DELETE query");
+                if let Err(error) = &result {
+                    casts.refresh_after(error).await;
+                }
+                result.map(|_| ())
             }
         },
         &operation_name,

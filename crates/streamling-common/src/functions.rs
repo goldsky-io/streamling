@@ -65,6 +65,7 @@ pub mod json_string;
 pub mod keccak256;
 pub mod now;
 pub mod pg_array_literal;
+pub mod pg_text;
 pub mod split_string_to_array;
 pub mod to_large_list;
 // The u256_ops module was deleted alongside the U256Type retirement.

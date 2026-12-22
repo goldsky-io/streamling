@@ -10,6 +10,7 @@ use crate::utils::parse_primary_key_columns;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use sqlx::Executor;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -591,7 +592,107 @@ pub fn postgres_type_to_arrow_field(pg_type: &str, name: &str, nullable: bool) -
     Ok(Field::new(name, data_type, nullable))
 }
 
-/// Create schema and table if they don't exist
+/// Whether `sql`, a `SELECT EXISTS (...)` over `names`, finds a row. The
+/// query compares each as `name`: Postgres stores an identifier cut to 63
+/// bytes, as `CREATE` does with a longer one.
+///
+/// A query that fails answers `false`: the caller then runs its
+/// `CREATE ... IF NOT EXISTS`, which is all it did before this check, and
+/// that statement reports what is wrong with the database.
+async fn catalog_entry_exists(pool: &PgPool, sql: &str, names: &[&str]) -> bool {
+    let mut query = sqlx::query_scalar::<_, bool>(sql);
+    for name in names {
+        query = query.bind(*name);
+    }
+    query.fetch_one(pool).await.unwrap_or_else(|e| {
+        debug!(
+            "could not look up {} in the catalog; running CREATE IF NOT EXISTS: {}",
+            names.join("."),
+            e
+        );
+        false
+    })
+}
+
+/// For each of `columns` that `schema.table` has, by the name given in
+/// `columns`: the type a text parameter must be cast to for that column, as
+/// `pg_catalog.format_type` names it, or `None` when the statement needs no
+/// cast or a cast is not safe.
+///
+/// Names are compared as `name`: Postgres stores an identifier cut to 63
+/// bytes, and the statements that quote the full name reach that column.
+///
+/// An explicit cast must never store a value that the assignment to the
+/// column alone rejects or keeps whole:
+/// - the typmod is `-1`, not the column's own, as a cast to
+///   `character varying(3)` truncates a longer value without an error (`-1`,
+///   not `NULL`, as `format_type(bpchar, NULL)` is `character`, which is
+///   `character(1)` in a cast);
+/// - a domain gives its base type, as a cast to a domain over a limited type
+///   truncates too; an array of domains gets no cast;
+/// - a string type gets no cast (text is assigned to it as it is), nor do
+///   `bytea` and `"char"`, whose input accepts any text and would store
+///   other data than was sent.
+///
+/// The read is bounded by `timeout` as [`execute_bounded`] bounds a
+/// statement: a peer that stopped responding costs the connection, not the
+/// sink.
+pub async fn table_column_types(
+    pool: &PgPool,
+    schema: &str,
+    table: &str,
+    columns: &[String],
+    timeout: Duration,
+) -> Result<HashMap<String, Option<String>>> {
+    let mut conn = pool.acquire().await.map_err(|e| {
+        StreamlingError::retriable_with_cause("failed to acquire PostgreSQL connection", e)
+    })?;
+    let query = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT w.name, \
+           CASE WHEN b.typcategory = 'S' \
+                  OR b.oid IN ('bytea'::regtype, '\"char\"'::regtype) \
+                  OR EXISTS (SELECT 1 FROM pg_catalog.pg_type e \
+                             WHERE e.oid = b.typelem AND e.typtype = 'd') \
+                THEN NULL ELSE pg_catalog.format_type(b.oid, -1) END \
+         FROM unnest($3::text[]) AS w(name) \
+         JOIN pg_catalog.pg_attribute a ON a.attname = w.name::name \
+         JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         CROSS JOIN LATERAL ( \
+           WITH RECURSIVE t(oid) AS ( \
+             SELECT a.atttypid \
+             UNION ALL \
+             SELECT ty.typbasetype FROM t \
+             JOIN pg_catalog.pg_type ty ON ty.oid = t.oid WHERE ty.typtype = 'd') \
+           SELECT ty.oid, ty.typcategory, ty.typelem FROM t \
+           JOIN pg_catalog.pg_type ty ON ty.oid = t.oid WHERE ty.typtype <> 'd') b \
+         WHERE n.nspname = $1::name AND c.relname = $2::name \
+           AND a.attnum > 0 AND NOT a.attisdropped",
+    )
+    .bind(schema)
+    .bind(table)
+    .bind(columns);
+    let Ok(rows) = tokio::time::timeout(timeout, query.fetch_all(&mut *conn)).await else {
+        drop(conn.detach());
+        return Err(StreamlingError::retriable(format!(
+            "the column types of table '{schema}.{table}' were not read within {timeout:?}; \
+             discarded the connection"
+        )));
+    };
+    let rows = rows.map_err(|e| {
+        StreamlingError::retriable_with_cause(
+            format!("failed to read the column types of table '{schema}.{table}'"),
+            e,
+        )
+    })?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Create schema and table if they don't exist.
+///
+/// Each `CREATE` runs only for an absent object: Postgres checks the `CREATE`
+/// privilege before `IF NOT EXISTS`, so a user without it could not write to
+/// a schema and a table that are already there.
 pub async fn create_schema_and_table_if_needed(
     pool: &PgPool,
     schema: &str,
@@ -602,21 +703,28 @@ pub async fn create_schema_and_table_if_needed(
     checkpoint_truncation: bool,
     type_options: PgTypeOptions,
 ) -> Result<()> {
-    // Create schema if needed
-    let schema_sql = format!(r#"CREATE SCHEMA IF NOT EXISTS "{}""#, schema);
-    match sqlx::query(&schema_sql).execute(pool).await {
-        Ok(_) => {}
-        Err(e) if creation_race_lost(&e) => {
-            debug!(
-                "schema '{}' already exists (lost a concurrent creation race); continuing",
-                schema
-            );
-        }
-        Err(e) => {
-            return Err(StreamlingError::retriable_with_cause(
-                format!("failed to create schema '{}'", schema),
-                e,
-            ));
+    let schema_exists = catalog_entry_exists(
+        pool,
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1::name)",
+        &[schema],
+    )
+    .await;
+    if !schema_exists {
+        let schema_sql = format!(r#"CREATE SCHEMA IF NOT EXISTS "{}""#, schema);
+        match sqlx::query(&schema_sql).execute(pool).await {
+            Ok(_) => {}
+            Err(e) if creation_race_lost(&e) => {
+                debug!(
+                    "schema '{}' already exists (lost a concurrent creation race); continuing",
+                    schema
+                );
+            }
+            Err(e) => {
+                return Err(StreamlingError::retriable_with_cause(
+                    format!("failed to create schema '{}'", schema),
+                    e,
+                ));
+            }
         }
     }
 
@@ -669,21 +777,32 @@ pub async fn create_schema_and_table_if_needed(
         table_parts.join(", ")
     );
 
-    debug!("Creating PostgreSQL table: {}", create_table_sql);
+    // Any relation of this name makes `CREATE TABLE IF NOT EXISTS` a no-op.
+    let table_exists = catalog_entry_exists(
+        pool,
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1::name AND c.relname = $2::name)",
+        &[schema, table],
+    )
+    .await;
+    if !table_exists {
+        debug!("Creating PostgreSQL table: {}", create_table_sql);
 
-    match sqlx::query(&create_table_sql).execute(pool).await {
-        Ok(_) => {}
-        Err(e) if creation_race_lost(&e) => {
-            debug!(
-                "table '{}.{}' already exists (lost a concurrent creation race); continuing",
-                schema, table
-            );
-        }
-        Err(e) => {
-            return Err(StreamlingError::retriable_with_cause(
-                format!("failed to create table '{}.{}'", schema, table),
-                e,
-            ));
+        match sqlx::query(&create_table_sql).execute(pool).await {
+            Ok(_) => {}
+            Err(e) if creation_race_lost(&e) => {
+                debug!(
+                    "table '{}.{}' already exists (lost a concurrent creation race); continuing",
+                    schema, table
+                );
+            }
+            Err(e) => {
+                return Err(StreamlingError::retriable_with_cause(
+                    format!("failed to create table '{}.{}'", schema, table),
+                    e,
+                ));
+            }
         }
     }
 
@@ -1376,6 +1495,41 @@ mod tests {
                 attempt as usize,
                 "each attempt must open a fresh physical connection (permit released by detach)"
             );
+        }
+    }
+
+    /// The read of the column types has the same bound: against a peer that
+    /// stopped responding it fails retriable at the timeout and discards the
+    /// connection, so a sink that reads the table never hangs there.
+    #[tokio::test]
+    async fn test_column_type_read_times_out_and_discards_dead_connection() {
+        let bound = Duration::from_millis(300);
+        let (addr, connections) = spawn_silent_postgres().await;
+        let url = format!(
+            "postgres://user@{}:{}/db?sslmode=disable",
+            addr.ip(),
+            addr.port()
+        );
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_lazy(&url)
+            .expect("lazy pool");
+
+        for attempt in 1..=3usize {
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                table_column_types(&pool, "public", "t", &["id".to_string()], bound),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("attempt {attempt} must not hang on a silent server"));
+            let err = result.expect_err("must time out against a silent server");
+            assert!(err.is_retriable(), "{err:?}");
+            assert!(
+                format!("{err:?}").contains("were not read within"),
+                "{err:?}"
+            );
+            assert_eq!(connections.load(Ordering::SeqCst), attempt);
         }
     }
 
