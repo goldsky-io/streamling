@@ -12,17 +12,18 @@ use crate::types::decimal_arb_legacy::{
 use crate::types::decimal_arb::{DecimalArbArray, DecimalArbType};
 use arrow::array::{Array, AsArray};
 use arrow::datatypes::{
-    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType,
+    Float32Type, Float64Type, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
+    Time64NanosecondType, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType,
 };
-use arrow::temporal_conversions::as_datetime;
+use arrow::temporal_conversions::{as_datetime, as_time};
 use arrow_json::reader::Decoder;
 use arrow_json::writer::{Encoder, EncoderFactory, EncoderOptions, JsonFormat, NullableEncoder};
 use arrow_json::{ReaderBuilder, WriterBuilder};
 use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use chrono::{NaiveDateTime, Timelike};
+use chrono::{NaiveDateTime, NaiveTime, Timelike};
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::compute::{cast, concat_batches};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -55,7 +56,8 @@ impl FromArrowToJsonConverter {
 
     /// The row form a Mirror (Flink) sink wrote, for pipelines migrated from
     /// Mirror: no `_gs_op` field, decimals as JSON numbers in their shortest
-    /// form, binary as base64, timestamps as RFC 3339 text ending in `Z`.
+    /// form, binary as base64, and Flink's text for timestamps, times and
+    /// floats that are not numbers.
     pub fn mirror() -> Self {
         Self {
             compact_decimals: false,
@@ -151,25 +153,39 @@ impl EncoderFactory for MirrorEncoderFactory {
                 .map(|v| format!("\"{}\"", BASE64.encode(v.unwrap_or_default())))
                 .collect()
         }
+        let field = value_field(field, array.data_type()).unwrap_or(field);
+        // One token per row of a primitive array; `$render` gives `None` for
+        // a value the type cannot show.
+        macro_rules! primitives {
+            ($t:ty, $render:expr) => {{
+                let values = array.as_primitive::<$t>();
+                (0..values.len())
+                    .map(|i| {
+                        if values.is_null(i) {
+                            return Ok(String::new());
+                        }
+                        let value = values.value(i);
+                        $render(value).ok_or_else(|| {
+                            ArrowError::JsonError(format!(
+                                "field '{}': cannot write {value:?} as JSON",
+                                field.name()
+                            ))
+                        })
+                    })
+                    .collect::<std::result::Result<Vec<String>, ArrowError>>()?
+            }};
+        }
         macro_rules! timestamps {
             ($t:ty, $zoned:expr) => {
-                array
-                    .as_primitive::<$t>()
-                    .values()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &v)| match as_datetime::<$t>(v) {
-                        Some(datetime) => Ok(mirror_timestamp(datetime, $zoned)),
-                        None if array.is_null(i) => Ok(String::new()),
-                        None => Err(ArrowError::JsonError(format!(
-                            "field '{}': timestamp {v} is out of range",
-                            field.name()
-                        ))),
-                    })
-                    .collect::<std::result::Result<Vec<_>, _>>()?
+                primitives!($t, |v| as_datetime::<$t>(v)
+                    .map(|datetime| mirror_timestamp(datetime, $zoned)))
             };
         }
-        let field = value_field(field, array.data_type()).unwrap_or(field);
+        macro_rules! times {
+            ($t:ty) => {
+                primitives!($t, |v| as_time::<$t>(i64::from(v)).map(mirror_time))
+            };
+        }
         let tokens = match array.data_type() {
             DataType::LargeBinary if DecimalArbType::is_decimal_arb_field(field) => {
                 let decimals = DecimalArbArray::try_from_array_and_field(
@@ -199,6 +215,18 @@ impl EncoderFactory for MirrorEncoderFactory {
                     TimeUnit::Nanosecond => timestamps!(TimestampNanosecondType, zoned),
                 }
             }
+            DataType::Time32(TimeUnit::Second) => times!(Time32SecondType),
+            DataType::Time32(_) => times!(Time32MillisecondType),
+            DataType::Time64(TimeUnit::Microsecond) => times!(Time64MicrosecondType),
+            DataType::Time64(_) => times!(Time64NanosecondType),
+            DataType::Float32 => primitives!(Float32Type, |v: f32| mirror_float(
+                f64::from(v),
+                serde_json::to_string(&v)
+            )),
+            DataType::Float64 => primitives!(Float64Type, |v: f64| mirror_float(
+                v,
+                serde_json::to_string(&v)
+            )),
             _ => return Ok(None),
         };
         Ok(Some(NullableEncoder::new(
@@ -241,22 +269,49 @@ impl Encoder for JsonTokens {
     }
 }
 
-/// Mirror wrote a Flink `TIMESTAMP` with `RFC3339_TIMESTAMP_FORMAT` (the
-/// fraction without trailing zeros) and a `TIMESTAMP_LTZ` as
-/// `Instant.toString` (the fraction in groups of three digits). Both end in a
-/// literal `Z`.
-fn mirror_timestamp(datetime: NaiveDateTime, zoned: bool) -> String {
-    let nanos = format!("{:09}", datetime.nanosecond());
-    let digits = match nanos.trim_end_matches('0').len() {
-        used if zoned => used.div_ceil(3) * 3,
-        used => used,
-    };
-    let fraction = if digits == 0 {
+/// The fraction of a second, cut after the last non-zero digit and then
+/// padded to a multiple of `group` digits. Empty for a whole second.
+fn second_fraction(nanos: u32, group: usize) -> String {
+    let text = format!("{nanos:09}");
+    let digits = text.trim_end_matches('0').len().div_ceil(group) * group;
+    if digits == 0 {
         String::new()
     } else {
-        format!(".{}", &nanos[..digits])
-    };
-    format!("\"{}{fraction}Z\"", datetime.format("%Y-%m-%dT%H:%M:%S"))
+        format!(".{}", &text[..digits])
+    }
+}
+
+/// Mirror wrote a Flink `TIMESTAMP` as local date and time with the shortest
+/// fraction (`2024-01-02T03:04:05.12`), and a `TIMESTAMP_LTZ` as
+/// `Instant.toString` (`2024-01-02T03:04:05.120Z`).
+fn mirror_timestamp(datetime: NaiveDateTime, zoned: bool) -> String {
+    let seconds = datetime.format("%Y-%m-%dT%H:%M:%S");
+    if zoned {
+        format!(
+            "\"{seconds}{}Z\"",
+            second_fraction(datetime.nanosecond(), 3)
+        )
+    } else {
+        format!("\"{seconds}{}\"", second_fraction(datetime.nanosecond(), 1))
+    }
+}
+
+fn mirror_time(time: NaiveTime) -> String {
+    let fraction = second_fraction(time.nanosecond(), 1);
+    format!("\"{}{fraction}\"", time.format("%H:%M:%S"))
+}
+
+/// Mirror (Jackson) wrote a float that is not a number as a string.
+/// `number` is the JSON text of a finite `value`.
+fn mirror_float(value: f64, number: serde_json::Result<String>) -> Option<String> {
+    if value.is_nan() {
+        Some("\"NaN\"".to_string())
+    } else if value.is_infinite() {
+        let sign = if value < 0.0 { "-" } else { "" };
+        Some(format!("\"{sign}Infinity\""))
+    } else {
+        number.ok()
+    }
 }
 
 impl Default for FromArrowToJsonConverter {
@@ -1171,17 +1226,17 @@ mod tests {
             .collect()
     }
 
-    /// Golden bodies are the output of Flink's `JsonRowSerializationSchema`
-    /// for the same values, up to the text of a number (`1000` for `1E+3`).
+    /// A whole row: the `_gs_op` column is left out, nulls stay. Each value is
+    /// what `mirror_values_match_the_mirror_serializer` checks one by one.
     #[test]
-    fn mirror_row_matches_flink_json() {
+    fn mirror_row_has_no_op_field() {
         use datafusion::arrow::buffer::OffsetBuffer;
 
         let mut amount = DecimalArbArrayBuilder::with_capacity(2, "amount", 100, 18).unwrap();
         amount
             .append_str("123456789012345678901234567890.120000000000000000")
             .unwrap();
-        amount.append_str("1000").unwrap();
+        amount.append_str("5.000").unwrap();
         let tag_field = Arc::new(Field::new("item", DataType::Utf8, true));
         let tags = ListArray::new(
             tag_field.clone(),
@@ -1238,13 +1293,15 @@ mod tests {
         assert_eq!(
             mirror_json(&batch),
             vec![
-                r#"{"id":"a","amount":123456789012345678901234567890.12,"created":"2024-01-02T03:04:05.12Z","seen":"2024-01-02T03:04:05.120Z","hash":"3q2+7wE=","note":null,"tags":["a",null]}"#,
-                r#"{"id":"b","amount":1000,"created":null,"seen":"2024-01-02T03:04:00Z","hash":null,"note":"x","tags":[]}"#,
+                r#"{"id":"a","amount":123456789012345678901234567890.12,"created":"2024-01-02T03:04:05.12","seen":"2024-01-02T03:04:05.120Z","hash":"3q2+7wE=","note":null,"tags":["a",null]}"#,
+                r#"{"id":"b","amount":5,"created":null,"seen":"2024-01-02T03:04:00Z","hash":null,"note":"x","tags":[]}"#,
             ]
         );
     }
 
-    /// A decimal inside a list or a struct is a number too.
+    /// A decimal inside a list or a struct is a number too. The struct is not
+    /// a Mirror form: Mirror wrote a nested row as `{"kind":"INSERT","arity":1}`
+    /// without its values.
     #[test]
     fn mirror_row_nested_decimals_are_numbers() {
         use datafusion::arrow::buffer::OffsetBuffer;
@@ -1283,27 +1340,303 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mirror_timestamp_fraction_digits() {
-        let at = |nanos: u32| {
-            chrono::DateTime::from_timestamp(1_704_164_645, nanos)
-                .unwrap()
-                .naive_utc()
-        };
-        for (nanos, local, zoned) in [
-            (0, "", ""),
-            (100_000_000, ".1", ".100"),
-            (123_400_000, ".1234", ".123400"),
-            (1, ".000000001", ".000000001"),
-        ] {
-            assert_eq!(
-                mirror_timestamp(at(nanos), false),
-                format!("\"2024-01-02T03:04:05{local}Z\"")
-            );
-            assert_eq!(
-                mirror_timestamp(at(nanos), true),
-                format!("\"2024-01-02T03:04:05{zoned}Z\"")
-            );
+    /// The Mirror row form of one value in a column `v`.
+    fn mirror_value(field: Field, value: ArrayRef) -> String {
+        let schema = Arc::new(Schema::new(vec![field.with_name("v")]));
+        let batch = RecordBatch::try_new(schema, vec![value]).unwrap();
+        mirror_json(&batch).remove(0)
+    }
+
+    fn mirror_plain(data_type: DataType, value: ArrayRef) -> String {
+        mirror_value(Field::new("v", data_type, true), value)
+    }
+
+    fn mirror_list(item: Field, values: ArrayRef) -> String {
+        use datafusion::arrow::buffer::OffsetBuffer;
+        let item = Arc::new(item.with_name("item"));
+        let offsets = OffsetBuffer::new(vec![0, values.len() as i32].into());
+        let list = ListArray::new(item.clone(), offsets, values, None);
+        mirror_plain(DataType::List(item), Arc::new(list))
+    }
+
+    /// A map with the one entry `k`.
+    fn mirror_map(value: Field, values: ArrayRef) -> String {
+        use datafusion::arrow::buffer::OffsetBuffer;
+        let entries = Fields::from(vec![
+            Field::new("key", DataType::Utf8, false),
+            value.with_name("value"),
+        ]);
+        let keys = Arc::new(StringArray::from(vec!["k"])) as ArrayRef;
+        let entry = StructArray::new(entries.clone(), vec![keys, values], None);
+        let entry_field = Arc::new(Field::new("entries", DataType::Struct(entries), false));
+        let offsets = OffsetBuffer::new(vec![0, 1].into());
+        let map = MapArray::new(entry_field.clone(), offsets, entry, None, false);
+        mirror_plain(DataType::Map(entry_field, false), Arc::new(map))
+    }
+
+    fn decimals(scale: u32, values: &[Option<&str>]) -> (Field, ArrayRef) {
+        let mut builder =
+            DecimalArbArrayBuilder::with_capacity(values.len(), "v", 100, scale).unwrap();
+        for value in values {
+            match value {
+                Some(value) => builder.append_str(value).unwrap(),
+                None => builder.append_null(),
+            }
         }
+        let field = DecimalArbType::field("v", 100, scale, true).unwrap();
+        (field, Arc::new(builder.finish().into_inner().0))
+    }
+
+    /// Every expected body is the output of strick's own
+    /// `JsonRowSerializationSchema` (the class its webhook sink uses) for the
+    /// same value, with the type information `Schemas.dataTypesToTypeInfo`
+    /// builds, run on the Flink 1.19.1 jars. The comment on each case names the
+    /// Flink type of the run.
+    #[test]
+    fn mirror_values_match_the_mirror_serializer() {
+        let second = TimeUnit::Second;
+        let milli = TimeUnit::Millisecond;
+        let utc = || Some("UTC".into());
+        let plain_ms = || DataType::Timestamp(TimeUnit::Millisecond, None);
+        let at_ms =
+            || Arc::new(TimestampMillisecondArray::from(vec![1_704_164_645_120])) as ArrayRef;
+        let at_ms_utc = || {
+            Arc::new(TimestampMillisecondArray::from(vec![1_704_164_645_120]).with_timezone("UTC"))
+                as ArrayRef
+        };
+        let f64s = |v: f64| Arc::new(Float64Array::from(vec![v])) as ArrayRef;
+        let bytes = |v: &[u8]| Arc::new(BinaryArray::from(vec![v])) as ArrayRef;
+
+        let cases: Vec<(&str, String, &str)> = vec![
+            // TIMESTAMP (LocalDateTime)
+            (
+                "timestamp",
+                mirror_plain(plain_ms(), at_ms()),
+                r#"{"v":"2024-01-02T03:04:05.12"}"#,
+            ),
+            (
+                "timestamp, whole second",
+                mirror_plain(
+                    DataType::Timestamp(second, None),
+                    Arc::new(TimestampSecondArray::from(vec![1_704_164_640])),
+                ),
+                r#"{"v":"2024-01-02T03:04:00"}"#,
+            ),
+            // TIMESTAMP_LTZ (Instant)
+            (
+                "timestamp with zone",
+                mirror_plain(DataType::Timestamp(milli, utc()), at_ms_utc()),
+                r#"{"v":"2024-01-02T03:04:05.120Z"}"#,
+            ),
+            (
+                "timestamp with zone, whole second",
+                mirror_plain(
+                    DataType::Timestamp(second, utc()),
+                    Arc::new(TimestampSecondArray::from(vec![1_704_164_640]).with_timezone("UTC")),
+                ),
+                r#"{"v":"2024-01-02T03:04:00Z"}"#,
+            ),
+            (
+                "timestamp with zone, one nanosecond",
+                mirror_plain(
+                    DataType::Timestamp(TimeUnit::Nanosecond, utc()),
+                    Arc::new(
+                        TimestampNanosecondArray::from(vec![1_704_164_645_000_000_001])
+                            .with_timezone("UTC"),
+                    ),
+                ),
+                r#"{"v":"2024-01-02T03:04:05.000000001Z"}"#,
+            ),
+            // TIME (LocalTime)
+            (
+                "time",
+                mirror_plain(
+                    DataType::Time32(milli),
+                    Arc::new(Time32MillisecondArray::from(vec![11_045_120])),
+                ),
+                r#"{"v":"03:04:05.12"}"#,
+            ),
+            (
+                "time, whole second",
+                mirror_plain(
+                    DataType::Time32(second),
+                    Arc::new(Time32SecondArray::from(vec![11_045])),
+                ),
+                r#"{"v":"03:04:05"}"#,
+            ),
+            // DATE (LocalDate)
+            (
+                "date",
+                mirror_plain(DataType::Date32, Arc::new(Date32Array::from(vec![19_724]))),
+                r#"{"v":"2024-01-02"}"#,
+            ),
+            // DOUBLE and FLOAT
+            (
+                "double",
+                mirror_plain(DataType::Float64, f64s(1.5)),
+                r#"{"v":1.5}"#,
+            ),
+            (
+                "double NaN",
+                mirror_plain(DataType::Float64, f64s(f64::NAN)),
+                r#"{"v":"NaN"}"#,
+            ),
+            (
+                "double infinity",
+                mirror_plain(DataType::Float64, f64s(f64::INFINITY)),
+                r#"{"v":"Infinity"}"#,
+            ),
+            (
+                "double negative infinity",
+                mirror_plain(DataType::Float64, f64s(f64::NEG_INFINITY)),
+                r#"{"v":"-Infinity"}"#,
+            ),
+            (
+                "float NaN",
+                mirror_plain(
+                    DataType::Float32,
+                    Arc::new(Float32Array::from(vec![f32::NAN])),
+                ),
+                r#"{"v":"NaN"}"#,
+            ),
+            (
+                "float",
+                mirror_plain(
+                    DataType::Float32,
+                    Arc::new(Float32Array::from(vec![1.5f32])),
+                ),
+                r#"{"v":1.5}"#,
+            ),
+            // DECIMAL (BigDecimal)
+            {
+                let (field, value) = decimals(3, &[Some("5.000")]);
+                ("decimal", mirror_value(field, value), r#"{"v":5}"#)
+            },
+            {
+                let (field, value) = decimals(
+                    18,
+                    &[Some("123456789012345678901234567890.120000000000000000")],
+                );
+                (
+                    "wide decimal",
+                    mirror_value(field, value),
+                    r#"{"v":123456789012345678901234567890.12}"#,
+                )
+            },
+            {
+                let (field, value) = decimals(18, &[Some("0.000000000000000000")]);
+                ("zero decimal", mirror_value(field, value), r#"{"v":0}"#)
+            },
+            // BYTES, STRING, BIGINT, BOOLEAN
+            (
+                "bytes",
+                mirror_plain(DataType::Binary, bytes(&[0xde, 0xad, 0xbe, 0xef, 0x01])),
+                r#"{"v":"3q2+7wE="}"#,
+            ),
+            (
+                "string",
+                mirror_plain(DataType::Utf8, Arc::new(StringArray::from(vec!["a"]))),
+                r#"{"v":"a"}"#,
+            ),
+            (
+                "null",
+                mirror_plain(
+                    DataType::Utf8,
+                    Arc::new(StringArray::from(vec![None::<&str>])),
+                ),
+                r#"{"v":null}"#,
+            ),
+            (
+                "bigint",
+                mirror_plain(DataType::Int64, Arc::new(Int64Array::from(vec![7]))),
+                r#"{"v":7}"#,
+            ),
+            (
+                "boolean",
+                mirror_plain(DataType::Boolean, Arc::new(BooleanArray::from(vec![true]))),
+                r#"{"v":true}"#,
+            ),
+            // ARRAY
+            (
+                "array of string",
+                mirror_list(
+                    Field::new("item", DataType::Utf8, true),
+                    Arc::new(StringArray::from(vec![Some("a"), None])),
+                ),
+                r#"{"v":["a",null]}"#,
+            ),
+            {
+                let (field, value) = decimals(2, &[Some("1.50"), None]);
+                (
+                    "array of decimal",
+                    mirror_list(field, value),
+                    r#"{"v":[1.5,null]}"#,
+                )
+            },
+            (
+                "array of bigint",
+                mirror_list(
+                    Field::new("item", DataType::Int64, true),
+                    Arc::new(Int64Array::from(vec![1, 2])),
+                ),
+                r#"{"v":[1,2]}"#,
+            ),
+            (
+                "array of timestamp",
+                mirror_list(Field::new("item", plain_ms(), true), at_ms()),
+                r#"{"v":["2024-01-02T03:04:05.12"]}"#,
+            ),
+            // MAP
+            (
+                "map of string",
+                mirror_map(
+                    Field::new("value", DataType::Utf8, true),
+                    Arc::new(StringArray::from(vec!["x"])),
+                ),
+                r#"{"v":{"k":"x"}}"#,
+            ),
+            {
+                let (field, value) = decimals(2, &[Some("1.50")]);
+                (
+                    "map of decimal",
+                    mirror_map(field, value),
+                    r#"{"v":{"k":1.5}}"#,
+                )
+            },
+            (
+                "map of timestamp",
+                mirror_map(Field::new("value", plain_ms(), true), at_ms()),
+                r#"{"v":{"k":"2024-01-02T03:04:05.12"}}"#,
+            ),
+            (
+                "map of timestamp with zone",
+                mirror_map(
+                    Field::new("value", DataType::Timestamp(milli, utc()), true),
+                    at_ms_utc(),
+                ),
+                r#"{"v":{"k":"2024-01-02T03:04:05.120Z"}}"#,
+            ),
+            (
+                "map of bytes",
+                mirror_map(Field::new("value", DataType::Binary, true), bytes(&[1, 2])),
+                r#"{"v":{"k":"AQI="}}"#,
+            ),
+        ];
+        for (name, turbo, mirror) in cases {
+            assert_eq!(turbo, mirror, "{name}");
+        }
+    }
+
+    /// Mirror wrote `{"v":1.5}` for `DECIMAL(10, 2)` 1.50 (same run as above):
+    /// the same number in a shorter text.
+    #[test]
+    fn mirror_narrow_decimal_is_a_number_with_its_scale() {
+        let value = Decimal128Array::from(vec![150])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        assert_eq!(
+            mirror_plain(DataType::Decimal128(10, 2), Arc::new(value)),
+            r#"{"v":1.50}"#
+        );
     }
 }

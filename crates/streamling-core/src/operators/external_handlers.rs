@@ -1374,10 +1374,9 @@ mod tests {
             .iter()
             .map(|body| body["metadata"]["key"].as_str().unwrap())
             .collect();
-        assert!(
-            keys.iter()
-                .all(|key| key.len() == 24 && key.ends_with("=="))
-        );
+        // `printf '%s' 'INSERT{"id":"1","data":"alpha"}' | openssl md5 -binary | base64`
+        assert_eq!(keys[0], "vYuEBgXGB+MMecRMn+xf/w==");
+        assert_eq!(keys[1], "Ssv699T5nu8u6ySC4pQ8yw==");
         assert_eq!(keys[0], keys[3], "equal rows have equal keys");
         assert_ne!(keys[0], keys[1]);
         assert_ne!(keys[1], keys[2]);
@@ -1438,6 +1437,103 @@ mod tests {
         assert_eq!(
             rows[2]["data"],
             serde_json::json!({"id": "3", "data": "gamma"})
+        );
+    }
+
+    /// The envelope carries the Mirror row form of every column type. The
+    /// values are those of the encoder's own test in `formats/json.rs`.
+    #[tokio::test]
+    async fn mirror_payload_envelope_keeps_typed_values() {
+        use arrow_schema::{Fields, TimeUnit};
+        use datafusion::arrow::array::{
+            Decimal128Array, Float64Array, MapArray, StructArray, Time32MillisecondArray,
+        };
+        use datafusion::arrow::buffer::OffsetBuffer;
+
+        let entries = Fields::from(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", DataType::Float64, true),
+        ]);
+        let entry = StructArray::new(
+            entries.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["k"])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![f64::INFINITY])) as ArrayRef,
+            ],
+            None,
+        );
+        let entry_field = Arc::new(Field::new("entries", DataType::Struct(entries), false));
+        let rates = MapArray::new(
+            entry_field.clone(),
+            OffsetBuffer::new(vec![0, 1].into()),
+            entry,
+            None,
+            false,
+        );
+        let inner = Fields::from(vec![Field::new("ratio", DataType::Float64, true)]);
+        let nested = StructArray::new(
+            inner.clone(),
+            vec![Arc::new(Float64Array::from(vec![1.5])) as ArrayRef],
+            None,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("at", DataType::Time32(TimeUnit::Millisecond), true),
+            Field::new("ratio", DataType::Float64, true),
+            Field::new("price", DataType::Decimal128(10, 2), true),
+            Field::new("rates", DataType::Map(entry_field, false), true),
+            Field::new("nested", DataType::Struct(inner), true),
+            Field::new("_gs_op", DataType::Utf8, false),
+        ]));
+        let price = Decimal128Array::from(vec![150])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Time32MillisecondArray::from(vec![11_045_120])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![f64::NAN])) as ArrayRef,
+                Arc::new(price) as ArrayRef,
+                Arc::new(rates) as ArrayRef,
+                Arc::new(nested) as ArrayRef,
+                Arc::new(StringArray::from(vec!["d"])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let (http_server_address, http_server_state) = start_http_server().await;
+        let client = ExternalHandlerClient::new(
+            schema,
+            format!("http://{}/capture", http_server_address.0),
+            None,
+            Some(true),
+            Some(1),
+            DEFAULT_TRIGGER_MAX_COUNT,
+            DEFAULT_OPERATOR_TIMEOUT_SEC,
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+        .with_mirror_payload();
+        client.execute(batch).await.unwrap();
+
+        let data = concat!(
+            r#"{"at":"03:04:05.12","ratio":"NaN","price":1.50,"#,
+            r#""rates":{"k":"Infinity"},"nested":{"ratio":1.5}}"#
+        );
+        let key = BASE64.encode(
+            Md5::new()
+                .chain_update("DELETE")
+                .chain_update(data)
+                .finalize(),
+        );
+        assert_eq!(
+            http_server_state.bodies(),
+            vec![format!(
+                r#"{{"metadata":{{"op":"DELETE","key":"{key}"}},"data":{data}}}"#
+            )]
         );
     }
 

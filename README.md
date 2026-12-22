@@ -661,7 +661,10 @@ sinks:
 | `_gs_op` field in each row | yes | no |
 | `decimal_arb` value | JSON string | JSON number, shortest form |
 | binary value | hex text | base64 text |
-| timestamp | `2024-01-02T03:04:05.120` | `2024-01-02T03:04:05.12Z` (with a time zone: `2024-01-02T03:04:05.120Z`) |
+| timestamp | `2024-01-02T03:04:05.120` | `2024-01-02T03:04:05.12` (with a time zone: `2024-01-02T03:04:05.120Z`) |
+| time | `03:04:05.120` | `03:04:05.12` |
+| float `NaN`, `Infinity` | `null` | `"NaN"`, `"Infinity"`, `"-Infinity"` |
+| requests in flight per write stream | up to the handler `buffer_size` | one, so the changes of a key arrive in order |
 | `metadata.op` (`payload_version: 1`) | `i`, `u`, `d` | `INSERT`, `UPDATE_AFTER`, `DELETE` |
 | `metadata.key` (`payload_version: 1`) | absent | base64 MD5 of the `op` and the `data` JSON |
 

@@ -77,9 +77,12 @@ impl HttpSink {
             egress_guard_from_config(&config),
         )?
         .with_compact_decimals(compact_decimals);
-        let client = match payload_format {
-            Some(PayloadFormat::Mirror) => client.with_mirror_payload(),
-            None => client,
+        // Mirror had one request in flight per subtask, so the changes of a
+        // key reached the receiver in order. Batches sent together can pass
+        // each other, for example when the first one is sent again.
+        let (client, buffer_size) = match payload_format {
+            Some(PayloadFormat::Mirror) => (client.with_mirror_payload(), 1),
+            None => (client, config.buffer_size),
         };
         Ok(Self {
             url,
@@ -88,7 +91,7 @@ impl HttpSink {
             num_records_before_stop,
             rows_received: std::sync::atomic::AtomicU64::new(0),
             source_name,
-            buffer_size: config.buffer_size,
+            buffer_size,
             metric_metadata_id,
         })
     }
@@ -355,6 +358,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
     use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use datafusion::prelude::SessionContext;
     use std::collections::HashMap;
     use streamling_core::checkpoints::checkpoint_management::{
@@ -438,6 +442,100 @@ mod tests {
             .unwrap();
         requests.assert_async().await;
         sealed_tokens(&CheckpointEpoch(epoch), name)
+    }
+
+    /// Sends an insert and then an update of one key as two batches that are
+    /// both ready, to a destination that answers 503 to the first attempt of
+    /// the insert. Returns the bodies in the order the destination accepted them.
+    async fn accepted_bodies(payload_format: Option<PayloadFormat>) -> Vec<String> {
+        let accepted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = accepted.clone();
+        let insert_refused = std::sync::atomic::AtomicBool::new(false);
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/")
+            .with_status_code_from_request(move |request| {
+                let body = request.utf8_lossy_body().unwrap().to_string();
+                let first_insert = body.contains("created")
+                    && !insert_refused.swap(true, std::sync::atomic::Ordering::SeqCst);
+                if first_insert {
+                    return 503;
+                }
+                seen.lock().unwrap().push(body);
+                200
+            })
+            .create_async()
+            .await;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("state", DataType::Utf8, false),
+            Field::new("_gs_op", DataType::Utf8, false),
+        ]));
+        let batch = |state: &str, op: &str| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![1i64])),
+                    Arc::new(StringArray::from(vec![state])),
+                    Arc::new(StringArray::from(vec![op])),
+                ],
+            )
+            .unwrap()
+        };
+        let ready = futures::stream::iter([Ok(batch("created", "i")), Ok(batch("changed", "u"))]);
+        let sink = HttpSink::new(
+            schema.clone(),
+            ExternalHttpHandlerConfig {
+                trigger_max_count: 100,
+                operator_timeout_sec: 5,
+                buffer_size: 25,
+                block_private_destinations: false,
+                allowed_private_hosts: Vec::new(),
+            },
+            server.url(),
+            None,
+            Some(true),
+            Some(0),
+            payload_format,
+            None,
+            false,
+            None,
+            "rows".to_string(),
+            "app::webhook_order".to_string(),
+        )
+        .unwrap();
+        let input = Box::pin(RecordBatchStreamAdapter::new(schema, ready));
+        sink.write_all(input, &SessionContext::new().task_ctx())
+            .await
+            .unwrap();
+        accepted.lock().unwrap().clone()
+    }
+
+    /// A Mirror webhook sink sent one request at a time, so a receiver saw the
+    /// changes of a key in order even when a request was sent again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mirror_payload_sends_the_batches_of_a_key_in_order() {
+        assert_eq!(
+            accepted_bodies(Some(PayloadFormat::Mirror)).await,
+            vec![
+                r#"{"id":1,"state":"created"}"#,
+                r#"{"id":1,"state":"changed"}"#,
+            ]
+        );
+    }
+
+    /// The default sends ready batches together: the update passes the insert
+    /// that is sent again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn default_payload_sends_ready_batches_together() {
+        assert_eq!(
+            accepted_bodies(None).await,
+            vec![
+                r#"{"id":1,"state":"changed","_gs_op":"u"}"#,
+                r#"{"id":1,"state":"created","_gs_op":"i"}"#,
+            ]
+        );
     }
 
     /// A webhook skipping errors acks an epoch whose request the destination

@@ -443,7 +443,7 @@ sinks:
 
 /// `payload_format: mirror` sends the body a Mirror webhook sink sent: the
 /// Flink row kind and a key in the envelope, no `_gs_op` in the row, a
-/// timestamp ending in `Z` and binary as base64.
+/// timestamp in Flink's text and binary as base64.
 #[tokio::test]
 async fn webhook_sink_mirror_payload_format() {
     init_tracing();
@@ -532,7 +532,7 @@ sinks:
             "data": {
                 "id": 1,
                 "value": "value_1",
-                "seen_at": "1970-01-01T00:16:41Z",
+                "seen_at": "1970-01-01T00:16:41",
                 // base64 of "value_1"
                 "raw": "dmFsdWVfMQ==",
             },

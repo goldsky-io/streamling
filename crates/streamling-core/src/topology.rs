@@ -677,10 +677,12 @@ impl Transform {
 #[serde(rename_all = "snake_case")]
 pub enum PayloadFormat {
     /// The body a Mirror webhook sink sent. Rows have no `_gs_op` field,
-    /// decimals are JSON numbers, binary is base64 and timestamps are RFC 3339
-    /// text. With `payload_version: 1` the envelope `op` is `INSERT`,
-    /// `UPDATE_AFTER` or `DELETE`, and `metadata.key` is the base64 MD5 of the
-    /// `op` and the `data` JSON.
+    /// decimals are JSON numbers, binary is base64, and timestamps, times and
+    /// floats that are not numbers have Mirror's text. Each write stream sends
+    /// one request at a time, so the changes of a key arrive in order. With
+    /// `payload_version: 1` the envelope `op` is `INSERT`, `UPDATE_AFTER` or
+    /// `DELETE`, and `metadata.key` is the base64 MD5 of the `op` and the
+    /// `data` JSON.
     Mirror,
 }
 
