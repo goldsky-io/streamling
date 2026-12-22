@@ -1721,6 +1721,34 @@ mod tests {
         ctx.register_table(table_name, Arc::new(table)).unwrap();
     }
 
+    /// A quoted table name in a later UNION branch resolves as the bare name
+    /// does, so the decimal_arb columns of that table get the same rewrite.
+    /// When the lookup kept the quotes, the first table failed the statement
+    /// and a later one was skipped: its casts stayed casts of the raw bytes.
+    #[tokio::test]
+    async fn test_quoted_table_in_a_later_union_branch_is_rewritten_as_the_bare_name() {
+        let ctx = setup_session_context();
+        register_decimal_arb_table(&ctx, "a", vec![("amount", None)]);
+        register_decimal_arb_table(&ctx, "b", vec![("fee", None)]);
+
+        let sql = |b: &str| {
+            format!(
+                "SELECT CAST(amount AS VARCHAR) AS v FROM a \
+                 UNION ALL SELECT CAST(fee AS VARCHAR) AS v FROM {b}"
+            )
+        };
+        let bare = preprocess_bigint_binary_ops_with_schema(&ctx, &sql("b"))
+            .await
+            .unwrap();
+        assert!(bare.contains("decimal_arb_to_string(fee)"), "{bare}");
+        for quoted in ["\"b\"", "`b`"] {
+            let rewritten = preprocess_bigint_binary_ops_with_schema(&ctx, &sql(quoted))
+                .await
+                .unwrap();
+            assert_eq!(rewritten.replace(quoted, "b"), bare, "FROM {quoted}");
+        }
+    }
+
     // ---------------- Exact numeric literals next to decimal_arb ----------------
 
     #[tokio::test]

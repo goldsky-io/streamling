@@ -200,6 +200,17 @@ mod tests {
         assert_eq!(result.unwrap(), vec!["my_table"]);
     }
 
+    /// A CTE with a quoted name that is also the name of a node hides the
+    /// node, as it does when the query is planned.
+    #[test]
+    fn test_quoted_cte_name_hides_a_table_of_the_same_name() {
+        let sql = r#"WITH "src" AS (SELECT * FROM other) SELECT * FROM src"#;
+        assert_eq!(
+            extract_table_references_from_sql(sql).unwrap(),
+            vec!["other"]
+        );
+    }
+
     #[test]
     fn test_quoted_parts_of_a_qualified_table_name() {
         for sql in [
