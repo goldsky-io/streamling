@@ -9,10 +9,20 @@ use crate::types::decimal_arb_legacy::{
     upgrade_legacy_wide_int_field,
 };
 // U256/I256 are retired — wide integers flow through decimal_arb only.
+use crate::types::decimal_arb::{DecimalArbArray, DecimalArbType};
+use arrow::array::{Array, AsArray};
+use arrow::datatypes::{
+    TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+    TimestampSecondType,
+};
+use arrow::temporal_conversions::as_datetime;
 use arrow_json::reader::Decoder;
-use arrow_json::writer::JsonFormat;
+use arrow_json::writer::{Encoder, EncoderFactory, EncoderOptions, JsonFormat, NullableEncoder};
 use arrow_json::{ReaderBuilder, WriterBuilder};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use chrono::{NaiveDateTime, Timelike};
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::compute::{cast, concat_batches};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -32,12 +42,24 @@ impl JsonFormat for NoDelimiter {}
 
 pub struct FromArrowToJsonConverter {
     compact_decimals: bool,
+    mirror: bool,
 }
 
 impl FromArrowToJsonConverter {
     pub fn new() -> Self {
         Self {
             compact_decimals: false,
+            mirror: false,
+        }
+    }
+
+    /// The row form a Mirror (Flink) sink wrote, for pipelines migrated from
+    /// Mirror: no `_gs_op` field, decimals as JSON numbers in their shortest
+    /// form, binary as base64, timestamps as RFC 3339 text ending in `Z`.
+    pub fn mirror() -> Self {
+        Self {
+            compact_decimals: false,
+            mirror: true,
         }
     }
 
@@ -54,6 +76,10 @@ impl FromArrowToJsonConverter {
         // print their value below, where the raw bytes printed as hex.
         let upgraded = upgrade_legacy_wide_int_batch(batch).map_err(DataFusionError::from)?;
         let batch = upgraded.as_ref().unwrap_or(batch);
+
+        if self.mirror {
+            return mirror_row_json(batch);
+        }
 
         // If the schema carries any decimal_arb extension field — at the top
         // level OR nested inside a Struct / List / Map — rewrite those leaves to
@@ -91,6 +117,146 @@ impl FromArrowToJsonConverter {
 
         Ok(buf)
     }
+}
+
+fn mirror_row_json(batch: &RecordBatch) -> Result<Vec<u8>> {
+    let schema = batch.schema();
+    let data_columns: Vec<usize> = (0..batch.num_columns())
+        .filter(|&i| schema.field(i).name() != COLUMN_NAME_OP)
+        .collect();
+    let batch = batch.project(&data_columns)?;
+    let mut writer = WriterBuilder::new()
+        .with_explicit_nulls(true)
+        .with_encoder_factory(Arc::new(MirrorEncoderFactory))
+        .build::<Vec<u8>, NoDelimiter>(Vec::new());
+    writer.write(&batch)?;
+    writer.finish()?;
+    Ok(writer.into_inner())
+}
+
+/// Replaces the arrow-json encoders whose output differs from Flink's
+/// `JsonRowSerializationSchema`. Every other type keeps the default encoder.
+#[derive(Debug)]
+struct MirrorEncoderFactory;
+
+impl EncoderFactory for MirrorEncoderFactory {
+    fn make_default_encoder<'a>(
+        &self,
+        field: &'a FieldRef,
+        array: &'a dyn Array,
+        _options: &'a EncoderOptions,
+    ) -> std::result::Result<Option<NullableEncoder<'a>>, ArrowError> {
+        fn base64_json<'b>(values: impl Iterator<Item = Option<&'b [u8]>>) -> Vec<String> {
+            values
+                .map(|v| format!("\"{}\"", BASE64.encode(v.unwrap_or_default())))
+                .collect()
+        }
+        macro_rules! timestamps {
+            ($t:ty, $zoned:expr) => {
+                array
+                    .as_primitive::<$t>()
+                    .values()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| match as_datetime::<$t>(v) {
+                        Some(datetime) => Ok(mirror_timestamp(datetime, $zoned)),
+                        None if array.is_null(i) => Ok(String::new()),
+                        None => Err(ArrowError::JsonError(format!(
+                            "field '{}': timestamp {v} is out of range",
+                            field.name()
+                        ))),
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+            };
+        }
+        let field = value_field(field, array.data_type()).unwrap_or(field);
+        let tokens = match array.data_type() {
+            DataType::LargeBinary if DecimalArbType::is_decimal_arb_field(field) => {
+                let decimals = DecimalArbArray::try_from_array_and_field(
+                    array.as_binary::<i64>().clone(),
+                    field,
+                )
+                .map_err(|e| ArrowError::JsonError(e.to_string()))?;
+                (0..decimals.len())
+                    .map(|i| {
+                        decimals
+                            .value(i)
+                            .map(|v| v.map(|v| v.to_compact_string()).unwrap_or_default())
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| ArrowError::JsonError(e.to_string()))?
+            }
+            DataType::Binary => base64_json(array.as_binary::<i32>().iter()),
+            DataType::LargeBinary => base64_json(array.as_binary::<i64>().iter()),
+            DataType::BinaryView => base64_json(array.as_binary_view().iter()),
+            DataType::FixedSizeBinary(_) => base64_json(array.as_fixed_size_binary().iter()),
+            DataType::Timestamp(unit, tz) => {
+                let zoned = tz.is_some();
+                match unit {
+                    TimeUnit::Second => timestamps!(TimestampSecondType, zoned),
+                    TimeUnit::Millisecond => timestamps!(TimestampMillisecondType, zoned),
+                    TimeUnit::Microsecond => timestamps!(TimestampMicrosecondType, zoned),
+                    TimeUnit::Nanosecond => timestamps!(TimestampNanosecondType, zoned),
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(NullableEncoder::new(
+            Box::new(JsonTokens(tokens)),
+            array.nulls().cloned(),
+        )))
+    }
+}
+
+/// arrow-json hands the encoder of a list's or a map's values the field of
+/// the list or map itself. This finds the field that describes the values.
+fn value_field<'a>(field: &'a FieldRef, values: &DataType) -> Option<&'a FieldRef> {
+    if field.data_type() == values {
+        return Some(field);
+    }
+    match field.data_type() {
+        DataType::List(item)
+        | DataType::LargeList(item)
+        | DataType::FixedSizeList(item, _)
+        | DataType::ListView(item)
+        | DataType::LargeListView(item) => value_field(item, values),
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(key_value) => key_value
+                .iter()
+                .rev()
+                .find_map(|entry| value_field(entry, values)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// One finished JSON token per row. The tokens are built up front because
+/// `Encoder::encode` cannot report a value that fails to decode.
+struct JsonTokens(Vec<String>);
+
+impl Encoder for JsonTokens {
+    fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.0[idx].as_bytes());
+    }
+}
+
+/// Mirror wrote a Flink `TIMESTAMP` with `RFC3339_TIMESTAMP_FORMAT` (the
+/// fraction without trailing zeros) and a `TIMESTAMP_LTZ` as
+/// `Instant.toString` (the fraction in groups of three digits). Both end in a
+/// literal `Z`.
+fn mirror_timestamp(datetime: NaiveDateTime, zoned: bool) -> String {
+    let nanos = format!("{:09}", datetime.nanosecond());
+    let digits = match nanos.trim_end_matches('0').len() {
+        used if zoned => used.div_ceil(3) * 3,
+        used => used,
+    };
+    let fraction = if digits == 0 {
+        String::new()
+    } else {
+        format!(".{}", &nanos[..digits])
+    };
+    format!("\"{}{fraction}Z\"", datetime.format("%Y-%m-%dT%H:%M:%S"))
 }
 
 impl Default for FromArrowToJsonConverter {
@@ -992,5 +1158,152 @@ mod tests {
         let err = converter.convert_to_batch().unwrap_err();
         let msg = format!("{}", err);
         assert!(msg.contains("'x'"), "error must name the column: {}", msg);
+    }
+
+    // ------- Mirror row form -------
+
+    fn mirror_json(batch: &RecordBatch) -> Vec<String> {
+        FromArrowToJsonConverter::mirror()
+            .convert_from_batch(batch)
+            .unwrap()
+            .into_iter()
+            .map(|row| String::from_utf8(row).unwrap())
+            .collect()
+    }
+
+    /// Golden bodies are the output of Flink's `JsonRowSerializationSchema`
+    /// for the same values, up to the text of a number (`1000` for `1E+3`).
+    #[test]
+    fn mirror_row_matches_flink_json() {
+        use datafusion::arrow::buffer::OffsetBuffer;
+
+        let mut amount = DecimalArbArrayBuilder::with_capacity(2, "amount", 100, 18).unwrap();
+        amount
+            .append_str("123456789012345678901234567890.120000000000000000")
+            .unwrap();
+        amount.append_str("1000").unwrap();
+        let tag_field = Arc::new(Field::new("item", DataType::Utf8, true));
+        let tags = ListArray::new(
+            tag_field.clone(),
+            OffsetBuffer::new(vec![0, 2, 2].into()),
+            Arc::new(StringArray::from(vec![Some("a"), None])) as ArrayRef,
+            None,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            DecimalArbType::field("amount", 100, 18, true).unwrap(),
+            Field::new(
+                "created",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            ),
+            Field::new(
+                "seen",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+            Field::new("hash", DataType::Binary, true),
+            Field::new("note", DataType::Utf8, true),
+            Field::new("tags", DataType::List(tag_field), true),
+            Field::new("_gs_op", DataType::Utf8, false),
+        ]));
+        // 2024-01-02T03:04:05.120 and 2024-01-02T03:04:00
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
+                Arc::new(amount.finish().into_inner().0) as ArrayRef,
+                Arc::new(TimestampMillisecondArray::from(vec![
+                    Some(1_704_164_645_120),
+                    None,
+                ])) as ArrayRef,
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![
+                        Some(1_704_164_645_120_000),
+                        Some(1_704_164_640_000_000),
+                    ])
+                    .with_timezone("UTC"),
+                ) as ArrayRef,
+                Arc::new(BinaryArray::from(vec![
+                    Some(&[0xde, 0xad, 0xbe, 0xef, 0x01][..]),
+                    None,
+                ])) as ArrayRef,
+                Arc::new(StringArray::from(vec![None, Some("x")])) as ArrayRef,
+                Arc::new(tags) as ArrayRef,
+                Arc::new(StringArray::from(vec!["i", "d"])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            mirror_json(&batch),
+            vec![
+                r#"{"id":"a","amount":123456789012345678901234567890.12,"created":"2024-01-02T03:04:05.12Z","seen":"2024-01-02T03:04:05.120Z","hash":"3q2+7wE=","note":null,"tags":["a",null]}"#,
+                r#"{"id":"b","amount":1000,"created":null,"seen":"2024-01-02T03:04:00Z","hash":null,"note":"x","tags":[]}"#,
+            ]
+        );
+    }
+
+    /// A decimal inside a list or a struct is a number too.
+    #[test]
+    fn mirror_row_nested_decimals_are_numbers() {
+        use datafusion::arrow::buffer::OffsetBuffer;
+
+        let item = Arc::new(DecimalArbType::field("item", 100, 2, true).unwrap());
+        let mut values = DecimalArbArrayBuilder::with_capacity(2, "item", 100, 2).unwrap();
+        values.append_str("1.50").unwrap();
+        values.append_null();
+        let list = ListArray::new(
+            item.clone(),
+            OffsetBuffer::new(vec![0, 2].into()),
+            Arc::new(values.finish().into_inner().0) as ArrayRef,
+            None,
+        );
+        let inner = Fields::from(vec![DecimalArbType::field("v", 100, 0, true).unwrap()]);
+        let mut v = DecimalArbArrayBuilder::with_capacity(1, "v", 100, 0).unwrap();
+        v.append_str("-7").unwrap();
+        let nested = StructArray::new(
+            inner.clone(),
+            vec![Arc::new(v.finish().into_inner().0) as ArrayRef],
+            None,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("amounts", DataType::List(item), false),
+            Field::new("nested", DataType::Struct(inner), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(list) as ArrayRef, Arc::new(nested) as ArrayRef],
+        )
+        .unwrap();
+
+        assert_eq!(
+            mirror_json(&batch),
+            vec![r#"{"amounts":[1.5,null],"nested":{"v":-7}}"#]
+        );
+    }
+
+    #[test]
+    fn mirror_timestamp_fraction_digits() {
+        let at = |nanos: u32| {
+            chrono::DateTime::from_timestamp(1_704_164_645, nanos)
+                .unwrap()
+                .naive_utc()
+        };
+        for (nanos, local, zoned) in [
+            (0, "", ""),
+            (100_000_000, ".1", ".100"),
+            (123_400_000, ".1234", ".123400"),
+            (1, ".000000001", ".000000001"),
+        ] {
+            assert_eq!(
+                mirror_timestamp(at(nanos), false),
+                format!("\"2024-01-02T03:04:05{local}Z\"")
+            );
+            assert_eq!(
+                mirror_timestamp(at(nanos), true),
+                format!("\"2024-01-02T03:04:05{zoned}Z\"")
+            );
+        }
     }
 }

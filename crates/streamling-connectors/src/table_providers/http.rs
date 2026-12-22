@@ -29,7 +29,7 @@ use streamling_core::operators::wrapping::WrappingDataSink;
 use streamling_core::telemetry::arrow_bytes::batch_data_bytes;
 use streamling_core::telemetry::provider::get_reference_name_from_metric_key;
 use streamling_core::telemetry::recorder::get_metrics_recorder;
-use streamling_core::topology::Telemetry;
+use streamling_core::topology::{PayloadFormat, Telemetry};
 use tracing::trace;
 
 #[allow(dead_code)]
@@ -54,6 +54,7 @@ impl HttpSink {
         headers: Option<BTreeMap<String, String>>,
         one_row_per_request: Option<bool>,
         payload_version: Option<u32>,
+        payload_format: Option<PayloadFormat>,
         skip_on_error: Option<bool>,
         compact_decimals: bool,
         num_records_before_stop: Option<u64>,
@@ -76,6 +77,10 @@ impl HttpSink {
             egress_guard_from_config(&config),
         )?
         .with_compact_decimals(compact_decimals);
+        let client = match payload_format {
+            Some(PayloadFormat::Mirror) => client.with_mirror_payload(),
+            None => client,
+        };
         Ok(Self {
             url,
             client,
@@ -239,6 +244,7 @@ pub struct HttpTableProvider {
     headers: Option<BTreeMap<String, String>>,
     one_row_per_request: Option<bool>,
     payload_version: Option<u32>,
+    payload_format: Option<PayloadFormat>,
     skip_on_error: Option<bool>,
     compact_decimals: bool,
     schema: SchemaRef,
@@ -257,6 +263,7 @@ impl HttpTableProvider {
         headers: Option<BTreeMap<String, String>>,
         one_row_per_request: Option<bool>,
         payload_version: Option<u32>,
+        payload_format: Option<PayloadFormat>,
         skip_on_error: Option<bool>,
         compact_decimals: bool,
         schema: SchemaRef,
@@ -271,6 +278,7 @@ impl HttpTableProvider {
             headers,
             one_row_per_request,
             payload_version,
+            payload_format,
             skip_on_error,
             compact_decimals,
             schema,
@@ -316,6 +324,7 @@ impl TableProvider for HttpTableProvider {
             self.headers.clone(),
             self.one_row_per_request,
             self.payload_version,
+            self.payload_format,
             self.skip_on_error,
             self.compact_decimals,
             self.num_records_before_stop,
@@ -407,6 +416,7 @@ mod tests {
                 allowed_private_hosts: Vec::new(),
             },
             server.url(),
+            None,
             None,
             None,
             None,

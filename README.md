@@ -654,6 +654,17 @@ sinks:
     url: http://localhost:8087/notify
 ```
 
+`payload_format: mirror` sends the body a Mirror webhook sink sent, for a pipeline migrated from Mirror:
+
+| | default | `mirror` |
+|---|---|---|
+| `_gs_op` field in each row | yes | no |
+| `decimal_arb` value | JSON string | JSON number, shortest form |
+| binary value | hex text | base64 text |
+| timestamp | `2024-01-02T03:04:05.120` | `2024-01-02T03:04:05.12Z` (with a time zone: `2024-01-02T03:04:05.120Z`) |
+| `metadata.op` (`payload_version: 1`) | `i`, `u`, `d` | `INSERT`, `UPDATE_AFTER`, `DELETE` |
+| `metadata.key` (`payload_version: 1`) | absent | base64 MD5 of the `op` and the `data` JSON |
+
 #### Postgres Sink
 
 The PostgreSQL sink allows writing data to PostgreSQL tables. It create sink table automically.

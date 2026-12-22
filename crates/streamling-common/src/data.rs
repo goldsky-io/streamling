@@ -27,13 +27,26 @@ impl Display for RowKind {
 }
 
 impl RowKind {
-    pub fn to_str(self) -> String {
+    pub fn as_str(self) -> &'static str {
         match self {
             RowKind::Insert => "i",
             RowKind::Update => "u",
             RowKind::Delete => "d",
         }
-        .to_string()
+    }
+
+    pub fn to_str(self) -> String {
+        self.as_str().to_string()
+    }
+
+    /// The Flink `RowKind` name a Mirror sink wrote for this row. Turbo has
+    /// no `UPDATE_BEFORE` rows.
+    pub fn to_mirror_op(self) -> &'static str {
+        match self {
+            RowKind::Insert => "INSERT",
+            RowKind::Update => "UPDATE_AFTER",
+            RowKind::Delete => "DELETE",
+        }
     }
 
     pub fn to_dbz_op(self) -> String {
