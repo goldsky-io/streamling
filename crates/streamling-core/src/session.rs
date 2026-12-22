@@ -822,6 +822,51 @@ mod tests {
                 .collect())
         }
 
+        /// A node name with a period is registered as schema and table, so
+        /// each part can be quoted by itself, as SQL does for a reserved word.
+        #[tokio::test]
+        async fn a_quoted_part_of_a_name_with_a_period_resolves_to_its_node() {
+            let sm = session();
+            let table = MemTable::try_new(
+                Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                vec![vec![]],
+            )
+            .unwrap();
+            sm.register_table("ns.position", Arc::new(table)).unwrap();
+            for sql in [
+                "SELECT * FROM ns.position",
+                "SELECT * FROM ns.`position`",
+                r#"SELECT * FROM "ns"."position""#,
+            ] {
+                for preserve in [false, true] {
+                    let (_, source) = sm
+                        .create_supported_logical_plan_with_identifier_case(
+                            sql.to_string(),
+                            preserve,
+                        )
+                        .await
+                        .unwrap_or_else(|e| panic!("{sql} (preserve {preserve}): {e}"));
+                    assert_eq!(source, "ns.position", "{sql} (preserve {preserve})");
+                }
+            }
+            let (_, source) = sm
+                .create_supported_logical_plan_with_identifier_case(
+                    r#"SELECT id FROM "src""#.to_string(),
+                    false,
+                )
+                .await
+                .unwrap();
+            assert_eq!(source, "src");
+            // One identifier with a period in it is another name: no node has it.
+            let one_identifier = sm
+                .create_supported_logical_plan_with_identifier_case(
+                    r#"SELECT * FROM "ns.position""#.to_string(),
+                    true,
+                )
+                .await;
+            assert!(one_identifier.is_err());
+        }
+
         #[tokio::test]
         async fn an_unquoted_alias_keeps_its_case_only_with_the_option() {
             let sql = "SELECT id, CAST(1 AS BIGINT) AS camelCase FROM src";

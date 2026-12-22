@@ -5310,6 +5310,57 @@ mod tests {
         Streamling::build_pipeline_metric_metadata(&node_contexts, &topology, "test_app")
     }
 
+    /// A quoted table name of a SQL transform names the same node as the bare
+    /// name. The consumer count turns scan sharing on, and one that is too low
+    /// gives each reader of the node its own scan.
+    #[test]
+    fn a_quoted_table_name_counts_as_a_consumer_of_its_node() {
+        for from in ["src", r#"\"src\""#, "`src`"] {
+            let yaml = format!(
+                r#"
+sources:
+  src:
+    type: kafka
+    topic: t
+transforms:
+  first:
+    type: sql
+    primary_key: id
+    sql: "SELECT * FROM {from}"
+  second:
+    type: sql
+    primary_key: id
+    sql: "SELECT * FROM src"
+sinks:
+  out:
+    type: print
+    from: first
+  out2:
+    type: print
+    from: second
+"#
+            );
+            let topology = PipelineTopology::load_from_string(&yaml).unwrap();
+            let consumers = Streamling::find_source_consumers(&topology);
+            assert_eq!(consumers["src"], 2, "FROM {from}");
+            assert_eq!(consumers["first"], 1, "FROM {from}");
+
+            let metadata = build_metadata_from_yaml(&yaml);
+            let mut children = metadata[&metric_key("test_app", "src")]
+                .children_metadata_ids
+                .clone();
+            children.sort();
+            assert_eq!(
+                children,
+                [
+                    metric_key("test_app", "first"),
+                    metric_key("test_app", "second")
+                ],
+                "FROM {from}"
+            );
+        }
+    }
+
     #[test]
     fn test_kafka_source_yaml_labels_merged_into_metadata() {
         let yaml = r#"

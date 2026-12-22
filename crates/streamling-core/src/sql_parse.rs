@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 /// The name as the topology spells it: the value of each part without its
 /// SQL quotes, joined with periods.
-fn table_name(name: &ObjectName) -> String {
+pub(crate) fn table_name(name: &ObjectName) -> String {
     name.0
         .iter()
         .map(|part| match part.as_ident() {
