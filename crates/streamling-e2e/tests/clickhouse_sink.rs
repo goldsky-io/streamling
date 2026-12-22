@@ -1646,6 +1646,7 @@ sinks:
     table: mirror_out
     primary_key: id
     deduplicate: false
+    insert_time_column: insert_time
 "#,
         topic = ctx.kafka_topic,
     );
@@ -1694,9 +1695,14 @@ sinks:
     );
 }
 
-/// Writes 3 rows into a table that exists with the given `insert_time`
-/// column and returns the distinct `insert_time` values, as text.
-async fn insert_time_values_for(insert_time_column: &str) -> Vec<String> {
+/// Runs 3 rows through a sink into the table `own_insert_time`, which exists
+/// with the column definition `table_column` (or does not exist when that is
+/// `None`). `sink_option` is one more line of the sink config. Returns the
+/// context, to read the table, and the output of the run.
+async fn run_into_own_insert_time(
+    table_column: Option<&str>,
+    sink_option: &str,
+) -> (TestContext, streamling_e2e::StreamlingOutput) {
     init_tracing();
 
     let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
@@ -1711,15 +1717,17 @@ async fn insert_time_values_for(insert_time_column: &str) -> Vec<String> {
         .register_schema(TEST_SCHEMA)
         .await
         .expect("Failed to register schema");
-    clickhouse
-        .execute(&format!(
-            "CREATE TABLE own_insert_time (\
-                 id Int64, value String, timestamp Int64, is_deleted UInt8, \
-                 {insert_time_column} \
-             ) ENGINE = ReplacingMergeTree(insert_time, is_deleted) ORDER BY (id)"
-        ))
-        .await
-        .expect("Failed to create the table");
+    if let Some(table_column) = table_column {
+        clickhouse
+            .execute(&format!(
+                "CREATE TABLE own_insert_time (\
+                     id Int64, value String, timestamp Int64, is_deleted UInt8, \
+                     {table_column} \
+                 ) ENGINE = ReplacingMergeTree ORDER BY (id)"
+            ))
+            .await
+            .expect("Failed to create the table");
+    }
     let records = three_records();
     ctx.kafka
         .produce_avro_records(&records)
@@ -1743,50 +1751,137 @@ sinks:
     from: kafka_source
     table: own_insert_time
     primary_key: id
+    {sink_option}
 "#,
         topic = ctx.kafka_topic,
     );
-    let status = run_clickhouse_pipeline(&ctx, &pipeline, records.len() as u64)
-        .await
-        .expect("Streamling execution failed");
-    assert!(status.success(), "Streamling should exit successfully");
+    let output = run_clickhouse_pipeline_raw(&ctx, &pipeline, records.len() as u64).await;
+    (ctx, output)
+}
 
-    let count = clickhouse
+/// How many of the rows of `own_insert_time` carry the current time, and how
+/// many rows there are.
+async fn rows_stamped_now(ctx: &TestContext) -> (u64, u64) {
+    let clickhouse = ctx
+        .clickhouse
+        .as_ref()
+        .expect("ClickHouse should be enabled");
+    let stamped = clickhouse
+        .count(
+            "SELECT COUNT(*) FROM own_insert_time \
+             WHERE toDateTime(insert_time) BETWEEN now() - 600 AND now() + 5",
+        )
+        .await
+        .expect("Failed to count stamped rows");
+    let all = clickhouse
         .count("SELECT COUNT(*) FROM own_insert_time")
         .await
         .expect("Failed to query count");
-    assert_eq!(count, 3, "all rows written");
-    clickhouse
-        .client()
-        .query("SELECT DISTINCT toString(insert_time) FROM own_insert_time")
-        .fetch_all()
-        .await
-        .expect("Failed to read insert_time")
+    (stamped, all)
 }
 
-/// Only the Mirror shape of `insert_time` (`DateTime`, no default expression)
-/// is written by the sink. A column the table computes stays with the table.
+/// A sink without `insert_time_column` never writes `insert_time`, whatever
+/// the table declares: the table fills it, here with the type default.
 #[tokio::test]
-async fn test_insert_time_with_default_is_left_to_the_table() {
-    let values =
-        insert_time_values_for("insert_time DateTime DEFAULT toDateTime('2001-02-03 04:05:06')")
-            .await;
-    assert_eq!(values, ["2001-02-03 04:05:06"]);
-}
-
-#[tokio::test]
-async fn test_materialized_insert_time_is_left_to_the_table() {
-    let values = insert_time_values_for(
+async fn test_sink_without_insert_time_column_leaves_insert_time_to_the_table() {
+    for table_column in [
+        "insert_time DateTime",
+        "insert_time DateTime DEFAULT toDateTime('2001-02-03 04:05:06')",
         "insert_time DateTime MATERIALIZED toDateTime('2001-02-03 04:05:06')",
-    )
-    .await;
-    assert_eq!(values, ["2001-02-03 04:05:06"]);
+    ] {
+        let (ctx, output) = run_into_own_insert_time(Some(table_column), "").await;
+        assert!(output.status.success(), "{table_column}: {}", output.stderr);
+        assert_eq!(rows_stamped_now(&ctx).await, (0, 3), "{table_column}");
+    }
 }
 
+/// With `insert_time_column` the sink writes the wall clock on every row,
+/// whatever the type and the default of the column are.
 #[tokio::test]
-async fn test_insert_time_of_another_type_is_left_to_the_table() {
-    let values = insert_time_values_for("insert_time DateTime64(3)").await;
-    assert_eq!(values, ["1970-01-01 00:00:00.000"]);
+async fn test_insert_time_column_is_written_for_each_column_shape() {
+    for table_column in [
+        "insert_time DateTime",
+        "insert_time DateTime('UTC')",
+        "insert_time DateTime64(3)",
+        "insert_time Nullable(DateTime)",
+        "insert_time DateTime DEFAULT toDateTime('2001-02-03 04:05:06')",
+    ] {
+        let (ctx, output) =
+            run_into_own_insert_time(Some(table_column), "insert_time_column: insert_time").await;
+        assert!(output.status.success(), "{table_column}: {}", output.stderr);
+        assert_eq!(rows_stamped_now(&ctx).await, (3, 3), "{table_column}");
+    }
+}
+
+/// A column the sink cannot write is a config error at the start, not an
+/// INSERT that fails forever.
+#[tokio::test]
+async fn test_insert_time_column_that_cannot_be_written_fails_the_start() {
+    for (table_column, expected) in [
+        (
+            "insert_time DateTime MATERIALIZED now()",
+            "insert_time_column 'insert_time' of table 'own_insert_time' is MATERIALIZED",
+        ),
+        (
+            "inserted_at DateTime",
+            "table 'own_insert_time' has no column 'insert_time' (insert_time_column)",
+        ),
+    ] {
+        let (ctx, output) =
+            run_into_own_insert_time(Some(table_column), "insert_time_column: insert_time").await;
+        assert!(!output.status.success(), "{table_column}: should fail");
+        assert!(
+            output.stderr.contains(expected),
+            "{table_column}: {}",
+            output.stderr
+        );
+        let rows = ctx
+            .clickhouse
+            .as_ref()
+            .expect("ClickHouse should be enabled")
+            .count("SELECT COUNT(*) FROM own_insert_time")
+            .await
+            .expect("Failed to query count");
+        assert_eq!(rows, 0, "{table_column}: no row may be written");
+    }
+}
+
+/// A table the sink creates has the shape Mirror creates: versioned by the
+/// column, which has no default because the sink writes it.
+#[tokio::test]
+async fn test_insert_time_column_table_is_created_like_a_mirror_table() {
+    let (ctx, output) = run_into_own_insert_time(None, "insert_time_column: insert_time").await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert_eq!(rows_stamped_now(&ctx).await, (3, 3));
+
+    let clickhouse = ctx
+        .clickhouse
+        .as_ref()
+        .expect("ClickHouse should be enabled");
+    let engine: String = clickhouse
+        .client()
+        .query(
+            "SELECT engine_full FROM system.tables \
+             WHERE database = currentDatabase() AND name = 'own_insert_time'",
+        )
+        .fetch_one()
+        .await
+        .expect("Failed to read the engine");
+    assert!(
+        engine.starts_with("ReplacingMergeTree(insert_time, is_deleted) ORDER BY id"),
+        "{engine}"
+    );
+    let column: String = clickhouse
+        .client()
+        .query(
+            "SELECT concat(type, '|', default_kind) FROM system.columns \
+             WHERE database = currentDatabase() AND table = 'own_insert_time' \
+             AND name = 'insert_time'",
+        )
+        .fetch_one()
+        .await
+        .expect("Failed to read the column");
+    assert_eq!(column, "DateTime|");
 }
 
 /// With no `primary_key` on the sink and none upstream, the sink has no key.
@@ -2292,6 +2387,7 @@ sinks:
     from: kafka_source
     table: mirror_types
     append_only_mode: true
+    insert_time_column: insert_time
     deduplicate: false
     compact_decimals: true
     schema_override:

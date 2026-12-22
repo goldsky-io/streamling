@@ -897,6 +897,11 @@ pub struct ClickhouseSink {
     /// Defaults to the key of the upstream node.
     pub primary_key: Option<String>,
     pub version_column_name: Option<String>,
+    /// A column the sink fills with the wall clock, in seconds, on every row.
+    /// For an append-only table that is versioned by a column with no default
+    /// expression. The table must have the column; a table the sink creates
+    /// is versioned by it. Not with `version_column_name`.
+    pub insert_time_column: Option<String>,
     /// Number of concurrent write streams into the table, keyed by
     /// `primary_key` so a key is never written by two streams at once.
     /// Defaults to 1.

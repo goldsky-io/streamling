@@ -3011,6 +3011,7 @@ impl Streamling {
                         clickhouse_sink.append_only_mode,
                         clickhouse_sink.deduplicate,
                         clickhouse_sink.version_column_name.clone(),
+                        clickhouse_sink.insert_time_column.clone(),
                         clickhouse_sink.schema_override.clone(),
                         clickhouse_sink.compression,
                         clickhouse_sink.compression_level,
