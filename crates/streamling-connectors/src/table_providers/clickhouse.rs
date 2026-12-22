@@ -939,14 +939,32 @@ impl ClickHouseTableProvider {
         if primary_keys.is_empty() {
             return Err(streamling_err!("primary key is required for ClickHouse sink").into());
         }
-        if insert_time_column.is_some()
-            && (version_column_name.is_some() || append_only_mode == Some(false))
-        {
-            return Err(streamling_core::streamling_user_err!(
-                "ClickHouse sink '{}': insert_time_column needs append_only_mode and no version_column_name",
-                reference_name
-            )
-            .into());
+        if let Some(column) = insert_time_column.as_deref() {
+            // The sink owns the type of the column it stamps.
+            let retyped = schema_override
+                .as_ref()
+                .is_some_and(|overrides| overrides.contains_key(column))
+                || streamling_config::ColumnDirective::find(config.columns.as_deref(), column)
+                    .is_some();
+            let problem = if column.trim().is_empty() {
+                Some("must name a column")
+            } else if version_column_name.is_some() {
+                Some("cannot be set with version_column_name")
+            } else if append_only_mode == Some(false) {
+                Some("needs append_only_mode")
+            } else if retyped {
+                Some("names a column with a schema_override or a column directive")
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                return Err(streamling_core::streamling_user_err!(
+                    "ClickHouse sink '{}': insert_time_column {}",
+                    reference_name,
+                    problem
+                )
+                .into());
+            }
         }
 
         let empty_schema = Arc::new(arrow::datatypes::Schema::empty());
@@ -5188,6 +5206,81 @@ mod tests {
             result,
             lookup.matched_async().await && create.matched_async().await,
         )
+    }
+
+    #[test]
+    fn test_new_sink_refuses_an_insert_time_column_it_cannot_own() {
+        let new_sink = |column: &str,
+                        version_column: Option<&str>,
+                        append_only_mode: Option<bool>,
+                        overridden: Option<&str>,
+                        directive: Option<&str>| {
+            let config = ClickHouseConfig {
+                url: "http://localhost:8123".to_string(),
+                database: "test_db".to_string(),
+                user: "default".to_string(),
+                password: "".to_string(),
+                compression: ClickHouseCompression::None,
+                compression_level: GzipCompressionLevel::default(),
+                columns: directive.map(|name| {
+                    vec![streamling_config::ColumnDirective {
+                        name: name.to_string(),
+                        coerce_to: None,
+                    }]
+                }),
+            };
+            ClickHouseTableProvider::new_sink(
+                "app::sink".to_string(),
+                "test_output",
+                config,
+                None,
+                "id".to_string(),
+                append_only_mode,
+                None,
+                version_column.map(str::to_string),
+                Some(column.to_string()),
+                overridden.map(|name| {
+                    std::collections::HashMap::from([(name.to_string(), "String".to_string())])
+                }),
+                None,
+                None,
+                false,
+                "sink".to_string(),
+                None,
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        };
+
+        assert_eq!(
+            new_sink("insert_time", None, None, Some("id"), None),
+            Ok(())
+        );
+        for (result, expected) in [
+            (new_sink(" ", None, None, None, None), "must name a column"),
+            (
+                new_sink("insert_time", Some("v"), None, None, None),
+                "cannot be set with version_column_name",
+            ),
+            (
+                new_sink("insert_time", None, Some(false), None, None),
+                "needs append_only_mode",
+            ),
+            (
+                new_sink("insert_time", None, None, Some("insert_time"), None),
+                "names a column with a schema_override or a column directive",
+            ),
+            (
+                new_sink("insert_time", None, None, None, Some("insert_time")),
+                "names a column with a schema_override or a column directive",
+            ),
+        ] {
+            let error = result.expect_err("the config must be refused");
+            assert!(
+                error.contains(&format!("insert_time_column {expected}")),
+                "{error}"
+            );
+        }
     }
 
     /// A sink without `insert_time_column`, whose version column is in the
