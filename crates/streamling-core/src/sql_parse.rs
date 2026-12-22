@@ -1,9 +1,22 @@
-use datafusion::logical_expr::sqlparser::ast::{SetExpr, Statement, TableFactor};
+use datafusion::logical_expr::sqlparser::ast::{ObjectName, SetExpr, Statement, TableFactor};
 use datafusion::logical_expr::sqlparser::parser::ParserError;
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 use std::collections::HashMap;
 use std::collections::HashSet;
+
+/// The name as the topology spells it: the value of each part without its
+/// SQL quotes, joined with periods.
+fn table_name(name: &ObjectName) -> String {
+    name.0
+        .iter()
+        .map(|part| match part.as_ident() {
+            Some(ident) => ident.value.clone(),
+            None => part.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
 
 fn extract_from_setexpr(expr: &SetExpr, tables: &mut Vec<String>) -> Result<(), ParserError> {
     match expr {
@@ -19,8 +32,7 @@ fn extract_from_setexpr(expr: &SetExpr, tables: &mut Vec<String>) -> Result<(), 
             }
             match &table_with_joins.relation {
                 TableFactor::Table { name, .. } => {
-                    let table_name = name.to_string();
-                    tables.push(table_name);
+                    tables.push(table_name(name));
                     Ok(())
                 }
                 TableFactor::Derived { subquery, .. } => {
@@ -64,7 +76,7 @@ fn extract_from_setexpr_with_ctes(
             }
             match &table_with_joins.relation {
                 TableFactor::Table { name, .. } => {
-                    let name_str = name.to_string();
+                    let name_str = table_name(name);
                     if let Some(base) = cte_base_table_by_name.get(&name_str) {
                         tables.push(base.clone());
                     } else {
@@ -130,7 +142,7 @@ pub fn extract_table_references_from_sql(sql: &str) -> Result<Vec<String>, Parse
                     let unique_cte_tables: HashSet<String> = cte_tables.into_iter().collect();
                     if unique_cte_tables.len() == 1 {
                         let base = unique_cte_tables.into_iter().next().unwrap();
-                        let cte_name = cte.alias.name.to_string();
+                        let cte_name = cte.alias.name.value.clone();
                         cte_base_table_by_name.insert(cte_name, base);
                     } else {
                         return Err(ParserError::ParserError(
@@ -185,7 +197,19 @@ mod tests {
         let sql = "SELECT * FROM \"my_table\"";
         let result = extract_table_references_from_sql(sql);
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), vec!["\"my_table\""]);
+        assert_eq!(result.unwrap(), vec!["my_table"]);
+    }
+
+    #[test]
+    fn test_quoted_parts_of_a_qualified_table_name() {
+        for sql in [
+            "SELECT * FROM ns.`position`",
+            "SELECT * FROM \"ns\".\"position\"",
+            "WITH `c` AS (SELECT * FROM `ns`.position) SELECT * FROM c",
+        ] {
+            let result = extract_table_references_from_sql(sql);
+            assert_eq!(result.unwrap(), vec!["ns.position"], "{sql}");
+        }
     }
 
     #[test]

@@ -11,12 +11,6 @@ use crate::streamling_user_err;
 use crate::topology::{FileSourceMode, PipelineTopology, Source};
 use std::collections::HashMap;
 
-fn strip_sql_quotes(name: &str) -> &str {
-    name.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(name)
-}
-
 /// Validates that all sources and transforms have at least one consumer.
 /// Runs on the raw config before preprocessing.
 ///
@@ -88,7 +82,7 @@ pub fn validate_no_orphan_nodes(config: &str) -> crate::error::Result<()> {
             match extract_table_references_from_sql(sql) {
                 Ok(table_names) => {
                     for name in table_names {
-                        let key = strip_sql_quotes(&name).to_lowercase();
+                        let key = name.to_lowercase();
                         if let Some(count) = node_consumers.get_mut(&key) {
                             *count += 1;
                         }
@@ -213,6 +207,27 @@ sinks:
         let err = result.unwrap_err();
         assert!(err.to_string().contains("instructions"));
         assert!(err.to_string().contains("no consumers"));
+    }
+
+    #[test]
+    fn a_source_read_through_a_backtick_quoted_name_part_is_consumed() {
+        let config = r#"
+sources:
+  ns.position:
+    type: kafka
+    topic: test
+transforms:
+  positions_history:
+    type: sql
+    primary_key: vid
+    sql: "SELECT * FROM ns.`position`"
+sinks:
+  out:
+    type: print
+    from: positions_history
+"#;
+        let result = validate_no_orphan_nodes(config);
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[test]
