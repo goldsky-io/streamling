@@ -19,6 +19,7 @@ use crate::table_providers::postgres::execution::{
     SinkContext, execute_batch_delete, execute_batch_insert,
 };
 use crate::table_providers::postgres::query_builder::{CastMap, PostgresQueryBuilder};
+use crate::table_providers::postgres::table_casts::TableCasts;
 use streamling_core::utils::pg::truncate_finalized_checkpoint_data;
 
 /// Filter a RecordBatch to only include rows at the specified indices
@@ -60,8 +61,9 @@ pub struct BatchProcessorContext {
     pub num_records_before_stop: Option<u64>,
     pub metrics_recorder: Arc<MetricsRecorder>,
     pub metric_metadata_id: String,
-    /// The cast of each written column to its type in the destination table.
-    pub cast_map: CastMap,
+    /// The SQL cast of each written column, read again after a failed
+    /// statement.
+    pub casts: Arc<TableCasts>,
     pub on_conflict: String,
     pub update_where: Option<BTreeMap<String, String>>,
     /// `conditional_upsert_column` and its index in the batch: a delete
@@ -181,18 +183,22 @@ async fn execute_insert_statement(
     slice: &RecordBatch,
     epoch_for_rows: Option<u64>,
 ) -> streamling_core::error::Result<()> {
-    let query = PostgresQueryBuilder::build_complete_upsert_query(
-        &context.schema_name,
-        &context.table,
-        &context.column_names,
-        &context.primary_key_columns,
-        slice.num_rows(),
-        &context.cast_map,
-        &context.on_conflict,
-        context.update_where.as_ref(),
-        &context.table,
-        epoch_for_rows,
-    );
+    let num_rows = slice.num_rows();
+    let query_context = context.clone();
+    let build_query = move |cast_map: &CastMap| {
+        PostgresQueryBuilder::build_complete_upsert_query(
+            &query_context.schema_name,
+            &query_context.table,
+            &query_context.column_names,
+            &query_context.primary_key_columns,
+            num_rows,
+            cast_map,
+            &query_context.on_conflict,
+            query_context.update_where.as_ref(),
+            &query_context.table,
+            epoch_for_rows,
+        )
+    };
 
     let columns: Vec<_> = (0..slice.num_columns())
         .map(|i| slice.column(i).clone())
@@ -206,7 +212,8 @@ async fn execute_insert_statement(
 
     execute_batch_insert(
         &context.pool,
-        &query,
+        &context.casts,
+        build_query,
         &columns,
         &context.column_indices,
         slice.num_rows(),
@@ -238,17 +245,21 @@ async fn execute_delete_statement(
 ) -> streamling_core::error::Result<()> {
     // Same casts as the INSERT path: without one Postgres has no operator to
     // compare a text-bound key or version with its column.
-    let query = PostgresQueryBuilder::build_delete_query(
-        &context.schema_name,
-        &context.table,
-        &context.primary_key_columns,
-        slice.num_rows(),
-        &context.cast_map,
-        context
-            .version_column
-            .as_ref()
-            .map(|(name, _)| name.as_str()),
-    );
+    let num_rows = slice.num_rows();
+    let query_context = context.clone();
+    let build_query = move |cast_map: &CastMap| {
+        PostgresQueryBuilder::build_delete_query(
+            &query_context.schema_name,
+            &query_context.table,
+            &query_context.primary_key_columns,
+            num_rows,
+            cast_map,
+            query_context
+                .version_column
+                .as_ref()
+                .map(|(name, _)| name.as_str()),
+        )
+    };
     let bound_indices: Vec<usize> = context
         .primary_key_indices
         .iter()
@@ -268,7 +279,8 @@ async fn execute_delete_statement(
 
     execute_batch_delete(
         &context.pool,
-        &query,
+        &context.casts,
+        build_query,
         &columns,
         &bound_indices,
         slice.num_rows(),
@@ -431,6 +443,18 @@ mod tests {
 
     use std::sync::Arc;
 
+    fn no_casts(pool: &sqlx::PgPool) -> Arc<TableCasts> {
+        Arc::new(TableCasts::new(
+            pool.clone(),
+            "test_schema".to_string(),
+            "test_table".to_string(),
+            vec![],
+            Arc::new(Schema::empty()),
+            Default::default(),
+            "test_sink".to_string(),
+        ))
+    }
+
     #[tokio::test]
     async fn test_process_batch_empty_batch() {
         // Test that an empty batch returns Ok(true) and processes checkpoint
@@ -446,6 +470,7 @@ mod tests {
         let pool = sqlx::PgPool::connect_lazy("postgresql://test:test@localhost/test").unwrap();
 
         let context = BatchProcessorContext {
+            casts: no_casts(&pool),
             pool,
             schema_name: "test_schema".to_string(),
             table: "test_table".to_string(),
@@ -458,7 +483,6 @@ mod tests {
             num_records_before_stop: None,
             metrics_recorder: get_metrics_recorder().clone(),
             metric_metadata_id: "test_metric".to_string(),
-            cast_map: CastMap::new(),
             on_conflict: "update".to_string(),
             update_where: None,
             version_column: None,
@@ -502,6 +526,7 @@ mod tests {
         let pool = sqlx::PgPool::connect_lazy("postgresql://test:test@localhost/test").unwrap();
 
         let context = BatchProcessorContext {
+            casts: no_casts(&pool),
             pool,
             schema_name: "test_schema".to_string(),
             table: "test_table".to_string(),
@@ -514,7 +539,6 @@ mod tests {
             num_records_before_stop: None,
             metrics_recorder: get_metrics_recorder().clone(),
             metric_metadata_id: "test_metric".to_string(),
-            cast_map: CastMap::new(),
             on_conflict: "update".to_string(),
             update_where: None,
             version_column: None,

@@ -10,6 +10,7 @@ use streamling_core::functions::decimal_arb_ops::{
 };
 use streamling_core::functions::json_string::{JsonStringCompactDecimalsFunc, JsonStringFunc};
 use streamling_core::functions::pg_array_literal::PgArrayLiteralFunc;
+use streamling_core::functions::pg_text::PgTextFunc;
 use streamling_core::types::decimal_arb::DecimalArbType;
 use streamling_core::types::decimal_arb_legacy::legacy_wide_int_kind;
 use streamling_core::utils::pg::{PgTypeOptions, native_array_type_info};
@@ -121,14 +122,10 @@ pub fn build_projection_for_postgres(
             // Here, not at bind: deduplication runs on this output, and two
             // keys that differ only by NUL are one key in the table.
             needs_projection = true;
-            datafusion::functions::string::replace()
-                .call(vec![
-                    datafusion::logical_expr::Expr::Column(datafusion::common::Column::from_name(
-                        f.name(),
-                    )),
-                    datafusion::logical_expr::lit("\0"),
-                    datafusion::logical_expr::lit(""),
-                ])
+            datafusion::logical_expr::ScalarUDF::from(PgTextFunc::new())
+                .call(vec![datafusion::logical_expr::Expr::Column(
+                    datafusion::common::Column::from_name(f.name()),
+                )])
                 .alias(f.name())
         } else {
             datafusion::logical_expr::Expr::Column(datafusion::common::Column::from_name(f.name()))

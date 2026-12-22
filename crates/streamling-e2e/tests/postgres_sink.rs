@@ -2267,9 +2267,10 @@ sinks:
     );
 }
 
-/// Text values reach the columns of a table created by hand with other types,
-/// and a delete finds its row by a key of another type. The table keeps its
-/// types.
+/// Text values reach the columns of a table created by hand with other types
+/// (a nested domain, an enum, and a `timestamptz`, read as UTC whatever the
+/// time zone of the database: the sink's sessions are UTC), and a delete
+/// finds its row by a key of another type. The table keeps its types.
 #[tokio::test]
 async fn test_existing_table_keeps_its_column_types() {
     init_tracing();
@@ -2283,11 +2284,18 @@ async fn test_existing_table_keeps_its_column_types() {
         .await
         .expect("Failed to register schema");
 
+    let time_zone = format!(
+        r#"ALTER DATABASE "{}" SET timezone = 'Asia/Tokyo'"#,
+        ctx.pg_database
+    );
     for sql in [
+        time_zone.as_str(),
         "CREATE DOMAIN public.code4 AS character(4)",
+        "CREATE DOMAIN public.amount_base AS numeric(20,4)",
+        "CREATE DOMAIN public.amount AS public.amount_base",
         "CREATE TYPE public.mood AS ENUM ('ok', 'bad')",
-        "CREATE TABLE public.test_table_types (id bigint PRIMARY KEY, amount numeric(20,4), \
-         seen_at timestamp, flag boolean, raw bytea, tags text[], doc jsonb, code public.code4, \
+        "CREATE TABLE public.test_table_types (id bigint PRIMARY KEY, amount public.amount, \
+         seen_at timestamptz, flag boolean, raw text, tags text[], doc jsonb, code public.code4, \
          mood public.mood)",
     ] {
         ctx.postgres.execute(sql).await.expect(sql);
@@ -2351,7 +2359,7 @@ sinks:
         .postgres
         .query_rows_as_text(
             "SELECT id::text, (amount = 123.45)::text, \
-             (seen_at = timestamp '2024-01-02 03:04:05')::text, flag::text, encode(raw, 'hex'), \
+             (seen_at = timestamptz '2024-01-02 03:04:05+00')::text, flag::text, raw, \
              array_to_string(tags, '|'), doc -> 'k' ->> 1, code::text, mood::text \
              FROM public.test_table_types",
         )
@@ -2360,7 +2368,15 @@ sinks:
     assert_eq!(
         rows,
         vec![vec![
-            "1", "true", "true", "true", "0102ff", "a|b", "2", "abcd", "ok"
+            "1",
+            "true",
+            "true",
+            "true",
+            "\\x0102ff",
+            "a|b",
+            "2",
+            "abcd",
+            "ok"
         ]]
     );
 }
@@ -2452,11 +2468,98 @@ sinks:
     assert_eq!(count().await, 1);
 }
 
-/// A value longer than a `character varying(n)` column, or than a domain
-/// over one, is an error as before: the cast to the column's type must not
-/// truncate it.
+/// A statement that fails on a column's type is retried with the casts of the
+/// table as it is then: the sink writes, with no restart, once the type of the
+/// column is changed.
 #[tokio::test]
-async fn test_value_longer_than_the_column_is_not_truncated() {
+async fn test_changed_column_type_is_read_before_the_retry() {
+    init_tracing();
+
+    let ctx = TestContext::new()
+        .await
+        .expect("Failed to create test context");
+
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+
+    ctx.postgres
+        .execute(
+            r#"CREATE TABLE public.test_retyped (id bigint PRIMARY KEY, value numeric, "timestamp" bigint)"#,
+        )
+        .await
+        .expect("Failed to create table");
+
+    ctx.kafka
+        .produce_avro_records(&[TestRecord {
+            id: 1,
+            value: "value_1".to_string(),
+            timestamp: 1001,
+        }])
+        .await
+        .expect("Failed to produce records");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  pg_sink:
+    type: postgres
+    from: kafka_source
+    table: test_retyped
+    schema: public
+    primary_key: id
+    on_conflict: update
+"#,
+        topic = ctx.kafka_topic,
+    );
+
+    let count = || async {
+        ctx.postgres
+            .count("SELECT COUNT(*) FROM public.test_retyped")
+            .await
+            .expect("Failed to query count")
+    };
+    let retype_the_column = async {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(count().await, 0);
+        ctx.postgres
+            .execute("ALTER TABLE public.test_retyped ALTER COLUMN value TYPE text")
+            .await
+            .expect("Failed to change the column type");
+    };
+    let (status, ()) = tokio::join!(
+        ctx.run_pipeline_with_opts(
+            &pipeline,
+            PipelineOpts::new()
+                .record_limit(1)
+                .timeout(Duration::from_secs(90)),
+        ),
+        retype_the_column
+    );
+    assert!(status.expect("Streamling execution failed").success());
+    let rows: Vec<(String,)> = ctx
+        .postgres
+        .query("SELECT value FROM public.test_retyped")
+        .await
+        .expect("Failed to query");
+    assert_eq!(rows, vec![("value_1".to_string(),)]);
+}
+
+/// A value the assignment to the column rejects stays an error: one longer
+/// than a `character varying(n)` column or than a domain over one is not
+/// truncated, and text is not stored as the bytes of a `bytea` column.
+#[tokio::test]
+async fn test_value_the_column_rejects_is_not_written() {
     init_tracing();
 
     let ctx = TestContext::new()
@@ -2472,6 +2575,7 @@ async fn test_value_longer_than_the_column_is_not_truncated() {
         "CREATE DOMAIN public.short3 AS character varying(3)",
         r#"CREATE TABLE public.test_varchar (id bigint PRIMARY KEY, value character varying(3), "timestamp" bigint)"#,
         r#"CREATE TABLE public.test_domain (id bigint PRIMARY KEY, value public.short3, "timestamp" bigint)"#,
+        r#"CREATE TABLE public.test_bytea (id bigint PRIMARY KEY, value bytea, "timestamp" bigint)"#,
     ] {
         ctx.postgres.execute(sql).await.expect(sql);
     }
@@ -2511,6 +2615,13 @@ sinks:
     schema: public
     primary_key: id
     on_conflict: update
+  bytea_sink:
+    type: postgres
+    from: kafka_source
+    table: test_bytea
+    schema: public
+    primary_key: id
+    on_conflict: update
 "#,
         topic = ctx.kafka_topic,
     );
@@ -2524,12 +2635,9 @@ sinks:
                 .timeout(Duration::from_secs(15)),
         )
         .await;
-    assert!(
-        result.is_err(),
-        "the pipeline wrote a value that is too long"
-    );
+    assert!(result.is_err(), "the pipeline wrote a rejected value");
 
-    for table in ["test_varchar", "test_domain"] {
+    for table in ["test_varchar", "test_domain", "test_bytea"] {
         let count = ctx
             .postgres
             .count(&format!("SELECT COUNT(*) FROM public.{table}"))
@@ -2572,8 +2680,9 @@ async fn test_created_table_with_long_names_and_text_bound_types() {
         .await
         .expect("Failed to produce delete record");
 
-    let long_table = format!("test_{}", "long_table_name_".repeat(5));
-    let long_column = "long_column_name_".repeat(5);
+    // Multibyte: Postgres cuts a name at 63 bytes, on a character boundary.
+    let long_table = format!("test_{}", "long_täble_name_".repeat(5));
+    let long_column = "long_cölumn_name_".repeat(5);
     assert!(long_table.len() > 63 && long_column.len() > 63);
     let pipeline = format!(
         r#"
@@ -2594,7 +2703,7 @@ transforms:
         CASE WHEN id = 2 THEN NULL ELSE to_timestamp(timestamp) END AS seen_at,
         CASE WHEN id = 2 THEN NULL ELSE named_struct('k', value) END AS doc,
         CASE WHEN id = 2 THEN NULL ELSE value END AS "MixedCase",
-        value AS {long_column}, _gs_op
+        value AS "{long_column}", _gs_op
       FROM kafka_source
 
 sinks:
@@ -2605,6 +2714,7 @@ sinks:
     schema: public
     primary_key: id,big
     on_conflict: update
+    parallelism: 2
     batch_size: 1
     batch_flush_interval: 100ms
 "#,
@@ -2627,7 +2737,7 @@ sinks:
         .query_rows_as_text(&format!(
             r#"SELECT id::text, big::text, (amount = 0.25)::text,
                (seen_at = timestamp '2023-11-14 22:13:21')::text, doc ->> 'k', "MixedCase",
-               {long_column} FROM public.{long_table} ORDER BY id"#
+               "{long_column}" FROM public."{long_table}" ORDER BY id"#
         ))
         .await
         .expect("Failed to query");

@@ -4,11 +4,11 @@ mod execution;
 mod projection;
 pub mod query_builder;
 mod schema_extraction;
+mod table_casts;
 mod type_mapping;
 mod value_binding;
 
 // Re-export main types
-use query_builder::CastMap;
 pub use query_builder::PostgresQueryBuilder;
 
 // Main implementations
@@ -35,15 +35,16 @@ use streamling_core::error::ResultExt;
 use streamling_core::node_context::get_node_context;
 use streamling_core::operators::parallel_sink::ParallelSinkExec;
 use streamling_core::operators::wrapping::WrappingDataSink;
-use streamling_core::retry::retry_forever_with_backoff_until_cancelled_returning;
+use streamling_core::retry::{RetryOutcome, retry_forever_with_backoff_until_cancelled};
 use streamling_core::streamling_err;
 use streamling_core::telemetry::provider::get_reference_name_from_metric_key;
 use streamling_core::telemetry::recorder::get_metrics_recorder;
 use streamling_core::topology::Telemetry;
 use streamling_core::utils::parse_primary_key_columns;
 use streamling_core::utils::pg::{
-    PgTypeOptions, PostgresConnection, create_schema_and_table_if_needed, table_column_types,
+    PgTypeOptions, PostgresConnection, create_schema_and_table_if_needed,
 };
+use table_casts::TableCasts;
 use tracing::{debug, info};
 
 /// TableProvider for PostgreSQL sink
@@ -294,7 +295,7 @@ pub struct PostgresSinkExec {
     records_processed: Arc<Mutex<u64>>,
     /// Pool + DDL + the casts to the destination table's column types, shared
     /// across `ParallelSinkExec`'s concurrent per-partition `write_all` calls.
-    connection: tokio::sync::OnceCell<(PostgresConnection, CastMap)>,
+    connection: tokio::sync::OnceCell<(PostgresConnection, Arc<TableCasts>)>,
 }
 
 impl PostgresSinkExec {
@@ -376,7 +377,7 @@ impl DataSink for PostgresSinkExec {
         // Get column names and indices (conditionally filter out _gs_op based on append_only_mode)
         let column_info = ColumnInfo::from_schema(&self.schema, self.append_only_mode);
 
-        let (connection, cast_map) = self
+        let (connection, casts) = self
             .connection
             .get_or_try_init(|| async {
                 // Create connection pool with enough connections for parallel tasks
@@ -409,44 +410,41 @@ impl DataSink for PostgresSinkExec {
                 // A table that lacks a written column is retried like the
                 // failed INSERT it would give: the sink starts to write as
                 // soon as the column is added, with no restart.
-                let columns = PostgresQueryBuilder::upsert_columns(
-                    &column_info.names,
-                    self.checkpoint_truncation,
+                let casts = Arc::new(TableCasts::new(
+                    connection.pool().clone(),
+                    self.schema_name.clone(),
+                    self.table.clone(),
+                    PostgresQueryBuilder::upsert_columns(
+                        &column_info.names,
+                        self.checkpoint_truncation,
+                    ),
+                    self.original_schema.clone(),
+                    self.type_options,
+                    self.reference_name.clone(),
+                ));
+                let operation_name = format!(
+                    "PostgreSQL columns of {}.{} ({})",
+                    self.schema_name, self.table, node_label
                 );
-                let table = format!(r#""{}"."{}""#, self.schema_name, self.table);
-                let operation_name =
-                    format!("PostgreSQL column types of {} ({})", table, node_label);
                 let mut shutdown = streamling_core::shutdown::subscribe();
-                let cast_map = retry_forever_with_backoff_until_cancelled_returning(
-                    || async {
-                        let table_types = table_column_types(
-                            connection.pool(),
-                            &self.schema_name,
-                            &self.table,
-                            &columns,
-                        )
-                        .await?;
-                        PostgresQueryBuilder::build_table_cast_map(
-                            &self.original_schema,
-                            &columns,
-                            self.type_options,
-                            &table_types,
-                            &self.reference_name,
-                            &table,
-                        )
-                    },
+                match retry_forever_with_backoff_until_cancelled(
+                    || casts.read_table(),
                     &operation_name,
                     &mut shutdown,
                 )
                 .await
-                .ok_or_else(|| {
-                    streamling_err!(
-                        "{} aborted: shutdown requested before the table was read",
-                        operation_name
-                    )
-                })?;
+                {
+                    RetryOutcome::Completed => {}
+                    RetryOutcome::Cancelled => {
+                        return Err(streamling_err!(
+                            "{} aborted: shutdown requested before the table had every column",
+                            operation_name
+                        )
+                        .into());
+                    }
+                }
 
-                Ok::<_, datafusion::common::DataFusionError>((connection, cast_map))
+                Ok::<_, datafusion::common::DataFusionError>((connection, casts))
             })
             .await?;
 
@@ -472,7 +470,7 @@ impl DataSink for PostgresSinkExec {
             num_records_before_stop: self.num_records_before_stop,
             metrics_recorder: get_metrics_recorder().clone(),
             metric_metadata_id: self.metric_metadata_id.clone(),
-            cast_map: cast_map.clone(),
+            casts: Arc::clone(casts),
             on_conflict: self.on_conflict.clone(),
             update_where: self.update_where.clone(),
             version_column: self.version_column.as_ref().and_then(|name| {

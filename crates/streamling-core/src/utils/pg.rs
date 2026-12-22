@@ -608,29 +608,38 @@ async fn catalog_entry_exists(pool: &PgPool, sql: &str, names: &[&str]) -> Resul
     })
 }
 
-/// The type that a value must be cast to for each of `columns` that
-/// `schema.table` has, by the name given in `columns`, as
-/// `pg_catalog.format_type` names it.
+/// For each of `columns` that `schema.table` has, by the name given in
+/// `columns`: the type a text parameter must be cast to for that column, as
+/// `pg_catalog.format_type` names it, or `None` when the statement needs no
+/// cast or a cast is not safe.
 ///
 /// Names are compared as `name`: Postgres stores an identifier cut to 63
 /// bytes, and the statements that quote the full name reach that column.
 ///
-/// The type never limits a length, as an explicit cast to a limited type
-/// truncates a longer value without an error, where the assignment to the
-/// column that follows the cast rejects it:
-/// - the typmod is `-1`, not the column's own (`-1`, not `NULL`, as
-///   `format_type(bpchar, NULL)` is `character`, which is `character(1)` in a
-///   cast);
-/// - a domain gives its base type, as a cast to a domain over
-///   `character varying(3)` truncates too.
+/// An explicit cast must never store a value that the assignment to the
+/// column alone rejects or keeps whole:
+/// - the typmod is `-1`, not the column's own, as a cast to
+///   `character varying(3)` truncates a longer value without an error (`-1`,
+///   not `NULL`, as `format_type(bpchar, NULL)` is `character`, which is
+///   `character(1)` in a cast);
+/// - a domain gives its base type, as a cast to a domain over a limited type
+///   truncates too; an array of domains gets no cast;
+/// - a string type gets no cast (text is assigned to it as it is), nor do
+///   `bytea` and `"char"`, whose input accepts any text and would store
+///   other data than was sent.
 pub async fn table_column_types(
     pool: &PgPool,
     schema: &str,
     table: &str,
     columns: &[String],
-) -> Result<HashMap<String, String>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT w.name, pg_catalog.format_type(b.oid, -1) \
+) -> Result<HashMap<String, Option<String>>> {
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT w.name, \
+           CASE WHEN b.typcategory = 'S' \
+                  OR b.oid IN ('bytea'::regtype, '\"char\"'::regtype) \
+                  OR EXISTS (SELECT 1 FROM pg_catalog.pg_type e \
+                             WHERE e.oid = b.typelem AND e.typtype = 'd') \
+                THEN NULL ELSE pg_catalog.format_type(b.oid, -1) END \
          FROM unnest($3::text[]) AS w(name) \
          JOIN pg_catalog.pg_attribute a ON a.attname = w.name::name \
          JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
@@ -641,7 +650,7 @@ pub async fn table_column_types(
              UNION ALL \
              SELECT ty.typbasetype FROM t \
              JOIN pg_catalog.pg_type ty ON ty.oid = t.oid WHERE ty.typtype = 'd') \
-           SELECT t.oid FROM t \
+           SELECT ty.oid, ty.typcategory, ty.typelem FROM t \
            JOIN pg_catalog.pg_type ty ON ty.oid = t.oid WHERE ty.typtype <> 'd') b \
          WHERE n.nspname = $1::name AND c.relname = $2::name \
            AND a.attnum > 0 AND NOT a.attisdropped",

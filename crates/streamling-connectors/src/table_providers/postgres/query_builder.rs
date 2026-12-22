@@ -1,4 +1,4 @@
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, SchemaRef};
 use std::collections::{BTreeMap, HashMap};
 use streamling_core::data::COLUMN_NAME_OP;
 use streamling_core::error::Result;
@@ -102,25 +102,42 @@ impl PostgresQueryBuilder {
             .collect()
     }
 
-    /// The cast of each of `column_names` to the type the column has in the
-    /// destination table (`table_types`, column name → type name).
-    ///
-    /// A table the sink did not create can declare other types than the sink
-    /// would: Postgres then rejects a text parameter for a `numeric`, a
-    /// `timestamp` or a `jsonb` column, as it applies only assignment casts on
-    /// its own. A value [`Self::build_cast_map`] casts keeps that cast first,
-    /// so a conversion that was an assignment cast (`numeric` → `bigint`)
-    /// gives the same result.
-    ///
-    /// Fails when the table lacks one of the columns.
+    /// [`Self::build_cast_map`], plus the cast of each text column to the type
+    /// `table_types` gives for it (see
+    /// [`streamling_core::utils::pg::table_column_types`]). Only a text column
+    /// gets one: every other value is assigned as before, so the statements of
+    /// a table the sink created do not change.
     pub fn build_table_cast_map(
         original_schema: &SchemaRef,
         column_names: &[String],
         type_options: PgTypeOptions,
-        table_types: &HashMap<String, String>,
+        table_types: &HashMap<String, Option<String>>,
+    ) -> CastMap {
+        let mut casts = Self::build_cast_map(original_schema, column_names, type_options);
+        for field in original_schema.fields() {
+            let is_text = matches!(
+                field.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            );
+            if let (true, Some(cast), Some(Some(table_type))) = (
+                is_text,
+                casts.get_mut(field.name()),
+                table_types.get(field.name()),
+            ) {
+                *cast = Some(table_type.clone());
+            }
+        }
+        casts
+    }
+
+    /// Fails when `table_types`, the columns the table has, lacks one of
+    /// `column_names`.
+    pub fn require_columns(
+        column_names: &[String],
+        table_types: &HashMap<String, Option<String>>,
         sink_name: &str,
         table: &str,
-    ) -> Result<CastMap> {
+    ) -> Result<()> {
         let missing: Vec<&String> = column_names
             .iter()
             .filter(|column| !table_types.contains_key(*column))
@@ -133,18 +150,7 @@ impl PostgresQueryBuilder {
                 missing
             );
         }
-        let value_casts = Self::build_cast_map(original_schema, column_names, type_options);
-        Ok(column_names
-            .iter()
-            .map(|column| {
-                let table_type = &table_types[column];
-                let cast = match value_casts.get(column).and_then(Option::as_deref) {
-                    Some(value_type) => format!("{value_type}::{table_type}"),
-                    None => table_type.clone(),
-                };
-                (column.clone(), Some(cast))
-            })
-            .collect())
+        Ok(())
     }
     /// Build a WHERE clause from an update_where map.
     /// Each entry (column, operator) becomes: EXCLUDED."column" op "table"."column"
@@ -458,96 +464,112 @@ mod tests {
     use super::*;
     use arrow_schema::{DataType, Field};
 
-    fn table_types(types: &[(&str, &str)]) -> HashMap<String, String> {
+    fn table_types(types: &[(&str, Option<&str>)]) -> HashMap<String, Option<String>> {
         types
             .iter()
-            .map(|(column, pg_type)| (column.to_string(), pg_type.to_string()))
+            .map(|(column, pg_type)| (column.to_string(), pg_type.map(String::from)))
             .collect()
     }
 
-    #[test]
-    fn table_cast_map_casts_each_column_to_its_type_in_the_table() {
-        use arrow_schema::{Field, Schema, SchemaRef};
-        use std::sync::Arc;
-        let schema: SchemaRef = Arc::new(Schema::new(vec![
+    fn written_schema() -> (arrow_schema::SchemaRef, Vec<String>) {
+        use arrow_schema::Schema;
+        let schema = std::sync::Arc::new(Schema::new(vec![
             Field::new("id", DataType::Utf8, false),
             Field::new("amount", DataType::UInt64, false),
             Field::new("flag", DataType::Boolean, true),
+            Field::new("note", DataType::Utf8View, true),
             Field::new(COLUMN_NAME_OP, DataType::Utf8, false),
         ]));
-        let columns: Vec<String> = ["id", "amount", "flag", "_gs_checkpoint_epoch"]
+        let columns = ["id", "amount", "flag", "note", "_gs_checkpoint_epoch"]
             .map(String::from)
             .to_vec();
+        (schema, columns)
+    }
+
+    fn statements(columns: &[String], cast_map: &CastMap) -> (String, String) {
+        let key = ["id".to_string()];
+        (
+            PostgresQueryBuilder::build_complete_upsert_query(
+                "public",
+                "t",
+                &columns[..4],
+                &key,
+                1,
+                cast_map,
+                "update",
+                None,
+                "t",
+                Some(7),
+            ),
+            PostgresQueryBuilder::build_delete_query("public", "t", &key, 2, cast_map, None),
+        )
+    }
+
+    #[test]
+    fn table_cast_map_casts_only_a_text_column_of_another_type() {
+        let (schema, columns) = written_schema();
         let cast_map = PostgresQueryBuilder::build_table_cast_map(
             &schema,
             &columns,
             PgTypeOptions::default(),
             &table_types(&[
-                ("id", "numeric"),
-                ("amount", "bigint"),
-                ("flag", "boolean"),
-                ("_gs_checkpoint_epoch", "bigint"),
-                ("not_written", "text"),
+                ("id", Some("numeric")),
+                // Not text: assigned as before, whatever the column is.
+                ("amount", Some("bigint")),
+                ("flag", Some("integer")),
+                ("note", Some("timestamp with time zone")),
+                ("_gs_checkpoint_epoch", Some("bigint")),
+                ("not_written", Some("jsonb")),
             ]),
-            "sink",
-            r#""public"."t""#,
-        )
-        .unwrap();
-        assert_eq!(cast_map.len(), 4);
-        // A text value the sink would write to TEXT reaches a NUMERIC column.
-        assert_eq!(cast_map["id"].as_deref(), Some("numeric"));
-        // A text-bound number is a number first: `'1.0'::bigint` is an error.
-        assert_eq!(cast_map["amount"].as_deref(), Some("numeric(20,0)::bigint"));
-        assert_eq!(cast_map["flag"].as_deref(), Some("boolean"));
-        assert_eq!(cast_map["_gs_checkpoint_epoch"].as_deref(), Some("bigint"));
-
-        let query = PostgresQueryBuilder::build_complete_upsert_query(
-            "public",
-            "t",
-            &columns[..3],
-            &["id".to_string()],
-            1,
-            &cast_map,
-            "update",
-            None,
-            "t",
-            Some(7),
         );
+        let (upsert, delete) = statements(&columns, &cast_map);
         assert!(
-            query.contains(
-                "VALUES ($1::numeric, $2::numeric(20,0)::bigint, $3::boolean, $4::bigint)"
+            upsert.contains(
+                "VALUES ($1::numeric, $2::numeric(20,0), $3, $4::timestamp with time zone, $5)"
             ),
-            "{query}"
+            "{upsert}"
         );
         assert_eq!(
-            PostgresQueryBuilder::build_delete_query(
-                "public",
-                "t",
-                &["id".to_string()],
-                2,
-                &cast_map,
-                None
-            ),
+            delete,
             r#"DELETE FROM "public"."t" WHERE "id" IN ($1::numeric, $2::numeric)"#
         );
     }
 
     #[test]
-    fn table_cast_map_names_each_column_the_table_lacks() {
-        use arrow_schema::{Field, Schema, SchemaRef};
-        use std::sync::Arc;
-        let schema: SchemaRef = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("Value", DataType::Utf8, true),
-            Field::new("extra", DataType::Utf8, true),
-        ]));
-        let columns: Vec<String> = ["id", "Value", "extra"].map(String::from).to_vec();
-        let error = PostgresQueryBuilder::build_table_cast_map(
+    fn table_cast_map_keeps_the_statements_of_a_table_the_sink_created() {
+        let (schema, columns) = written_schema();
+        let value_casts =
+            PostgresQueryBuilder::build_cast_map(&schema, &columns, PgTypeOptions::default());
+        // What the catalog gives for `TEXT`, `NUMERIC(20,0)`, `BOOLEAN`, `BIGINT`.
+        let cast_map = PostgresQueryBuilder::build_table_cast_map(
             &schema,
             &columns,
             PgTypeOptions::default(),
+            &table_types(&[
+                ("id", None),
+                ("amount", Some("numeric")),
+                ("flag", Some("boolean")),
+                ("note", None),
+                ("_gs_checkpoint_epoch", Some("bigint")),
+            ]),
+        );
+        assert_eq!(cast_map, value_casts);
+        let (upsert, delete) = statements(&columns, &cast_map);
+        assert_eq!(
+            upsert,
+            r#"INSERT INTO "public"."t" ("id", "amount", "flag", "note", "_gs_checkpoint_epoch") VALUES ($1, $2::numeric(20,0), $3, $4, $5)
+                    ON CONFLICT ("id") DO UPDATE SET "amount" = EXCLUDED."amount", "flag" = EXCLUDED."flag", "note" = EXCLUDED."note", "_gs_checkpoint_epoch" = EXCLUDED."_gs_checkpoint_epoch""#
+        );
+        assert_eq!(delete, r#"DELETE FROM "public"."t" WHERE "id" IN ($1, $2)"#);
+    }
+
+    #[test]
+    fn require_columns_names_each_column_the_table_lacks() {
+        let columns: Vec<String> = ["id", "Value", "extra"].map(String::from).to_vec();
+        let error = PostgresQueryBuilder::require_columns(
+            &columns,
             // A column name matches by case, as the statements quote it.
-            &table_types(&[("id", "bigint"), ("value", "text")]),
+            &table_types(&[("id", Some("bigint")), ("value", None)]),
             "pg_sink",
             r#""public"."t""#,
         )
