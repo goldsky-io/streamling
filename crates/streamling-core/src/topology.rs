@@ -894,7 +894,8 @@ pub struct ClickhouseSink {
     /// Rows accumulated per write stream before an INSERT is issued, so a sink
     /// with `parallelism: N` buffers up to `N * batch_size` rows.
     pub batch_size: Option<u32>,
-    pub primary_key: String,
+    /// Defaults to the key of the upstream node.
+    pub primary_key: Option<String>,
     pub version_column_name: Option<String>,
     /// Number of concurrent write streams into the table, keyed by
     /// `primary_key` so a key is never written by two streams at once.

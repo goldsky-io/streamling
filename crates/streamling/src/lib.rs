@@ -2946,7 +2946,7 @@ impl Streamling {
                         Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
 
                     let pk_metadata_opt = pk_registry.track_primary_key_for_transform_or_sink(
-                        &Some(clickhouse_sink.primary_key),
+                        &clickhouse_sink.primary_key,
                         from.clone(),
                         reference_name.clone(),
                         &source_schema,

@@ -1197,6 +1197,38 @@ impl TableProvider for ClickHouseTableProvider {
     }
 }
 
+const INSERT_TIME_COLUMN: &str = "insert_time";
+
+fn schema_with_insert_time(schema: &SchemaRef) -> SchemaRef {
+    let mut fields = schema.fields().to_vec();
+    fields.push(Arc::new(arrow::datatypes::Field::new(
+        INSERT_TIME_COLUMN,
+        arrow::datatypes::DataType::Timestamp(arrow::datatypes::TimeUnit::Second, None),
+        false,
+    )));
+    Arc::new(arrow::datatypes::Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ))
+}
+
+/// Appends the wall clock, cut to seconds, as the `insert_time` of every row.
+fn append_insert_time(
+    batch: &RecordBatch,
+    schema_with_insert_time: &SchemaRef,
+    wall_clock_ms: u64,
+) -> Result<RecordBatch> {
+    let mut columns = batch.columns().to_vec();
+    columns.push(Arc::new(arrow::array::TimestampSecondArray::from_value(
+        (wall_clock_ms / 1000) as i64,
+        batch.num_rows(),
+    )));
+    Ok(RecordBatch::try_new(
+        schema_with_insert_time.clone(),
+        columns,
+    )?)
+}
+
 /// Splits a batch's rows by `_gs_op` into the rows to INSERT (`None` when the
 /// batch has none) and the row indices to DELETE.
 ///
@@ -1332,6 +1364,7 @@ impl DataSink for ClickHouseSinkExec {
         // widened after the table was created); those columns don't exist in
         // ClickHouse and every INSERT naming them fails. `_gs_op` is kept —
         // the CDC split below needs it, and it is stripped before INSERT.
+        let mut table_has_insert_time = false;
         let normalized_schema = match client.fetch_table_column_names(&self.table_name).await {
             // An empty listing right after CREATE TABLE IF NOT EXISTS succeeded
             // means the lookup is unreliable (database/name resolution mismatch,
@@ -1348,6 +1381,7 @@ impl DataSink for ClickHouseSinkExec {
             Ok(live_columns) => {
                 let live: std::collections::HashSet<&str> =
                     live_columns.iter().map(|s| s.as_str()).collect();
+                table_has_insert_time = live.contains(INSERT_TIME_COLUMN);
                 let (kept, dropped): (Vec<_>, Vec<_>) =
                     self.schema.fields().iter().cloned().partition(|f| {
                         live.contains(f.name().as_str()) || f.name() == COLUMN_NAME_OP
@@ -1380,6 +1414,17 @@ impl DataSink for ClickHouseSinkExec {
         };
         let primary_keys = self.primary_keys.clone();
         let append_only_mode = self.append_only_mode;
+        // `insert_time` is the row version when no `version_column_name` is
+        // set. The DDL of this sink gives it `DEFAULT now()`, but a table
+        // made elsewhere can declare it with no default: a row sent without
+        // it would then get version 0 and lose every merge.
+        let insert_time_schema = (append_only_mode
+            && self.version_column_name.is_none()
+            && table_has_insert_time
+            && normalized_schema
+                .field_with_name(INSERT_TIME_COLUMN)
+                .is_err())
+        .then(|| schema_with_insert_time(&normalized_schema));
         let metric_metadata_id = self.metric_metadata_id.clone();
         let metrics_recorder = get_metrics_recorder().clone();
         let mut row_count: usize = 0;
@@ -1438,12 +1483,19 @@ impl DataSink for ClickHouseSinkExec {
 
             if append_only_mode {
                 // append_only_mode=true: INSERT all rows directly
+                let (insert_batch, insert_schema) = match &insert_time_schema {
+                    Some(schema) => (
+                        append_insert_time(&normalized_batch, schema, now_ms())?,
+                        schema,
+                    ),
+                    None => (normalized_batch, &normalized_schema),
+                };
                 let operation_name = format!("{}: INSERT into '{}'", node_label, table_name);
                 let mut shutdown = streamling_core::shutdown::subscribe();
                 match retry_forever_with_backoff_until_cancelled(
                     || async {
                         client
-                            .send_arrow_batch(&table_name, &normalized_batch, &normalized_schema)
+                            .send_arrow_batch(&table_name, &insert_batch, insert_schema)
                             .await
                             .streamling_context("failed to send Arrow batch")
                     },
@@ -3982,6 +4034,21 @@ impl ClickHouseClient {
         version_column_name: Option<&str>,
         schema_override: Option<&std::collections::HashMap<String, String>>,
     ) -> streamling_core::error::Result<()> {
+        // A table that exists may be versioned by a column the pipeline does
+        // not produce, which the table then fills itself. Only a table the
+        // sink has to create needs the version column in the input.
+        if append_only_mode
+            && let Some(version_column) = version_column_name
+            && schema.field_with_name(version_column).is_err()
+            && !self.fetch_table_column_names(table_name).await?.is_empty()
+        {
+            info!(
+                "ClickHouse table '{}' exists; its version column '{}' is not in the input and is left to the table",
+                table_name, version_column
+            );
+            return Ok(());
+        }
+
         let create_table_query = self.build_create_table_query(
             table_name,
             schema,
@@ -4866,6 +4933,36 @@ mod tests {
             "narrow decimal_arb emits as Decimal(p, s): {}",
             query
         );
+    }
+
+    #[test]
+    fn test_append_insert_time_stamps_every_row_in_seconds() {
+        let schema: SchemaRef =
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow::array::Int64Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+
+        let stamped_schema = schema_with_insert_time(&schema);
+        let stamped = append_insert_time(&batch, &stamped_schema, 1_700_000_000_999).unwrap();
+
+        assert_eq!(
+            stamped.schema().field(1),
+            &Field::new(
+                "insert_time",
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Second, None),
+                false
+            )
+        );
+        let insert_time = stamped
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::TimestampSecondArray>()
+            .unwrap();
+        assert_eq!(insert_time.values(), &[1_700_000_000; 3]);
+        assert_eq!(stamped.column(0), batch.column(0));
     }
 
     #[test]
