@@ -561,6 +561,52 @@ mod tests {
                     ON CONFLICT ("id") DO UPDATE SET "amount" = EXCLUDED."amount", "flag" = EXCLUDED."flag", "note" = EXCLUDED."note", "_gs_checkpoint_epoch" = EXCLUDED."_gs_checkpoint_epoch""#
         );
         assert_eq!(delete, r#"DELETE FROM "public"."t" WHERE "id" IN ($1, $2)"#);
+
+        // A LargeUtf8 key, `update_where`, and a DELETE guarded by a version.
+        let schema: SchemaRef = std::sync::Arc::new(arrow_schema::Schema::new(vec![
+            Field::new("id", DataType::LargeUtf8, false),
+            Field::new("amount", DataType::UInt64, false),
+        ]));
+        let columns: Vec<String> = ["id", "amount"].map(String::from).to_vec();
+        let cast_map = PostgresQueryBuilder::build_table_cast_map(
+            &schema,
+            &columns,
+            PgTypeOptions::default(),
+            &table_types(&[("id", None), ("amount", Some("numeric"))]),
+        );
+        assert_eq!(
+            cast_map,
+            PostgresQueryBuilder::build_cast_map(&schema, &columns, PgTypeOptions::default())
+        );
+        let key = ["id".to_string()];
+        let update_where = BTreeMap::from([("amount".to_string(), ">".to_string())]);
+        assert_eq!(
+            PostgresQueryBuilder::build_complete_upsert_query(
+                "public",
+                "t",
+                &columns,
+                &key,
+                1,
+                &cast_map,
+                "update",
+                Some(&update_where),
+                "t",
+                None,
+            ),
+            r#"INSERT INTO "public"."t" ("id", "amount") VALUES ($1, $2::numeric(20,0))
+                    ON CONFLICT ("id") DO UPDATE SET "amount" = EXCLUDED."amount" WHERE EXCLUDED."amount" > "t"."amount""#
+        );
+        assert_eq!(
+            PostgresQueryBuilder::build_delete_query(
+                "public",
+                "t",
+                &key,
+                1,
+                &cast_map,
+                Some("amount")
+            ),
+            r#"DELETE FROM "public"."t" AS "_gs_target" USING (VALUES ($1, $2::numeric(20,0))) AS "_gs_keys" ("id", "amount") WHERE "_gs_target"."id" = "_gs_keys"."id" AND "_gs_target"."amount" <= "_gs_keys"."amount""#
+        );
     }
 
     #[test]

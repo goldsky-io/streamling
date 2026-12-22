@@ -12,7 +12,7 @@ use crate::table_providers::postgres::value_binding;
 
 /// Upper bound for a single INSERT/DELETE attempt. Attempts are retried (with
 /// shutdown-aware backoff) on timeout; both operations are idempotent.
-const PER_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+pub(super) const PER_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Context for sink operations, providing identifying information for error messages
 #[derive(Clone)]
@@ -95,8 +95,8 @@ pub async fn execute_batch_insert(
                 )
                 .await
                 .streamling_context("failed to execute INSERT query");
-                if result.is_err() {
-                    casts.refresh().await;
+                if let Err(error) = &result {
+                    casts.refresh_after(error).await;
                 }
                 result.map(|_| ())
             }
@@ -175,8 +175,8 @@ pub async fn execute_batch_delete(
                 )
                 .await
                 .streamling_context("failed to execute DELETE query");
-                if result.is_err() {
-                    casts.refresh().await;
+                if let Err(error) = &result {
+                    casts.refresh_after(error).await;
                 }
                 result.map(|_| ())
             }

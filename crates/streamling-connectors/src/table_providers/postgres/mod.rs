@@ -421,6 +421,9 @@ impl DataSink for PostgresSinkExec {
                     self.original_schema.clone(),
                     self.type_options,
                     self.reference_name.clone(),
+                    self.config
+                        .client_statement_timeout()
+                        .unwrap_or(execution::PER_ATTEMPT_TIMEOUT),
                 ));
                 let operation_name = format!(
                     "PostgreSQL columns of {}.{} ({})",

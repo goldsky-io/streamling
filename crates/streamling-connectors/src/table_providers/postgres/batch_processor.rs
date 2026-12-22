@@ -452,6 +452,7 @@ mod tests {
             Arc::new(Schema::empty()),
             Default::default(),
             "test_sink".to_string(),
+            Duration::from_secs(1),
         ))
     }
 

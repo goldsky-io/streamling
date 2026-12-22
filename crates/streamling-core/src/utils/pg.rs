@@ -595,16 +595,22 @@ pub fn postgres_type_to_arrow_field(pg_type: &str, name: &str, nullable: bool) -
 /// Whether `sql`, a `SELECT EXISTS (...)` over `names`, finds a row. The
 /// query compares each as `name`: Postgres stores an identifier cut to 63
 /// bytes, as `CREATE` does with a longer one.
-async fn catalog_entry_exists(pool: &PgPool, sql: &str, names: &[&str]) -> Result<bool> {
+///
+/// A query that fails answers `false`: the caller then runs its
+/// `CREATE ... IF NOT EXISTS`, which is all it did before this check, and
+/// that statement reports what is wrong with the database.
+async fn catalog_entry_exists(pool: &PgPool, sql: &str, names: &[&str]) -> bool {
     let mut query = sqlx::query_scalar::<_, bool>(sql);
     for name in names {
         query = query.bind(*name);
     }
-    query.fetch_one(pool).await.map_err(|e| {
-        StreamlingError::retriable_with_cause(
-            format!("failed to look up {} in the catalog", names.join(".")),
-            e,
-        )
+    query.fetch_one(pool).await.unwrap_or_else(|e| {
+        debug!(
+            "could not look up {} in the catalog; running CREATE IF NOT EXISTS: {}",
+            names.join("."),
+            e
+        );
+        false
     })
 }
 
@@ -627,13 +633,21 @@ async fn catalog_entry_exists(pool: &PgPool, sql: &str, names: &[&str]) -> Resul
 /// - a string type gets no cast (text is assigned to it as it is), nor do
 ///   `bytea` and `"char"`, whose input accepts any text and would store
 ///   other data than was sent.
+///
+/// The read is bounded by `timeout` as [`execute_bounded`] bounds a
+/// statement: a peer that stopped responding costs the connection, not the
+/// sink.
 pub async fn table_column_types(
     pool: &PgPool,
     schema: &str,
     table: &str,
     columns: &[String],
+    timeout: Duration,
 ) -> Result<HashMap<String, Option<String>>> {
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+    let mut conn = pool.acquire().await.map_err(|e| {
+        StreamlingError::retriable_with_cause("failed to acquire PostgreSQL connection", e)
+    })?;
+    let query = sqlx::query_as::<_, (String, Option<String>)>(
         "SELECT w.name, \
            CASE WHEN b.typcategory = 'S' \
                   OR b.oid IN ('bytea'::regtype, '\"char\"'::regtype) \
@@ -657,10 +671,15 @@ pub async fn table_column_types(
     )
     .bind(schema)
     .bind(table)
-    .bind(columns)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| {
+    .bind(columns);
+    let Ok(rows) = tokio::time::timeout(timeout, query.fetch_all(&mut *conn)).await else {
+        drop(conn.detach());
+        return Err(StreamlingError::retriable(format!(
+            "the column types of table '{schema}.{table}' were not read within {timeout:?}; \
+             discarded the connection"
+        )));
+    };
+    let rows = rows.map_err(|e| {
         StreamlingError::retriable_with_cause(
             format!("failed to read the column types of table '{schema}.{table}'"),
             e,
@@ -689,7 +708,7 @@ pub async fn create_schema_and_table_if_needed(
         "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1::name)",
         &[schema],
     )
-    .await?;
+    .await;
     if !schema_exists {
         let schema_sql = format!(r#"CREATE SCHEMA IF NOT EXISTS "{}""#, schema);
         match sqlx::query(&schema_sql).execute(pool).await {
@@ -766,7 +785,7 @@ pub async fn create_schema_and_table_if_needed(
          WHERE n.nspname = $1::name AND c.relname = $2::name)",
         &[schema, table],
     )
-    .await?;
+    .await;
     if !table_exists {
         debug!("Creating PostgreSQL table: {}", create_table_sql);
 
@@ -1476,6 +1495,41 @@ mod tests {
                 attempt as usize,
                 "each attempt must open a fresh physical connection (permit released by detach)"
             );
+        }
+    }
+
+    /// The read of the column types has the same bound: against a peer that
+    /// stopped responding it fails retriable at the timeout and discards the
+    /// connection, so a sink that reads the table never hangs there.
+    #[tokio::test]
+    async fn test_column_type_read_times_out_and_discards_dead_connection() {
+        let bound = Duration::from_millis(300);
+        let (addr, connections) = spawn_silent_postgres().await;
+        let url = format!(
+            "postgres://user@{}:{}/db?sslmode=disable",
+            addr.ip(),
+            addr.port()
+        );
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_lazy(&url)
+            .expect("lazy pool");
+
+        for attempt in 1..=3usize {
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                table_column_types(&pool, "public", "t", &["id".to_string()], bound),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("attempt {attempt} must not hang on a silent server"));
+            let err = result.expect_err("must time out against a silent server");
+            assert!(err.is_retriable(), "{err:?}");
+            assert!(
+                format!("{err:?}").contains("were not read within"),
+                "{err:?}"
+            );
+            assert_eq!(connections.load(Ordering::SeqCst), attempt);
         }
     }
 
