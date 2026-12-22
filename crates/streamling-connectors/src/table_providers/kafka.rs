@@ -487,7 +487,10 @@ impl StartAt {
                 auto_offset_reset: "latest",
             });
         }
-        if text.bytes().all(|byte| byte.is_ascii_digit())
+        // 13 digits: epoch milliseconds from 2001 to 2286. A shorter number is
+        // refused, as seconds would be read as a time in 1970.
+        if text.len() == 13
+            && text.bytes().all(|byte| byte.is_ascii_digit())
             && let Ok(time) = text.parse()
         {
             return Ok(Self {
@@ -508,7 +511,7 @@ impl StartAt {
             })
             .ok_or_else(|| {
                 streamling_user_err!(
-                    "Kafka starting offset '{}' is not 'earliest', 'latest' or a time in epoch milliseconds",
+                    "Kafka starting offset '{}' is not 'earliest', 'latest' or a time of 13 digits in epoch milliseconds",
                     text
                 )
             })
@@ -1397,18 +1400,21 @@ impl KafkaSourceExec {
     /// The offset of the first record at or after the time that `times` has
     /// for each partition. As Flink's timestamp initializer: a partition with
     /// no such record gets its end offset, read before the lookup so that a
-    /// record that arrives in between is not skipped.
+    /// record that arrives in between is not skipped. Every broker call
+    /// together takes `timeout` at most.
     fn offsets_at_times<C: ConsumerContext + 'static>(
         consumer: &StreamConsumer<C>,
         times: KafkaTopicPartitionList,
         timeout: Duration,
     ) -> rdkafka::error::KafkaResult<KafkaTopicPartitionList> {
+        let deadline = StdInstant::now() + timeout;
+        let remaining = || deadline.saturating_duration_since(StdInstant::now());
         let mut ends = KafkaTopicPartitionList::new();
         for tp in times.elements() {
-            let (_, end) = consumer.fetch_watermarks(tp.topic(), tp.partition(), timeout)?;
+            let (_, end) = consumer.fetch_watermarks(tp.topic(), tp.partition(), remaining())?;
             ends.add_partition_offset(tp.topic(), tp.partition(), Offset::Offset(end))?;
         }
-        or_end_offsets(consumer.offsets_for_times(times, timeout)?, &ends)
+        or_end_offsets(consumer.offsets_for_times(times, remaining())?, &ends)
     }
 
     async fn wait_for_assignment<C: ConsumerContext + 'static>(
@@ -2268,8 +2274,9 @@ impl ExecutionPlan for KafkaSourceExec {
             );
 
             let seek_at = StdInstant::now();
-            // The time lookup is a broker round trip: an input wait, as the
-            // seek is. It blocks for the seek timeout at most.
+            // The time lookup is broker round trips: an input wait, as the
+            // seek is. They block this task for the seek timeout at most in
+            // total, and a shutdown is seen only after they return.
             let unseeded = task_wait
                 .wait_input(async {
                     start_at.unseeded_offsets(
@@ -4215,6 +4222,12 @@ mod tests {
             "1.5",
             "yesterday",
             "99999999999999999999",
+            // Not 13 digits: seconds, and small numbers.
+            "1775825547",
+            "0",
+            "1",
+            "177582554700",
+            "17758255470000",
         ] {
             let error = StartAt::parse(Some(text)).unwrap_err();
             assert!(!error.is_internal(), "{text}: {error}");
@@ -4245,7 +4258,10 @@ mod tests {
     /// librdkafka refuses a client whose `auto.offset.reset` it does not know.
     #[tokio::test]
     async fn a_consumer_can_be_made_for_every_start() {
-        for text in ["earliest", "latest", "1775825547000", "Beginning", "error"] {
+        let names = AUTO_OFFSET_RESET.iter().map(|name| name.to_string());
+        let upper = AUTO_OFFSET_RESET.iter().map(|name| name.to_uppercase());
+        for text in names.chain(upper).chain(["1775825547000".to_string()]) {
+            let text = text.as_str();
             let consumer = KafkaSourceExec::create_consumer(
                 &test_kafka_config(),
                 start_at(text),
@@ -4324,7 +4340,7 @@ mod tests {
         persisted
             .add_partition_offset("t", 0, Offset::Offset(42))
             .unwrap();
-        let unseeded = start_at("1")
+        let unseeded = start_at("1775825547000")
             .unseeded_offsets(&assignment, &persisted, |_| unreachable!())
             .unwrap();
         let list = startup_seek_list(&assignment, &unseeded, &persisted).unwrap();

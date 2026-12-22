@@ -326,6 +326,19 @@ sources:
     topic: app.events
 ```
 
+**Start position.** `starting_offsets` says where a partition with no checkpointed offset starts: `earliest` (the
+default), `latest`, or a time in epoch milliseconds as 13 digits. A time starts at the first record at or after it, or at
+the end of the partition when there is none. Write the time as a quoted string: the field is a string, and YAML reads a
+bare number as an integer.
+
+```yaml
+sources:
+  raw_events:
+    type: kafka
+    topic: app.events
+    starting_offsets: "1775825547000"
+```
+
 **JSON format.** Set `data_format: json` (the default is `avro`) and declare the input schema as a `column → type` map.
 Each Kafka message payload is treated as a single UTF-8 JSON object (one row); Schema Registry is not used.
 

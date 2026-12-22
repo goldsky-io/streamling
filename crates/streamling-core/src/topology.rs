@@ -1306,6 +1306,25 @@ fn redact_plugin_options(options: &mut Option<HashMap<String, serde_yaml::Value>
 mod tests {
     use super::*;
 
+    /// `starting_offsets` is a string, and YAML reads a bare number as an
+    /// integer: a time is written with quotes.
+    #[test]
+    fn a_time_starting_offset_is_a_quoted_string() {
+        let yaml = |starting_offsets: &str| {
+            format!(
+                "sources:\n  s:\n    type: kafka\n    topic: t\n    starting_offsets: {starting_offsets}\ntransforms: {{}}\nsinks: {{}}\n"
+            )
+        };
+        let topology = PipelineTopology::load_from_string(&yaml("'1775825547000'")).unwrap();
+        match topology.sources.get("s").unwrap() {
+            Source::kafka(kafka) => {
+                assert_eq!(kafka.starting_offsets.as_deref(), Some("1775825547000"))
+            }
+            _ => panic!("expected a kafka source"),
+        }
+        assert!(PipelineTopology::load_from_string(&yaml("1775825547000")).is_err());
+    }
+
     fn kafka_sink_yaml(extra: &str) -> String {
         format!(
             r#"
