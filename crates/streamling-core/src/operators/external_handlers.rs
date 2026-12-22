@@ -1440,8 +1440,7 @@ mod tests {
         );
     }
 
-    /// The envelope carries the Mirror row form of every column type. The
-    /// values are those of the encoder's own test in `formats/json.rs`.
+    /// The envelope carries the Mirror row form of typed columns.
     #[tokio::test]
     async fn mirror_payload_envelope_keeps_typed_values() {
         use arrow_schema::{Fields, TimeUnit};
@@ -1470,18 +1469,11 @@ mod tests {
             None,
             false,
         );
-        let inner = Fields::from(vec![Field::new("ratio", DataType::Float64, true)]);
-        let nested = StructArray::new(
-            inner.clone(),
-            vec![Arc::new(Float64Array::from(vec![1.5])) as ArrayRef],
-            None,
-        );
         let schema = Arc::new(Schema::new(vec![
             Field::new("at", DataType::Time32(TimeUnit::Millisecond), true),
             Field::new("ratio", DataType::Float64, true),
             Field::new("price", DataType::Decimal128(10, 2), true),
             Field::new("rates", DataType::Map(entry_field, false), true),
-            Field::new("nested", DataType::Struct(inner), true),
             Field::new("_gs_op", DataType::Utf8, false),
         ]));
         let price = Decimal128Array::from(vec![150])
@@ -1494,7 +1486,6 @@ mod tests {
                 Arc::new(Float64Array::from(vec![f64::NAN])) as ArrayRef,
                 Arc::new(price) as ArrayRef,
                 Arc::new(rates) as ArrayRef,
-                Arc::new(nested) as ArrayRef,
                 Arc::new(StringArray::from(vec!["d"])) as ArrayRef,
             ],
         )
@@ -1519,20 +1510,14 @@ mod tests {
         .with_mirror_payload();
         client.execute(batch).await.unwrap();
 
-        let data = concat!(
-            r#"{"at":"03:04:05.12","ratio":"NaN","price":1.50,"#,
-            r#""rates":{"k":"Infinity"},"nested":{"ratio":1.5}}"#
-        );
-        let key = BASE64.encode(
-            Md5::new()
-                .chain_update("DELETE")
-                .chain_update(data)
-                .finalize(),
-        );
+        // Each value is the Mirror serializer's output for TIME 03:04:05.120,
+        // DOUBLE NaN, DECIMAL(10, 2) 1.50 and MAP {k: Infinity}. The key is
+        // `printf '%s' 'DELETE<data>' | openssl md5 -binary | base64`.
         assert_eq!(
             http_server_state.bodies(),
-            vec![format!(
-                r#"{{"metadata":{{"op":"DELETE","key":"{key}"}},"data":{data}}}"#
+            vec![concat!(
+                r#"{"metadata":{"op":"DELETE","key":"dgGYVfQIwCKPTwj11AF8Gw=="},"#,
+                r#""data":{"at":"03:04:05.12","ratio":"NaN","price":1.5,"rates":{"k":"Infinity"}}}"#
             )]
         );
     }

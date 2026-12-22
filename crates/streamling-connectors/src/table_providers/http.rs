@@ -77,9 +77,10 @@ impl HttpSink {
             egress_guard_from_config(&config),
         )?
         .with_compact_decimals(compact_decimals);
-        // Mirror had one request in flight per subtask, so the changes of a
-        // key reached the receiver in order. Batches sent together can pass
-        // each other, for example when the first one is sent again.
+        // Mirror's async HTTP operator had a queue capacity of 1 (its default,
+        // which the deployer did not override): one request in flight per
+        // subtask. Batches sent together can pass each other, for example when
+        // the first one is sent again, so this format sends one at a time.
         let (client, buffer_size) = match payload_format {
             Some(PayloadFormat::Mirror) => (client.with_mirror_payload(), 1),
             None => (client, config.buffer_size),

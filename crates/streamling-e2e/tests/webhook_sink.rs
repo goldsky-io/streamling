@@ -538,5 +538,7 @@ sinks:
             },
         })
     );
+    // `printf '%s' 'INSERT{"id":1,"value":"value_1","seen_at":"1970-01-01T00:16:41","raw":"dmFsdWVfMQ=="}' | openssl md5 -binary | base64`
+    assert_eq!(keys[0], "K0WoAF78Jg8zvbNagj+s7Q==");
     assert_ne!(keys[0], keys[1], "different rows have different keys");
 }

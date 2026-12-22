@@ -12,9 +12,9 @@ use crate::types::decimal_arb_legacy::{
 use crate::types::decimal_arb::{DecimalArbArray, DecimalArbType};
 use arrow::array::{Array, AsArray};
 use arrow::datatypes::{
-    Float32Type, Float64Type, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
-    Time64NanosecondType, TimestampMicrosecondType, TimestampMillisecondType,
-    TimestampNanosecondType, TimestampSecondType,
+    Decimal128Type, Decimal256Type, Float32Type, Float64Type, Time32MillisecondType,
+    Time32SecondType, Time64MicrosecondType, Time64NanosecondType, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, i256,
 };
 use arrow::temporal_conversions::{as_datetime, as_time};
 use arrow_json::reader::Decoder;
@@ -23,11 +23,14 @@ use arrow_json::{ReaderBuilder, WriterBuilder};
 use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use bigdecimal::BigDecimal;
+use bigdecimal::num_bigint::{BigInt, Sign};
 use chrono::{NaiveDateTime, NaiveTime, Timelike};
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::compute::{cast, concat_batches};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DataFusionError, Result};
+use num_traits::Zero;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -195,13 +198,24 @@ impl EncoderFactory for MirrorEncoderFactory {
                 .map_err(|e| ArrowError::JsonError(e.to_string()))?;
                 (0..decimals.len())
                     .map(|i| {
-                        decimals
-                            .value(i)
-                            .map(|v| v.map(|v| v.to_compact_string()).unwrap_or_default())
+                        decimals.value(i).map(|v| {
+                            v.map(|v| mirror_decimal(v.as_bigdecimal()))
+                                .unwrap_or_default()
+                        })
                     })
                     .collect::<std::result::Result<Vec<_>, _>>()
                     .map_err(|e| ArrowError::JsonError(e.to_string()))?
             }
+            DataType::Decimal128(_, scale) => primitives!(Decimal128Type, |v: i128| Some(
+                mirror_decimal(&BigDecimal::new(BigInt::from(v), i64::from(*scale)))
+            )),
+            DataType::Decimal256(_, scale) => primitives!(Decimal256Type, |v: i256| {
+                let unscaled = BigInt::from_signed_bytes_le(&v.to_le_bytes());
+                Some(mirror_decimal(&BigDecimal::new(
+                    unscaled,
+                    i64::from(*scale),
+                )))
+            }),
             DataType::Binary => base64_json(array.as_binary::<i32>().iter()),
             DataType::LargeBinary => base64_json(array.as_binary::<i64>().iter()),
             DataType::BinaryView => base64_json(array.as_binary_view().iter()),
@@ -266,6 +280,40 @@ struct JsonTokens(Vec<String>);
 impl Encoder for JsonTokens {
     fn encode(&mut self, idx: usize, out: &mut Vec<u8>) {
         out.extend_from_slice(self.0[idx].as_bytes());
+    }
+}
+
+/// Mirror (Jackson) dropped the trailing zeros of a decimal and wrote Java's
+/// `BigDecimal.toString`: `5.000` as `5`, `1000` as `1E+3`, `0.0000001` as
+/// `1E-7`. A JSON parser that keeps integers apart from floats sees the
+/// difference.
+fn mirror_decimal(value: &BigDecimal) -> String {
+    if value.is_zero() {
+        return "0".to_string();
+    }
+    let (unscaled, scale) = value.normalized().into_bigint_and_exponent();
+    let sign = if unscaled.sign() == Sign::Minus {
+        "-"
+    } else {
+        ""
+    };
+    let digits = unscaled.magnitude().to_string();
+    let length = digits.len() as i64;
+    let exponent = length - 1 - scale;
+    if scale == 0 {
+        format!("{sign}{digits}")
+    } else if scale > 0 && exponent >= -6 {
+        if length > scale {
+            let (whole, fraction) = digits.split_at((length - scale) as usize);
+            format!("{sign}{whole}.{fraction}")
+        } else {
+            let zeros = "0".repeat((scale - length) as usize);
+            format!("{sign}0.{zeros}{digits}")
+        }
+    } else {
+        let (first, rest) = digits.split_at(1);
+        let point = if rest.is_empty() { "" } else { "." };
+        format!("{sign}{first}{point}{rest}E{exponent:+}")
     }
 }
 
@@ -1627,16 +1675,238 @@ mod tests {
         }
     }
 
-    /// Mirror wrote `{"v":1.5}` for `DECIMAL(10, 2)` 1.50 (same run as above):
-    /// the same number in a shorter text.
+    /// More values from the same run of the Mirror serializer.
     #[test]
-    fn mirror_narrow_decimal_is_a_number_with_its_scale() {
-        let value = Decimal128Array::from(vec![150])
-            .with_precision_and_scale(10, 2)
+    fn mirror_values_match_the_mirror_serializer_for_more_types() {
+        let utc = || Some("UTC".into());
+        let milli = TimeUnit::Millisecond;
+        let cases: Vec<(&str, String, &str)> = vec![
+            (
+                "int",
+                mirror_plain(DataType::Int32, Arc::new(Int32Array::from(vec![7]))),
+                r#"{"v":7}"#,
+            ),
+            (
+                "smallint",
+                mirror_plain(DataType::Int16, Arc::new(Int16Array::from(vec![-3]))),
+                r#"{"v":-3}"#,
+            ),
+            (
+                "tinyint",
+                mirror_plain(DataType::Int8, Arc::new(Int8Array::from(vec![5]))),
+                r#"{"v":5}"#,
+            ),
+            (
+                "array of bytes",
+                mirror_list(
+                    Field::new("item", DataType::Binary, true),
+                    Arc::new(BinaryArray::from(vec![Some(&[1u8, 2][..]), None])),
+                ),
+                r#"{"v":["AQI=",null]}"#,
+            ),
+            (
+                "array of timestamp with zone",
+                mirror_list(
+                    Field::new("item", DataType::Timestamp(milli, utc()), true),
+                    Arc::new(
+                        TimestampMillisecondArray::from(vec![Some(1_704_164_645_120), None])
+                            .with_timezone("UTC"),
+                    ),
+                ),
+                r#"{"v":["2024-01-02T03:04:05.120Z",null]}"#,
+            ),
+            (
+                "array of double",
+                mirror_list(
+                    Field::new("item", DataType::Float64, true),
+                    Arc::new(Float64Array::from(vec![1.5, f64::NAN])),
+                ),
+                r#"{"v":[1.5,"NaN"]}"#,
+            ),
+            (
+                "map with a null value",
+                mirror_map(
+                    Field::new("value", DataType::Utf8, true),
+                    Arc::new(StringArray::from(vec![None::<&str>])),
+                ),
+                r#"{"v":{"k":null}}"#,
+            ),
+            (
+                "map of double infinity",
+                mirror_map(
+                    Field::new("value", DataType::Float64, true),
+                    Arc::new(Float64Array::from(vec![f64::INFINITY])),
+                ),
+                r#"{"v":{"k":"Infinity"}}"#,
+            ),
+            {
+                let (field, value) = decimals(0, &[Some("1000")]);
+                (
+                    "map of decimal 1000",
+                    mirror_map(field, value),
+                    r#"{"v":{"k":1E+3}}"#,
+                )
+            },
+            (
+                "map of time",
+                mirror_map(
+                    Field::new("value", DataType::Time32(milli), true),
+                    Arc::new(Time32MillisecondArray::from(vec![11_045_120])),
+                ),
+                r#"{"v":{"k":"03:04:05.12"}}"#,
+            ),
+            (
+                "timestamp before 1970",
+                mirror_plain(
+                    DataType::Timestamp(milli, None),
+                    Arc::new(TimestampMillisecondArray::from(vec![-500])),
+                ),
+                r#"{"v":"1969-12-31T23:59:59.5"}"#,
+            ),
+            (
+                "timestamp with zone before 1970",
+                mirror_plain(
+                    DataType::Timestamp(milli, utc()),
+                    Arc::new(TimestampMillisecondArray::from(vec![-500]).with_timezone("UTC")),
+                ),
+                r#"{"v":"1969-12-31T23:59:59.500Z"}"#,
+            ),
+            (
+                "timestamp in 1900",
+                mirror_plain(
+                    DataType::Timestamp(TimeUnit::Second, None),
+                    Arc::new(TimestampSecondArray::from(vec![-2_208_988_800])),
+                ),
+                r#"{"v":"1900-01-01T00:00:00"}"#,
+            ),
+            (
+                "timestamp with microseconds",
+                mirror_plain(
+                    DataType::Timestamp(TimeUnit::Microsecond, None),
+                    Arc::new(TimestampMicrosecondArray::from(vec![1_704_164_645_123_456])),
+                ),
+                r#"{"v":"2024-01-02T03:04:05.123456"}"#,
+            ),
+            (
+                "timestamp with zone and microseconds",
+                mirror_plain(
+                    DataType::Timestamp(TimeUnit::Microsecond, utc()),
+                    Arc::new(
+                        TimestampMicrosecondArray::from(vec![1_704_164_645_123_456])
+                            .with_timezone("UTC"),
+                    ),
+                ),
+                r#"{"v":"2024-01-02T03:04:05.123456Z"}"#,
+            ),
+            (
+                "date before 1970",
+                mirror_plain(DataType::Date32, Arc::new(Date32Array::from(vec![-1]))),
+                r#"{"v":"1969-12-31"}"#,
+            ),
+        ];
+        for (name, turbo, mirror) in cases {
+            assert_eq!(turbo, mirror, "{name}");
+        }
+    }
+
+    /// The decimal text of the same run: Mirror drops trailing zeros and
+    /// writes Java's `BigDecimal.toString`. The input is the Flink value; the
+    /// column scale here is the count of its fraction digits.
+    #[test]
+    fn mirror_decimal_text_matches_the_mirror_serializer() {
+        let cases = [
+            ("1000", "1E+3"),
+            ("1200", "1.2E+3"),
+            ("-1000", "-1E+3"),
+            ("100", "1E+2"),
+            ("10", "1E+1"),
+            ("1", "1"),
+            ("0", "0"),
+            ("0.000", "0"),
+            ("-0.00", "0"),
+            ("5.000", "5"),
+            ("1.50", "1.5"),
+            ("-1.50", "-1.5"),
+            ("0.1", "0.1"),
+            ("0.000001", "0.000001"),
+            ("0.0000001", "1E-7"),
+            ("0.00000123", "0.00000123"),
+            ("-0.0000001", "-1E-7"),
+            ("123.456000", "123.456"),
+            ("1000000000000000000000000000000", "1E+30"),
+            (
+                "123456789012345678901234567890",
+                "1.2345678901234567890123456789E+29",
+            ),
+            (
+                "1234567890123456789012345678900000",
+                "1.2345678901234567890123456789E+33",
+            ),
+            (
+                "-123456789012345678901234567890.120000000000000000",
+                "-123456789012345678901234567890.12",
+            ),
+            ("0.000000000000000001", "1E-18"),
+            (
+                "99999999999999999999999999999999999999",
+                "99999999999999999999999999999999999999",
+            ),
+            (
+                "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+                "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+            ),
+        ];
+        for (input, mirror) in cases {
+            let scale = input
+                .split_once('.')
+                .map_or(0, |(_, fraction)| fraction.len());
+            let (field, value) = decimals(scale as u32, &[Some(input)]);
+            assert_eq!(
+                mirror_value(field, value),
+                format!(r#"{{"v":{mirror}}}"#),
+                "decimal_arb {input}"
+            );
+            // The same value in a `DECIMAL(38, s)` column, when it fits.
+            let unscaled = input.replace('.', "");
+            if unscaled.trim_start_matches('-').len() <= 38 {
+                let narrow = Decimal128Array::from(vec![unscaled.parse::<i128>().unwrap()])
+                    .with_precision_and_scale(38, scale as i8)
+                    .unwrap();
+                assert_eq!(
+                    mirror_plain(DataType::Decimal128(38, scale as i8), Arc::new(narrow)),
+                    format!(r#"{{"v":{mirror}}}"#),
+                    "Decimal128 {input}"
+                );
+                let wide = Decimal256Array::from(vec![i256::from_string(&unscaled).unwrap()])
+                    .with_precision_and_scale(76, scale as i8)
+                    .unwrap();
+                assert_eq!(
+                    mirror_plain(DataType::Decimal256(76, scale as i8), Arc::new(wide)),
+                    format!(r#"{{"v":{mirror}}}"#),
+                    "Decimal256 {input}"
+                );
+            }
+        }
+    }
+
+    /// The default form is not the Mirror form: a decimal keeps its scale.
+    #[test]
+    fn default_decimal_text_keeps_the_scale() {
+        let narrow = Decimal128Array::from(vec![5000])
+            .with_precision_and_scale(10, 3)
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            DataType::Decimal128(10, 3),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(narrow)]).unwrap();
+        let rows = FromArrowToJsonConverter::new()
+            .convert_from_batch(&batch)
             .unwrap();
         assert_eq!(
-            mirror_plain(DataType::Decimal128(10, 2), Arc::new(value)),
-            r#"{"v":1.50}"#
+            String::from_utf8(rows[0].clone()).unwrap(),
+            r#"{"v":5.000}"#
         );
     }
 }

@@ -659,7 +659,8 @@ sinks:
 | | default | `mirror` |
 |---|---|---|
 | `_gs_op` field in each row | yes | no |
-| `decimal_arb` value | JSON string | JSON number, shortest form |
+| `decimal_arb` value | JSON string | JSON number in Mirror's text: `5.000` → `5`, `1000` → `1E+3` |
+| `DECIMAL(p, s)` value | JSON number with its scale (`5.000`) | the same Mirror text |
 | binary value | hex text | base64 text |
 | timestamp | `2024-01-02T03:04:05.120` | `2024-01-02T03:04:05.12` (with a time zone: `2024-01-02T03:04:05.120Z`) |
 | time | `03:04:05.120` | `03:04:05.12` |
