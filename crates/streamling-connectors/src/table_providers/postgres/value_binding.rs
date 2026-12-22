@@ -171,7 +171,7 @@ pub fn bind_arrow_value_to_query<'q>(
                     array, index,
                 )?
                 .ok_or_else(|| streamling_err!("expected non-null string value"))?;
-            q.bind(without_nul(value))
+            q.bind(value)
         }
         DataType::Binary | DataType::LargeBinary => {
             let bytes = match data_type {
@@ -225,17 +225,6 @@ pub fn bind_arrow_value_to_query<'q>(
     };
 
     Ok(q)
-}
-
-/// `text` without NUL characters. Postgres text cannot hold one and rejects
-/// the statement (22021), so the sink would retry the batch forever; Mirror
-/// drops them too.
-fn without_nul(text: String) -> String {
-    if text.contains('\0') {
-        text.replace('\0', "")
-    } else {
-        text
-    }
 }
 
 /// The Postgres `NUMERIC` input text of an Arrow decimal's unscaled value.
@@ -305,13 +294,6 @@ mod tests {
         UInt64Array,
     };
     use std::sync::Arc;
-
-    #[test]
-    fn text_loses_nul_characters() {
-        assert_eq!(without_nul("a\0b\0".to_string()), "ab");
-        assert_eq!(without_nul("\0".to_string()), "");
-        assert_eq!(without_nul("plain".to_string()), "plain");
-    }
 
     // Test helper to verify binding doesn't panic
     fn test_binding_doesnt_panic(array: Arc<dyn Array>, index: usize, data_type: &DataType) {

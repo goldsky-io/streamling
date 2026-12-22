@@ -35,6 +35,8 @@ use streamling_core::error::ResultExt;
 use streamling_core::node_context::get_node_context;
 use streamling_core::operators::parallel_sink::ParallelSinkExec;
 use streamling_core::operators::wrapping::WrappingDataSink;
+use streamling_core::retry::retry_forever_with_backoff_until_cancelled_returning;
+use streamling_core::streamling_err;
 use streamling_core::telemetry::provider::get_reference_name_from_metric_key;
 use streamling_core::telemetry::recorder::get_metrics_recorder;
 use streamling_core::topology::Telemetry;
@@ -404,23 +406,45 @@ impl DataSink for PostgresSinkExec {
                     )
                 })?;
 
-                let table_types =
-                    table_column_types(connection.pool(), &self.schema_name, &self.table)
-                        .await
-                        .streamling_with_context(|| {
-                            format!("{}: failed to read the table's columns", node_label)
-                        })?;
-                let cast_map = PostgresQueryBuilder::build_table_cast_map(
-                    &self.original_schema,
-                    &PostgresQueryBuilder::upsert_columns(
-                        &column_info.names,
-                        self.checkpoint_truncation,
-                    ),
-                    self.type_options,
-                    &table_types,
-                    &self.reference_name,
-                    &format!(r#""{}"."{}""#, self.schema_name, self.table),
-                )?;
+                // A table that lacks a written column is retried like the
+                // failed INSERT it would give: the sink starts to write as
+                // soon as the column is added, with no restart.
+                let columns = PostgresQueryBuilder::upsert_columns(
+                    &column_info.names,
+                    self.checkpoint_truncation,
+                );
+                let table = format!(r#""{}"."{}""#, self.schema_name, self.table);
+                let operation_name =
+                    format!("PostgreSQL column types of {} ({})", table, node_label);
+                let mut shutdown = streamling_core::shutdown::subscribe();
+                let cast_map = retry_forever_with_backoff_until_cancelled_returning(
+                    || async {
+                        let table_types = table_column_types(
+                            connection.pool(),
+                            &self.schema_name,
+                            &self.table,
+                            &columns,
+                        )
+                        .await?;
+                        PostgresQueryBuilder::build_table_cast_map(
+                            &self.original_schema,
+                            &columns,
+                            self.type_options,
+                            &table_types,
+                            &self.reference_name,
+                            &table,
+                        )
+                    },
+                    &operation_name,
+                    &mut shutdown,
+                )
+                .await
+                .ok_or_else(|| {
+                    streamling_err!(
+                        "{} aborted: shutdown requested before the table was read",
+                        operation_name
+                    )
+                })?;
 
                 Ok::<_, datafusion::common::DataFusionError>((connection, cast_map))
             })

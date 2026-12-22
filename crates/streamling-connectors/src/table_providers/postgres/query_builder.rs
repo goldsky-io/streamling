@@ -127,13 +127,10 @@ impl PostgresQueryBuilder {
             .collect();
         if !missing.is_empty() {
             streamling_user_bail!(
-                "postgres sink '{}': table {} has no column {:?}; its columns are {:?}",
+                "postgres sink '{}': table {} has no column {:?}",
                 sink_name,
                 table,
-                missing,
-                table_types
-                    .keys()
-                    .collect::<std::collections::BTreeSet<_>>()
+                missing
             );
         }
         let value_casts = Self::build_cast_map(original_schema, column_names, type_options);
@@ -558,7 +555,7 @@ mod tests {
         assert!(!error.is_retriable() && !error.is_internal());
         assert_eq!(
             error.to_string(),
-            r#"postgres sink 'pg_sink': table "public"."t" has no column ["Value", "extra"]; its columns are {"id", "value"}"#
+            r#"postgres sink 'pg_sink': table "public"."t" has no column ["Value", "extra"]"#
         );
     }
 

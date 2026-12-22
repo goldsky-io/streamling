@@ -4,6 +4,7 @@ use datafusion::common::{Result, ToDFSchema};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::ProjectionExec;
 use std::sync::Arc;
+use streamling_core::data::COLUMN_NAME_OP;
 use streamling_core::functions::decimal_arb_ops::{
     DecimalArbToCompactStringFunc, DecimalArbToStringFunc, LegacyWideIntToDecimalArbFunc,
 };
@@ -45,6 +46,13 @@ pub fn build_projection_for_postgres(
                 | datafusion::arrow::datatypes::DataType::LargeList(_)
                 | datafusion::arrow::datatypes::DataType::FixedSizeList(_, _)
                 | datafusion::arrow::datatypes::DataType::Map(_, _)
+        );
+
+        let is_text = matches!(
+            f.data_type(),
+            datafusion::arrow::datatypes::DataType::Utf8
+                | datafusion::arrow::datatypes::DataType::LargeUtf8
+                | datafusion::arrow::datatypes::DataType::Utf8View
         );
 
         let logical_expr: datafusion::logical_expr::Expr = if is_decimal_arb || is_legacy_wide_int {
@@ -107,6 +115,21 @@ pub fn build_projection_for_postgres(
                 },
             )
             .alias(f.name())
+        } else if is_text && f.name() != COLUMN_NAME_OP {
+            // Postgres text cannot hold NUL and rejects the statement (22021),
+            // so the sink would retry the batch forever; Mirror drops NUL too.
+            // Here, not at bind: deduplication runs on this output, and two
+            // keys that differ only by NUL are one key in the table.
+            needs_projection = true;
+            datafusion::functions::string::replace()
+                .call(vec![
+                    datafusion::logical_expr::Expr::Column(datafusion::common::Column::from_name(
+                        f.name(),
+                    )),
+                    datafusion::logical_expr::lit("\0"),
+                    datafusion::logical_expr::lit(""),
+                ])
+                .alias(f.name())
         } else {
             datafusion::logical_expr::Expr::Column(datafusion::common::Column::from_name(f.name()))
         };

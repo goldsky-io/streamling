@@ -592,7 +592,9 @@ pub fn postgres_type_to_arrow_field(pg_type: &str, name: &str, nullable: bool) -
     Ok(Field::new(name, data_type, nullable))
 }
 
-/// Whether `sql`, a `SELECT EXISTS (...)` over `names`, finds a row.
+/// Whether `sql`, a `SELECT EXISTS (...)` over `names`, finds a row. The
+/// query compares each as `name`: Postgres stores an identifier cut to 63
+/// bytes, as `CREATE` does with a longer one.
 async fn catalog_entry_exists(pool: &PgPool, sql: &str, names: &[&str]) -> Result<bool> {
     let mut query = sqlx::query_scalar::<_, bool>(sql);
     for name in names {
@@ -606,28 +608,47 @@ async fn catalog_entry_exists(pool: &PgPool, sql: &str, names: &[&str]) -> Resul
     })
 }
 
-/// The type of each column of `schema.table`, by column name, as
-/// `pg_catalog.format_type` names it. Empty when the table does not exist.
+/// The type that a value must be cast to for each of `columns` that
+/// `schema.table` has, by the name given in `columns`, as
+/// `pg_catalog.format_type` names it.
 ///
-/// The typmod is `-1`, not the column's own: an explicit cast to
-/// `character varying(3)` truncates a longer value without an error, where
-/// the assignment to the column that follows the cast rejects it. `-1`, not
-/// `NULL`, as `format_type(bpchar, NULL)` is `character`, which is
-/// `character(1)` in a cast.
+/// Names are compared as `name`: Postgres stores an identifier cut to 63
+/// bytes, and the statements that quote the full name reach that column.
+///
+/// The type never limits a length, as an explicit cast to a limited type
+/// truncates a longer value without an error, where the assignment to the
+/// column that follows the cast rejects it:
+/// - the typmod is `-1`, not the column's own (`-1`, not `NULL`, as
+///   `format_type(bpchar, NULL)` is `character`, which is `character(1)` in a
+///   cast);
+/// - a domain gives its base type, as a cast to a domain over
+///   `character varying(3)` truncates too.
 pub async fn table_column_types(
     pool: &PgPool,
     schema: &str,
     table: &str,
+    columns: &[String],
 ) -> Result<HashMap<String, String>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT a.attname::text, pg_catalog.format_type(a.atttypid, -1) \
-         FROM pg_catalog.pg_attribute a \
+        "SELECT w.name, pg_catalog.format_type(b.oid, -1) \
+         FROM unnest($3::text[]) AS w(name) \
+         JOIN pg_catalog.pg_attribute a ON a.attname = w.name::name \
          JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped",
+         CROSS JOIN LATERAL ( \
+           WITH RECURSIVE t(oid) AS ( \
+             SELECT a.atttypid \
+             UNION ALL \
+             SELECT ty.typbasetype FROM t \
+             JOIN pg_catalog.pg_type ty ON ty.oid = t.oid WHERE ty.typtype = 'd') \
+           SELECT t.oid FROM t \
+           JOIN pg_catalog.pg_type ty ON ty.oid = t.oid WHERE ty.typtype <> 'd') b \
+         WHERE n.nspname = $1::name AND c.relname = $2::name \
+           AND a.attnum > 0 AND NOT a.attisdropped",
     )
     .bind(schema)
     .bind(table)
+    .bind(columns)
     .fetch_all(pool)
     .await
     .map_err(|e| {
@@ -656,7 +677,7 @@ pub async fn create_schema_and_table_if_needed(
 ) -> Result<()> {
     let schema_exists = catalog_entry_exists(
         pool,
-        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)",
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1::name)",
         &[schema],
     )
     .await?;
@@ -733,7 +754,7 @@ pub async fn create_schema_and_table_if_needed(
         pool,
         "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         WHERE n.nspname = $1 AND c.relname = $2)",
+         WHERE n.nspname = $1::name AND c.relname = $2::name)",
         &[schema, table],
     )
     .await?;
