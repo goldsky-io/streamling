@@ -2146,3 +2146,376 @@ sinks:
         );
     }
 }
+
+// ============================================================================
+// Scenario 12: A destination table the sink did not create
+// ============================================================================
+
+/// A record whose every field is text, as a transform that casts to text emits.
+#[derive(Debug, Clone, Serialize)]
+struct TextRecord {
+    id: String,
+    amount: String,
+    seen_at: String,
+    flag: String,
+    raw: String,
+    tags: String,
+    doc: String,
+    code: String,
+}
+
+const TEXT_SCHEMA: &str = r#"{
+    "type": "record",
+    "name": "TextRecord",
+    "fields": [
+        {"name": "id", "type": "string"},
+        {"name": "amount", "type": "string"},
+        {"name": "seen_at", "type": "string"},
+        {"name": "flag", "type": "string"},
+        {"name": "raw", "type": "string"},
+        {"name": "tags", "type": "string"},
+        {"name": "doc", "type": "string"},
+        {"name": "code", "type": "string"}
+    ]
+}"#;
+
+fn text_record(id: &str) -> TextRecord {
+    TextRecord {
+        id: id.to_string(),
+        amount: "123.4500".to_string(),
+        seen_at: "2024-01-02 03:04:05".to_string(),
+        flag: "true".to_string(),
+        raw: "\\x0102ff".to_string(),
+        tags: "{a,b}".to_string(),
+        doc: r#"{"k": [1, 2]}"#.to_string(),
+        code: "abcd".to_string(),
+    }
+}
+
+/// NUL characters in a text value and in a text key do not stop the sink:
+/// Postgres text cannot hold them, so the sink writes the value without them.
+#[tokio::test]
+async fn test_text_with_nul_characters_is_written_without_them() {
+    init_tracing();
+
+    let ctx = TestContext::new()
+        .await
+        .expect("Failed to create test context");
+
+    ctx.kafka
+        .register_schema(TEXT_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+
+    let mut with_nul = text_record("key\0_1");
+    with_nul.code = "ab\0cd\0".to_string();
+    ctx.kafka
+        .produce_avro_records(&[with_nul, text_record("key_2")])
+        .await
+        .expect("Failed to produce records");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  pg_sink:
+    type: postgres
+    from: kafka_source
+    table: test_nul
+    schema: public
+    primary_key: id
+    on_conflict: update
+    batch_size: 1
+    batch_flush_interval: 100ms
+"#,
+        topic = ctx.kafka_topic,
+    );
+
+    let status = ctx
+        .run_pipeline_with_opts(
+            &pipeline,
+            PipelineOpts::new()
+                .record_limit(2)
+                .env("STREAMLING__RECORD_BATCH_SIZE", "1"),
+        )
+        .await
+        .expect("Streamling execution failed");
+    assert!(status.success());
+
+    let rows: Vec<(String, String)> = ctx
+        .postgres
+        .query("SELECT id, code FROM public.test_nul ORDER BY id")
+        .await
+        .expect("Failed to query");
+    assert_eq!(
+        rows,
+        vec![
+            ("key_1".to_string(), "abcd".to_string()),
+            ("key_2".to_string(), "abcd".to_string()),
+        ]
+    );
+}
+
+/// Text values reach the columns of a table created by hand with other types,
+/// and a delete finds its row by a key of another type. The table keeps its
+/// types.
+#[tokio::test]
+async fn test_existing_table_keeps_its_column_types() {
+    init_tracing();
+
+    let ctx = TestContext::new()
+        .await
+        .expect("Failed to create test context");
+
+    ctx.kafka
+        .register_schema(TEXT_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+
+    ctx.postgres
+        .execute(
+            "CREATE TABLE public.test_table_types (id bigint PRIMARY KEY, amount numeric(20,4), \
+             seen_at timestamp, flag boolean, raw bytea, tags text[], doc jsonb, code character(4))",
+        )
+        .await
+        .expect("Failed to create table");
+    let column_types =
+        "SELECT string_agg(a.attname || ' ' || format_type(a.atttypid, a.atttypmod), \
+                        ', ' ORDER BY a.attnum) FROM pg_attribute a \
+                        WHERE a.attrelid = 'public.test_table_types'::regclass AND a.attnum > 0";
+    let types_before = ctx.postgres.query_rows_as_text(column_types).await.unwrap();
+
+    ctx.kafka
+        .produce_avro_records(&[text_record("1"), text_record("2")])
+        .await
+        .expect("Failed to produce records");
+    ctx.kafka
+        .produce_avro_records_with_op(&[text_record("2")], "d")
+        .await
+        .expect("Failed to produce delete record");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  pg_sink:
+    type: postgres
+    from: kafka_source
+    table: test_table_types
+    schema: public
+    primary_key: id
+    on_conflict: update
+    batch_size: 1
+    batch_flush_interval: 100ms
+"#,
+        topic = ctx.kafka_topic,
+    );
+
+    let status = ctx
+        .run_pipeline_with_opts(
+            &pipeline,
+            PipelineOpts::new()
+                .record_limit(3)
+                .env("STREAMLING__RECORD_BATCH_SIZE", "1"),
+        )
+        .await
+        .expect("Streamling execution failed");
+    assert!(status.success());
+
+    assert_eq!(
+        ctx.postgres.query_rows_as_text(column_types).await.unwrap(),
+        types_before
+    );
+    let rows = ctx
+        .postgres
+        .query_rows_as_text(
+            "SELECT id::text, (amount = 123.45)::text, \
+             (seen_at = timestamp '2024-01-02 03:04:05')::text, flag::text, encode(raw, 'hex'), \
+             array_to_string(tags, '|'), doc -> 'k' ->> 1, code::text FROM public.test_table_types",
+        )
+        .await
+        .expect("Failed to query");
+    assert_eq!(
+        rows,
+        vec![vec![
+            "1", "true", "true", "true", "0102ff", "a|b", "2", "abcd"
+        ]]
+    );
+}
+
+/// A table that lacks an output column fails the pipeline at start, with an
+/// error that names the column, and gets no row.
+#[tokio::test]
+async fn test_existing_table_without_an_output_column_fails_at_start() {
+    init_tracing();
+
+    let ctx = TestContext::new()
+        .await
+        .expect("Failed to create test context");
+
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+
+    ctx.postgres
+        .execute("CREATE TABLE public.test_missing_column (id bigint PRIMARY KEY, value text)")
+        .await
+        .expect("Failed to create table");
+
+    ctx.kafka
+        .produce_avro_records(&[TestRecord {
+            id: 1,
+            value: "value_1".to_string(),
+            timestamp: 1001,
+        }])
+        .await
+        .expect("Failed to produce records");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  pg_sink:
+    type: postgres
+    from: kafka_source
+    table: test_missing_column
+    schema: public
+    primary_key: id
+    on_conflict: update
+"#,
+        topic = ctx.kafka_topic,
+    );
+
+    let output = ctx
+        .run_pipeline_raw(&pipeline, PipelineOpts::new().record_limit(1))
+        .await
+        .expect("the pipeline should stop by itself");
+    assert!(!output.status.success());
+    assert!(
+        output
+            .stderr
+            .contains(r#"table "public"."test_missing_column" has no column ["timestamp"]"#),
+        "stderr: {}",
+        output.stderr
+    );
+
+    let count = ctx
+        .postgres
+        .count("SELECT COUNT(*) FROM public.test_missing_column")
+        .await
+        .expect("Failed to query count");
+    assert_eq!(count, 0);
+}
+
+/// A database user with no `CREATE` privilege writes to a schema and a table
+/// that exist.
+#[tokio::test]
+async fn test_user_without_create_privilege_writes_to_an_existing_table() {
+    init_tracing();
+
+    let ctx = TestContext::new()
+        .await
+        .expect("Failed to create test context");
+
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+
+    let role = format!("e2e_writer_{}", &ctx.test_id[..8]);
+    for sql in [
+        format!(r#"CREATE ROLE "{role}" LOGIN PASSWORD 'e2e_writer'"#),
+        "CREATE SCHEMA app".to_string(),
+        r#"CREATE TABLE app.test_no_create (id bigint PRIMARY KEY, value text, "timestamp" bigint)"#
+            .to_string(),
+        format!(r#"GRANT USAGE ON SCHEMA app TO "{role}""#),
+        format!(r#"GRANT SELECT, INSERT, UPDATE, DELETE ON app.test_no_create TO "{role}""#),
+    ] {
+        ctx.postgres.execute(&sql).await.expect(&sql);
+    }
+
+    let records: Vec<TestRecord> = (1..=3)
+        .map(|i| TestRecord {
+            id: i,
+            value: format!("value_{}", i),
+            timestamp: 1000 + i,
+        })
+        .collect();
+    ctx.kafka
+        .produce_avro_records(&records)
+        .await
+        .expect("Failed to produce records");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  pg_sink:
+    type: postgres
+    from: kafka_source
+    table: test_no_create
+    schema: app
+    primary_key: id
+    on_conflict: update
+"#,
+        topic = ctx.kafka_topic,
+    );
+
+    let result = ctx
+        .run_pipeline_with_opts(
+            &pipeline,
+            PipelineOpts::new()
+                .record_limit(3)
+                .env("STREAMLING__POSTGRES_SINK__USER", &role)
+                .env("STREAMLING__POSTGRES_SINK__PASS", "e2e_writer"),
+        )
+        .await;
+    let count = ctx
+        .postgres
+        .count("SELECT COUNT(*) FROM app.test_no_create")
+        .await;
+
+    // A role is not part of the test database: drop it before any assert.
+    for sql in [
+        format!(r#"DROP OWNED BY "{role}""#),
+        format!(r#"DROP ROLE "{role}""#),
+    ] {
+        ctx.postgres.execute(&sql).await.expect(&sql);
+    }
+
+    assert!(result.expect("Streamling execution failed").success());
+    assert_eq!(count.expect("Failed to query count"), 3);
+}

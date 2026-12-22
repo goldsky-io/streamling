@@ -1,4 +1,3 @@
-use arrow_schema::SchemaRef;
 use datafusion::arrow::array::{Array, Int64Array, StringArray};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::Result;
@@ -19,8 +18,8 @@ use streamling_core::utils::arrow::{build_schema_from_columns, safe_take};
 use crate::table_providers::postgres::execution::{
     SinkContext, execute_batch_delete, execute_batch_insert,
 };
-use crate::table_providers::postgres::query_builder::PostgresQueryBuilder;
-use streamling_core::utils::pg::{PgTypeOptions, truncate_finalized_checkpoint_data};
+use crate::table_providers::postgres::query_builder::{CastMap, PostgresQueryBuilder};
+use streamling_core::utils::pg::truncate_finalized_checkpoint_data;
 
 /// Filter a RecordBatch to only include rows at the specified indices
 /// Uses safe_take to handle potential overflow with large string/binary arrays
@@ -61,7 +60,8 @@ pub struct BatchProcessorContext {
     pub num_records_before_stop: Option<u64>,
     pub metrics_recorder: Arc<MetricsRecorder>,
     pub metric_metadata_id: String,
-    pub original_schema: SchemaRef,
+    /// The cast of each written column to its type in the destination table.
+    pub cast_map: CastMap,
     pub on_conflict: String,
     pub update_where: Option<BTreeMap<String, String>>,
     /// `conditional_upsert_column` and its index in the batch: a delete
@@ -69,9 +69,8 @@ pub struct BatchProcessorContext {
     pub version_column: Option<(String, usize)>,
     pub append_only_mode: bool,
     pub checkpoint_truncation: bool,
-    /// The sink's `compact_decimals` and `native_arrays` options, which
-    /// change the SQL cast of a column.
-    pub type_options: PgTypeOptions,
+    /// The sink's `compact_decimals` option.
+    pub compact_decimals: bool,
     pub current_checkpoint_epoch: Arc<Mutex<u64>>,
     /// Client-side bound for a single statement execution; see
     /// `PostgresSinkConfig::client_statement_timeout`.
@@ -188,12 +187,11 @@ async fn execute_insert_statement(
         &context.column_names,
         &context.primary_key_columns,
         slice.num_rows(),
-        Some(&context.original_schema),
+        &context.cast_map,
         &context.on_conflict,
         context.update_where.as_ref(),
         &context.table,
         epoch_for_rows,
-        context.type_options,
     );
 
     let columns: Vec<_> = (0..slice.num_columns())
@@ -215,7 +213,7 @@ async fn execute_insert_statement(
         &sink_ctx,
         epoch_for_rows,
         context.client_statement_timeout,
-        context.type_options.compact_decimals,
+        context.compact_decimals,
     )
     .await
 }
@@ -238,31 +236,14 @@ async fn execute_delete_statement(
     context: &BatchProcessorContext,
     slice: &RecordBatch,
 ) -> streamling_core::error::Result<()> {
-    // Same casts as the INSERT path: a text-bound key or version (UInt64,
-    // Decimal, decimal_arb) needs `::numeric(p, s)` or Postgres rejects the
-    // statement.
-    let bound_columns: Vec<String> = context
-        .primary_key_columns
-        .iter()
-        .cloned()
-        .chain(
-            context
-                .version_column
-                .as_ref()
-                .map(|(name, _)| name.clone()),
-        )
-        .collect();
-    let cast_map = PostgresQueryBuilder::build_cast_map(
-        &context.original_schema,
-        &bound_columns,
-        context.type_options,
-    );
+    // Same casts as the INSERT path: without one Postgres has no operator to
+    // compare a text-bound key or version with its column.
     let query = PostgresQueryBuilder::build_delete_query(
         &context.schema_name,
         &context.table,
         &context.primary_key_columns,
         slice.num_rows(),
-        &cast_map,
+        &context.cast_map,
         context
             .version_column
             .as_ref()
@@ -293,7 +274,7 @@ async fn execute_delete_statement(
         slice.num_rows(),
         &sink_ctx,
         context.client_statement_timeout,
-        context.type_options.compact_decimals,
+        context.compact_decimals,
     )
     .await
 }
@@ -477,13 +458,13 @@ mod tests {
             num_records_before_stop: None,
             metrics_recorder: get_metrics_recorder().clone(),
             metric_metadata_id: "test_metric".to_string(),
-            original_schema: schema.clone(),
+            cast_map: CastMap::new(),
             on_conflict: "update".to_string(),
             update_where: None,
             version_column: None,
             append_only_mode: false,
             checkpoint_truncation: false,
-            type_options: PgTypeOptions::default(),
+            compact_decimals: false,
             current_checkpoint_epoch: Arc::new(Mutex::new(0)),
             client_statement_timeout: Some(Duration::from_secs(120)),
         };
@@ -518,8 +499,6 @@ mod tests {
         // Verify that BatchProcessorContext can be cloned (required for async closures)
         use streamling_core::telemetry::recorder::get_metrics_recorder;
 
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-
         let pool = sqlx::PgPool::connect_lazy("postgresql://test:test@localhost/test").unwrap();
 
         let context = BatchProcessorContext {
@@ -535,13 +514,13 @@ mod tests {
             num_records_before_stop: None,
             metrics_recorder: get_metrics_recorder().clone(),
             metric_metadata_id: "test_metric".to_string(),
-            original_schema: schema,
+            cast_map: CastMap::new(),
             on_conflict: "update".to_string(),
             update_where: None,
             version_column: None,
             append_only_mode: false,
             checkpoint_truncation: false,
-            type_options: PgTypeOptions::default(),
+            compact_decimals: false,
             current_checkpoint_epoch: Arc::new(Mutex::new(0)),
             client_statement_timeout: Some(Duration::from_secs(120)),
         };

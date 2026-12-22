@@ -8,6 +8,7 @@ mod type_mapping;
 mod value_binding;
 
 // Re-export main types
+use query_builder::CastMap;
 pub use query_builder::PostgresQueryBuilder;
 
 // Main implementations
@@ -39,7 +40,7 @@ use streamling_core::telemetry::recorder::get_metrics_recorder;
 use streamling_core::topology::Telemetry;
 use streamling_core::utils::parse_primary_key_columns;
 use streamling_core::utils::pg::{
-    PgTypeOptions, PostgresConnection, create_schema_and_table_if_needed,
+    PgTypeOptions, PostgresConnection, create_schema_and_table_if_needed, table_column_types,
 };
 use tracing::{debug, info};
 
@@ -289,9 +290,9 @@ pub struct PostgresSinkExec {
     /// need N times the rows before signalling completion — and a pipeline with
     /// a record limit would never stop.
     records_processed: Arc<Mutex<u64>>,
-    /// Pool + DDL shared across `ParallelSinkExec`'s concurrent per-partition
-    /// `write_all` calls.
-    connection: tokio::sync::OnceCell<PostgresConnection>,
+    /// Pool + DDL + the casts to the destination table's column types, shared
+    /// across `ParallelSinkExec`'s concurrent per-partition `write_all` calls.
+    connection: tokio::sync::OnceCell<(PostgresConnection, CastMap)>,
 }
 
 impl PostgresSinkExec {
@@ -370,7 +371,10 @@ impl DataSink for PostgresSinkExec {
         // DDL is racy across sessions (the loser fails with a duplicate-key
         // error), and a pool per stream would multiply connections by the
         // partition count.
-        let connection = self
+        // Get column names and indices (conditionally filter out _gs_op based on append_only_mode)
+        let column_info = ColumnInfo::from_schema(&self.schema, self.append_only_mode);
+
+        let (connection, cast_map) = self
             .connection
             .get_or_try_init(|| async {
                 // Create connection pool with enough connections for parallel tasks
@@ -400,14 +404,29 @@ impl DataSink for PostgresSinkExec {
                     )
                 })?;
 
-                Ok::<_, datafusion::common::DataFusionError>(connection)
+                let table_types =
+                    table_column_types(connection.pool(), &self.schema_name, &self.table)
+                        .await
+                        .streamling_with_context(|| {
+                            format!("{}: failed to read the table's columns", node_label)
+                        })?;
+                let cast_map = PostgresQueryBuilder::build_table_cast_map(
+                    &self.original_schema,
+                    &PostgresQueryBuilder::upsert_columns(
+                        &column_info.names,
+                        self.checkpoint_truncation,
+                    ),
+                    self.type_options,
+                    &table_types,
+                    &self.reference_name,
+                    &format!(r#""{}"."{}""#, self.schema_name, self.table),
+                )?;
+
+                Ok::<_, datafusion::common::DataFusionError>((connection, cast_map))
             })
             .await?;
 
         let primary_key_columns = key_columns(self.primary_key.as_deref(), self.append_only_mode);
-
-        // Get column names and indices (conditionally filter out _gs_op based on append_only_mode)
-        let column_info = ColumnInfo::from_schema(&self.schema, self.append_only_mode);
 
         // Get primary key indices in the schema (before filtering)
         let primary_key_indices: Vec<usize> = primary_key_columns
@@ -429,7 +448,7 @@ impl DataSink for PostgresSinkExec {
             num_records_before_stop: self.num_records_before_stop,
             metrics_recorder: get_metrics_recorder().clone(),
             metric_metadata_id: self.metric_metadata_id.clone(),
-            original_schema: self.original_schema.clone(),
+            cast_map: cast_map.clone(),
             on_conflict: self.on_conflict.clone(),
             update_where: self.update_where.clone(),
             version_column: self.version_column.as_ref().and_then(|name| {
@@ -440,7 +459,7 @@ impl DataSink for PostgresSinkExec {
             }),
             append_only_mode: self.append_only_mode,
             checkpoint_truncation: self.checkpoint_truncation,
-            type_options: self.type_options,
+            compact_decimals: self.type_options.compact_decimals,
             current_checkpoint_epoch: Arc::new(Mutex::new(0)),
             client_statement_timeout: self.config.client_statement_timeout(),
         };

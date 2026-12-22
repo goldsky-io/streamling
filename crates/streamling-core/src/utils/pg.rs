@@ -10,6 +10,7 @@ use crate::utils::parse_primary_key_columns;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use sqlx::Executor;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -591,7 +592,58 @@ pub fn postgres_type_to_arrow_field(pg_type: &str, name: &str, nullable: bool) -
     Ok(Field::new(name, data_type, nullable))
 }
 
-/// Create schema and table if they don't exist
+/// Whether `sql`, a `SELECT EXISTS (...)` over `names`, finds a row.
+async fn catalog_entry_exists(pool: &PgPool, sql: &str, names: &[&str]) -> Result<bool> {
+    let mut query = sqlx::query_scalar::<_, bool>(sql);
+    for name in names {
+        query = query.bind(*name);
+    }
+    query.fetch_one(pool).await.map_err(|e| {
+        StreamlingError::retriable_with_cause(
+            format!("failed to look up {} in the catalog", names.join(".")),
+            e,
+        )
+    })
+}
+
+/// The type of each column of `schema.table`, by column name, as
+/// `pg_catalog.format_type` names it. Empty when the table does not exist.
+///
+/// The typmod is `-1`, not the column's own: an explicit cast to
+/// `character varying(3)` truncates a longer value without an error, where
+/// the assignment to the column that follows the cast rejects it. `-1`, not
+/// `NULL`, as `format_type(bpchar, NULL)` is `character`, which is
+/// `character(1)` in a cast.
+pub async fn table_column_types(
+    pool: &PgPool,
+    schema: &str,
+    table: &str,
+) -> Result<HashMap<String, String>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT a.attname::text, pg_catalog.format_type(a.atttypid, -1) \
+         FROM pg_catalog.pg_attribute a \
+         JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped",
+    )
+    .bind(schema)
+    .bind(table)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| {
+        StreamlingError::retriable_with_cause(
+            format!("failed to read the column types of table '{schema}.{table}'"),
+            e,
+        )
+    })?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Create schema and table if they don't exist.
+///
+/// Each `CREATE` runs only for an absent object: Postgres checks the `CREATE`
+/// privilege before `IF NOT EXISTS`, so a user without it could not write to
+/// a schema and a table that are already there.
 pub async fn create_schema_and_table_if_needed(
     pool: &PgPool,
     schema: &str,
@@ -602,21 +654,28 @@ pub async fn create_schema_and_table_if_needed(
     checkpoint_truncation: bool,
     type_options: PgTypeOptions,
 ) -> Result<()> {
-    // Create schema if needed
-    let schema_sql = format!(r#"CREATE SCHEMA IF NOT EXISTS "{}""#, schema);
-    match sqlx::query(&schema_sql).execute(pool).await {
-        Ok(_) => {}
-        Err(e) if creation_race_lost(&e) => {
-            debug!(
-                "schema '{}' already exists (lost a concurrent creation race); continuing",
-                schema
-            );
-        }
-        Err(e) => {
-            return Err(StreamlingError::retriable_with_cause(
-                format!("failed to create schema '{}'", schema),
-                e,
-            ));
+    let schema_exists = catalog_entry_exists(
+        pool,
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)",
+        &[schema],
+    )
+    .await?;
+    if !schema_exists {
+        let schema_sql = format!(r#"CREATE SCHEMA IF NOT EXISTS "{}""#, schema);
+        match sqlx::query(&schema_sql).execute(pool).await {
+            Ok(_) => {}
+            Err(e) if creation_race_lost(&e) => {
+                debug!(
+                    "schema '{}' already exists (lost a concurrent creation race); continuing",
+                    schema
+                );
+            }
+            Err(e) => {
+                return Err(StreamlingError::retriable_with_cause(
+                    format!("failed to create schema '{}'", schema),
+                    e,
+                ));
+            }
         }
     }
 
@@ -669,21 +728,32 @@ pub async fn create_schema_and_table_if_needed(
         table_parts.join(", ")
     );
 
-    debug!("Creating PostgreSQL table: {}", create_table_sql);
+    // Any relation of this name makes `CREATE TABLE IF NOT EXISTS` a no-op.
+    let table_exists = catalog_entry_exists(
+        pool,
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = $1 AND c.relname = $2)",
+        &[schema, table],
+    )
+    .await?;
+    if !table_exists {
+        debug!("Creating PostgreSQL table: {}", create_table_sql);
 
-    match sqlx::query(&create_table_sql).execute(pool).await {
-        Ok(_) => {}
-        Err(e) if creation_race_lost(&e) => {
-            debug!(
-                "table '{}.{}' already exists (lost a concurrent creation race); continuing",
-                schema, table
-            );
-        }
-        Err(e) => {
-            return Err(StreamlingError::retriable_with_cause(
-                format!("failed to create table '{}.{}'", schema, table),
-                e,
-            ));
+        match sqlx::query(&create_table_sql).execute(pool).await {
+            Ok(_) => {}
+            Err(e) if creation_race_lost(&e) => {
+                debug!(
+                    "table '{}.{}' already exists (lost a concurrent creation race); continuing",
+                    schema, table
+                );
+            }
+            Err(e) => {
+                return Err(StreamlingError::retriable_with_cause(
+                    format!("failed to create table '{}.{}'", schema, table),
+                    e,
+                ));
+            }
         }
     }
 
