@@ -2946,11 +2946,18 @@ impl Streamling {
                         Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
 
                     let pk_metadata_opt = pk_registry.track_primary_key_for_transform_or_sink(
-                        &Some(clickhouse_sink.primary_key),
+                        &clickhouse_sink.primary_key,
                         from.clone(),
                         reference_name.clone(),
                         &source_schema,
                     )?;
+                    if pk_columns(&pk_metadata_opt).is_empty() {
+                        streamling_user_bail!(
+                            "{} has no primary key: set `primary_key` on the sink or on its upstream node '{}'",
+                            ctx.format(),
+                            from
+                        );
+                    }
 
                     let raw_batch_flush_interval =
                         parse_batch_flush_interval(batch_flush_interval, &ctx.format())?;
@@ -3004,6 +3011,7 @@ impl Streamling {
                         clickhouse_sink.append_only_mode,
                         clickhouse_sink.deduplicate,
                         clickhouse_sink.version_column_name.clone(),
+                        clickhouse_sink.insert_time_column.clone(),
                         clickhouse_sink.schema_override.clone(),
                         clickhouse_sink.compression,
                         clickhouse_sink.compression_level,

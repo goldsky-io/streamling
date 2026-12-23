@@ -13,6 +13,7 @@
 //! | `test_deduplication`           | Primary key based deduplication (ReplacingMergeTree) |
 //! | `test_sink_batch_size_from_env_drives_flush` | STREAMLING__CLICKHOUSE_SINK__BATCH_SIZE reaches the rebatcher |
 //! | `test_sink_byte_limit_drives_flush` | Wide rows flush on materialized bytes when `batch_size` is never reached |
+//! | `test_mirror_table_*`, `test_*_versioned_by_column_*` | Writes into tables with the DDL of a Mirror pipeline |
 
 use clickhouse::Row;
 use serde::{Deserialize, Serialize};
@@ -1523,4 +1524,943 @@ sinks:
             row.id
         );
     }
+}
+
+// =============================================================================
+// Tables created by Mirror
+// =============================================================================
+//
+// Mirror creates its append-only tables as
+// `ReplacingMergeTree(<version>, is_deleted) ORDER BY (<key>)` with bare
+// `name type` columns: no DEFAULT, no Nullable unless an override says so.
+// A migrated pipeline writes into that table, so the engine DDL never runs.
+
+async fn run_clickhouse_pipeline(
+    ctx: &TestContext,
+    pipeline: &str,
+    record_limit: u64,
+) -> streamling_e2e::Result<std::process::ExitStatus> {
+    ctx.run_pipeline_with_opts(pipeline, clickhouse_opts(ctx, record_limit))
+        .await
+}
+
+/// For a run that is expected to fail: keeps the output of the failed process.
+async fn run_clickhouse_pipeline_raw(
+    ctx: &TestContext,
+    pipeline: &str,
+    record_limit: u64,
+) -> streamling_e2e::StreamlingOutput {
+    ctx.run_pipeline_raw(pipeline, clickhouse_opts(ctx, record_limit))
+        .await
+        .expect("Streamling did not run to its end")
+}
+
+fn clickhouse_opts(ctx: &TestContext, record_limit: u64) -> PipelineOpts {
+    let mut opts = PipelineOpts::new()
+        .record_limit(record_limit)
+        .timeout(std::time::Duration::from_secs(60));
+    for (k, v) in clickhouse_env(ctx) {
+        opts = opts.env(&k, &v);
+    }
+    opts
+}
+
+/// The version column of a Mirror table is `insert_time DateTime` with no
+/// DEFAULT. A row written without it gets version 1970-01-01 and loses the
+/// merge against every row Mirror wrote for the same key.
+#[tokio::test]
+async fn test_mirror_table_rows_win_merge_by_insert_time() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    let clickhouse = ctx
+        .clickhouse
+        .as_ref()
+        .expect("ClickHouse should be enabled");
+
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+
+    clickhouse
+        .execute(
+            "CREATE TABLE mirror_out (\
+                 id Int64, value String, timestamp Int64, \
+                 insert_time DateTime, is_deleted UInt8 \
+             ) ENGINE = ReplacingMergeTree(insert_time, is_deleted) ORDER BY (id)",
+        )
+        .await
+        .expect("Failed to create the Mirror table");
+    clickhouse
+        .execute(
+            "INSERT INTO mirror_out VALUES \
+                 (1, 'mirror_1', 100, now(), 0), (2, 'mirror_2', 200, now(), 0)",
+        )
+        .await
+        .expect("Failed to insert the Mirror rows");
+
+    let upserts = vec![
+        TestRecord {
+            id: 1,
+            value: "turbo_1".to_string(),
+            timestamp: 101,
+        },
+        TestRecord {
+            id: 3,
+            value: "turbo_3".to_string(),
+            timestamp: 301,
+        },
+    ];
+    ctx.kafka
+        .produce_avro_records_with_op(&upserts, "c")
+        .await
+        .expect("Failed to produce upserts");
+    let deletes = vec![TestRecord {
+        id: 2,
+        value: String::new(),
+        timestamp: 0,
+    }];
+    ctx.kafka
+        .produce_avro_records_with_op(&deletes, "d")
+        .await
+        .expect("Failed to produce delete");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  ch_sink:
+    type: clickhouse
+    from: kafka_source
+    table: mirror_out
+    primary_key: id
+    deduplicate: false
+    insert_time_column: insert_time
+"#,
+        topic = ctx.kafka_topic,
+    );
+
+    let status = run_clickhouse_pipeline(&ctx, &pipeline, upserts.len() as u64)
+        .await
+        .expect("Streamling execution failed");
+    assert!(status.success(), "Streamling should exit successfully");
+
+    // The stamp is the wall clock in seconds: a zero, a value in
+    // milliseconds or a value ahead of the server clock is outside the window.
+    let stamped_now = clickhouse
+        .count(
+            "SELECT COUNT(*) FROM mirror_out \
+             WHERE insert_time BETWEEN now() - 600 AND now() + 5",
+        )
+        .await
+        .expect("Failed to count stamped rows");
+    assert_eq!(
+        stamped_now, 5,
+        "the 2 Mirror rows and the 3 new rows carry the current time"
+    );
+
+    #[derive(Row, Deserialize, Debug, PartialEq)]
+    struct IdValue {
+        id: i64,
+        value: String,
+    }
+    let rows: Vec<IdValue> = clickhouse
+        .query("SELECT id, value FROM mirror_out FINAL ORDER BY id")
+        .await
+        .expect("Failed to read the final state");
+    assert_eq!(
+        rows,
+        vec![
+            IdValue {
+                id: 1,
+                value: "turbo_1".to_string()
+            },
+            IdValue {
+                id: 3,
+                value: "turbo_3".to_string()
+            },
+        ],
+        "the update replaces the Mirror row and the delete hides its key"
+    );
+}
+
+/// Runs 3 rows through a sink into the table `own_insert_time`, which exists
+/// with the column definition `table_column` (or does not exist when that is
+/// `None`). `sink_option` is one more line of the sink config. Returns the
+/// context, to read the table, and the output of the run.
+async fn run_into_own_insert_time(
+    table_column: Option<&str>,
+    sink_option: &str,
+) -> (TestContext, streamling_e2e::StreamlingOutput) {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    let clickhouse = ctx
+        .clickhouse
+        .as_ref()
+        .expect("ClickHouse should be enabled");
+
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+    if let Some(table_column) = table_column {
+        clickhouse
+            .execute(&format!(
+                "CREATE TABLE own_insert_time (\
+                     id Int64, value String, timestamp Int64, is_deleted UInt8, \
+                     {table_column} \
+                 ) ENGINE = ReplacingMergeTree ORDER BY (id)"
+            ))
+            .await
+            .expect("Failed to create the table");
+    }
+    let records = three_records();
+    ctx.kafka
+        .produce_avro_records(&records)
+        .await
+        .expect("Failed to produce records");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  ch_sink:
+    type: clickhouse
+    from: kafka_source
+    table: own_insert_time
+    primary_key: id
+    {sink_option}
+"#,
+        topic = ctx.kafka_topic,
+    );
+    let output = run_clickhouse_pipeline_raw(&ctx, &pipeline, records.len() as u64).await;
+    (ctx, output)
+}
+
+/// How many of the rows of `own_insert_time` carry the current time, and how
+/// many rows there are.
+async fn rows_stamped_now(ctx: &TestContext) -> (u64, u64) {
+    let clickhouse = ctx
+        .clickhouse
+        .as_ref()
+        .expect("ClickHouse should be enabled");
+    let stamped = clickhouse
+        .count(
+            "SELECT COUNT(*) FROM own_insert_time \
+             WHERE toDateTime(insert_time) BETWEEN now() - 600 AND now() + 5",
+        )
+        .await
+        .expect("Failed to count stamped rows");
+    let all = clickhouse
+        .count("SELECT COUNT(*) FROM own_insert_time")
+        .await
+        .expect("Failed to query count");
+    (stamped, all)
+}
+
+/// A sink without `insert_time_column` never writes `insert_time`, whatever
+/// the table declares: the table fills it, here with the type default.
+#[tokio::test]
+async fn test_sink_without_insert_time_column_leaves_insert_time_to_the_table() {
+    for table_column in [
+        "insert_time DateTime",
+        "insert_time DateTime DEFAULT toDateTime('2001-02-03 04:05:06')",
+        "insert_time DateTime MATERIALIZED toDateTime('2001-02-03 04:05:06')",
+    ] {
+        let (ctx, output) = run_into_own_insert_time(Some(table_column), "").await;
+        assert!(output.status.success(), "{table_column}: {}", output.stderr);
+        assert_eq!(rows_stamped_now(&ctx).await, (0, 3), "{table_column}");
+    }
+}
+
+/// With `insert_time_column` the sink writes the wall clock on every row,
+/// whatever the type and the default of the column are.
+#[tokio::test]
+async fn test_insert_time_column_is_written_for_each_column_shape() {
+    for table_column in [
+        "insert_time DateTime",
+        "insert_time DateTime('UTC')",
+        "insert_time DateTime64(3)",
+        "insert_time Nullable(DateTime)",
+        "insert_time DateTime DEFAULT toDateTime('2001-02-03 04:05:06')",
+    ] {
+        let (ctx, output) =
+            run_into_own_insert_time(Some(table_column), "insert_time_column: insert_time").await;
+        assert!(output.status.success(), "{table_column}: {}", output.stderr);
+        assert_eq!(rows_stamped_now(&ctx).await, (3, 3), "{table_column}");
+    }
+}
+
+/// A column the sink cannot write is a config error at the start, not an
+/// INSERT that fails forever.
+#[tokio::test]
+async fn test_insert_time_column_that_cannot_be_written_fails_the_start() {
+    for (table_column, expected) in [
+        (
+            "insert_time DateTime MATERIALIZED now()",
+            "insert_time_column 'insert_time' of table 'own_insert_time' is MATERIALIZED",
+        ),
+        (
+            "inserted_at DateTime",
+            "table 'own_insert_time' has no column 'insert_time' (insert_time_column)",
+        ),
+    ] {
+        let (ctx, output) =
+            run_into_own_insert_time(Some(table_column), "insert_time_column: insert_time").await;
+        assert!(!output.status.success(), "{table_column}: should fail");
+        assert!(
+            output.stderr.contains(expected),
+            "{table_column}: {}",
+            output.stderr
+        );
+        let rows = ctx
+            .clickhouse
+            .as_ref()
+            .expect("ClickHouse should be enabled")
+            .count("SELECT COUNT(*) FROM own_insert_time")
+            .await
+            .expect("Failed to query count");
+        assert_eq!(rows, 0, "{table_column}: no row may be written");
+    }
+}
+
+/// A table the sink creates has the shape Mirror creates: versioned by the
+/// column, which has no default because the sink writes it.
+#[tokio::test]
+async fn test_insert_time_column_table_is_created_like_a_mirror_table() {
+    let (ctx, output) = run_into_own_insert_time(None, "insert_time_column: insert_time").await;
+    assert!(output.status.success(), "{}", output.stderr);
+    assert_eq!(rows_stamped_now(&ctx).await, (3, 3));
+
+    let clickhouse = ctx
+        .clickhouse
+        .as_ref()
+        .expect("ClickHouse should be enabled");
+    let engine: String = clickhouse
+        .client()
+        .query(
+            "SELECT engine_full FROM system.tables \
+             WHERE database = currentDatabase() AND name = 'own_insert_time'",
+        )
+        .fetch_one()
+        .await
+        .expect("Failed to read the engine");
+    assert!(
+        engine.starts_with("ReplacingMergeTree(insert_time, is_deleted) ORDER BY id"),
+        "{engine}"
+    );
+    let column: String = clickhouse
+        .client()
+        .query(
+            "SELECT concat(type, '|', default_kind) FROM system.columns \
+             WHERE database = currentDatabase() AND table = 'own_insert_time' \
+             AND name = 'insert_time'",
+        )
+        .fetch_one()
+        .await
+        .expect("Failed to read the column");
+    assert_eq!(column, "DateTime|");
+}
+
+/// With no `primary_key` on the sink and none upstream, the sink has no key.
+#[tokio::test]
+async fn test_sink_without_any_primary_key_is_a_config_error() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+
+transforms: {{}}
+
+sinks:
+  ch_sink:
+    type: clickhouse
+    from: kafka_source
+    table: keyless_out
+"#,
+        topic = ctx.kafka_topic,
+    );
+    let output = run_clickhouse_pipeline_raw(&ctx, &pipeline, 1).await;
+    assert!(!output.status.success(), "Streamling should fail");
+    assert!(
+        output
+            .stderr
+            .contains("has no primary key: set `primary_key` on the sink or on its upstream node"),
+        "the error says how to fix the config: {}",
+        output.stderr
+    );
+    // The log line colours the field name, so match the field without them.
+    let plain = regex::Regex::new("\x1b\\[[0-9;]*m")
+        .expect("valid pattern")
+        .replace_all(&output.stderr, "");
+    assert!(
+        plain.contains("error.internal=false"),
+        "a config mistake is a user error: {plain}"
+    );
+}
+
+const VERSION_BY_TABLE_DDL: &str = "CREATE TABLE version_by_table (\
+         id Int64, value String, timestamp Int64, is_deleted UInt8, \
+         insert_timestamp DateTime DEFAULT now() \
+     ) ENGINE = ReplacingMergeTree(insert_timestamp, is_deleted) ORDER BY (id)";
+
+fn version_by_table_pipeline(topic: &str) -> String {
+    format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  ch_sink:
+    type: clickhouse
+    from: kafka_source
+    table: version_by_table
+    primary_key: id
+    version_column_name: insert_timestamp
+"#
+    )
+}
+
+fn three_records() -> Vec<TestRecord> {
+    (1..=3)
+        .map(|i| TestRecord {
+            id: i,
+            value: format!("value_{i}"),
+            timestamp: i * 100,
+        })
+        .collect()
+}
+
+/// Mirror names the version column in the DDL but never writes it, so a
+/// table can be versioned by a column the pipeline does not produce.
+#[tokio::test]
+async fn test_existing_table_versioned_by_column_absent_from_input() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    let clickhouse = ctx
+        .clickhouse
+        .as_ref()
+        .expect("ClickHouse should be enabled");
+
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+    clickhouse
+        .execute(VERSION_BY_TABLE_DDL)
+        .await
+        .expect("Failed to create the table");
+
+    let records = three_records();
+    ctx.kafka
+        .produce_avro_records(&records)
+        .await
+        .expect("Failed to produce records");
+
+    let status = run_clickhouse_pipeline(
+        &ctx,
+        &version_by_table_pipeline(&ctx.kafka_topic),
+        records.len() as u64,
+    )
+    .await
+    .expect("Streamling execution failed");
+    assert!(status.success(), "Streamling should exit successfully");
+
+    let values: Vec<String> = clickhouse
+        .client()
+        .query("SELECT value FROM version_by_table FINAL ORDER BY id")
+        .fetch_all()
+        .await
+        .expect("Failed to read the final state");
+    assert_eq!(values, ["value_1", "value_2", "value_3"]);
+
+    let versioned_by_table = clickhouse
+        .count(
+            "SELECT COUNT(*) FROM version_by_table \
+             WHERE insert_timestamp BETWEEN now() - 600 AND now()",
+        )
+        .await
+        .expect("Failed to count versioned rows");
+    assert_eq!(versioned_by_table, 3, "the table fills its version column");
+}
+
+/// A version column that neither the input nor the table has is a mistake in
+/// the sink config, also when the table exists.
+#[tokio::test]
+async fn test_existing_table_without_the_version_column_fails() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    let clickhouse = ctx
+        .clickhouse
+        .as_ref()
+        .expect("ClickHouse should be enabled");
+
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+    clickhouse
+        .execute(&VERSION_BY_TABLE_DDL.replace("insert_timestamp", "inserted_at"))
+        .await
+        .expect("Failed to create the table");
+    let records = three_records();
+    ctx.kafka
+        .produce_avro_records(&records)
+        .await
+        .expect("Failed to produce records");
+
+    let output = run_clickhouse_pipeline_raw(
+        &ctx,
+        &version_by_table_pipeline(&ctx.kafka_topic),
+        records.len() as u64,
+    )
+    .await;
+    assert!(!output.status.success(), "Streamling should fail");
+    assert!(
+        output
+            .stderr
+            .contains("version_column_name 'insert_timestamp' was not found"),
+        "the error names the column: {}",
+        output.stderr
+    );
+    let count = clickhouse
+        .count("SELECT COUNT(*) FROM version_by_table")
+        .await
+        .expect("Failed to query count");
+    assert_eq!(count, 0, "no row may be written");
+}
+
+/// When the engine has to create the table, a version column that the input
+/// does not carry cannot be declared, so the sink must fail and create nothing.
+#[tokio::test]
+async fn test_missing_table_versioned_by_column_absent_from_input_fails() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    let clickhouse = ctx
+        .clickhouse
+        .as_ref()
+        .expect("ClickHouse should be enabled");
+
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+    let records = three_records();
+    ctx.kafka
+        .produce_avro_records(&records)
+        .await
+        .expect("Failed to produce records");
+
+    let error = run_clickhouse_pipeline(
+        &ctx,
+        &version_by_table_pipeline(&ctx.kafka_topic),
+        records.len() as u64,
+    )
+    .await
+    .expect_err("Streamling should fail");
+    assert!(
+        error.to_string().contains("exited with status"),
+        "Streamling should exit with an error, not time out: {error}"
+    );
+
+    let tables = clickhouse
+        .list_tables()
+        .await
+        .expect("Failed to list tables");
+    assert!(
+        !tables.contains(&"version_by_table".to_string()),
+        "no table may be created: {tables:?}"
+    );
+}
+
+/// A sink with no `primary_key` takes the key of its upstream node.
+#[tokio::test]
+async fn test_sink_without_primary_key_uses_upstream_key() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    let clickhouse = ctx
+        .clickhouse
+        .as_ref()
+        .expect("ClickHouse should be enabled");
+
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+    let records = three_records();
+    ctx.kafka
+        .produce_avro_records(&records)
+        .await
+        .expect("Failed to produce records");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms:
+  renamed:
+    type: sql
+    primary_key: key
+    sql: SELECT id AS key, value, _gs_op FROM kafka_source
+
+sinks:
+  ch_sink:
+    type: clickhouse
+    from: renamed
+    table: upstream_key_out
+"#,
+        topic = ctx.kafka_topic,
+    );
+
+    let status = run_clickhouse_pipeline(&ctx, &pipeline, records.len() as u64)
+        .await
+        .expect("Streamling execution failed");
+    assert!(status.success(), "Streamling should exit successfully");
+
+    let count = clickhouse
+        .count("SELECT COUNT(*) FROM upstream_key_out FINAL")
+        .await
+        .expect("Failed to query count");
+    assert_eq!(count, 3, "all rows written");
+
+    let sorting_key: String = clickhouse
+        .client()
+        .query(
+            "SELECT sorting_key FROM system.tables \
+             WHERE database = currentDatabase() AND name = 'upstream_key_out'",
+        )
+        .fetch_one()
+        .await
+        .expect("Failed to read the sorting key");
+    assert_eq!(
+        sorting_key, "key",
+        "the table is ordered by the upstream key"
+    );
+}
+
+const MIRROR_TYPES_SCHEMA: &str = r#"{
+    "type": "record",
+    "name": "MirrorTypes",
+    "fields": [
+        {"name": "id", "type": "long"},
+        {"name": "gas", "type": "long"},
+        {"name": "gas_price", "type": {"type": "bytes", "logicalType": "decimal", "precision": 39, "scale": 0}},
+        {"name": "value", "type": {"type": "bytes", "logicalType": "decimal", "precision": 78, "scale": 0}},
+        {"name": "subtraces", "type": "long"},
+        {"name": "status", "type": "long"},
+        {"name": "block_number", "type": "long"},
+        {"name": "number", "type": "long"},
+        {"name": "nonce", "type": "long"},
+        {"name": "block_hash", "type": "string"},
+        {"name": "from_address", "type": "string"},
+        {"name": "token", "type": "string"},
+        {"name": "block_timestamp", "type": "long"},
+        {"name": "mined_at", "type": "long"},
+        {"name": "seen_at", "type": "long"},
+        {"name": "l1_fee", "type": ["null", {"type": "bytes", "logicalType": "decimal", "precision": 38, "scale": 0}], "default": null},
+        {"name": "l1_fee_scalar", "type": ["null", "double"], "default": null},
+        {"name": "l1_block_number", "type": ["null", "long"], "default": null},
+        {"name": "tx_hash", "type": ["null", "string"], "default": null},
+        {"name": "amount_received", "type": ["null", "long"], "default": null},
+        {"name": "dst_eid", "type": ["null", "int"], "default": null},
+        {"name": "src_eid", "type": ["null", "int"], "default": null},
+        {"name": "price", "type": {"type": "bytes", "logicalType": "decimal", "precision": 50, "scale": 18}},
+        {"name": "created_at", "type": {"type": "long", "logicalType": "timestamp-millis"}},
+        {"name": "note", "type": ["null", "string"], "default": null},
+        {"name": "counter", "type": ["null", "long"], "default": null},
+        {"name": "removed", "type": "boolean"}
+    ]
+}"#;
+
+/// The override types of the Mirror ClickHouse sinks in production, each on a
+/// column of the input type it is used with.
+const MIRROR_TYPE_OVERRIDES: &[(&str, &str)] = &[
+    ("gas", "UInt128"),
+    ("gas_price", "UInt128"),
+    ("value", "UInt256"),
+    ("subtraces", "UInt256"),
+    ("status", "UInt8"),
+    ("block_number", "UInt64 CODEC(Delta, ZSTD)"),
+    ("number", "UInt64 CODEC(Delta(4), ZSTD)"),
+    ("nonce", "UInt64"),
+    ("block_hash", "FixedString(66)"),
+    ("from_address", "FixedString(42)"),
+    ("token", "String"),
+    ("block_timestamp", "DateTime CODEC(Delta, ZSTD)"),
+    ("mined_at", "DateTime CODEC(Delta(4), ZSTD(1))"),
+    ("seen_at", "DateTime"),
+    ("l1_fee", "Nullable(UInt128)"),
+    ("l1_fee_scalar", "Nullable(Float64)"),
+    ("l1_block_number", "Nullable(Int64)"),
+    ("tx_hash", "Nullable(String)"),
+    ("amount_received", "Nullable(UInt64)"),
+    ("dst_eid", "Nullable(Int32)"),
+    ("src_eid", "Nullable(UInt32)"),
+];
+
+/// Columns with no override get the type Mirror derives from the Flink type.
+const MIRROR_DEFAULT_TYPES: &[(&str, &str)] = &[
+    ("id", "Int64"),
+    ("price", "Decimal(76, 18)"),
+    ("created_at", "DateTime"),
+    ("note", "String"),
+    ("counter", "Int64"),
+    ("removed", "UInt8"),
+];
+
+fn avro_decimal(unscaled: &str) -> apache_avro::types::Value {
+    use std::str::FromStr;
+    let unscaled = num_bigint::BigInt::from_str(unscaled).expect("valid integer");
+    apache_avro::types::Value::Decimal(apache_avro::Decimal::from(unscaled.to_signed_bytes_be()))
+}
+
+fn avro_nullable(value: Option<apache_avro::types::Value>) -> apache_avro::types::Value {
+    use apache_avro::types::Value;
+    match value {
+        Some(value) => Value::Union(1, Box::new(value)),
+        None => Value::Union(0, Box::new(Value::Null)),
+    }
+}
+
+fn mirror_types_record(id: i64, with_nullables: bool) -> apache_avro::types::Value {
+    use apache_avro::types::Value;
+    let nullable = |value: Value| avro_nullable(with_nullables.then_some(value));
+    let text = |s: &str| Value::String(s.to_string());
+    Value::Record(
+        [
+            ("id", Value::Long(id)),
+            ("gas", Value::Long(21000)),
+            (
+                "gas_price",
+                avro_decimal("340282366920938463463374607431768211455"),
+            ),
+            (
+                "value",
+                avro_decimal(
+                    "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+                ),
+            ),
+            ("subtraces", Value::Long(3)),
+            ("status", Value::Long(1)),
+            ("block_number", Value::Long(18_000_000)),
+            ("number", Value::Long(18_000_001)),
+            ("nonce", Value::Long(7)),
+            ("block_hash", text(&format!("0x{}", "ab".repeat(32)))),
+            ("from_address", text(&format!("0x{}", "cd".repeat(20)))),
+            ("token", text("USDC")),
+            ("block_timestamp", Value::Long(1_700_000_000)),
+            ("mined_at", Value::Long(1_700_000_001)),
+            ("seen_at", Value::Long(1_700_000_002)),
+            ("l1_fee", nullable(avro_decimal("123456789012345678901"))),
+            ("l1_fee_scalar", nullable(Value::Double(0.684))),
+            ("l1_block_number", nullable(Value::Long(17_999_999))),
+            ("tx_hash", nullable(text("0xfeed"))),
+            ("amount_received", nullable(Value::Long(5))),
+            ("dst_eid", nullable(Value::Int(30101))),
+            ("src_eid", nullable(Value::Int(30102))),
+            ("price", avro_decimal("1500000000000000000")),
+            ("created_at", Value::TimestampMillis(1_700_000_003_000)),
+            ("note", nullable(text("first"))),
+            ("counter", nullable(Value::Long(9))),
+            ("removed", Value::Boolean(true)),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect(),
+    )
+}
+
+/// Writes every input type of the production sinks into a table with the
+/// Mirror DDL, and reads each value back as ClickHouse returns it.
+#[tokio::test]
+async fn test_mirror_table_type_matrix() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    let clickhouse = ctx
+        .clickhouse
+        .as_ref()
+        .expect("ClickHouse should be enabled");
+
+    let columns = MIRROR_DEFAULT_TYPES
+        .iter()
+        .chain(MIRROR_TYPE_OVERRIDES)
+        .map(|(name, column_type)| format!("`{name}` {column_type}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    clickhouse
+        .execute(&format!(
+            "CREATE TABLE mirror_types ({columns}, `insert_time` DateTime, `is_deleted` UInt8) \
+             ENGINE = ReplacingMergeTree(insert_time, is_deleted) ORDER BY (id)"
+        ))
+        .await
+        .expect("Failed to create the Mirror table");
+
+    ctx.kafka
+        .produce_avro_value(MIRROR_TYPES_SCHEMA, mirror_types_record(1, true))
+        .await
+        .expect("Failed to produce the full record");
+    ctx.kafka
+        .produce_avro_value(MIRROR_TYPES_SCHEMA, mirror_types_record(2, false))
+        .await
+        .expect("Failed to produce the record with NULL values");
+
+    let schema_override = MIRROR_TYPE_OVERRIDES
+        .iter()
+        .map(|(name, column_type)| format!("      {name}: \"{column_type}\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  ch_sink:
+    type: clickhouse
+    from: kafka_source
+    table: mirror_types
+    append_only_mode: true
+    insert_time_column: insert_time
+    deduplicate: false
+    compact_decimals: true
+    schema_override:
+{schema_override}
+"#,
+        topic = ctx.kafka_topic,
+    );
+
+    let status = run_clickhouse_pipeline(&ctx, &pipeline, 2)
+        .await
+        .expect("Streamling execution failed");
+    assert!(status.success(), "Streamling should exit successfully");
+
+    let rows: Vec<String> = clickhouse
+        .client()
+        .query(
+            "SELECT formatRow('JSONEachRow', * EXCEPT (insert_time)) \
+             FROM mirror_types FINAL ORDER BY id",
+        )
+        .fetch_all()
+        .await
+        .expect("Failed to read the rows");
+    let rows: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| serde_json::from_str(row).expect("row is JSON"))
+        .collect();
+
+    let full = serde_json::json!({
+        "id": "1",
+        "price": 1.5,
+        "created_at": "2023-11-14 22:13:23",
+        "note": "first",
+        "counter": "9",
+        "removed": 1,
+        "gas": "21000",
+        "gas_price": "340282366920938463463374607431768211455",
+        "value": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+        "subtraces": "3",
+        "status": 1,
+        "block_number": "18000000",
+        "number": "18000001",
+        "nonce": "7",
+        "block_hash": format!("0x{}", "ab".repeat(32)),
+        "from_address": format!("0x{}", "cd".repeat(20)),
+        "token": "USDC",
+        "block_timestamp": "2023-11-14 22:13:20",
+        "mined_at": "2023-11-14 22:13:21",
+        "seen_at": "2023-11-14 22:13:22",
+        "l1_fee": "123456789012345678901",
+        "l1_fee_scalar": 0.684,
+        "l1_block_number": "17999999",
+        "tx_hash": "0xfeed",
+        "amount_received": "5",
+        "dst_eid": 30101,
+        "src_eid": 30102,
+        "is_deleted": 0
+    });
+    // A NULL lands as NULL in a Nullable column and as the type default in
+    // the columns Mirror declares without Nullable.
+    let mut with_nulls = full.clone();
+    with_nulls["id"] = "2".into();
+    with_nulls["note"] = "".into();
+    with_nulls["counter"] = "0".into();
+    for column in [
+        "l1_fee",
+        "l1_fee_scalar",
+        "l1_block_number",
+        "tx_hash",
+        "amount_received",
+        "dst_eid",
+        "src_eid",
+    ] {
+        with_nulls[column] = serde_json::Value::Null;
+    }
+    assert_eq!(rows, vec![full, with_nulls]);
 }

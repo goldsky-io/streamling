@@ -424,6 +424,7 @@ struct SinkParams {
     append_only_mode: bool,
     deduplicate: bool,
     version_column_name: Option<String>,
+    insert_time_column: Option<String>,
     schema_override: Option<std::collections::HashMap<String, String>>,
     compact_decimals: bool,
     telemetry: Option<Telemetry>,
@@ -917,6 +918,7 @@ impl ClickHouseTableProvider {
         append_only_mode: Option<bool>,
         deduplicate: Option<bool>,
         version_column_name: Option<String>,
+        insert_time_column: Option<String>,
         schema_override: Option<std::collections::HashMap<String, String>>,
         compression_override: Option<ClickHouseCompression>,
         compression_level_override: Option<GzipCompressionLevel>,
@@ -937,6 +939,33 @@ impl ClickHouseTableProvider {
         if primary_keys.is_empty() {
             return Err(streamling_err!("primary key is required for ClickHouse sink").into());
         }
+        if let Some(column) = insert_time_column.as_deref() {
+            // The sink owns the type of the column it stamps.
+            let retyped = schema_override
+                .as_ref()
+                .is_some_and(|overrides| overrides.contains_key(column))
+                || streamling_config::ColumnDirective::find(config.columns.as_deref(), column)
+                    .is_some();
+            let problem = if column.trim().is_empty() {
+                Some("must name a column")
+            } else if version_column_name.is_some() {
+                Some("cannot be set with version_column_name")
+            } else if append_only_mode == Some(false) {
+                Some("needs append_only_mode")
+            } else if retyped {
+                Some("names a column with a schema_override or a column directive")
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                return Err(streamling_core::streamling_user_err!(
+                    "ClickHouse sink '{}': insert_time_column {}",
+                    reference_name,
+                    problem
+                )
+                .into());
+            }
+        }
 
         let empty_schema = Arc::new(arrow::datatypes::Schema::empty());
 
@@ -948,6 +977,7 @@ impl ClickHouseTableProvider {
             append_only_mode: append_only_mode.unwrap_or(true),
             deduplicate: deduplicate.unwrap_or(true),
             version_column_name,
+            insert_time_column,
             schema_override,
             compact_decimals,
             telemetry,
@@ -1174,6 +1204,7 @@ impl TableProvider for ClickHouseTableProvider {
             metric_metadata_id: self.metric_metadata_id.clone(),
             append_only_mode: sink_params.append_only_mode,
             version_column_name: sink_params.version_column_name.clone(),
+            insert_time_column: sink_params.insert_time_column.clone(),
             schema_override: sink_params.schema_override.clone(),
             table_created: tokio::sync::OnceCell::new(),
             records_processed: std::sync::atomic::AtomicU64::new(0),
@@ -1195,6 +1226,46 @@ impl TableProvider for ClickHouseTableProvider {
             get_reference_name_from_metric_key(&self.metric_metadata_id),
         )))
     }
+}
+
+/// A row of `system.columns`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableColumn {
+    pub name: String,
+    pub column_type: String,
+    /// `DEFAULT`, `MATERIALIZED`, `ALIAS`, `EPHEMERAL`, or empty when the
+    /// column has no default expression.
+    pub default_kind: String,
+}
+
+fn schema_with_insert_time(schema: &SchemaRef, insert_time_column: &str) -> SchemaRef {
+    let mut fields = schema.fields().to_vec();
+    fields.push(Arc::new(arrow::datatypes::Field::new(
+        insert_time_column,
+        arrow::datatypes::DataType::Timestamp(arrow::datatypes::TimeUnit::Second, None),
+        false,
+    )));
+    Arc::new(arrow::datatypes::Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ))
+}
+
+/// Appends the wall clock, cut to seconds, as the last column of every row.
+fn append_insert_time(
+    batch: &RecordBatch,
+    schema_with_insert_time: &SchemaRef,
+    wall_clock_ms: u64,
+) -> Result<RecordBatch> {
+    let mut columns = batch.columns().to_vec();
+    columns.push(Arc::new(arrow::array::TimestampSecondArray::from_value(
+        (wall_clock_ms / 1000) as i64,
+        batch.num_rows(),
+    )));
+    Ok(RecordBatch::try_new(
+        schema_with_insert_time.clone(),
+        columns,
+    )?)
 }
 
 /// Splits a batch's rows by `_gs_op` into the rows to INSERT (`None` when the
@@ -1273,6 +1344,8 @@ pub struct ClickHouseSinkExec {
     metric_metadata_id: String,
     append_only_mode: bool,
     version_column_name: Option<String>,
+    /// The column the sink fills with the wall clock, in seconds, on every row.
+    insert_time_column: Option<String>,
     schema_override: Option<std::collections::HashMap<String, String>>,
     /// One CREATE TABLE across `ParallelSinkExec`'s concurrent per-partition
     /// `write_all` calls: concurrent `CREATE TABLE IF NOT EXISTS` on replicated
@@ -1280,6 +1353,114 @@ pub struct ClickHouseSinkExec {
     table_created: tokio::sync::OnceCell<()>,
     /// Global `num_records_before_stop` progress across all partition streams.
     records_processed: std::sync::atomic::AtomicU64,
+}
+
+impl ClickHouseSinkExec {
+    /// Creates the table when it does not exist, and checks the columns that
+    /// the sink config hands to the table or takes from it.
+    async fn prepare_table(&self, node_label: &str) -> Result<()> {
+        let columns_error = || {
+            format!(
+                "{}: failed to read the columns of table '{}'",
+                node_label, self.table_name
+            )
+        };
+
+        // A version column that the input lacks is fine when the table
+        // computes it. With no default expression every row would get
+        // version 0, so that case falls through to the CREATE, which
+        // refuses a version column that is not in the input.
+        if self.append_only_mode
+            && let Some(version_column) = self.version_column_name.as_deref()
+            && self.schema.field_with_name(version_column).is_err()
+            && self
+                .client
+                .fetch_table_columns(&self.table_name)
+                .await
+                .streamling_with_context(columns_error)?
+                .iter()
+                .any(|column| column.name == version_column && !column.default_kind.is_empty())
+        {
+            info!(
+                "[{}] version column '{}' is not in the input; table '{}' fills it",
+                node_label, version_column, self.table_name
+            );
+            return Ok(());
+        }
+
+        if let Some(column) = self.insert_time_column.as_deref()
+            && self.schema.field_with_name(column).is_ok()
+        {
+            return Err(streamling_core::streamling_user_err!(
+                "{}: insert_time_column '{}' is also a column of the input",
+                node_label,
+                column
+            )
+            .into());
+        }
+        // With `insert_time_column` the table is created as versioned by
+        // that column, with no default: the sink writes it on every row.
+        let (schema, version_column) = match self.insert_time_column.as_deref() {
+            Some(column) => (schema_with_insert_time(&self.schema, column), Some(column)),
+            None => (self.schema.clone(), self.version_column_name.as_deref()),
+        };
+        self.client
+            .create_table_if_not_exists(
+                &self.table_name,
+                &schema,
+                (*self.primary_keys).clone(),
+                self.append_only_mode,
+                version_column,
+                self.schema_override.as_ref(),
+            )
+            .await
+            .streamling_with_context(|| {
+                format!(
+                    "{}: failed to create table '{}'",
+                    node_label, self.table_name
+                )
+            })?;
+
+        let Some(insert_time_column) = self.insert_time_column.as_deref() else {
+            return Ok(());
+        };
+        // Rows sent without the column, or to a table that cannot take it,
+        // lose every merge or wedge the sink: never start on a guess.
+        let columns = self
+            .client
+            .fetch_table_columns(&self.table_name)
+            .await
+            .streamling_with_context(columns_error)?;
+        match columns
+            .iter()
+            .find(|column| column.name == insert_time_column)
+        {
+            Some(column) if ["MATERIALIZED", "ALIAS"].contains(&column.default_kind.as_str()) => {
+                Err(streamling_core::streamling_user_err!(
+                    "{}: insert_time_column '{}' of table '{}' is {} and cannot be written",
+                    node_label,
+                    insert_time_column,
+                    self.table_name,
+                    column.default_kind
+                )
+                .into())
+            }
+            Some(_) => Ok(()),
+            None if columns.is_empty() => Err(streamling_core::streamling_retriable_err!(
+                "{}: table '{}' lists no columns after its CREATE",
+                node_label,
+                self.table_name
+            )
+            .into()),
+            None => Err(streamling_core::streamling_user_err!(
+                "{}: table '{}' has no column '{}' (insert_time_column)",
+                node_label,
+                self.table_name,
+                insert_time_column
+            )
+            .into()),
+        }
+    }
 }
 
 #[async_trait]
@@ -1301,27 +1482,8 @@ impl DataSink for ClickHouseSinkExec {
             "[{}] starting write_all for table '{}'",
             node_label, self.table_name
         );
-        // Use sink schema (normalized) for table creation
         self.table_created
-            .get_or_try_init(|| async {
-                self.client
-                    .create_table_if_not_exists(
-                        &self.table_name,
-                        &self.schema,
-                        (*self.primary_keys).clone(),
-                        self.append_only_mode,
-                        self.version_column_name.as_deref(),
-                        self.schema_override.as_ref(),
-                    )
-                    .await
-                    .streamling_with_context(|| {
-                        format!(
-                            "{}: failed to create table '{}'",
-                            node_label, self.table_name
-                        )
-                    })?;
-                Ok::<_, datafusion::common::DataFusionError>(())
-            })
+            .get_or_try_init(|| self.prepare_table(&node_label))
             .await?;
 
         let client = self.client.clone();
@@ -1380,6 +1542,10 @@ impl DataSink for ClickHouseSinkExec {
         };
         let primary_keys = self.primary_keys.clone();
         let append_only_mode = self.append_only_mode;
+        let insert_time_schema = self
+            .insert_time_column
+            .as_deref()
+            .map(|column| schema_with_insert_time(&normalized_schema, column));
         let metric_metadata_id = self.metric_metadata_id.clone();
         let metrics_recorder = get_metrics_recorder().clone();
         let mut row_count: usize = 0;
@@ -1438,12 +1604,19 @@ impl DataSink for ClickHouseSinkExec {
 
             if append_only_mode {
                 // append_only_mode=true: INSERT all rows directly
+                let (insert_batch, insert_schema) = match &insert_time_schema {
+                    Some(schema) => (
+                        append_insert_time(&normalized_batch, schema, now_ms())?,
+                        schema,
+                    ),
+                    None => (normalized_batch, &normalized_schema),
+                };
                 let operation_name = format!("{}: INSERT into '{}'", node_label, table_name);
                 let mut shutdown = streamling_core::shutdown::subscribe();
                 match retry_forever_with_backoff_until_cancelled(
                     || async {
                         client
-                            .send_arrow_batch(&table_name, &normalized_batch, &normalized_schema)
+                            .send_arrow_batch(&table_name, &insert_batch, insert_schema)
                             .await
                             .streamling_context("failed to send Arrow batch")
                     },
@@ -2770,19 +2943,63 @@ impl ClickHouseClient {
     }
 
     /// List the column names of a live table from `system.columns`.
-    /// Async (unlike `fetch_schema`, which uses `block_on` internally and
-    /// must not be called from async contexts like `write_all`).
     pub async fn fetch_table_column_names(
         &self,
         table_name: &str,
     ) -> streamling_core::error::Result<Vec<String>> {
+        let body = self.fetch_system_columns(table_name, "name").await?;
+        Ok(body
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect())
+    }
+
+    /// List the columns of a live table with their type and default kind;
+    /// empty when the table does not exist.
+    pub async fn fetch_table_columns(
+        &self,
+        table_name: &str,
+    ) -> streamling_core::error::Result<Vec<TableColumn>> {
+        let body = self
+            .fetch_system_columns(table_name, "name, type, default_kind")
+            .await?;
+        body.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let mut fields = line.split('\t');
+                match (fields.next(), fields.next(), fields.next()) {
+                    (Some(name), Some(column_type), Some(default_kind)) => Ok(TableColumn {
+                        name: name.to_string(),
+                        column_type: column_type.to_string(),
+                        default_kind: default_kind.trim_end().to_string(),
+                    }),
+                    _ => Err(streamling_core::streamling_err!(
+                        "unexpected line in the column listing of '{}': {}",
+                        table_name,
+                        line
+                    )),
+                }
+            })
+            .collect()
+    }
+
+    /// The `fields` of each `system.columns` row of a table, tab-separated.
+    /// Async (unlike `fetch_schema`, which uses `block_on` internally and
+    /// must not be called from async contexts like `write_all`).
+    async fn fetch_system_columns(
+        &self,
+        table_name: &str,
+        fields: &str,
+    ) -> streamling_core::error::Result<String> {
         let (database_expr, bare_table) = match table_name.split_once('.') {
             Some((db, tbl)) => (format!("'{}'", db.replace('\'', "''")), tbl),
             None => ("currentDatabase()".to_string(), table_name),
         };
         let query = format!(
-            "SELECT name FROM system.columns WHERE database = {} AND table = '{}' \
+            "SELECT {} FROM system.columns WHERE database = {} AND table = '{}' \
              ORDER BY position FORMAT TabSeparated",
+            fields,
             database_expr,
             bare_table.replace('\'', "''")
         );
@@ -2801,11 +3018,7 @@ impl ClickHouseClient {
                 body.lines().next().unwrap_or_default()
             ));
         }
-        Ok(body
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect())
+        Ok(body.into_owned())
     }
 
     pub fn fetch_schema(
@@ -4066,7 +4279,7 @@ impl ClickHouseClient {
                 .iter()
                 .any(|field| field.name() == version_column_name)
         {
-            return Err(streamling_err!(
+            return Err(streamling_core::streamling_user_err!(
                 "ClickHouse sink version_column_name '{}' was not found in the input schema for table '{}'",
                 version_column_name,
                 table_name
@@ -4866,6 +5079,270 @@ mod tests {
             "narrow decimal_arb emits as Decimal(p, s): {}",
             query
         );
+    }
+
+    #[test]
+    fn test_append_insert_time_stamps_every_row_in_seconds() {
+        let schema: SchemaRef =
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow::array::Int64Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+
+        let stamped_schema = schema_with_insert_time(&schema, "insert_time");
+        let stamped = append_insert_time(&batch, &stamped_schema, 1_700_000_000_999).unwrap();
+
+        assert_eq!(
+            stamped.schema().field(1),
+            &Field::new(
+                "insert_time",
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Second, None),
+                false
+            )
+        );
+        let insert_time = stamped
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::TimestampSecondArray>()
+            .unwrap();
+        assert_eq!(insert_time.values(), &[1_700_000_000; 3]);
+        assert_eq!(stamped.column(0), batch.column(0));
+    }
+
+    fn test_sink_exec(
+        url: &str,
+        version_column_name: Option<&str>,
+        insert_time_column: Option<&str>,
+    ) -> ClickHouseSinkExec {
+        ClickHouseSinkExec {
+            client: create_test_client(url),
+            table_name: "test_output".to_string(),
+            num_records_before_stop: None,
+            reference_name: "sink".to_string(),
+            schema: Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("is_deleted", DataType::UInt8, false),
+            ])),
+            primary_keys: Arc::new(vec!["id".to_string()]),
+            metric_metadata_id: "app::sink".to_string(),
+            append_only_mode: true,
+            version_column_name: version_column_name.map(str::to_string),
+            insert_time_column: insert_time_column.map(str::to_string),
+            schema_override: None,
+            table_created: tokio::sync::OnceCell::new(),
+            records_processed: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_table_columns_reads_type_and_default_kind() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/")
+            .match_query(mockito::Matcher::Any)
+            .with_body("id\tInt64\t\ninsert_time\tDateTime\tDEFAULT\n")
+            .create_async()
+            .await;
+
+        let columns = create_test_client(&server.url())
+            .fetch_table_columns("test_output")
+            .await
+            .unwrap();
+
+        let column = |name: &str, column_type: &str, default_kind: &str| TableColumn {
+            name: name.to_string(),
+            column_type: column_type.to_string(),
+            default_kind: default_kind.to_string(),
+        };
+        assert_eq!(
+            columns,
+            vec![
+                column("id", "Int64", ""),
+                column("insert_time", "DateTime", "DEFAULT")
+            ]
+        );
+    }
+
+    /// One `prepare_table` run against a server whose `system.columns` read
+    /// (GET) answers `listing` and whose CREATE (POST) succeeds. Returns the
+    /// result and whether the sink sent `creates` CREATE statements and,
+    /// when `lookups` is given, that number of column reads.
+    async fn prepare_table_with(
+        version_column_name: Option<&str>,
+        insert_time_column: Option<&str>,
+        listing: std::result::Result<&str, usize>,
+        lookups: Option<usize>,
+        creates: usize,
+    ) -> (Result<()>, bool) {
+        let mut server = mockito::Server::new_async().await;
+        let (status, body) = match listing {
+            Ok(body) => (200, body),
+            Err(status) => (status, "Code: 241. DB::Exception: Memory limit exceeded"),
+        };
+        let lookup = server
+            .mock("GET", "/")
+            .match_query(mockito::Matcher::Any)
+            .with_status(status)
+            .with_body(body);
+        let lookup = match lookups {
+            Some(lookups) => lookup.expect(lookups),
+            None => lookup.expect_at_least(0),
+        }
+        .create_async()
+        .await;
+        let create = server
+            .mock("POST", "/")
+            .match_query(mockito::Matcher::Any)
+            .expect(creates)
+            .create_async()
+            .await;
+
+        let result = test_sink_exec(&server.url(), version_column_name, insert_time_column)
+            .prepare_table("sink")
+            .await;
+        (
+            result,
+            lookup.matched_async().await && create.matched_async().await,
+        )
+    }
+
+    #[test]
+    fn test_new_sink_refuses_an_insert_time_column_it_cannot_own() {
+        let new_sink = |column: &str,
+                        version_column: Option<&str>,
+                        append_only_mode: Option<bool>,
+                        overridden: Option<&str>,
+                        directive: Option<&str>| {
+            let config = ClickHouseConfig {
+                url: "http://localhost:8123".to_string(),
+                database: "test_db".to_string(),
+                user: "default".to_string(),
+                password: "".to_string(),
+                compression: ClickHouseCompression::None,
+                compression_level: GzipCompressionLevel::default(),
+                columns: directive.map(|name| {
+                    vec![streamling_config::ColumnDirective {
+                        name: name.to_string(),
+                        coerce_to: None,
+                    }]
+                }),
+            };
+            ClickHouseTableProvider::new_sink(
+                "app::sink".to_string(),
+                "test_output",
+                config,
+                None,
+                "id".to_string(),
+                append_only_mode,
+                None,
+                version_column.map(str::to_string),
+                Some(column.to_string()),
+                overridden.map(|name| {
+                    std::collections::HashMap::from([(name.to_string(), "String".to_string())])
+                }),
+                None,
+                None,
+                false,
+                "sink".to_string(),
+                None,
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        };
+
+        assert_eq!(
+            new_sink("insert_time", None, None, Some("id"), None),
+            Ok(())
+        );
+        for (result, expected) in [
+            (new_sink(" ", None, None, None, None), "must name a column"),
+            (
+                new_sink("insert_time", Some("v"), None, None, None),
+                "cannot be set with version_column_name",
+            ),
+            (
+                new_sink("insert_time", None, Some(false), None, None),
+                "needs append_only_mode",
+            ),
+            (
+                new_sink("insert_time", None, None, Some("insert_time"), None),
+                "names a column with a schema_override or a column directive",
+            ),
+            (
+                new_sink("insert_time", None, None, None, Some("insert_time")),
+                "names a column with a schema_override or a column directive",
+            ),
+        ] {
+            let error = result.expect_err("the config must be refused");
+            assert!(
+                error.contains(&format!("insert_time_column {expected}")),
+                "{error}"
+            );
+        }
+    }
+
+    /// A sink without `insert_time_column`, whose version column is in the
+    /// input or defaulted, starts as before: one CREATE, no column lookup,
+    /// whatever `system.columns` would answer.
+    #[tokio::test]
+    async fn test_prepare_table_of_a_plain_sink_never_reads_the_columns() {
+        let (result, as_expected) = prepare_table_with(None, None, Err(500), Some(0), 1).await;
+        result.expect("a failing column listing must not stop a plain sink");
+        assert!(as_expected, "one CREATE and no column read");
+    }
+
+    #[tokio::test]
+    async fn test_prepare_table_with_insert_time_column_is_strict() {
+        const OK: &str = "id\tInt64\t\ninsert_time\tDateTime64(3)\tDEFAULT\n";
+        let stamped = Some("insert_time");
+        let (result, as_expected) = prepare_table_with(None, stamped, Ok(OK), Some(1), 1).await;
+        result.expect("a writable column of any type and default is accepted");
+        assert!(as_expected, "one CREATE, then one column read");
+
+        for (listing, expected) in [
+            (Err(500), "failed to read the columns of table"),
+            (Ok(""), "lists no columns after its CREATE"),
+            (Ok("id\tInt64\t\n"), "has no column 'insert_time'"),
+            (
+                Ok("insert_time\tDateTime\tMATERIALIZED\n"),
+                "is MATERIALIZED and cannot be written",
+            ),
+            (
+                Ok("insert_time\tDateTime\tALIAS\n"),
+                "is ALIAS and cannot be written",
+            ),
+        ] {
+            let (result, _) = prepare_table_with(None, stamped, listing, None, 1).await;
+            let error = result.expect_err("the start must fail").to_string();
+            assert!(error.contains(expected), "{listing:?}: {error}");
+        }
+    }
+
+    /// A version column that the input lacks must be a column that the table
+    /// computes. Anything else is the config error it was before.
+    #[tokio::test]
+    async fn test_prepare_table_with_a_version_column_absent_from_the_input() {
+        let version = Some("insert_timestamp");
+        const FILLED: &str = "insert_timestamp\tDateTime\tDEFAULT\n";
+        let (result, as_expected) = prepare_table_with(version, None, Ok(FILLED), Some(1), 0).await;
+        result.expect("the table fills the column");
+        assert!(as_expected, "one column read and no CREATE");
+
+        for (listing, expected) in [
+            (Err(500), "failed to read the columns of table"),
+            (Ok(""), "was not found in the input schema"),
+            (Ok("id\tInt64\t\n"), "was not found in the input schema"),
+            (
+                Ok("insert_timestamp\tDateTime\t\n"),
+                "was not found in the input schema",
+            ),
+        ] {
+            let (result, _) = prepare_table_with(version, None, listing, None, 0).await;
+            let error = result.expect_err("the start must fail").to_string();
+            assert!(error.contains(expected), "{listing:?}: {error}");
+        }
     }
 
     #[test]
