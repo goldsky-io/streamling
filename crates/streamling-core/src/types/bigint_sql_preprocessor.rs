@@ -7,6 +7,7 @@
 //! It is also used in the sql_parse module to pre-process SQL before creating a logical plan.
 
 use crate::error::{Result, ResultExt};
+use crate::sql_parse::table_name;
 use crate::streamling_user_err;
 use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::sqlparser::ast::{
@@ -56,8 +57,7 @@ fn extract_from_setexpr(
             }
             match &table_with_joins.relation {
                 TableFactor::Table { name, .. } => {
-                    let table_name = name.to_string();
-                    tables.push(table_name);
+                    tables.push(table_name(name));
                     Ok(())
                 }
                 TableFactor::Derived { subquery, .. } => {
@@ -100,7 +100,7 @@ fn extract_from_setexpr_with_ctes(
             }
             match &table_with_joins.relation {
                 TableFactor::Table { name, .. } => {
-                    let name_str = name.to_string();
+                    let name_str = table_name(name);
                     if let Some(base) = cte_base_table_by_name.get(&name_str) {
                         tables.push(base.clone());
                     } else {
@@ -159,13 +159,13 @@ fn extract_table_references_from_stmt(
                         cte_tables.into_iter().collect();
                     if unique_cte_tables.len() == 1 {
                         let base = unique_cte_tables.into_iter().next().unwrap();
-                        let cte_name = cte.alias.name.to_string();
+                        let cte_name = cte.alias.name.value.clone();
                         cte_base_table_by_name.insert(cte_name, base);
                     } else if unique_cte_tables.len() > 1 {
                         // For UNION ALL with multiple tables, use the first table as the base
                         // This is a limitation but allows the preprocessor to work
                         let base = unique_cte_tables.into_iter().next().unwrap();
-                        let cte_name = cte.alias.name.to_string();
+                        let cte_name = cte.alias.name.value.clone();
                         cte_base_table_by_name.insert(cte_name, base);
                     }
                     // If no tables found, skip this CTE
@@ -1107,7 +1107,7 @@ impl Visitor for TableAliases<'_> {
             ..
         } = table_factor
         {
-            let full = name.to_string();
+            let full = table_name(name);
             let columns = self
                 .by_qualifier
                 .get(&full)
@@ -1719,6 +1719,34 @@ mod tests {
         let schema = Arc::new(Schema::new(schema_fields));
         let table = MemTable::try_new(schema.clone(), vec![vec![]]).unwrap();
         ctx.register_table(table_name, Arc::new(table)).unwrap();
+    }
+
+    /// A quoted table name in a later UNION branch resolves as the bare name
+    /// does, so the decimal_arb columns of that table get the same rewrite.
+    /// When the lookup kept the quotes, the first table failed the statement
+    /// and a later one was skipped: its casts stayed casts of the raw bytes.
+    #[tokio::test]
+    async fn test_quoted_table_in_a_later_union_branch_is_rewritten_as_the_bare_name() {
+        let ctx = setup_session_context();
+        register_decimal_arb_table(&ctx, "a", vec![("amount", None)]);
+        register_decimal_arb_table(&ctx, "b", vec![("fee", None)]);
+
+        let sql = |b: &str| {
+            format!(
+                "SELECT CAST(amount AS VARCHAR) AS v FROM a \
+                 UNION ALL SELECT CAST(fee AS VARCHAR) AS v FROM {b}"
+            )
+        };
+        let bare = preprocess_bigint_binary_ops_with_schema(&ctx, &sql("b"))
+            .await
+            .unwrap();
+        assert!(bare.contains("decimal_arb_to_string(fee)"), "{bare}");
+        for quoted in ["\"b\"", "`b`"] {
+            let rewritten = preprocess_bigint_binary_ops_with_schema(&ctx, &sql(quoted))
+                .await
+                .unwrap();
+            assert_eq!(rewritten.replace(quoted, "b"), bare, "FROM {quoted}");
+        }
     }
 
     // ---------------- Exact numeric literals next to decimal_arb ----------------
