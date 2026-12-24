@@ -2436,6 +2436,7 @@ impl Streamling {
                         headers,
                         one_row_per_request,
                         payload_version,
+                        webhook.payload_format,
                         skip_on_error,
                         webhook.compact_decimals,
                         source_schema.clone(),

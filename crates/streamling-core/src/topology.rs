@@ -672,6 +672,20 @@ impl Transform {
     }
 }
 
+/// A request body form other than the Turbo default.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PayloadFormat {
+    /// The body a Mirror webhook sink sent. Rows have no `_gs_op` field,
+    /// decimals are JSON numbers, binary is base64, and timestamps, times and
+    /// floats that are not numbers have Mirror's text. Each write stream sends
+    /// one request at a time, so the changes of a key arrive in order. With
+    /// `payload_version: 1` the envelope `op` is `INSERT`, `UPDATE_AFTER` or
+    /// `DELETE`, and `metadata.key` is the base64 MD5 of the `op` and the
+    /// `data` JSON.
+    Mirror,
+}
+
 #[derive(Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct WebhookSink {
@@ -681,6 +695,9 @@ pub struct WebhookSink {
     pub secret_name: Option<String>,
     pub one_row_per_request: Option<bool>,
     pub payload_version: Option<u32>,
+    /// Set to `mirror` for a pipeline migrated from Mirror, so its receiver
+    /// parses the same JSON as before. Defaults to the Turbo body.
+    pub payload_format: Option<PayloadFormat>,
     pub skip_on_error: Option<bool>,
     /// Write decimal values in their shortest form: no fractional trailing
     /// zeros (`5.000` → `5`, `1.500` → `1.5`). Matches Mirror sinks for
@@ -2205,6 +2222,27 @@ sinks:
         } else {
             panic!("Expected webhook sink");
         }
+    }
+
+    #[test]
+    fn test_webhook_sink_payload_format_parsed() {
+        let format_of = |option: &str| -> crate::error::Result<Option<PayloadFormat>> {
+            let yaml = format!(
+                "sources: {{}}\ntransforms: {{}}\nsinks:\n  my_webhook:\n    type: webhook\n    \
+                 from: some_source\n    url: https://example.com/hook\n{option}"
+            );
+            let topology = PipelineTopology::load_from_string(&yaml)?;
+            match topology.sinks.get("my_webhook") {
+                Some(Sink::webhook(webhook)) => Ok(webhook.payload_format),
+                _ => panic!("Expected webhook sink"),
+            }
+        };
+        assert_eq!(format_of("").unwrap(), None);
+        assert_eq!(
+            format_of("    payload_format: mirror\n").unwrap(),
+            Some(PayloadFormat::Mirror)
+        );
+        assert!(format_of("    payload_format: flink\n").is_err());
     }
 
     #[test]

@@ -807,6 +807,33 @@ mod tests {
             sm
         }
 
+        /// A SQL transform keeps no state, so it never has an old row to
+        /// retract. Pipelines migrated from Mirror rely on this refusal: there
+        /// a stateful query sends the old row before each new one.
+        #[tokio::test]
+        async fn stateful_sql_is_refused() {
+            for sql in [
+                "SELECT COUNT(*) AS n FROM src",
+                "SELECT COUNT(DISTINCT amount) AS n, MIN(amount) AS low FROM src",
+                "SELECT id, SUM(amount) AS total FROM src GROUP BY id",
+                "SELECT DISTINCT amount FROM src",
+                "SELECT a.id FROM src a JOIN no_op b ON a.id = b.id",
+                "SELECT id FROM src ORDER BY amount LIMIT 3",
+                "SELECT id, ROW_NUMBER() OVER (PARTITION BY id ORDER BY amount) AS rn FROM src",
+            ] {
+                let error = session()
+                    .create_supported_logical_plan(sql.to_string())
+                    .await
+                    .expect_err(sql)
+                    .to_string();
+                // A join is refused earlier, by the table reference scan.
+                assert!(
+                    error.contains("unsupported plan") || error.contains("not supported"),
+                    "{sql}: {error}"
+                );
+            }
+        }
+
         async fn columns(sql: &str, preserve_identifier_case: bool) -> Result<Vec<String>> {
             let (plan, _) = session()
                 .create_supported_logical_plan_with_identifier_case(

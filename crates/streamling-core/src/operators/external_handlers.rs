@@ -6,6 +6,8 @@ use crate::retry::retry_if_retriable_until_cancelled;
 use crate::utils::batch::enrich_batch_with_metadata;
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::common::DFSchemaRef;
 use datafusion::error::Result;
@@ -22,6 +24,7 @@ use datafusion::physical_plan::{
 };
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use futures::StreamExt;
+use md5::{Digest, Md5};
 use reqwest::header::HeaderMap;
 use serde_derive::Serialize;
 use serde_json::value::RawValue;
@@ -342,13 +345,15 @@ static DEFAULT_ONE_ROW_PER_REQUEST: bool = false;
 static DEFAULT_PAYLOAD_VERSION: u32 = 0;
 
 #[derive(Serialize, Debug)]
-struct PayloadEnvelopeMetadata {
-    op: String,
+struct PayloadEnvelopeMetadata<'a> {
+    op: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
 }
 
 #[derive(Serialize, Debug)]
 struct PayloadEnvelope<'a> {
-    metadata: PayloadEnvelopeMetadata,
+    metadata: PayloadEnvelopeMetadata<'a>,
     data: &'a RawValue, // using RawValue since data is already serialized using FromArrowToJsonConverter
 }
 
@@ -360,6 +365,7 @@ pub struct ExternalHandlerClient {
     headers: HashMap<String, String>,
     one_row_per_request: bool,
     payload_version: u32,
+    mirror_payload: bool,
     trigger_max_count: u32,
     operator_timeout_sec: u32,
     skip_on_error: bool,
@@ -430,6 +436,14 @@ impl ExternalHandlerClient {
     /// `compact_decimals` option).
     pub fn with_compact_decimals(mut self, compact: bool) -> Self {
         self.from_json_converter = self.from_json_converter.with_compact_decimals(compact);
+        self
+    }
+
+    /// Send the request body a Mirror webhook sink sent (the webhook sink's
+    /// `payload_format: mirror` option).
+    pub fn with_mirror_payload(mut self) -> Self {
+        self.from_json_converter = FromArrowToJsonConverter::mirror();
+        self.mirror_payload = true;
         self
     }
 
@@ -506,6 +520,7 @@ impl ExternalHandlerClient {
             headers,
             one_row_per_request,
             payload_version,
+            mirror_payload: false,
             trigger_max_count,
             operator_timeout_sec,
             skip_on_error,
@@ -713,16 +728,23 @@ impl ExternalHandlerClient {
         }
     }
 
-    fn apply_envelope(&self, data: String, op: Option<String>) -> String {
+    fn apply_envelope(&self, data: String, row_kind: RowKind) -> String {
         match self.payload_version {
             0 => data, // no envelope
             1 => {
+                let (op, key) = if self.mirror_payload {
+                    let op = row_kind.to_mirror_op();
+                    // Mirror hashed Flink's text of the row. This key keeps
+                    // what a receiver relies on: equal rows get equal keys.
+                    let digest = Md5::new().chain_update(op).chain_update(&data).finalize();
+                    (op, Some(BASE64.encode(digest)))
+                } else {
+                    (row_kind.as_str(), None)
+                };
                 // This shouldn't perform any parsing
                 let raw_data = serde_json::from_str(data.as_str()).unwrap();
                 let envelope = PayloadEnvelope {
-                    metadata: PayloadEnvelopeMetadata {
-                        op: op.expect("Operation must be defined for this payload version"),
-                    },
+                    metadata: PayloadEnvelopeMetadata { op, key },
                     data: raw_data,
                 };
                 serde_json::to_string(&envelope).expect("Failed to serialize payload envelope")
@@ -758,7 +780,7 @@ impl ExternalHandlerClient {
 
                 let json_row = String::from_utf8(row)
                     .map_err(|e| StreamlingError::new(format!("invalid UTF-8 in row: {}", e)))?;
-                let json_row: String = self.apply_envelope(json_row, Some(row_kind.to_str()));
+                let json_row: String = self.apply_envelope(json_row, *row_kind);
 
                 match self
                     .send_with_retry(json_row, &format!("HTTP handler POST {}", self.url))
@@ -800,12 +822,9 @@ impl ExternalHandlerClient {
                         let row_kind_index = i * self.trigger_max_count as usize + j;
                         self.apply_envelope(
                             row,
-                            Some(
-                                row_kinds
-                                    .get(row_kind_index)
-                                    .expect("row_kind index out of bounds")
-                                    .to_str(),
-                            ),
+                            *row_kinds
+                                .get(row_kind_index)
+                                .expect("row_kind index out of bounds"),
                         )
                     })
                     .collect::<Vec<String>>();
@@ -1045,13 +1064,19 @@ mod tests {
         #[derive(Clone)]
         pub struct HttpAppState {
             request_counter: Arc<Mutex<u64>>,
+            bodies: Arc<Mutex<Vec<String>>>,
         }
 
         impl HttpAppState {
             fn new() -> Self {
                 HttpAppState {
                     request_counter: Arc::new(Mutex::new(0)),
+                    bodies: Arc::new(Mutex::new(Vec::new())),
                 }
+            }
+
+            pub fn bodies(&self) -> Vec<String> {
+                self.bodies.lock().unwrap().clone()
             }
 
             pub fn inc_requests(&self) {
@@ -1109,6 +1134,7 @@ mod tests {
                 )
                 .route("/handler_slow_batch", post(http_handler_slow_batch))
                 .route("/redirect", post(http_handler_redirect))
+                .route("/capture", post(http_handler_capture))
                 .with_state(state.clone());
 
             let port = find_available_port().unwrap();
@@ -1124,6 +1150,10 @@ mod tests {
             });
 
             (HttpServerAddress(address), state)
+        }
+
+        async fn http_handler_capture(State(state): State<HttpAppState>, body: String) {
+            state.bodies.lock().unwrap().push(body);
         }
 
         /// Returns 503 for the first 2 requests, then 200 on the third.
@@ -1270,6 +1300,252 @@ mod tests {
     }
 
     use test_helpers::*;
+
+    /// The bodies a webhook sink sends for an insert, an update, a delete and
+    /// a repeat of the first insert.
+    async fn captured_bodies(
+        one_row_per_request: bool,
+        payload_version: u32,
+        mirror: bool,
+    ) -> Vec<String> {
+        let (http_server_address, http_server_state) = start_http_server().await;
+        let client = ExternalHandlerClient::new(
+            SlimTestMessage::schema(),
+            format!("http://{}/capture", http_server_address.0),
+            None,
+            Some(one_row_per_request),
+            Some(payload_version),
+            DEFAULT_TRIGGER_MAX_COUNT,
+            DEFAULT_OPERATOR_TIMEOUT_SEC,
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let client = if mirror {
+            client.with_mirror_payload()
+        } else {
+            client
+        };
+        let batch = RecordBatch::try_new(
+            SlimTestMessage::schema(),
+            vec![
+                Arc::new(StringArray::from(vec!["1", "2", "3", "1"])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["alpha", "beta", "gamma", "alpha"])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["i", "u", "d", "i"])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        client.execute(batch).await.unwrap();
+        http_server_state.bodies()
+    }
+
+    #[tokio::test]
+    async fn mirror_payload_single_row_without_envelope() {
+        assert_eq!(
+            captured_bodies(true, 0, true).await,
+            vec![
+                r#"{"id":"1","data":"alpha"}"#,
+                r#"{"id":"2","data":"beta"}"#,
+                r#"{"id":"3","data":"gamma"}"#,
+                r#"{"id":"1","data":"alpha"}"#,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mirror_payload_single_row_with_envelope() {
+        let bodies: Vec<serde_json::Value> = captured_bodies(true, 1, true)
+            .await
+            .iter()
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect();
+
+        let ops: Vec<&str> = bodies
+            .iter()
+            .map(|body| body["metadata"]["op"].as_str().unwrap())
+            .collect();
+        assert_eq!(ops, vec!["INSERT", "UPDATE_AFTER", "DELETE", "INSERT"]);
+
+        // Base64 of an MD5 digest, as in Mirror.
+        let keys: Vec<&str> = bodies
+            .iter()
+            .map(|body| body["metadata"]["key"].as_str().unwrap())
+            .collect();
+        // `printf '%s' 'INSERT{"id":"1","data":"alpha"}' | openssl md5 -binary | base64`
+        assert_eq!(keys[0], "vYuEBgXGB+MMecRMn+xf/w==");
+        assert_eq!(keys[1], "Ssv699T5nu8u6ySC4pQ8yw==");
+        assert_eq!(keys[0], keys[3], "equal rows have equal keys");
+        assert_ne!(keys[0], keys[1]);
+        assert_ne!(keys[1], keys[2]);
+
+        assert_eq!(
+            bodies[1],
+            serde_json::json!({
+                "metadata": {"op": "UPDATE_AFTER", "key": keys[1]},
+                "data": {"id": "2", "data": "beta"},
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn mirror_payload_key_covers_the_op() {
+        let key = |row_kind| {
+            let client = ExternalHandlerClient::new(
+                SlimTestMessage::schema(),
+                "http://localhost/unused".to_string(),
+                None,
+                Some(true),
+                Some(1),
+                DEFAULT_TRIGGER_MAX_COUNT,
+                DEFAULT_OPERATOR_TIMEOUT_SEC,
+                None,
+                false,
+                false,
+                None,
+                None,
+            )
+            .unwrap()
+            .with_mirror_payload();
+            let body = client.apply_envelope(r#"{"id":"1"}"#.to_string(), row_kind);
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            body["metadata"]["key"].as_str().unwrap().to_string()
+        };
+        assert_ne!(key(RowKind::Insert), key(RowKind::Delete));
+    }
+
+    #[tokio::test]
+    async fn mirror_payload_batch_rows_have_no_op_field() {
+        let bodies = captured_bodies(false, 0, true).await;
+        assert_eq!(bodies.len(), 1);
+        let rows: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(
+            rows,
+            serde_json::json!([
+                {"id": "1", "data": "alpha"},
+                {"id": "2", "data": "beta"},
+                {"id": "3", "data": "gamma"},
+                {"id": "1", "data": "alpha"},
+            ])
+        );
+
+        let bodies = captured_bodies(false, 1, true).await;
+        let rows: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(rows[2]["metadata"]["op"], "DELETE");
+        assert_eq!(
+            rows[2]["data"],
+            serde_json::json!({"id": "3", "data": "gamma"})
+        );
+    }
+
+    /// The envelope carries the Mirror row form of typed columns.
+    #[tokio::test]
+    async fn mirror_payload_envelope_keeps_typed_values() {
+        use arrow_schema::{Fields, TimeUnit};
+        use datafusion::arrow::array::{
+            Decimal128Array, Float64Array, MapArray, StructArray, Time32MillisecondArray,
+        };
+        use datafusion::arrow::buffer::OffsetBuffer;
+
+        let entries = Fields::from(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", DataType::Float64, true),
+        ]);
+        let entry = StructArray::new(
+            entries.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["k"])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![f64::INFINITY])) as ArrayRef,
+            ],
+            None,
+        );
+        let entry_field = Arc::new(Field::new("entries", DataType::Struct(entries), false));
+        let rates = MapArray::new(
+            entry_field.clone(),
+            OffsetBuffer::new(vec![0, 1].into()),
+            entry,
+            None,
+            false,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("at", DataType::Time32(TimeUnit::Millisecond), true),
+            Field::new("ratio", DataType::Float64, true),
+            Field::new("price", DataType::Decimal128(10, 2), true),
+            Field::new("rates", DataType::Map(entry_field, false), true),
+            Field::new("_gs_op", DataType::Utf8, false),
+        ]));
+        let price = Decimal128Array::from(vec![150])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Time32MillisecondArray::from(vec![11_045_120])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![f64::NAN])) as ArrayRef,
+                Arc::new(price) as ArrayRef,
+                Arc::new(rates) as ArrayRef,
+                Arc::new(StringArray::from(vec!["d"])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let (http_server_address, http_server_state) = start_http_server().await;
+        let client = ExternalHandlerClient::new(
+            schema,
+            format!("http://{}/capture", http_server_address.0),
+            None,
+            Some(true),
+            Some(1),
+            DEFAULT_TRIGGER_MAX_COUNT,
+            DEFAULT_OPERATOR_TIMEOUT_SEC,
+            None,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+        .with_mirror_payload();
+        client.execute(batch).await.unwrap();
+
+        // Each value is the Mirror serializer's output for TIME 03:04:05.120,
+        // DOUBLE NaN, DECIMAL(10, 2) 1.50 and MAP {k: Infinity}. The key is
+        // `printf '%s' 'DELETE<data>' | openssl md5 -binary | base64`.
+        assert_eq!(
+            http_server_state.bodies(),
+            vec![concat!(
+                r#"{"metadata":{"op":"DELETE","key":"dgGYVfQIwCKPTwj11AF8Gw=="},"#,
+                r#""data":{"at":"03:04:05.12","ratio":"NaN","price":1.5,"rates":{"k":"Infinity"}}}"#
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn default_payload_is_unchanged() {
+        assert_eq!(
+            captured_bodies(true, 0, false).await[1],
+            r#"{"id":"2","data":"beta","_gs_op":"u"}"#
+        );
+        assert_eq!(
+            captured_bodies(true, 1, false).await[1],
+            r#"{"metadata":{"op":"u"},"data":{"id":"2","data":"beta","_gs_op":"u"}}"#
+        );
+        assert_eq!(
+            captured_bodies(false, 1, false).await[0],
+            concat!(
+                r#"[{"metadata":{"op":"i"},"data":{"id":"1","data":"alpha","_gs_op":"i"}},"#,
+                "\n",
+                r#"{"metadata":{"op":"u"},"data":{"id":"2","data":"beta","_gs_op":"u"}},"#,
+                "\n",
+                r#"{"metadata":{"op":"d"},"data":{"id":"3","data":"gamma","_gs_op":"d"}},"#,
+                "\n",
+                r#"{"metadata":{"op":"i"},"data":{"id":"1","data":"alpha","_gs_op":"i"}}]"#,
+                "\n",
+            )
+        );
+    }
 
     #[tokio::test]
     async fn test_external_handlers_single_row_envelope_zero() {

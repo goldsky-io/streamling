@@ -436,3 +436,109 @@ sinks:
         );
     }
 }
+
+// ============================================================================
+// Scenario 5: Mirror payload format
+// ============================================================================
+
+/// `payload_format: mirror` sends the body a Mirror webhook sink sent: the
+/// Flink row kind and a key in the envelope, no `_gs_op` in the row, a
+/// timestamp in Flink's text and binary as base64.
+#[tokio::test]
+async fn webhook_sink_mirror_payload_format() {
+    init_tracing();
+
+    let ctx = TestContext::new()
+        .await
+        .expect("Failed to create test context");
+
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+
+    let webhook = WebhookResource::new()
+        .await
+        .expect("Failed to start webhook server");
+
+    let records: Vec<TestRecord> = (1..=3)
+        .map(|i| TestRecord {
+            id: i,
+            value: format!("value_{}", i),
+            timestamp: 1000 + i,
+        })
+        .collect();
+    ctx.kafka
+        .produce_avro_records(&records)
+        .await
+        .expect("Failed to produce records");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms:
+  typed:
+    type: sql
+    primary_key: id
+    sql: >
+      SELECT id, value,
+        to_timestamp_seconds("timestamp") AS seen_at,
+        arrow_cast(value, 'Binary') AS raw
+      FROM kafka_source
+
+sinks:
+  webhook_sink:
+    type: webhook
+    from: typed
+    url: {webhook_url}
+    one_row_per_request: true
+    payload_version: 1
+    payload_format: mirror
+"#,
+        topic = ctx.kafka_topic,
+        webhook_url = webhook.webhook_url(),
+    );
+
+    let status = ctx
+        .run_pipeline(&pipeline, records.len() as u64)
+        .await
+        .expect("Streamling execution failed");
+    assert!(status.success(), "Streamling should exit successfully");
+    assert!(
+        webhook
+            .wait_for_requests(records.len(), std::time::Duration::from_secs(10))
+            .await,
+        "Expected {} webhook requests, got {}",
+        records.len(),
+        webhook.request_count()
+    );
+
+    let mut bodies = webhook.get_request_bodies_as_json();
+    bodies.sort_by_key(|body| body["data"]["id"].as_i64());
+    let keys: Vec<String> = bodies
+        .iter()
+        .map(|body| body["metadata"]["key"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        bodies[0],
+        serde_json::json!({
+            "metadata": {"op": "INSERT", "key": keys[0]},
+            "data": {
+                "id": 1,
+                "value": "value_1",
+                "seen_at": "1970-01-01T00:16:41",
+                // base64 of "value_1"
+                "raw": "dmFsdWVfMQ==",
+            },
+        })
+    );
+    // `printf '%s' 'INSERT{"id":1,"value":"value_1","seen_at":"1970-01-01T00:16:41","raw":"dmFsdWVfMQ=="}' | openssl md5 -binary | base64`
+    assert_eq!(keys[0], "K0WoAF78Jg8zvbNagj+s7Q==");
+    assert_ne!(keys[0], keys[1], "different rows have different keys");
+}
