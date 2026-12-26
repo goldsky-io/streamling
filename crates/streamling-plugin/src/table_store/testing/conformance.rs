@@ -2,8 +2,12 @@
 //! multi-threaded Tokio runtime; a failed check panics.
 
 use crate::api::table::{Mark, NamespaceSpec, TableBackend};
-use arrow::array::{Array, AsArray, Int64Array, RecordBatch, StringArray};
-use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
+use arrow::array::{
+    Array, ArrayRef, AsArray, Float32Array, Float64Array, Int64Array, ListArray, RecordBatch,
+    StringArray, StructArray,
+};
+use arrow::buffer::OffsetBuffer;
+use arrow::datatypes::{DataType, Field, Fields, Int64Type, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::common::ScalarValue;
 use std::collections::BTreeSet;
@@ -38,6 +42,7 @@ pub async fn run(factory: &dyn BackendFactory) {
     meta_round_trips(factory).await;
     unversioned_namespaces_keep_no_journal(factory).await;
     a_paged_scan_visits_every_row_once(factory).await;
+    floats_keep_their_bits(factory).await;
 }
 
 fn schema() -> SchemaRef {
@@ -507,4 +512,88 @@ async fn a_paged_scan_visits_every_row_once(factory: &dyn BackendFactory) {
         (0..=ROWS).filter(|id| ![4, 5].contains(id)).collect(),
         "every live row"
     );
+}
+
+/// NaNs, infinities and the signs of zeros, in keys, columns and lists.
+async fn floats_keep_their_bits(factory: &dyn BackendFactory) {
+    let backend = factory.create("conformance_floats").await;
+    backend.open().await.expect("open");
+    let values = [
+        None,
+        Some(f64::NAN),
+        Some(-f64::NAN),
+        Some(f64::from_bits(f64::NAN.to_bits() | 1)),
+        Some(f64::INFINITY),
+        Some(f64::NEG_INFINITY),
+        Some(0.0),
+        Some(-0.0),
+        Some(0.1),
+        Some(f64::from_bits(1)),
+        Some(f64::MAX),
+    ];
+    let floats: ArrayRef = Arc::new(Float64Array::from(values.to_vec()));
+    let item = Fields::from(vec![Field::new("x", DataType::Float32, true)]);
+    let items = StructArray::new(
+        item.clone(),
+        vec![Arc::new(Float32Array::from_iter(
+            values.iter().map(|value| value.map(|value| value as f32)),
+        ))],
+        None,
+    );
+    let items: ArrayRef = Arc::new(ListArray::new(
+        Arc::new(Field::new("item", DataType::Struct(item), true)),
+        OffsetBuffer::from_lengths(vec![1; values.len()]),
+        Arc::new(items),
+        None,
+    ));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(ID, DataType::Float64, true),
+        Field::new("value", DataType::Float64, true),
+        Field::new("items", items.data_type().clone(), true),
+    ]));
+    backend
+        .create_namespace(&NamespaceSpec {
+            name: NAMESPACE.to_string(),
+            schema: Arc::clone(&schema),
+            key: vec![ID.to_string()],
+            versioned: false,
+            range_column: None,
+        })
+        .await
+        .expect("create the namespace");
+    let rows =
+        RecordBatch::try_new(schema, vec![Arc::clone(&floats), floats, items]).expect("valid rows");
+    let keys = rows.project(&[0]).expect("the key column");
+    let mut transaction = backend.begin().await.expect("begin");
+    transaction
+        .write(NAMESPACE, &rows, &keys.slice(0, 0))
+        .await
+        .expect("write");
+    transaction.commit().await.expect("commit");
+    let found = backend
+        .lookup(NAMESPACE, &keys, &[0, 1, 2], None)
+        .await
+        .expect("lookup");
+    // Arrays compare floats by their bits.
+    assert_eq!(found.rows.columns(), rows.columns());
+
+    let nan = 1;
+    let mut transaction = backend.begin().await.expect("begin");
+    transaction
+        .write(NAMESPACE, &rows.slice(0, 0), &keys.slice(nan, 1))
+        .await
+        .expect("delete the NaN key");
+    transaction.commit().await.expect("commit");
+    let found = backend
+        .lookup(NAMESPACE, &keys, &[], None)
+        .await
+        .expect("lookup");
+    for row in 0..values.len() {
+        assert_eq!(
+            found.found.value(row),
+            row != nan,
+            "after deleting the key NaN, key {:?}",
+            values[row]
+        );
+    }
 }

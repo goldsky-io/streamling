@@ -135,7 +135,7 @@ impl Namespace {
             cold.rows.iter().map(|(_, row)| row.as_slice()),
         )?;
         let keys = self.encode_keys(table, &self.stored_keys(&batch))?;
-        let hashes = hash_keys(self, keys.iter().map(|key| key.data()))?;
+        let hashes = hash_keys(table, self, keys.iter().map(|key| key.data()))?;
         if !cold.rows.iter().map(|(hash, _)| hash).eq(&hashes) {
             streamling_bail!(
                 "table '{}': a cold row of namespace '{}' has another key than it was saved under",
@@ -199,7 +199,7 @@ impl Namespace {
         let storage = Arc::clone(&cache.cold.storage);
         let requests = missing.iter().copied().collect::<Vec<_>>();
         for page in requests.chunks(PAGE_ROWS) {
-            let mut hashes = hash_keys(self, page.iter().copied())?;
+            let mut hashes = hash_keys(table, self, page.iter().copied())?;
             let cache = self.cache.as_ref().expect("cache enabled");
             hashes.retain(|hash| cache.filter.check(hash.as_slice()));
             if hashes.is_empty() {

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Deref;
 
-const CATALOG_FORMAT: u8 = 1;
+const CATALOG_FORMAT: u8 = 2;
 
 /// The keys changed over an interval, and the namespaces dropped or created
 /// in it.
@@ -248,11 +248,12 @@ impl LockedTable {
             ..
         } = &mut *self.store;
         let uncommitted = uncommitted.as_ref().expect("an evicting table");
-        namespaces.iter_mut().flat_map(|(name, namespace)| {
+        let table = &self.table;
+        namespaces.iter_mut().flat_map(move |(name, namespace)| {
             let mut keys = uncommitted.keys(name).into_iter().flatten().peekable();
             std::iter::from_fn(move || {
                 keys.peek()?;
-                Some(encode_page(namespace, &mut keys).map(|rows| {
+                Some(encode_page(table, namespace, &mut keys).map(|rows| {
                     let cache = namespace.cache.as_mut().expect("an evicting table");
                     // Never undone: a failed commit or a deleted row only adds
                     // false positives.

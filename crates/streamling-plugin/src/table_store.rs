@@ -701,6 +701,9 @@ impl TableBackend for InMemoryBackend {
             return Ok(());
         }
         let mut namespace = Namespace::try_new(&self.table, spec)?;
+        if self.cold.is_some() {
+            page::check_types(&self.table, spec)?;
+        }
         namespace.cache = self.cold.clone().map(RowCache::new);
         store.namespaces.insert(spec.name.clone(), namespace);
         if let Some(uncommitted) = &mut store.uncommitted {

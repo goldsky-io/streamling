@@ -1384,7 +1384,7 @@ How it's maintained:
 - A group exists while it has rows, including rows whose aggregate arguments are `NULL`. Once its last row goes, lookups return `NULL`.
 - Rows with a `NULL` key aren't aggregated.
 - It's updated inside the table's apply, so a lookup has the same guarantees as a lookup on the table, and reads the aggregate at the same moment as a lookup on the table from the same batch: the aggregate equals its SQL over the table's rows at that moment, whichever partitions they came from. Evictions follow the table's GC passes: an expired row counts until a pass evicts it.
-- Retracting floating-point values accumulates rounding error. Integers and decimals, `decimal_arb` included, are exact.
+- Retracting floating-point values accumulates rounding error, and a sum or average that saw a NaN or an infinity stays NaN after that row is gone, until the group is empty. Integers and decimals, `decimal_arb` included, are exact.
 - Only lookups read a `table_agg`. Naming it in `FROM` or `from:` is rejected.
 - It shares its table's backend, so after a restart both resume from the same checkpoint, or on `in_memory` both start empty.
 
@@ -2235,7 +2235,7 @@ A store holds namespaces: keyed sets of rows with a schema. Every apply is one t
 `streamling_plugin::table_store` is an in-memory implementation of this contract to build on:
 
 - `InMemoryBackend` is a complete `TableBackend` that never evicts, with a no-op `prepare`. It is what `in_memory` runs on.
-- `EvictingTable` adds eviction and checkpoints for a durable backend. It tracks which rows changed since the last commit, and drops committed rows from memory, least recently used first, while the tables sharing its `Budget` are over their limit. Changed rows stay in memory until they are committed, so usage can exceed the limit until the next checkpoint. The backend supplies `ColdStorage`: fetch encoded rows by key hash, and page through them. A read of storage that has moved to another epoch fails rather than mixing rows.
+- `EvictingTable` adds eviction and checkpoints for a durable backend. It tracks which rows changed since the last commit, and drops committed rows from memory, least recently used first, while the tables sharing its `Budget` are over their limit. Changed rows stay in memory until they are committed, so usage can exceed the limit until the next checkpoint. The backend supplies `ColdStorage`: fetch encoded rows by key hash, and page through them. A read of storage that has moved to another epoch fails rather than mixing rows. Rows are saved as JSON that reads back bit for bit; a namespace with a type that can't, such as an interval or a map without string keys, is refused when it is created.
 
 In a backend's `prepare`, lock the table with `EvictingTable::lock`, write `changes()`, `dropped_namespaces()` and `catalog()` to storage, then call `mark_staged(epoch)`. After its transaction commits, call `mark_committed(epoch)`. On restart, load the catalog and the key hashes with `restore` and `restore_key`. `Budget::pressure` resolves when evicting needs a checkpoint first, which is what `checkpoint_wanted` should wait for.
 
