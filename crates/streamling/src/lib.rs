@@ -785,6 +785,7 @@ async fn build_source_providers(
                 // Out here because the controller is not shared with the build
                 // tasks; a scope is just an `Arc` handle.
                 let scope = shutdown_controller.scope(format!("hybrid-source:{reference_name}"));
+                let tables = checkpoint_control.tables().cloned();
                 Box::pin(build_source_blocking(ctx, move || {
                     let provider = HybridTableProvider::new_from_topology(
                         name,
@@ -803,6 +804,7 @@ async fn build_source_providers(
                         // One scope for the hybrid driver, forwarder,
                         // watcher, and both inner phases' helper tasks.
                         scope,
+                        tables,
                     )?;
                     Ok(PreparedSource::Hybrid(Box::new(provider)))
                 }))

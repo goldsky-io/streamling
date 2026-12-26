@@ -620,13 +620,6 @@ impl CheckpointControl {
         }
     }
 
-    /// Whether the terminal checkpoint finalized; see
-    /// [`Self::final_epoch_on_completion`].
-    pub async fn await_terminal_finalized_on_completion(&self) -> bool {
-        self.final_epoch_on_completion().await;
-        self.is_terminal_finalized()
-    }
-
     /// Wait for the terminal checkpoint on a source's completion path, and
     /// return the epoch the source saves its position at: the terminal one if
     /// it finalized. If not, the last epoch the pipeline's tables committed,

@@ -36,6 +36,7 @@ use streamling_core::checkpoints::checkpoint_management::{
     enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages, now_ms,
     process_checkpoint_acks,
 };
+use streamling_core::table::checkpoints::TableCheckpoints;
 use streamling_core::utils::batch::enrich_batch_with_metadata;
 
 use bytes::Bytes;
@@ -389,6 +390,7 @@ pub struct ClickHouseTableProvider {
     /// Closes a standalone source with a terminal checkpoint. Left unset inside
     /// the hybrid source, which emits its own.
     checkpoint_control: Option<CheckpointControl>,
+    tables: Option<Arc<TableCheckpoints>>,
 }
 
 #[derive(Clone, Debug)]
@@ -854,6 +856,7 @@ impl ClickHouseTableProvider {
             metric_metadata_id,
             scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
             checkpoint_control: None,
+            tables: None,
         })
     }
 
@@ -866,7 +869,16 @@ impl ClickHouseTableProvider {
     }
 
     pub fn with_checkpoint_control(mut self, control: CheckpointControl) -> Self {
+        self.tables = control.tables().cloned();
         self.checkpoint_control = Some(control);
+        self
+    }
+
+    /// The pipeline's stored tables. The source then sends markers only between
+    /// pages, where its cursor covers exactly the rows it sent, and saves the
+    /// cursor of the last committed epoch when shutdown stops it.
+    pub fn with_tables(mut self, tables: Option<Arc<TableCheckpoints>>) -> Self {
+        self.tables = tables;
         self
     }
 
@@ -961,6 +973,7 @@ impl ClickHouseTableProvider {
             metric_metadata_id,
             scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
             checkpoint_control: None,
+            tables: None,
         })
     }
 
@@ -1737,6 +1750,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
 
         let scope_for_checkpointing = self.provider.scope.clone();
         let checkpoint_control = self.provider.checkpoint_control.clone();
+        let tables = self.provider.tables.clone();
         builder.spawn(async move {
             let checkpointing_task = scope_for_checkpointing.spawn({
                 let reference_name = reference_name.clone();
@@ -1884,6 +1898,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
 
             let mut page_count = 0;
             let mut scan_failed = false;
+            let mut stopped_mid_page = false;
             let mut query_retry_attempts: u32 = 0;
             let mut query_retry_backoff_ms: u64 = 100;
 
@@ -1902,6 +1917,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
             let attach_checkpoints = {
                 let buffer_arc = checkpoint_buffer_for_data.clone();
                 let split = split.clone();
+                let marker_splits = marker_splits.clone();
                 move |batch: RecordBatch| -> RecordBatch {
                     let mut buffer = buffer_arc.lock().expect("checkpoint buffer mutex poisoned");
                     if buffer.is_empty() {
@@ -2202,7 +2218,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                     &tx,
                                     &task_wait,
                                     &shutdown,
-                                    &attach_checkpoints,
+                                    |chunk| if tables.is_some() { chunk } else { attach_checkpoints(chunk) },
                                 )
                                 .await
                                 {
@@ -2225,6 +2241,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                 "[{}] shutdown requested; ending bounded scan mid-page {}",
                                 reference_name, page_count
                             );
+                            stopped_mid_page = true;
                             break;
                         }
 
@@ -2242,6 +2259,17 @@ impl ExecutionPlan for ClickHouseSourceExec {
                         controller.on_complete(total_rows_in_page, page_elapsed, total_page_bytes);
                         if let Ok(mut split_guard) = split.lock() {
                             split_guard.update_args(vec![i128_to_scalar_like(controller.range_start(), &template)]);
+                        }
+                        let messages_buffered = !checkpoint_buffer_for_data
+                            .lock()
+                            .expect("checkpoint buffer mutex poisoned")
+                            .is_empty();
+                        if tables.is_some() && messages_buffered {
+                            let empty = attach_checkpoints(RecordBatch::new_empty(empty_batch_schema.clone()));
+                            if task_wait.send(tx.send(Ok(empty))).await.is_err() {
+                                warn!("ClickHouseSourceExec: receiver dropped after page {}", page_count);
+                                break;
+                            }
                         }
                         if controller.is_done() {
                             info!("[{}] scanned past max_key {} — done", reference_name, max_key);
@@ -2329,7 +2357,9 @@ impl ExecutionPlan for ClickHouseSourceExec {
             // Marker rides the flush below, after all data, covers them. As in the
             // file source, a shutdown-stopped scan closes with one too (its cursor
             // covers only fully emitted pages); a failed scan does not.
-            let terminal = checkpoint_control.filter(|_| !scan_failed).map(|control| {
+            // Rows past the cursor may not enter a table's checkpoint either.
+            let covered = !(stopped_mid_page && tables.is_some());
+            let terminal = checkpoint_control.filter(|_| !scan_failed && covered).map(|control| {
                 let epoch = control.begin_terminal_checkpoint();
                 checkpoint_buffer_for_data
                     .lock()
@@ -2360,15 +2390,27 @@ impl ExecutionPlan for ClickHouseSourceExec {
                 }
             }
 
+            let save_split_of = async |last: u64| {
+                let split = marker_splits.lock().expect("marker splits mutex poisoned").take_for_finalizer(last);
+                if let Some(split) = split
+                    && let Err(e) = state_store.save_split(split).await
+                {
+                    error!("[{}] failed to persist the split of epoch {}: {}", reference_name, last, e);
+                }
+            };
             if let Some((control, epoch, final_split)) = terminal {
                 // A wait on the sinks is neither input, work, nor a send.
-                if !task_wait.untimed(control.await_terminal_finalized_on_completion()).await {
+                let last = task_wait.untimed(control.final_epoch_on_completion()).await;
+                if last.as_ref() != Some(&epoch) {
                     // Persisting would move the cursor past rows no sink confirmed.
                     warn!(
                         "[{}] terminal epoch {} did not finalize (sinks that never acked: {:?}); \
                          SKIPPING the final split persist so the tail is re-read on restart",
                         reference_name, epoch.0, control.pending_terminal_ack_sinks()
                     );
+                    if let Some(last) = last {
+                        save_split_of(last.0).await;
+                    }
                     return Ok(());
                 }
                 if let Err(e) = state_store.save_split(final_split).await {
@@ -2381,6 +2423,10 @@ impl ExecutionPlan for ClickHouseSourceExec {
                 if let Some(batch) = finalizer {
                     let _ = task_wait.send(tx.send(Ok(batch))).await;
                 }
+            } else if let Some(tables) = &tables
+                && *shutdown.borrow()
+            {
+                save_split_of(task_wait.untimed(tables.close()).await?).await;
             }
 
             Ok(())
@@ -6079,6 +6125,7 @@ mod tests {
             metric_metadata_id: "test_metric".to_string(),
             scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
             checkpoint_control: None,
+            tables: None,
         };
 
         let session = SessionContext::new();
@@ -6150,6 +6197,7 @@ mod tests {
             metric_metadata_id: "terminal_metric".to_string(),
             scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
             checkpoint_control: None,
+            tables: None,
         }
         .with_checkpoint_control(control);
         let plan = provider
