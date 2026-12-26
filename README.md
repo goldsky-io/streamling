@@ -1194,6 +1194,8 @@ Each partition of that node applies its own batches. Keep all versions of a key 
 
 Each row of the SQL output is applied by primary key, in order. A row whose `_gs_op` is `i`, `c`, `r` or `u` replaces the key's row, or inserts it. A `d` removes the key's row, if there is one. Matching is case-insensitive. Any other `_gs_op` value fails the pipeline.
 
+A row that the table's `WHERE`, or its source's `filter`, drops is not applied: the key keeps the row it had. So with `WHERE balance > 0`, an update of a balance to 0 leaves the old balance in the table and in its aggregates. Filter in the table only on values that never change for a key, and put a condition on a value that can change in the `WHERE` of the [`table_agg`](#aggregates), which always sees the key's latest row.
+
 `FROM tokens` in a SQL transform, or `from: tokens` on a sink, handler, script or plugin, reads the table's SQL output unchanged, `_gs_op` included. The SQL runs once per batch, so these are the rows that were applied to the table, also when it calls `random()` or a lookup. Joins against a table are not supported yet; use [lookups](#lookups) for primary-key lookups. A table with no readers is still maintained and still takes part in checkpointing.
 
 ### Lookups
@@ -1373,7 +1375,7 @@ The SQL is `SELECT <key>, <select expressions> FROM <table> [WHERE ...] GROUP BY
 - `FROM` names one `table`.
 - There is exactly one GROUP BY expression, and the SQL selects it. That column is the key lookups use. For a composite key, group by a concatenation: `SELECT address || ':' || token AS key, ... GROUP BY 1`.
 - The aggregates are `count(*)`, `count(expr)`, `sum(expr)` and `avg(expr)`, without `DISTINCT`, `FILTER` or `ORDER BY`. Select expressions can combine them: `sum(amount) / count(*) AS mean`.
-- `WHERE` filters the table's rows before they are grouped.
+- `WHERE` filters the table's rows before they are grouped. A row that an update makes it reject leaves its group, unlike in the `WHERE` of the [table](#applying-and-reading).
 - Every function must be deterministic, so `now()`, `random()` and lookups are rejected.
 - `_gs_op` can't be read: tables don't store it.
 - `HAVING`, joins, subqueries, `ORDER BY`, `LIMIT` and window functions are rejected.
