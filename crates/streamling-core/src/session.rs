@@ -1558,9 +1558,10 @@ mod tests {
 
     /// The SQL planner types a UNION's columns after its first input, while execution
     /// coerces them to a type every input converts to: here `Utf8` and `CAST(.. AS VARCHAR)`'s
-    /// `Utf8View` give `Utf8View`. A transform must be declared with the latter, or a reader
-    /// that trusts the declared schema, such as a table's side output, gets batches that
-    /// don't match it.
+    /// `Utf8View` give `Utf8View`, and `INT` and `BIGINT` give `BIGINT`. A transform must be
+    /// declared with the latter, or a reader that trusts the declared schema, such as a
+    /// table's side output or a sink that creates its columns from it, gets batches that don't
+    /// match it.
     #[tokio::test]
     async fn union_is_declared_with_the_types_it_produces() {
         use arrow::array::StringArray;
@@ -1574,7 +1575,9 @@ mod tests {
         let table = MemTable::try_new(schema, vec![vec![batch]]).unwrap();
         sm.register_table("t", Arc::new(table)).unwrap();
 
-        let sql = "SELECT name FROM t UNION ALL SELECT CAST(NULL AS VARCHAR) AS name FROM t";
+        let sql = "SELECT name, CAST(1 AS INT) AS amount FROM t
+                   UNION ALL
+                   SELECT CAST(NULL AS VARCHAR) AS name, CAST(2 AS BIGINT) AS amount FROM t";
         let (plan, _) = sm.create_supported_logical_plan(sql.into()).await.unwrap();
         // Executed as a node inside a pipeline, not as the root whose view types are
         // expanded at output.
@@ -1586,9 +1589,14 @@ mod tests {
             .expand_views_at_output = false;
         let batches = DataFrame::new(state, plan.clone()).collect().await.unwrap();
 
-        assert_eq!(plan.schema().field(0).data_type(), &DataType::Utf8View);
+        let types = |schema: &Schema| -> Vec<_> {
+            let fields = schema.fields().iter();
+            fields.map(|field| field.data_type().clone()).collect()
+        };
+        let expected = [DataType::Utf8View, DataType::Int64];
+        assert_eq!(types(plan.schema().as_arrow()), expected);
         for batch in batches {
-            assert_eq!(batch.schema().field(0).data_type(), &DataType::Utf8View);
+            assert_eq!(types(&batch.schema()), expected);
         }
     }
 
