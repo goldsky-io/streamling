@@ -1,193 +1,152 @@
-//! Read-through cache over the coordinator's last committed rows. Dirty keys
-//! (including deletions) always shadow Postgres until the decision is durable.
+//! Read-through cache over the last committed rows. Uncommitted keys,
+//! deletions included, always shadow the cold storage.
 use super::budget::Budget;
+use super::checkpoint::Uncommitted;
+use super::page::{PAGE_ROWS, decode, hash_keys};
 use super::*;
-use anyhow::{Context, ensure};
 use datafusion::parquet::bloom_filter::Sbbf;
 use hashlink::LinkedHashSet;
+use std::collections::HashSet;
 use std::time::Instant;
 
-pub(in crate::table::in_memory) struct ColdStore {
-    // Only the coordinator owns the writer session. A retained SQL plan
-    // must not keep its advisory lock alive after the pipeline shuts down.
-    pub(super) owner: std::sync::Weak<postgres::PipelineRecovery>,
-    pub(super) app: String,
-    pub(super) table: String,
-    pub(in crate::table::in_memory) budget: Arc<Budget>,
+/// Identifies a row in cold storage: the SHA-256 of its key as JSON, which is
+/// the same in every process.
+pub type KeyHash = [u8; 32];
+
+/// Saved rows, read from one snapshot.
+#[derive(Clone, Debug)]
+pub struct ColdRows {
+    /// The epoch the snapshot was committed at, also when `rows` is empty. A
+    /// read of another epoch than the table's fails.
+    pub epoch: u64,
+    /// Each row's key hash, and the row as [`Changes`] encoded it.
+    pub rows: Vec<(KeyHash, Vec<u8>)>,
 }
 
-pub(in crate::table::in_memory) struct RowCache {
-    db: Arc<ColdStore>,
+/// The committed rows of one table. Reads see the last committed epoch, never
+/// what is only staged.
+#[async_trait]
+pub trait ColdStorage: Send + Sync {
+    /// The rows of `keys`, in any order. A key without a row is left out.
+    async fn fetch(&self, namespace: &str, keys: &[KeyHash]) -> Result<ColdRows>;
+
+    /// The first `limit` rows after `after`, or from the start without one, in
+    /// key hash order. Fewer only at the end.
+    async fn scan(
+        &self,
+        namespace: &str,
+        after: Option<&KeyHash>,
+        limit: usize,
+    ) -> Result<ColdRows>;
+}
+
+pub(super) struct Cold {
+    pub(super) storage: Arc<dyn ColdStorage>,
+    pub(super) budget: Arc<Budget>,
+}
+
+pub(super) struct RowCache {
+    cold: Arc<Cold>,
+    /// Resident keys, least recently used first.
     recent: LinkedHashSet<Box<[u8]>>,
-    cold: u64,
-    // A complete expiration pass proves no cold row matches this cutoff.
-    // Moving a potentially older row to cold storage invalidates the proof.
+    /// Rows only cold storage has.
+    cold_rows: u64,
+    /// A complete expiration pass proves no cold row matches this cutoff.
+    /// Moving a potentially older row to cold storage invalidates the proof.
     checked: Option<(ScalarValue, bool)>,
-    ready: bool,
     pub(super) last_used: Instant,
     accounted: usize,
+    /// The keys cold storage may have.
     filter: Sbbf,
     filter_bytes: usize,
 }
 
-type Changes = HashSet<Box<[u8]>>;
-
 impl RowCache {
-    pub(in crate::table::in_memory) fn new(db: Arc<ColdStore>) -> Self {
+    pub(super) fn new(cold: Arc<Cold>) -> Self {
         // A fixed-size filter stays bounded as cardinality grows. Saturation
-        // increases database probes, never changes the result of a lookup.
-        let filter_bytes = (db.budget.limit / 256)
+        // increases cold reads, never changes the result of a lookup.
+        let filter_bytes = (cold.budget.limit() / 256)
             .clamp(32, 2 * 1024 * 1024)
             .next_power_of_two();
         Self {
-            db,
+            cold,
             last_used: Instant::now(),
             accounted: 0,
             filter: Sbbf::new_with_num_of_bytes(filter_bytes),
             filter_bytes,
             recent: Default::default(),
-            cold: 0,
+            cold_rows: 0,
             checked: None,
-            ready: false,
         }
     }
 
-    pub(super) fn remember(&mut self, hash: &[u8]) {
-        self.filter.insert(hash);
+    pub(super) fn remember(&mut self, hash: &KeyHash) {
+        self.filter.insert(hash.as_slice());
     }
 
-    pub(super) fn restored(&mut self, count: u64) {
-        self.cold = count;
-        self.ready = true;
+    pub(super) fn restore(&mut self, hash: &KeyHash) {
+        self.remember(hash);
+        self.cold_rows += 1;
     }
 
-    pub(in crate::table::in_memory) fn cold_rows(&self) -> u64 {
-        self.cold
+    pub(super) fn cold_rows(&self) -> u64 {
+        self.cold_rows
     }
 
-    pub(in crate::table::in_memory) fn accessed(&mut self) {
+    pub(super) fn accessed(&mut self) {
         self.last_used = Instant::now();
     }
 
-    pub(in crate::table::in_memory) fn touch(&mut self, key: &[u8]) {
+    pub(super) fn touch(&mut self, key: &[u8]) {
         if !self.recent.to_back(key) {
             self.recent.insert(key.into());
         }
     }
 
-    pub(in crate::table::in_memory) fn forget(&mut self, key: &[u8]) {
+    pub(super) fn forget(&mut self, key: &[u8]) {
         self.recent.remove(key);
     }
 }
 
 impl Drop for RowCache {
     fn drop(&mut self) {
-        self.db.budget.account(self.accounted, 0);
-    }
-}
-
-impl ColdStore {
-    /// Reassemble fragments in index order. A scan continues after the last
-    /// hash visited, so it can skip rows shadowed by the in-memory overlay.
-    async fn fetch(
-        &self,
-        ns: &Namespace,
-        hashes: Option<&[Vec<u8>]>,
-        after: &[u8],
-        limit: usize,
-    ) -> anyhow::Result<(RecordBatch, Vec<u8>)> {
-        let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-            "WITH page AS (SELECT key_hash, string_agg(payload, ''::bytea ORDER BY part) AS payload,
-                    min(part)=0 AND count(*)=max(part)::bigint+1 AS complete
-             FROM aggregate_checkpoint_rows WHERE app=",
-        );
-        query
-            .push_bind(&self.app)
-            .push(" AND tbl=")
-            .push_bind(&self.table)
-            .push(" AND ns=")
-            .push_bind(&ns.spec.name);
-        // Keep the indexed point lookup and the ordered scan separate so a
-        // generic prepared plan can still seek straight to the requested keys.
-        if let Some(hashes) = hashes {
-            query
-                .push(" AND key_hash = ANY(")
-                .push_bind(hashes)
-                .push(")");
-        } else {
-            query.push(" AND key_hash > ").push_bind(after);
-        }
-        query
-            .push(" GROUP BY key_hash ORDER BY key_hash LIMIT ")
-            .push_bind(i64::try_from(limit)?);
-        // The head and page share a statement snapshot. Even an empty page
-        // must fail closed if a replacement writer has advanced the head.
-        let owner = self
-            .owner
-            .upgrade()
-            .context("checkpoint coordinator stopped")?;
-        query
-            .push(
-                ") SELECT h.epoch, p.key_hash, p.payload, p.complete
-            FROM aggregate_checkpoint_head h LEFT JOIN page p ON true
-            WHERE h.app=",
-            )
-            .push_bind(&self.app)
-            .push(" ORDER BY p.key_hash");
-        let rows = query
-            .build_query_as::<(i64, Option<Vec<u8>>, Option<Vec<u8>>, Option<bool>)>()
-            .fetch_all(&owner.readers)
-            .await
-            .context("read checkpoint cache misses")?;
-        let epoch = owner.read_epoch.load(std::sync::atomic::Ordering::Acquire);
-        ensure!(
-            rows.first().is_some_and(|r| r.0 == epoch),
-            "checkpoint head changed during cold read"
-        );
-        let records = rows
-            .into_iter()
-            .filter_map(|(_, key, payload, ok)| {
-                key.map(|key| (key, payload.unwrap_or_default(), ok.unwrap_or(false)))
-            })
-            .collect::<Vec<_>>();
-        if records.is_empty() {
-            return Ok((RecordBatch::new_empty(ns.spec.schema.clone()), vec![]));
-        }
-        let mut bytes = Vec::new();
-        for (_, payload, complete) in &records {
-            ensure!(*complete, "missing checkpoint fragment in {}", ns.spec.name);
-            bytes.extend_from_slice(payload);
-            bytes.push(b'\n');
-        }
-        let batch = JsonToArrowConverter::try_new(ns.spec.schema.clone(), true, None, false)?
-            .decode_ndjson(&bytes)?;
-        ensure!(
-            batch.num_rows() == records.len(),
-            "invalid checkpoint row count"
-        );
-        let keys = ns.encode_keys(&self.table, &ns.stored_keys(&batch))?;
-        let actual = page::hash_keys(ns, keys.iter().map(|key| key.data()))?;
-        ensure!(
-            records
-                .iter()
-                .zip(actual)
-                .all(|((key, _, _), actual)| *key == actual),
-            "checkpoint row key mismatch in {}",
-            ns.spec.name
-        );
-        Ok((
-            batch,
-            records.last().context("empty checkpoint page")?.0.clone(),
-        ))
+        self.cold.budget.account(self.accounted, 0);
     }
 }
 
 impl Namespace {
-    pub(in crate::table::in_memory) fn has_cold_rows(&self) -> bool {
-        self.cache.as_ref().is_some_and(|c| c.cold > 0)
+    pub(super) fn has_cold_rows(&self) -> bool {
+        self.cache.as_ref().is_some_and(|c| c.cold_rows > 0)
     }
 
-    pub(in crate::table::in_memory) fn needs_cold_scan(
+    /// The rows cold storage returned, and their keys. Fails unless they are of
+    /// `epoch`, the table's own, and each has the key it was saved under.
+    fn decode_cold(&self, table: &str, epoch: u64, cold: &ColdRows) -> Result<(RecordBatch, Rows)> {
+        if cold.epoch != epoch {
+            streamling_bail!(
+                "table '{}': cold storage is at epoch {}, not the table's {}",
+                table,
+                cold.epoch,
+                epoch
+            );
+        }
+        let batch = decode(
+            &self.spec.schema,
+            cold.rows.iter().map(|(_, row)| row.as_slice()),
+        )?;
+        let keys = self.encode_keys(table, &self.stored_keys(&batch))?;
+        let hashes = hash_keys(self, keys.iter().map(|key| key.data()))?;
+        if !cold.rows.iter().map(|(hash, _)| hash).eq(&hashes) {
+            streamling_bail!(
+                "table '{}': a cold row of namespace '{}' has another key than it was saved under",
+                table,
+                self.spec.name
+            );
+        }
+        Ok((batch, keys))
+    }
+
+    pub(super) fn needs_cold_scan(
         &self,
         column: &str,
         bound: &ScalarValue,
@@ -196,7 +155,7 @@ impl Namespace {
         let Some(cache) = &self.cache else {
             return false;
         };
-        if cache.cold == 0 {
+        if cache.cold_rows == 0 {
             return false;
         }
         if self.spec.range_column.as_deref() != Some(column) {
@@ -212,56 +171,61 @@ impl Namespace {
         }
     }
 
-    /// Fetch only nonresident keys untouched since the last checkpoint.
-    pub(in crate::table::in_memory) async fn load(
+    /// Fetches the keys that are neither resident nor changed since the last
+    /// checkpoint.
+    pub(super) async fn load(
         &mut self,
+        table: &str,
         keys: &Rows,
-        dirty: Option<&Changes>,
+        uncommitted: Option<&Uncommitted>,
         mut undo: Option<&mut NamespaceUndo>,
     ) -> Result<()> {
-        let Some(cache) = &mut self.cache else {
+        let (Some(cache), Some(uncommitted)) = (&mut self.cache, uncommitted) else {
             return Ok(());
         };
         cache.accessed();
+        let dirty = uncommitted.keys(&self.spec.name);
         let mut missing = HashSet::new();
         for key in keys.iter() {
             let key = key.data();
             if !self.index.contains_key(key)
-                && cache.cold > 0
+                && cache.cold_rows > 0
                 && !dirty.is_some_and(|d| d.contains(key))
                 && !undo.as_ref().is_some_and(|u| u.index.contains_key(key))
             {
                 missing.insert(key);
             }
         }
-        let db = cache.db.clone();
+        let storage = Arc::clone(&cache.cold.storage);
         let requests = missing.iter().copied().collect::<Vec<_>>();
-        for page in requests.chunks(page::PAGE_ROWS) {
-            let mut hashes = page::hash_keys(self, page.iter().copied())?;
+        for page in requests.chunks(PAGE_ROWS) {
+            let mut hashes = hash_keys(self, page.iter().copied())?;
             let cache = self.cache.as_ref().expect("cache enabled");
             hashes.retain(|hash| cache.filter.check(hash.as_slice()));
             if hashes.is_empty() {
                 continue;
             }
-            let (batch, _) = db.fetch(self, Some(&hashes), &[], hashes.len()).await?;
+            let rows = storage.fetch(&self.spec.name, &hashes).await?;
+            let (batch, encoded) = self.decode_cold(table, uncommitted.epoch, &rows)?;
             if batch.num_rows() == 0 {
                 continue;
             }
-            let encoded = self.encode_keys(&db.table, &self.stored_keys(&batch))?;
-            if encoded.iter().any(|key| !missing.contains(key.as_ref())) {
-                streamling_bail!("unexpected key in checkpoint response");
+            let fetched: HashSet<&[u8]> = encoded.iter().map(|key| key.data()).collect();
+            let count = batch.num_rows();
+            let cold_rows = self.cache.as_ref().expect("cache enabled").cold_rows;
+            if fetched.len() != count || !fetched.is_subset(&missing) || count as u64 > cold_rows {
+                streamling_bail!(
+                    "table '{}': cold storage returned other rows of namespace '{}' than requested",
+                    table,
+                    self.spec.name
+                );
             }
             let chunk = self.next_chunk_id();
-            let count = batch.num_rows();
-            let cold = self.cache.as_ref().expect("cache enabled").cold;
-            if count as u64 > cold {
-                streamling_bail!("checkpoint row count changed during cache fill");
-            }
             self.push_chunk(batch, count)?;
             let cache = self.cache.as_mut().expect("cache enabled");
-            cache.cold -= count as u64;
+            cache.cold_rows -= count as u64;
             for (row, key) in encoded.iter().enumerate() {
-                let key = key.as_ref();
+                let key = key.data();
                 let newest_change = self.journal.as_mut().and_then(|j| j.take_removed(key));
                 self.index.insert(
                     key.into(),
@@ -278,7 +242,7 @@ impl Namespace {
                 }
             }
         }
-        // A database page arrives in index order. Recency follows the caller.
+        // A page arrives in the storage's order. Recency follows the caller.
         let cache = self.cache.as_mut().expect("cache enabled");
         for key in keys.iter() {
             if self.index.contains_key(key.as_ref()) {
@@ -288,9 +252,9 @@ impl Namespace {
         Ok(())
     }
 
-    /// Remove only the resident copy. Journal references must remain reachable
+    /// Removes only the resident copy. Journal references must remain reachable
     /// for older readers even when a newer checkpoint has replaced the row.
-    pub(in crate::table::in_memory) fn unload(&mut self, key: &[u8]) {
+    pub(super) fn unload(&mut self, key: &[u8]) {
         let Some((key, entry)) = self.index.remove_entry(key) else {
             return;
         };
@@ -305,7 +269,7 @@ impl Namespace {
         {
             cache.checked = None;
         }
-        cache.cold += 1;
+        cache.cold_rows += 1;
         cache.forget(&key);
         if let Some(journal) = &mut self.journal
             && let Some(change) = entry.newest_change
@@ -315,10 +279,12 @@ impl Namespace {
         }
     }
 
-    /// Arrow buffers include dead rows awaiting compaction. Count the index,
-    /// LRU, dirty-key copies, pending journal entries and retired chunks too.
-    pub(in crate::table::in_memory) fn account(&mut self, dirty: Option<&Changes>) {
+    /// Reports the namespace's memory to the budget. Arrow buffers include dead
+    /// rows awaiting compaction. The index, LRU, dirty-key copies, journal
+    /// entries and retired chunks count too.
+    pub(super) fn account(&mut self, uncommitted: Option<&Uncommitted>) {
         let Some(cache) = &mut self.cache else { return };
+        let dirty = uncommitted.and_then(|u| u.keys(&self.spec.name));
         let index = self.index.len() * (size_of::<IndexEntry>() + size_of::<Box<[u8]>>());
         let recent = cache.recent.len() * (size_of::<Box<[u8]>>() + 2 * size_of::<usize>());
         let journal = self.journal.as_ref().map_or(0, Journal::memory_bytes);
@@ -333,20 +299,21 @@ impl Namespace {
             + journal
             + pending
             + cache.filter_bytes;
-        cache.db.budget.account(cache.accounted, bytes);
+        cache.cold.budget.account(cache.accounted, bytes);
         cache.accounted = bytes;
     }
 
-    /// Reclaim only committed rows. Dirty rows remain pinned.
-    pub(in crate::table::in_memory) fn trim_cache(
+    /// Evicts about `bytes` of committed rows. Uncommitted ones stay.
+    pub(super) fn trim_cache(
         &mut self,
         mut bytes: usize,
-        dirty: Option<&Changes>,
+        uncommitted: Option<&Uncommitted>,
     ) -> Result<()> {
         let Some(cache) = &self.cache else {
             return Ok(());
         };
-        let mut remaining = if cache.ready { cache.recent.len() } else { 0 };
+        let dirty = uncommitted.and_then(|u| u.keys(&self.spec.name));
+        let mut remaining = cache.recent.len();
         let mut evicted = 0;
         while remaining > 0 {
             let cache = self.cache.as_mut().expect("cache enabled");
@@ -373,20 +340,12 @@ impl Namespace {
             self.clean_with_budget(0.0, self.total_rows)?;
             self.shrink_cache();
         }
-        self.account(dirty);
+        self.account(uncommitted);
         Ok(())
     }
 
-    pub(super) fn after_checkpoint(&mut self, dirty: Option<&Changes>) {
-        if let Some(cache) = &mut self.cache {
-            cache.ready = true;
-        }
-        self.account(dirty);
-        self.shrink_cache();
-    }
-
-    fn shrink_cache(&mut self) {
-        // Release allocations from an unusually large interval once it is durable.
+    /// Releases allocations from an unusually large interval once it is durable.
+    pub(super) fn shrink_cache(&mut self) {
         if self.index.capacity() > self.index.len().saturating_mul(4) {
             self.index.shrink_to_fit();
         }
@@ -399,19 +358,15 @@ impl Namespace {
 }
 
 impl InMemoryTransaction {
-    pub(in crate::table::in_memory) async fn load(
-        &mut self,
-        name: &str,
-        keys: &Rows,
-    ) -> Result<()> {
+    pub(super) async fn load(&mut self, name: &str, keys: &Rows) -> Result<()> {
         let Store {
             namespaces,
-            recovery,
+            uncommitted,
             ..
         } = &mut *self.store;
         let ns = namespaces
             .get_mut(name)
-            .ok_or_else(|| streamling_err!("unknown namespace '{}'", name))?;
+            .ok_or_else(|| streamling_err!("table '{}': no namespace '{}'", self.table, name))?;
         if ns.cache.is_none() {
             return Ok(());
         }
@@ -419,17 +374,13 @@ impl InMemoryTransaction {
             .undo
             .entry(name.into())
             .or_insert_with(|| NamespaceUndo::new(ns));
-        ns.load(
-            keys,
-            recovery.as_ref().and_then(|r| r.keys(name)),
-            Some(undo),
-        )
-        .await
+        ns.load(&self.table, keys, uncommitted.as_ref(), Some(undo))
+            .await
     }
 
-    /// The checkpoint index is by key, so a range pass must also visit cold
-    /// pages. Only rows leaving the window are promoted into the transaction.
-    pub(in crate::table::in_memory) async fn evict_cached(
+    /// Cold storage is ordered by key, so a range pass must visit all of it.
+    /// Only the rows leaving the window are promoted into the transaction.
+    pub(super) async fn evict_cached(
         &mut self,
         name: &str,
         column: &str,
@@ -447,9 +398,7 @@ impl InMemoryTransaction {
         let mut removed = Vec::new();
         let mut remaining = limit;
         while remaining > 0 {
-            let (page, next) = self
-                .scan(name, cursor, remaining.min(page::PAGE_ROWS))
-                .await?;
+            let (page, next) = self.scan(name, cursor, remaining.min(PAGE_ROWS)).await?;
             let values = page.column(column);
             let below = if inclusive {
                 lt_eq(values, &scalar)?
@@ -486,34 +435,39 @@ impl InMemoryTransaction {
         Ok(arrow::compute::concat_batches(&schema, &removed)?)
     }
 
-    pub(in crate::table::in_memory) async fn scan_cold(
+    /// A page of the rows only cold storage has, after the key hash `after`.
+    /// Rows the resident pass of the scan visited, or that changed since the
+    /// last checkpoint, are skipped.
+    pub(super) async fn scan_cold(
         &self,
         name: &str,
-        mut after: Vec<u8>,
+        mut after: Option<KeyHash>,
         limit: usize,
     ) -> Result<(RecordBatch, Option<ScanCursor>)> {
         let ns = &self.store.namespaces[name];
         let cache = ns.cache.as_ref().expect("cache enabled");
-        let dirty = self.store.recovery.as_ref().and_then(|r| r.keys(name));
+        let uncommitted = self.store.uncommitted.as_ref().expect("cache enabled");
+        let dirty = uncommitted.keys(name);
         let undo = self.undo.get(name);
-        let size = limit.min(page::PAGE_ROWS);
+        let size = limit.min(PAGE_ROWS);
         loop {
-            let (batch, last) = cache.db.fetch(ns, None, &after, size).await?;
-            let keys = ns.encode_keys(&self.table, &ns.stored_keys(&batch))?;
+            let rows = cache.cold.storage.scan(name, after.as_ref(), size).await?;
+            let (batch, keys) = ns.decode_cold(&self.table, uncommitted.epoch, &rows)?;
             let keep = arrow::array::BooleanArray::from_iter(keys.iter().map(|k| {
-                let key = k.as_ref();
+                let key = k.data();
                 Some(
                     !ns.index.contains_key(key)
                         && !dirty.is_some_and(|d| d.contains(key))
                         && !undo.is_some_and(|u| u.index.contains_key(key)),
                 )
             }));
-            let more = batch.num_rows() == size && size > 0;
-            if keep.has_true() || !more {
+            let last = rows.rows.last().map(|(hash, _)| *hash);
+            let next = last.filter(|_| rows.rows.len() == size);
+            if keep.has_true() || next.is_none() {
                 let page = arrow::compute::filter_record_batch(&batch, &keep)?;
-                return Ok((page, more.then_some(ScanCursor(last))));
+                return Ok((page, next.map(|hash| ScanCursor(hash.to_vec()))));
             }
-            after = last;
+            after = next;
         }
     }
 }

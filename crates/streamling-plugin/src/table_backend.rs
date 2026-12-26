@@ -7,8 +7,8 @@
 //! of Tokio.
 
 use crate::api::table::{
-    LookupRows, Mark, NamespaceSpec, NamespaceStats, ScanCursor, StoredState, TableBackendContext,
-    TableBackendError, TableBackendPlugin, TableBackendResult, TableTransactionPlugin,
+    LookupRows, Mark, NamespaceSpec, NamespaceStats, Result, ScanCursor, StoredState,
+    StreamlingError, TableBackend, TableBackendContext, TableBackendPlugin, TableTransaction,
 };
 use crate::r#async::{DirectTokioProxy, PluginAsyncRuntimeObj};
 use crate::ffi::{
@@ -24,9 +24,11 @@ use datafusion::common::ScalarValue;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use streamling_common::streamling_err;
 use tokio::runtime::Handle;
+use tokio::task::JoinError;
 
-/// A failed call. See [`TableBackendError`].
+/// A failed call: a [`StreamlingError`] without its cause.
 #[repr(C)]
 #[derive(StableAbi, Clone, Debug)]
 pub struct PluginTableError {
@@ -34,20 +36,22 @@ pub struct PluginTableError {
     pub retriable: bool,
 }
 
-impl From<TableBackendError> for PluginTableError {
-    fn from(error: TableBackendError) -> Self {
+impl From<StreamlingError> for PluginTableError {
+    fn from(error: StreamlingError) -> Self {
         Self {
-            message: error.message.into(),
-            retriable: error.retriable,
+            message: error.to_string().into(),
+            retriable: error.is_retriable(),
         }
     }
 }
 
-impl From<PluginTableError> for TableBackendError {
+impl From<PluginTableError> for StreamlingError {
     fn from(error: PluginTableError) -> Self {
-        Self {
-            message: error.message.into(),
-            retriable: error.retriable,
+        let message = error.message.into_string();
+        if error.retriable {
+            Self::retriable(message)
+        } else {
+            Self::new(message)
         }
     }
 }
@@ -58,7 +62,16 @@ pub type TableResult<T> = RResult<T, PluginTableError>;
 #[derive(StableAbi, Clone, Debug)]
 pub struct PluginTableBackendContext {
     pub application_id: RString,
-    pub table: RString,
+    pub definition: RString,
+}
+
+impl From<TableBackendContext> for PluginTableBackendContext {
+    fn from(context: TableBackendContext) -> Self {
+        Self {
+            application_id: context.application_id.into(),
+            definition: context.definition.into(),
+        }
+    }
 }
 
 #[repr(C)]
@@ -152,18 +165,18 @@ impl From<LookupRows> for FfiLookupRows {
 }
 
 impl TryFrom<FfiLookupRows> for LookupRows {
-    type Error = TableBackendError;
+    type Error = StreamlingError;
 
-    fn try_from(rows: FfiLookupRows) -> TableBackendResult<Self> {
+    fn try_from(rows: FfiLookupRows) -> Result<Self> {
         let found = ArrayRef::from(rows.found);
         let found = found
             .as_any()
             .downcast_ref::<BooleanArray>()
             .ok_or_else(|| {
-                TableBackendError::fatal(format!(
+                streamling_err!(
                     "a lookup's found mask must be Boolean, got {}",
                     found.data_type()
-                ))
+                )
             })?
             .clone();
         Ok(Self {
@@ -215,19 +228,33 @@ pub struct FfiScanPage {
 }
 
 /// A scalar as a one-row column.
-pub fn scalar_to_ffi(value: &ScalarValue) -> TableBackendResult<SafeArrowColumn> {
+pub fn scalar_to_ffi(value: &ScalarValue) -> Result<SafeArrowColumn> {
     value
         .to_array()
         .map(SafeArrowColumn::from)
-        .map_err(|e| TableBackendError::fatal(format!("failed to encode {value}: {e}")))
+        .map_err(|e| streamling_err!("failed to encode {value}: {e}"))
 }
 
-pub fn scalar_from_ffi(value: SafeArrowColumn) -> TableBackendResult<ScalarValue> {
+pub fn scalar_from_ffi(value: SafeArrowColumn) -> Result<ScalarValue> {
     ScalarValue::try_from_array(&ArrayRef::from(value), 0)
-        .map_err(|e| TableBackendError::fatal(format!("failed to decode a scalar: {e}")))
+        .map_err(|e| streamling_err!("failed to decode a scalar: {e}"))
 }
 
 /// [`TableBackendPlugin`] across the FFI boundary.
+#[sabi_trait]
+pub trait TableBackendPluginFfi: Send + Sync {
+    fn durable(&self) -> bool;
+    fn open(&self) -> FfiFuture<TableResult<u64>>;
+    fn table(&self, table: RString) -> FfiFuture<TableResult<TableBackendFfiObj>>;
+    fn commit(&self, epoch: u64, live: RVec<RString>) -> FfiFuture<TableResult<bool>>;
+    /// Await one future until it resolves before asking for the next: dropping
+    /// it can lose a wakeup.
+    fn checkpoint_wanted(&self) -> FfiFuture<TableResult<()>>;
+}
+
+pub type TableBackendPluginFfiObj = TableBackendPluginFfi_TO<'static, RBox<()>>;
+
+/// [`TableBackend`] across the FFI boundary.
 #[sabi_trait]
 pub trait TableBackendFfi: Send + Sync {
     fn open(&self) -> FfiFuture<TableResult<FfiStoredState>>;
@@ -241,7 +268,7 @@ pub trait TableBackendFfi: Send + Sync {
         projection: RVec<u64>,
         mark: ROption<u64>,
     ) -> FfiFuture<TableResult<FfiLookupRows>>;
-    fn checkpoint(&self, mark: u64) -> FfiFuture<TableResult<()>>;
+    fn prepare(&self, epoch: u64) -> FfiFuture<TableResult<()>>;
     fn finalize(&self, horizon: u64, trim: bool) -> FfiFuture<TableResult<()>>;
     fn stats(&self) -> FfiFuture<TableResult<RVec<FfiNamespaceStats>>>;
 }
@@ -256,7 +283,7 @@ pub use transaction_ffi::*;
 mod transaction_ffi {
     use super::*;
 
-    /// [`TableTransactionPlugin`] across the FFI boundary. Dropping it without
+    /// [`TableTransaction`] across the FFI boundary. Dropping it without
     /// committing rolls it back.
     #[sabi_trait]
     pub trait TableTransactionFfi: Send {
@@ -299,34 +326,35 @@ mod transaction_ffi {
 #[derive(StableAbi)]
 pub struct PluginTableBackendDescriptor {
     pub id: RString,
-    /// One instance per table. `options` come from the app config's
+    /// One instance per pipeline. `options` come from the app config's
     /// `table.backends.<id>`.
     pub create: extern "C" fn(
         context: PluginTableBackendContext,
         options: PluginOptions,
         runtime: PluginAsyncRuntimeObj,
         metrics: PluginMetricsRecorder,
-    ) -> TableResult<TableBackendFfiObj>,
+    ) -> TableResult<TableBackendPluginFfiObj>,
 }
 
-/// Creates `T` for a table and serves it across the FFI boundary. Called by
+/// Creates `T` and serves it across the FFI boundary. Called by
 /// the code `register_plugin_table_backend!` generates.
 pub fn create_table_backend<T: TableBackendPlugin>(
     context: PluginTableBackendContext,
     options: PluginOptions,
     metrics: PluginMetricsRecorder,
-) -> TableResult<TableBackendFfiObj> {
+) -> TableResult<TableBackendPluginFfiObj> {
     let context = TableBackendContext {
         application_id: context.application_id.into(),
-        table: context.table.into(),
+        definition: context.definition.into(),
     };
     // Rationale: as for the other plugin factories, a panic is only turned
     // into an error; no state of the failed backend is observed after it.
     match std::panic::catch_unwind(AssertUnwindSafe(|| {
-        T::create(context, options.as_rust(), metrics)
+        T::create(context, options.as_rust(), metrics).map(|backend| (backend.durable(), backend))
     })) {
-        Ok(Ok(backend)) => ROk(TableBackendFfi_TO::from_value(
-            PluginTableBackend {
+        Ok(Ok((durable, backend))) => ROk(TableBackendPluginFfi_TO::from_value(
+            Plugin {
+                durable,
                 inner: Arc::new(backend),
                 runtime: DirectTokioProxy::new().handle(),
             },
@@ -349,27 +377,85 @@ pub fn create_table_backend<T: TableBackendPlugin>(
 fn run<T, F>(runtime: &Handle, call: F) -> FfiFuture<TableResult<T>>
 where
     T: Send + 'static,
-    F: Future<Output = TableBackendResult<T>> + Send + 'static,
+    F: Future<Output = Result<T>> + Send + 'static,
 {
     let task = runtime.spawn(call);
-    async move {
-        match task.await {
-            Ok(result) => result.map_err(PluginTableError::from).into(),
-            Err(error) => RErr(PluginTableError {
-                message: format!("table backend call failed: {error}").into(),
-                retriable: false,
-            }),
-        }
-    }
-    .into_ffi()
+    async move { outcome(task.await) }.into_ffi()
 }
 
-struct PluginTableBackend<T> {
+fn outcome<T>(result: std::result::Result<Result<T>, JoinError>) -> TableResult<T> {
+    match result {
+        Ok(result) => result.map_err(PluginTableError::from).into(),
+        Err(error) => RErr(PluginTableError {
+            message: format!("table backend call failed: {error}").into(),
+            retriable: false,
+        }),
+    }
+}
+
+struct Plugin<T> {
+    durable: bool,
     inner: Arc<T>,
     runtime: Handle,
 }
 
-impl<T: TableBackendPlugin> TableBackendFfi for PluginTableBackend<T> {
+impl<T: TableBackendPlugin> TableBackendPluginFfi for Plugin<T> {
+    fn durable(&self) -> bool {
+        self.durable
+    }
+
+    fn open(&self) -> FfiFuture<TableResult<u64>> {
+        let inner = Arc::clone(&self.inner);
+        run(&self.runtime, async move { inner.open().await })
+    }
+
+    fn table(&self, table: RString) -> FfiFuture<TableResult<TableBackendFfiObj>> {
+        let inner = Arc::clone(&self.inner);
+        let runtime = self.runtime.clone();
+        run(&self.runtime, async move {
+            let inner = inner.table(&table).await?;
+            Ok(TableBackendFfi_TO::from_value(
+                PluginTable { inner, runtime },
+                TD_Opaque,
+            ))
+        })
+    }
+
+    fn commit(&self, epoch: u64, live: RVec<RString>) -> FfiFuture<TableResult<bool>> {
+        let inner = Arc::clone(&self.inner);
+        run(&self.runtime, async move {
+            let live: Vec<String> = live.into_iter().map(Into::into).collect();
+            inner.commit(epoch, &live).await
+        })
+    }
+
+    fn checkpoint_wanted(&self) -> FfiFuture<TableResult<()>> {
+        let inner = Arc::clone(&self.inner);
+        // Aborted with the future: it may never resolve, and holds the backend.
+        let mut task = tokio::task::JoinSet::new();
+        task.spawn_on(
+            async move {
+                inner.checkpoint_wanted().await;
+                Ok(())
+            },
+            &self.runtime,
+        );
+        async move {
+            match task.join_next().await {
+                Some(result) => outcome(result),
+                None => ROk(()),
+            }
+        }
+        .into_ffi()
+    }
+}
+
+struct PluginTable {
+    inner: Arc<dyn TableBackend>,
+    runtime: Handle,
+}
+
+impl TableBackendFfi for PluginTable {
     fn open(&self) -> FfiFuture<TableResult<FfiStoredState>> {
         let inner = Arc::clone(&self.inner);
         run(
@@ -431,12 +517,9 @@ impl<T: TableBackendPlugin> TableBackendFfi for PluginTableBackend<T> {
         })
     }
 
-    fn checkpoint(&self, mark: u64) -> FfiFuture<TableResult<()>> {
+    fn prepare(&self, epoch: u64) -> FfiFuture<TableResult<()>> {
         let inner = Arc::clone(&self.inner);
-        run(
-            &self.runtime,
-            async move { inner.checkpoint(Mark(mark)).await },
-        )
+        run(&self.runtime, async move { inner.prepare(epoch).await })
     }
 
     fn finalize(&self, horizon: u64, trim: bool) -> FfiFuture<TableResult<()>> {
@@ -456,7 +539,7 @@ impl<T: TableBackendPlugin> TableBackendFfi for PluginTableBackend<T> {
 
 /// The transaction, shared with the call running on the plugin's runtime.
 /// `None` once committed.
-type SharedTransaction = Arc<tokio::sync::Mutex<Option<Box<dyn TableTransactionPlugin>>>>;
+type SharedTransaction = Arc<tokio::sync::Mutex<Option<Box<dyn TableTransaction>>>>;
 
 struct PluginTableTransaction {
     version: u64,
@@ -470,8 +553,8 @@ impl PluginTableTransaction {
     where
         T: Send + 'static,
         F: for<'a> FnOnce(
-                &'a mut Box<dyn TableTransactionPlugin>,
-            ) -> futures::future::BoxFuture<'a, TableBackendResult<T>>
+                &'a mut Box<dyn TableTransaction>,
+            ) -> futures::future::BoxFuture<'a, Result<T>>
             + Send
             + 'static,
     {
@@ -480,7 +563,7 @@ impl PluginTableTransaction {
             let mut transaction = inner.lock().await;
             let transaction = transaction
                 .as_mut()
-                .ok_or_else(|| TableBackendError::fatal("the transaction already committed"))?;
+                .ok_or_else(|| streamling_err!("the transaction already committed"))?;
             call(transaction).await
         })
     }
@@ -569,7 +652,7 @@ impl TableTransactionFfi for PluginTableTransaction {
                 .lock()
                 .await
                 .take()
-                .ok_or_else(|| TableBackendError::fatal("the transaction already committed"))?;
+                .ok_or_else(|| streamling_err!("the transaction already committed"))?;
             transaction.commit().await
         })
     }

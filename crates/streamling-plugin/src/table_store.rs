@@ -1,4 +1,32 @@
-//! The `in_memory` table backend.
+//! A versioned in-memory table store, for table backends to build on.
+//!
+//! - [`InMemoryBackend`] is a complete memory-only [`TableBackend`]: it never
+//!   evicts, and starts empty after a restart.
+//! - [`EvictingTable`] is the same store for a durable backend. It tracks what
+//!   changed since the last checkpoint and, while the tables sharing a
+//!   [`Budget`] exceed it, drops the least recently used committed rows, which
+//!   it reads back from the backend's [`ColdStorage`] on demand.
+//!
+//! # Checkpoints of an [`EvictingTable`]
+//!
+//! The backend decides where rows go and when they are durable. It drives each
+//! table through a [`LockedTable`]:
+//!
+//! 1. At startup, [`LockedTable::restore`] takes the saved [`Catalog`], and
+//!    [`LockedTable::restore_key`] the hash of every saved key. Rows stay cold.
+//! 2. In [`TableBackend::prepare`], the backend deletes the rows of
+//!    [`LockedTable::dropped_namespaces`], writes [`LockedTable::changes`] and
+//!    [`LockedTable::catalog`], then calls [`LockedTable::mark_staged`].
+//! 3. In `commit`, it locks every table, stages the ones that ended, commits,
+//!    and calls [`LockedTable::mark_committed`] on each before it unlocks any,
+//!    so no cold read sees the new rows under the old state. Then it calls
+//!    [`Budget::committed`].
+//!
+//! Until `mark_committed`, changed keys stay in memory and shadow the storage,
+//! including the deleted ones. A cold read of another epoch than the table's
+//! fails.
+//!
+//! # Storage
 //!
 //! Each namespace's storage is append-only, because Arrow arrays can't be
 //! edited in place:
@@ -35,34 +63,49 @@
 //!
 //! A transaction holds the store's write lock from `begin` until it commits
 //! or drops, so a lookup never sees a partial apply. It records what it
-//! changes, so dropping it rolls the changes back. Checkpointed stores load
-//! evicted keys on demand from their last committed epoch.
+//! changes, so dropping it rolls the changes back, the cold rows it loaded
+//! included.
 
+mod budget;
+mod cache;
+mod checkpoint;
 mod journal;
-pub mod recovery;
+mod page;
+#[cfg(any(test, feature = "table-testing"))]
+pub mod testing;
 
-use super::backend::{
-    LookupRows, Mark, NamespaceSpec, NamespaceStats, ScanCursor, StoredState, TableBackend,
-    TableTransaction, Version,
+pub use budget::Budget;
+pub use cache::{ColdRows, ColdStorage, KeyHash};
+pub use checkpoint::{Catalog, Changes, EvictingTable, LockedTable};
+
+use crate::api::table::{
+    LookupRows, Mark, NamespaceSpec, NamespaceStats, Result, ScanCursor, StoredState,
+    StreamlingError, TableBackend, TableTransaction, Version,
 };
-use crate::error::{Result, ResultExt};
-use crate::{streamling_bail, streamling_err, streamling_user_bail, streamling_user_err};
 use arrow::array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, Scalar, new_null_array};
 use arrow::compute::kernels::boolean::or_kleene;
 use arrow::compute::kernels::cmp::{lt, lt_eq};
 use arrow::compute::{filter, interleave, interleave_record_batch, is_null};
 use arrow::row::{RowConverter, Rows, SortField};
 use async_trait::async_trait;
+use cache::{Cold, RowCache};
+use checkpoint::Uncommitted;
 use datafusion::common::ScalarValue;
 use datafusion::functions_aggregate::min_max::{MaxAccumulator, MinAccumulator};
 use datafusion::logical_expr::Accumulator;
 use journal::{ChangeRef, Journal};
-use recovery::cache::{ColdStore, RowCache};
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
+use streamling_common::error::ResultExt;
+use streamling_common::{
+    streamling_bail, streamling_err, streamling_user_bail, streamling_user_err,
+};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
+
+/// A `max_dead_ratio` that keeps storage within 1.25 times the live rows.
+pub const DEFAULT_MAX_DEAD_RATIO: f64 = 0.25;
 
 /// Floor of a cleaning step's budget, so tiny writes still merge old chunks
 /// into chunks of a useful size.
@@ -131,6 +174,7 @@ impl ColumnStatistics {
 
 /// The rows of one namespace.
 struct Namespace {
+    /// `None` for a store that never evicts.
     cache: Option<RowCache>,
     spec: NamespaceSpec,
     key_indices: Vec<usize>,
@@ -566,10 +610,8 @@ impl Namespace {
 }
 
 struct Store {
-    recovery: Option<recovery::DirtyKeys>,
-    // The full overlay stays pinned until COMMIT. Record later changes
-    // separately so committing the marker cannot clear a newer write.
-    staged: Option<(u64, recovery::DirtyKeys)>,
+    /// What the next checkpoint writes. `None` for a memory-only store.
+    uncommitted: Option<Uncommitted>,
     next_version: Version,
     floor: Mark,
     meta: HashMap<String, Vec<u8>>,
@@ -578,7 +620,8 @@ struct Store {
 
 /// See the module docs.
 pub struct InMemoryBackend {
-    cache: Option<Arc<ColdStore>>,
+    /// `None` for a memory-only store.
+    cold: Option<Arc<Cold>>,
     /// The table's name, for errors.
     table: String,
     /// Cleaning runs while dead rows exceed this fraction of the live rows.
@@ -587,8 +630,16 @@ pub struct InMemoryBackend {
 }
 
 impl InMemoryBackend {
-    /// `max_dead_ratio` must be a positive number.
+    /// A memory-only store. `max_dead_ratio` must be a positive number.
     pub fn try_new(table: &str, max_dead_ratio: f64) -> Result<Self> {
+        Self::with_cold(table, max_dead_ratio, None)
+    }
+
+    fn with_cold(
+        table: &str,
+        max_dead_ratio: f64,
+        cold: Option<(Arc<Cold>, Uncommitted)>,
+    ) -> Result<Self> {
         if !(max_dead_ratio.is_finite() && max_dead_ratio > 0.0) {
             streamling_user_bail!(
                 "table '{}': max_dead_ratio must be a positive number, got {}",
@@ -596,22 +647,22 @@ impl InMemoryBackend {
                 max_dead_ratio
             );
         }
+        let (cold, uncommitted) = cold.unzip();
         Ok(Self {
-            cache: None,
             table: table.to_string(),
             max_dead_ratio,
             store: Arc::new(RwLock::new(Store {
                 next_version: 0,
-                recovery: None,
-                staged: None,
+                uncommitted,
                 floor: Mark::default(),
                 meta: HashMap::new(),
                 namespaces: HashMap::new(),
             })),
+            cold,
         })
     }
 
-    fn unknown_namespace(&self, namespace: &str) -> crate::error::StreamlingError {
+    fn unknown_namespace(&self, namespace: &str) -> StreamlingError {
         streamling_err!("table '{}': no namespace '{}'", self.table, namespace)
     }
 }
@@ -650,10 +701,10 @@ impl TableBackend for InMemoryBackend {
             return Ok(());
         }
         let mut namespace = Namespace::try_new(&self.table, spec)?;
-        namespace.cache = self.cache.clone().map(RowCache::new);
+        namespace.cache = self.cold.clone().map(RowCache::new);
         store.namespaces.insert(spec.name.clone(), namespace);
-        if let Some(recovery) = &mut store.recovery {
-            recovery.namespace_changed(&spec.name, self.cache.is_some());
+        if let Some(uncommitted) = &mut store.uncommitted {
+            uncommitted.namespace_changed(&spec.name);
         }
         Ok(())
     }
@@ -661,9 +712,9 @@ impl TableBackend for InMemoryBackend {
     async fn drop_namespace(&self, name: &str) -> Result<()> {
         let mut store = self.store.write().await;
         if store.namespaces.remove(name).is_some()
-            && let Some(recovery) = &mut store.recovery
+            && let Some(uncommitted) = &mut store.uncommitted
         {
-            recovery.namespace_changed(name, self.cache.is_some());
+            uncommitted.namespace_changed(name);
         }
         Ok(())
     }
@@ -674,7 +725,7 @@ impl TableBackend for InMemoryBackend {
             table: self.table.clone(),
             max_dead_ratio: self.max_dead_ratio,
             version: store.next_version,
-            cache: self.cache.clone(),
+            cold: self.cold.clone(),
             store,
             undo: HashMap::new(),
             meta_undo: HashMap::new(),
@@ -689,7 +740,7 @@ impl TableBackend for InMemoryBackend {
         projection: &[usize],
         mark: Option<Mark>,
     ) -> Result<LookupRows> {
-        if let Some(cache) = &self.cache {
+        if let Some(cold) = &self.cold {
             let mut store = match self.store.try_write() {
                 Ok(store) => store,
                 Err(_) => self.store.write().await,
@@ -697,19 +748,19 @@ impl TableBackend for InMemoryBackend {
             store.check_mark(&self.table, mark)?;
             let Store {
                 namespaces,
-                recovery,
+                uncommitted,
                 ..
             } = &mut *store;
             let ns = namespaces
                 .get_mut(namespace)
                 .ok_or_else(|| self.unknown_namespace(namespace))?;
-            let dirty = recovery.as_ref().and_then(|r| r.keys(namespace));
             let encoded = ns.encode_keys(&self.table, keys.columns())?;
-            ns.load(&encoded, dirty, None).await?;
+            ns.load(&self.table, &encoded, uncommitted.as_ref(), None)
+                .await?;
             let result = ns.lookup_encoded(&encoded, projection, mark);
-            ns.account(dirty);
+            ns.account(uncommitted.as_ref());
             drop(store);
-            cache.budget.reclaim(false)?;
+            cold.budget.reclaim(false)?;
             return result;
         }
         // The synchronous lookup bridge needs an uncontended read to finish
@@ -727,7 +778,13 @@ impl TableBackend for InMemoryBackend {
     }
 
     /// Nothing survives a crash.
-    async fn checkpoint(&self, _mark: Mark) -> Result<()> {
+    async fn prepare(&self, _epoch: u64) -> Result<()> {
+        if self.cold.is_some() {
+            streamling_bail!(
+                "table '{}': the backend of an evicting table must stage it",
+                self.table
+            );
+        }
         Ok(())
     }
 
@@ -739,17 +796,17 @@ impl TableBackend for InMemoryBackend {
         store.floor = store.floor.max(horizon);
         let Store {
             namespaces,
-            recovery,
+            uncommitted,
             ..
         } = &mut *store;
-        for (name, namespace) in namespaces {
+        for namespace in namespaces.values_mut() {
             let Some(journal) = &mut namespace.journal else {
                 continue;
             };
             for location in journal.trim(horizon) {
                 namespace.unhold(location);
             }
-            namespace.account(recovery.as_ref().and_then(|r| r.keys(name)));
+            namespace.account(uncommitted.as_ref());
         }
         Ok(())
     }
@@ -785,6 +842,7 @@ impl Store {
 struct NamespaceUndo {
     /// Chunks from this id on were appended by the transaction.
     first_new_chunk: usize,
+    /// Cold keys the transaction loaded.
     loaded: Vec<Box<[u8]>>,
     journal_end: u64,
     /// Each key's index entry before the transaction first changed it.
@@ -846,7 +904,7 @@ impl NamespaceUndo {
 }
 
 struct InMemoryTransaction {
-    cache: Option<Arc<ColdStore>>,
+    cold: Option<Arc<Cold>>,
     table: String,
     max_dead_ratio: f64,
     version: Version,
@@ -1108,14 +1166,21 @@ impl TableTransaction for InMemoryTransaction {
         // Resident cursors are 16 bytes. An empty cursor starts the cold
         // pass, which subsequently resumes from a 32-byte key hash.
         if let Some(ScanCursor(bytes)) = &cursor
-            && matches!(bytes.len(), 0 | 32)
+            && bytes.len() != CURSOR_BYTES
             && self
                 .store
                 .namespaces
                 .get(namespace)
                 .is_some_and(|ns| ns.cache.is_some())
         {
-            return self.scan_cold(namespace, bytes.clone(), limit).await;
+            let after = match bytes.as_slice() {
+                [] => None,
+                hash => Some(
+                    hash.try_into()
+                        .map_err(|_| streamling_err!("table '{}': invalid scan cursor", table))?,
+                ),
+            };
+            return self.scan_cold(namespace, after, limit).await;
         }
         let (namespace, _) = self.namespace(namespace)?;
         let (mut chunk, mut row) = match cursor {
@@ -1185,24 +1250,20 @@ impl TableTransaction for InMemoryTransaction {
         let max_dead_ratio = self.max_dead_ratio;
         let Store {
             namespaces,
-            recovery,
-            staged,
+            uncommitted,
             ..
         } = &mut *self.store;
         for (name, undo) in std::mem::take(&mut self.undo) {
             let namespace = namespaces.get_mut(&name).expect("transaction namespace");
             namespace.clean(max_dead_ratio, undo.written_rows)?;
-            if let Some(recovery) = recovery {
-                if let Some((_, later)) = staged {
-                    later.record(name.clone(), undo.index.keys().cloned());
-                }
-                recovery.record(name.clone(), undo.index.into_keys());
-                namespace.account(recovery.keys(&name));
+            if let Some(uncommitted) = uncommitted {
+                uncommitted.record(&name, undo.index.into_keys());
+                namespace.account(Some(uncommitted));
             }
         }
-        if let Some(cache) = self.cache.take() {
+        if let Some(cold) = self.cold.take() {
             drop(self);
-            cache.budget.reclaim(true)?;
+            cold.budget.reclaim(true)?;
         }
         Ok(())
     }
@@ -1229,8 +1290,9 @@ impl Drop for InMemoryTransaction {
 
 #[cfg(test)]
 mod tests {
+    use super::testing::conformance::{self, BackendFactory};
+    use super::testing::{MemoryDatabase, MemoryTable};
     use super::*;
-    use crate::table::conformance::{self, BackendFactory};
     use arrow::array::{AsArray, Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 
@@ -1266,16 +1328,7 @@ mod tests {
 
     async fn backend_cleaning_at(versioned: bool, max_dead_ratio: f64) -> InMemoryBackend {
         let backend = InMemoryBackend::try_new(TABLE, max_dead_ratio).unwrap();
-        backend
-            .create_namespace(&NamespaceSpec {
-                name: NAMESPACE.to_string(),
-                schema: schema(),
-                key: vec!["id".to_string()],
-                versioned,
-                range_column: Some("ts".to_string()),
-            })
-            .await
-            .unwrap();
+        backend.create_namespace(&spec(versioned)).await.unwrap();
         backend
     }
 
@@ -1332,174 +1385,150 @@ mod tests {
             .collect()
     }
 
-    #[tokio::test]
-    #[ignore = "requires RECOVERY_TEST_DATABASE_URL"]
-    async fn postgres_marker_isolates_later_replacements_and_deletes() {
-        use recovery::postgres::PipelineRecovery;
-        let url = std::env::var("RECOVERY_TEST_DATABASE_URL").unwrap();
-        let schema_name = format!("cut_{}", uuid::Uuid::new_v4().simple());
-        let open = || PipelineRecovery::open(&url, &schema_name, TABLE, "cut");
-        let pg = open().await.unwrap();
-        let db = pg.table(TABLE, MAX_DEAD_RATIO).await.unwrap();
-        db.create_namespace(&NamespaceSpec {
-            name: NAMESPACE.into(),
-            schema: schema(),
-            key: vec!["id".into()],
-            versioned: false,
-            range_column: None,
-        })
-        .await
-        .unwrap();
-        write(&db, &[(1, "old"), (2, "keep")], &[]).await;
-        {
-            let barrier = recovery::barrier::TableBarrier::new(&pg);
-            let first = barrier.arrive(TABLE, 0, 2, Some(1));
-            tokio::pin!(first);
-            assert!(futures::poll!(&mut first).is_pending());
-            barrier.arrive(TABLE, 1, 2, None).await.unwrap();
-            first.await.unwrap();
-        }
-        write(&db, &[(1, "new"), (3, "added")], &[2]).await;
-        pg.commit(1).await.unwrap();
-        assert_eq!(
-            names(&db, &[1, 2, 3], None).await,
-            vec![Some("new".into()), None, Some("added".into())]
-        );
-        let rows = || {
-            sqlx::query_scalar::<_, Vec<u8>>(
-                "SELECT payload FROM aggregate_checkpoint_rows ORDER BY payload",
-            )
-        };
-        let saved = rows().fetch_all(&pg.readers).await.unwrap();
-        assert_eq!(saved.len(), 2);
-        assert!(
-            saved
-                .iter()
-                .any(|r| String::from_utf8_lossy(r).contains("old"))
-        );
-        pg.prepare(TABLE, 2).await.unwrap();
-        assert_eq!(rows().fetch_all(&pg.readers).await.unwrap(), saved);
-        pg.commit(2).await.unwrap();
-        write(&db, &[(1, "uncommitted")], &[]).await;
-        pg.prepare(TABLE, 3).await.unwrap();
-        pg.prepare(TABLE, 4).await.unwrap();
-        assert!(!pg.commit_ready(3, &Default::default()).await.unwrap());
-        drop((db, pg));
-        let pg = open().await.unwrap();
-        assert_eq!(pg.epoch().unwrap(), 2);
-        let db = pg.table(TABLE, MAX_DEAD_RATIO).await.unwrap();
-        assert_eq!(
-            names(&db, &[1, 2, 3], None).await,
-            vec![Some("new".into()), None, Some("added".into())]
-        );
-        drop((db, pg));
-        let pool = sqlx::PgPool::connect(&url).await.unwrap();
-        sqlx::query(&format!("DROP SCHEMA {schema_name} CASCADE"))
-            .execute(&pool)
-            .await
-            .unwrap();
+    /// Tables that share one budget, but not a database, because each commits
+    /// alone.
+    struct EvictingFactory {
+        budget: Arc<Budget>,
+        databases: parking_lot::Mutex<Vec<(String, Arc<MemoryDatabase>)>>,
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires RECOVERY_TEST_DATABASE_URL"]
-    async fn shared_budget_reclaims_cold_tables_and_requests_an_aligned_cut() {
-        use recovery::postgres::PipelineRecovery;
-        let url = std::env::var("RECOVERY_TEST_DATABASE_URL").unwrap();
-        let schema_name = format!("budget_{}", uuid::Uuid::new_v4().simple());
-        let pg = PipelineRecovery::open_with_budget(
-            &url,
-            &schema_name,
-            TABLE,
-            "budget test",
-            std::num::NonZeroUsize::new(32 * 1024),
-        )
-        .await
-        .unwrap();
-        // Independent cold queries must not be serialized on the writer.
-        let (a, b) = tokio::join!(pg.readers.acquire(), pg.readers.acquire());
-        for reader in [a.unwrap(), b.unwrap()] {
-            let mut reader = reader;
-            assert_eq!(
-                sqlx::query_scalar::<_, String>("SHOW transaction_read_only")
-                    .fetch_one(&mut *reader)
-                    .await
-                    .unwrap(),
-                "on"
-            );
+    #[async_trait]
+    impl BackendFactory for EvictingFactory {
+        async fn create(&self, store: &str) -> Arc<dyn TableBackend> {
+            let database = Arc::default();
+            let mut table = memory_table(store, &database, &self.budget).await;
+            table.evict_eagerly = true;
+            self.databases.lock().push((store.to_string(), database));
+            Arc::new(table)
         }
-        let left = pg.table("left", MAX_DEAD_RATIO).await.unwrap();
-        let right = pg.table("right", MAX_DEAD_RATIO).await.unwrap();
-        for db in [&left, &right] {
-            db.create_namespace(&NamespaceSpec {
-                name: NAMESPACE.into(),
-                schema: schema(),
-                key: vec!["id".into()],
-                versioned: false,
-                range_column: None,
-            })
-            .await
-            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_evicting_table_satisfies_the_backend_contract() {
+        let factory = EvictingFactory {
+            budget: budget(1),
+            databases: Default::default(),
+        };
+        conformance::run(&factory).await;
+        let databases = factory.databases.into_inner();
+        let warm: Vec<&str> = databases
+            .iter()
+            .filter(|(_, database)| database.cold_reads() == 0)
+            .map(|(store, _)| store.as_str())
+            .collect();
+        // These two leave no rows behind to read.
+        assert_eq!(warm, ["conformance_namespaces", "conformance_meta"]);
+    }
+
+    fn budget(bytes: usize) -> Arc<Budget> {
+        Budget::new(std::num::NonZeroUsize::new(bytes))
+    }
+
+    async fn memory_table(
+        name: &str,
+        database: &Arc<MemoryDatabase>,
+        budget: &Arc<Budget>,
+    ) -> MemoryTable {
+        MemoryTable::open(name, database, budget).await.unwrap()
+    }
+
+    fn spec(versioned: bool) -> NamespaceSpec {
+        NamespaceSpec {
+            name: NAMESPACE.to_string(),
+            schema: schema(),
+            key: vec!["id".to_string()],
+            versioned,
+            range_column: Some("ts".to_string()),
         }
-        let resident = |db: &InMemoryBackend| inspect(db, |ns| ns.index.len());
+    }
+
+    fn resident(backend: &InMemoryBackend) -> usize {
+        inspect(backend, |namespace| namespace.index.len())
+    }
+
+    fn evict(backend: &InMemoryBackend) {
+        let mut store = backend.store.try_write().unwrap();
+        let namespace = store.namespaces.get_mut(NAMESPACE).unwrap();
+        namespace.trim_cache(usize::MAX, None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_staged_epoch_excludes_later_changes() {
+        let (database, budget) = (Arc::default(), budget(1 << 20));
+        let table = memory_table(TABLE, &database, &budget).await;
+        let tables = [&table];
+        let store = &table.store;
+        store.create_namespace(&spec(false)).await.unwrap();
+        write(store, &[(1, "old"), (2, "keep")], &[]).await;
+        table.prepare(1).await.unwrap();
+        write(store, &[(1, "new"), (3, "added")], &[2]).await;
+        assert!(database.commit(1, &tables, &budget).await.unwrap());
+        let latest = [Some("new".into()), None, Some("added".into())];
+        assert_eq!(names(store, &[1, 2, 3], None).await, latest);
+        let saved = database.rows(TABLE);
+        assert_eq!(saved.len(), 2);
+        assert!(saved[0].contains("old") && saved[1].contains("keep"));
+
+        table.prepare(2).await.unwrap();
+        assert_eq!(database.rows(TABLE), saved, "staged, not committed");
+        assert!(database.commit(2, &tables, &budget).await.unwrap());
+        write(store, &[(1, "uncommitted")], &[]).await;
+        table.prepare(3).await.unwrap();
+        table.prepare(4).await.unwrap();
+        assert!(!database.commit(3, &tables, &budget).await.unwrap());
+
+        database.crash();
+        let table = memory_table(TABLE, &database, &budget).await;
+        assert_eq!(table.store.lock().await.epoch(), 2);
+        assert_eq!(names(&table.store, &[1, 2, 3], None).await, latest);
+    }
+
+    #[tokio::test]
+    async fn tables_share_a_budget() {
+        let (database, budget) = (Arc::default(), budget(32 * 1024));
+        let left = memory_table("left", &database, &budget).await;
+        let right = memory_table("right", &database, &budget).await;
+        for table in [&left, &right] {
+            table.create_namespace(&spec(false)).await.unwrap();
+        }
+        let tables = [&left, &right];
+        let (left, right) = (&left.store, &right.store);
         let large = "x".repeat(19 * 1024);
-        write(&left, &[(1, &large)], &[]).await;
-        pg.commit(1).await.unwrap();
-        assert_eq!(resident(&left), 1);
-        write(&right, &[(1, &large)], &[]).await;
-        assert_eq!(resident(&left), 0, "an idle table can give up budget");
-        assert_eq!(resident(&right), 1);
-        write(&right, &[(2, &large)], &[]).await;
-        tokio::time::timeout(std::time::Duration::from_secs(1), pg.memory_pressure())
+        write(left, &[(1, &large)], &[]).await;
+        assert!(database.commit(1, &tables, &budget).await.unwrap());
+        assert_eq!(resident(left), 1);
+        write(right, &[(1, &large)], &[]).await;
+        assert_eq!(resident(left), 0, "an idle table gives up its rows");
+        assert_eq!(resident(right), 1);
+        write(right, &[(2, &large)], &[]).await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), budget.pressure())
             .await
-            .unwrap();
-        assert_eq!(resident(&right), 2, "uncommitted changes stay pinned");
-        assert_eq!(pg.epoch().unwrap(), 1);
-        pg.commit(2).await.unwrap();
-        assert_eq!(resident(&right), 1);
-        assert_eq!(names(&left, &[1], None).await, some(&[&large]));
-        assert_eq!(resident(&right), 0);
-        assert_eq!(names(&right, &[1, 2], None).await, some(&[&large, &large]));
-        let pool = sqlx::PgPool::connect(&url).await.unwrap();
-        // Simulate a replacement writer that advanced the head. A cold
-        // lookup with the old overlay must fail even when no row is found.
-        sqlx::query(&format!(
-            "UPDATE {schema_name}.aggregate_checkpoint_head SET epoch=3"
-        ))
-        .execute(&pool)
-        .await
-        .unwrap();
+            .expect("uncommitted rows over the limit ask for a checkpoint");
+        assert_eq!(resident(right), 2, "uncommitted rows stay in memory");
+        assert!(database.commit(2, &tables, &budget).await.unwrap());
+        assert_eq!(resident(right), 1);
+        assert_eq!(names(left, &[1], None).await, some(&[&large]));
+        assert_eq!(resident(right), 0);
+        assert_eq!(names(right, &[1, 2], None).await, some(&[&large, &large]));
+
+        // Storage moved to another writer's epoch, so nothing read from it fits
+        // the rows in memory, a missing row included.
+        database.overtake(3);
         assert!(
             left.lookup(NAMESPACE, &keys(&[1]), &[1], None)
                 .await
                 .is_err()
         );
-        drop((left, right, pg));
-        sqlx::query(&format!("DROP SCHEMA {schema_name} CASCADE"))
-            .execute(&pool)
-            .await
-            .unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires RECOVERY_TEST_DATABASE_URL"]
-    async fn postgres_cache_preserves_versions_and_window_deletes() {
-        use recovery::postgres::PipelineRecovery;
-        let url = std::env::var("RECOVERY_TEST_DATABASE_URL").unwrap();
-        let schema_name = format!("cache_{}", uuid::Uuid::new_v4().simple());
-        let open = || PipelineRecovery::open(&url, &schema_name, TABLE, "cache test");
-        let pg = open().await.unwrap();
-
-        let db = pg.table(TABLE, MAX_DEAD_RATIO).await.unwrap();
-        db.create_namespace(&NamespaceSpec {
-            name: NAMESPACE.to_owned(),
-            schema: schema(),
-            key: vec!["id".into()],
-            versioned: true,
-            range_column: Some("ts".into()),
-        })
-        .await
-        .unwrap();
-        let mut tx = db.begin().await.unwrap();
+    #[tokio::test]
+    async fn eviction_preserves_versions_and_window_deletes() {
+        let (database, budget) = (Arc::default(), budget(1 << 20));
+        let table = memory_table(TABLE, &database, &budget).await;
+        let tables = [&table];
+        let store = &table.store;
+        store.create_namespace(&spec(true)).await.unwrap();
+        let mut tx = store.begin().await.unwrap();
         let initial = rows(&[
             (1, "A", Some(1)),
             (2, "B", Some(2)),
@@ -1508,32 +1537,21 @@ mod tests {
         ]);
         tx.write(NAMESPACE, &initial, &keys(&[])).await.unwrap();
         tx.commit().await.unwrap();
-        let resident = |db: &InMemoryBackend| inspect(db, |ns| ns.index.len());
-        assert_eq!(resident(&db), 4);
-        pg.commit(1).await.unwrap();
-        let evict = |db: &InMemoryBackend| {
-            db.store
-                .try_write()
-                .unwrap()
-                .namespaces
-                .get_mut(NAMESPACE)
-                .unwrap()
-                .trim_cache(usize::MAX, None)
-                .unwrap();
-        };
-        evict(&db);
-        assert_eq!(resident(&db), 0);
-        assert_eq!(db.stats().await.unwrap()[0].live_rows, 4);
+        assert_eq!(resident(store), 4);
+        assert!(database.commit(1, &tables, &budget).await.unwrap());
+        evict(store);
+        assert_eq!(resident(store), 0);
+        assert_eq!(store.stats().await.unwrap()[0].live_rows, 4);
         assert_eq!(
-            names(&db, &[1, 2, 3, 4], Some(Mark(0))).await,
+            names(store, &[1, 2, 3, 4], Some(Mark(0))).await,
             vec![None; 4]
         );
         assert_eq!(
-            names(&db, &[2, 2, 5, 1], None).await,
+            names(store, &[2, 2, 5, 1], None).await,
             [Some("B".into()), Some("B".into()), None, Some("A".into())]
         );
-        evict(&db);
-        let mut tx = db.begin().await.unwrap();
+        evict(store);
+        let mut tx = store.begin().await.unwrap();
         let old = tx
             .write(NAMESPACE, &rows(&[(2, "rollback", None)]), &keys(&[4]))
             .await
@@ -1541,31 +1559,40 @@ mod tests {
         assert_eq!(old.num_rows(), 2);
         assert!(!tx.get(NAMESPACE, &keys(&[4])).await.unwrap().found.value(0));
         drop(tx);
-        assert_consistent(&db);
-        evict(&db);
-        assert_eq!(names(&db, &[2, 4], None).await, some(&["B", "D"]));
-        write(&db, &[(2, "new")], &[4]).await;
-        assert_eq!(names(&db, &[2, 4], None).await, [Some("new".into()), None]);
-        assert_eq!(names(&db, &[2, 4], Some(Mark(1))).await, some(&["B", "D"]));
-        names(&db, &[1], None).await;
-        names(&db, &[3], None).await;
-        pg.commit(2).await.unwrap();
-        evict(&db);
-        assert_eq!(names(&db, &[2, 4], Some(Mark(1))).await, some(&["B", "D"]));
-        db.finalize(Mark(2), true).await.unwrap();
+        assert_consistent(store);
+        evict(store);
+        assert_eq!(names(store, &[2, 4], None).await, some(&["B", "D"]));
+        write(store, &[(2, "new")], &[4]).await;
+        assert_eq!(
+            names(store, &[2, 4], None).await,
+            [Some("new".into()), None]
+        );
+        assert_eq!(
+            names(store, &[2, 4], Some(Mark(1))).await,
+            some(&["B", "D"])
+        );
+        names(store, &[1], None).await;
+        names(store, &[3], None).await;
+        assert!(database.commit(2, &tables, &budget).await.unwrap());
+        evict(store);
+        assert_eq!(
+            names(store, &[2, 4], Some(Mark(1))).await,
+            some(&["B", "D"])
+        );
+        store.finalize(Mark(2), true).await.unwrap();
         assert!(
-            db.lookup(NAMESPACE, &keys(&[2]), &[1], Some(Mark(1)))
+            store
+                .lookup(NAMESPACE, &keys(&[2]), &[1], Some(Mark(1)))
                 .await
                 .is_err()
         );
-        drop(db);
-        drop(pg);
 
-        let pg = open().await.unwrap();
-        let db = pg.table(TABLE, MAX_DEAD_RATIO).await.unwrap();
-        assert_eq!(resident(&db), 0);
-        assert_eq!(db.stats().await.unwrap()[0].live_rows, 3);
-        let mut tx = db.begin().await.unwrap();
+        let table = memory_table(TABLE, &database, &budget).await;
+        let tables = [&table];
+        let store = &table.store;
+        assert_eq!(resident(store), 0);
+        assert_eq!(store.stats().await.unwrap()[0].live_rows, 3);
+        let mut tx = store.begin().await.unwrap();
         let mut ids = Vec::new();
         let mut cursor = None;
         loop {
@@ -1585,85 +1612,71 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(ids, [1, 2, 3]);
         let cutoff = ScalarValue::Int64(Some(2));
-        assert_eq!(
-            tx.evict_below(NAMESPACE, "ts", &cutoff, false, 10)
-                .await
-                .unwrap()
-                .num_rows(),
-            2
-        );
-        drop(tx);
-        assert!(inspect(&db, |ns| ns.needs_cold_scan("ts", &cutoff, false)));
-        let mut tx = db.begin().await.unwrap();
         let expired = tx
-            .evict_below(NAMESPACE, "ts", &ScalarValue::Int64(Some(2)), false, 10)
+            .evict_below(NAMESPACE, "ts", &cutoff, false, 10)
+            .await
+            .unwrap();
+        assert_eq!(expired.num_rows(), 2);
+        drop(tx);
+        assert!(inspect(store, |ns| ns.needs_cold_scan("ts", &cutoff, false)));
+        let mut tx = store.begin().await.unwrap();
+        let expired = tx
+            .evict_below(NAMESPACE, "ts", &cutoff, false, 10)
             .await
             .unwrap();
         assert_eq!(expired.num_rows(), 2);
         tx.commit().await.unwrap();
-        assert!(!inspect(&db, |ns| ns.needs_cold_scan("ts", &cutoff, false)));
-        assert!(inspect(&db, |ns| ns.needs_cold_scan("ts", &cutoff, true)));
+        assert!(!inspect(store, |ns| ns.needs_cold_scan("ts", &cutoff, false)));
+        assert!(inspect(store, |ns| ns.needs_cold_scan("ts", &cutoff, true)));
         assert_eq!(
-            names(&db, &[1, 2, 3, 4], None).await,
+            names(store, &[1, 2, 3, 4], None).await,
             [None, None, Some("C".into()), None]
         );
-        pg.commit(3).await.unwrap();
-        drop(db);
-        drop(pg);
-        let pg = open().await.unwrap();
-        let db = pg.table(TABLE, MAX_DEAD_RATIO).await.unwrap();
-        assert_eq!(db.stats().await.unwrap()[0].live_rows, 1);
-        assert_eq!(names(&db, &[3], None).await, some(&["C"]));
-        drop(db);
-        drop(pg);
-        let pool = sqlx::PgPool::connect(&url).await.unwrap();
-        sqlx::query(&format!("DROP SCHEMA {schema_name} CASCADE"))
-            .execute(&pool)
-            .await
-            .unwrap();
+        assert!(database.commit(3, &tables, &budget).await.unwrap());
+        let table = memory_table(TABLE, &database, &budget).await;
+        assert_eq!(table.stats().await.unwrap()[0].live_rows, 1);
+        assert_eq!(names(&table.store, &[3], None).await, some(&["C"]));
     }
 
     #[tokio::test]
-    async fn checkpoint_delta_tracks_only_committed_keys_and_resets_on_ddl() {
-        let backend = InMemoryBackend::with_recovery(TABLE, MAX_DEAD_RATIO).unwrap();
-        let spec = NamespaceSpec {
-            name: NAMESPACE.into(),
-            schema: schema(),
-            key: vec!["id".into()],
-            versioned: true,
-            range_column: None,
-        };
-        backend.create_namespace(&spec).await.unwrap();
-        write(&backend, &[(1, "base"), (3, "removed")], &[]).await;
-        let base = backend.freeze(false).unwrap();
-        assert!(base.is_base());
-        {
-            let mut tx = backend.begin().await.unwrap();
-            tx.write(NAMESPACE, &rows(&[(2, "abort", None)]), &keys(&[1]))
-                .await
-                .unwrap();
+    async fn only_committed_changes_are_staged() {
+        async fn changed(table: &MemoryTable) -> usize {
+            let mut locked = table.store.lock().await;
+            locked.changes().map(|page| page.unwrap().rows.len()).sum()
         }
-        write(&backend, &[(1, "first")], &[3]).await;
-        write(&backend, &[(1, "last")], &[]).await;
-        let delta = backend.freeze(false).unwrap();
-        assert_eq!(delta.changed_rows(), 2);
-        let restored = InMemoryBackend::recover(TABLE, MAX_DEAD_RATIO, &[base, delta])
+        let (database, budget) = (Arc::default(), budget(1 << 20));
+        let table = memory_table(TABLE, &database, &budget).await;
+        let tables = [&table];
+        let store = &table.store;
+        store.create_namespace(&spec(true)).await.unwrap();
+        write(store, &[(1, "base"), (3, "removed")], &[]).await;
+        assert!(database.commit(1, &tables, &budget).await.unwrap());
+        let mut tx = store.begin().await.unwrap();
+        tx.write(NAMESPACE, &rows(&[(2, "abort", None)]), &keys(&[1]))
             .await
             .unwrap();
+        drop(tx);
+        assert_eq!(changed(&table).await, 0);
+        write(store, &[(1, "first")], &[3]).await;
+        write(store, &[(1, "last")], &[]).await;
+        assert_eq!(changed(&table).await, 2);
+        assert!(database.commit(2, &tables, &budget).await.unwrap());
+        let restored = memory_table(TABLE, &database, &budget).await;
+        assert_eq!(changed(&restored).await, 0);
         assert_eq!(
-            names(&restored, &[1, 2, 3], None).await,
+            names(&restored.store, &[1, 2, 3], None).await,
             [Some("last".into()), None, None]
         );
-        assert_eq!(restored.freeze(false).unwrap().changed_rows(), 0);
-        backend.drop_namespace(NAMESPACE).await.unwrap();
-        backend.create_namespace(&spec).await.unwrap();
-        let fresh = backend.freeze(false).unwrap();
-        assert!(fresh.is_base());
-        assert_eq!(fresh.changed_rows(), 0);
-        let restored = InMemoryBackend::recover(TABLE, MAX_DEAD_RATIO, &[fresh])
-            .await
-            .unwrap();
-        assert_eq!(names(&restored, &[1, 2, 3], None).await, [None, None, None]);
+        store.drop_namespace(NAMESPACE).await.unwrap();
+        store.create_namespace(&spec(true)).await.unwrap();
+        assert_eq!(changed(&table).await, 0);
+        assert!(database.commit(3, &tables, &budget).await.unwrap());
+        assert!(database.rows(TABLE).is_empty());
+        let restored = memory_table(TABLE, &database, &budget).await;
+        assert_eq!(
+            names(&restored.store, &[1, 2, 3], None).await,
+            [None, None, None]
+        );
     }
 
     fn some(values: &[&str]) -> Vec<Option<String>> {

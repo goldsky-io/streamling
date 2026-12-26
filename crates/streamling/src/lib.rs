@@ -6,12 +6,12 @@ use datafusion::datasource::TableProvider;
 use datafusion::datasource::{ViewTable, provider_as_source};
 use datafusion::logical_expr::{Extension, LogicalPlan, LogicalPlanBuilder, dml::InsertOp};
 use datafusion::physical_plan::{collect, displayable};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use streamling_config::AppConfig;
+use streamling_config::{AppConfig, TableBackendType};
 use streamling_connectors::table_providers::blackhole::BlackholeTableProvider;
 use streamling_connectors::table_providers::clickhouse::ClickHouseTableProvider;
 use streamling_connectors::table_providers::file::{FileSourceReadMode, FileSourceTableProvider};
@@ -34,11 +34,16 @@ use streamling_core::operators::external_handlers::{ExternalHandlerConfig, Exter
 use streamling_core::operators::wasm_runner::WasmRunnerNode;
 use streamling_core::session::{SessionManager, SubqueryHandling};
 use streamling_core::table::aggregate as table_aggregate;
-use streamling_core::table::in_memory::{InMemoryBackend, recovery::postgres::PipelineRecovery};
+use streamling_core::table::checkpoints::TableCheckpoints;
+use streamling_core::table::plugin::create_plugin_tables;
 use streamling_core::table::side_output::TableSideOutput;
-use streamling_core::table::{JournalTrim, TableStore, WindowConfig};
+use streamling_core::table::{
+    JournalTrim, OnSchemaChange, TableStore, VersionRetention, WindowConfig,
+};
 use streamling_core::topology::PipelineTopology;
 use streamling_core::{streamling_bail, streamling_err, streamling_user_bail, streamling_user_err};
+use streamling_plugin::api::table::TableBackendContext;
+use streamling_plugin::table_store::InMemoryBackend;
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
 // Re-export for convenience
@@ -80,83 +85,131 @@ use streamling_core::sql_parse::extract_table_references_from_sql;
 use streamling_core::telemetry::recorder::{get_metrics_recorder, initialize_metrics_recorder};
 use streamling_state::{StateBackendFactories, StateOperatorBackendFactory};
 
-/// Bind durable positions to the input and the definitions that produced the table state.
-fn recovery_identity(topology: &PipelineTopology, app: &AppConfig) -> Result<Option<String>> {
-    let uses_recovery = topology
+/// The table backend plugin the pipeline's tables use, if any. In-memory tables
+/// can stand beside it.
+fn plugin_table_backend(topology: &PipelineTopology) -> Result<Option<&str>> {
+    let ids: BTreeSet<&str> = topology
         .transforms
         .values()
-        .any(|transform| matches!(transform, topology::Transform::table(_)));
-    if !uses_recovery {
-        return Ok(None);
+        .filter_map(|transform| match transform {
+            topology::Transform::table(table) => match &table.backend_type {
+                TableBackendType::Plugin(id) => Some(id.as_str()),
+                TableBackendType::InMemory => None,
+            },
+            _ => None,
+        })
+        .collect();
+    if ids.len() > 1 {
+        streamling_user_bail!(
+            "tables use the backends [{}]; besides in_memory, a pipeline can use one",
+            Vec::from_iter(ids).join(", ")
+        );
     }
-    // Sort maps recursively (including nested plugin options) before hashing.
+    Ok(ids.into_iter().next())
+}
+
+/// Identifies the input and the queries that produce a table backend's rows,
+/// and the sinks that were sent them.
+fn table_definition(topology: &PipelineTopology, app: &AppConfig) -> Result<String> {
+    // Sort maps recursively, including nested plugin options.
     let mut sources =
-        serde_json::to_value(&topology.sources).streamling_context("encode checkpoint sources")?;
+        serde_json::to_value(&topology.sources).streamling_context("failed to encode sources")?;
     sources.sort_all_objects();
-    let mut definitions = BTreeMap::new();
-    for (name, t) in &topology.transforms {
-        let parts = match t {
-            topology::Transform::table(t) => {
-                if t.on_schema_change == streamling_core::table::OnSchemaChange::Reset {
-                    streamling_user_bail!(
-                        "table recovery cannot reset table '{}' while retaining source checkpoints; use a fresh application ID to replay the input",
-                        name
-                    );
-                }
+    let mut transforms = BTreeMap::new();
+    for (name, transform) in &topology.transforms {
+        let parts = match transform {
+            topology::Transform::table(table) => {
                 let mut parts = vec![
                     "table",
-                    t.sql.as_str(),
-                    t.primary_key.as_str(),
-                    t.window.as_deref().unwrap_or(""),
-                    match t.lookup_versions {
-                        streamling_core::table::VersionRetention::Journal => "journal",
-                        streamling_core::table::VersionRetention::Latest => "latest",
+                    match &table.backend_type {
+                        TableBackendType::InMemory => "in_memory",
+                        TableBackendType::Plugin(id) => id,
+                    },
+                    &table.sql,
+                    &table.primary_key,
+                    table.window.as_deref().unwrap_or(""),
+                    match table.lookup_versions {
+                        VersionRetention::Journal => "journal",
+                        VersionRetention::Latest => "latest",
                     },
                 ];
-                if let Some(reduction) = &t.reduce_list {
+                if let Some(reduction) = &table.reduce_list {
                     parts.extend(["reduce_list", &reduction.column, &reduction.sql]);
                 }
                 parts
             }
-            topology::Transform::table_agg(t) => vec!["table_agg", &t.sql],
-            topology::Transform::sql(t) => vec!["sql", &t.sql, &t.primary_key],
-            _ => streamling_user_bail!(
-                "table recovery cannot restore state of transform '{}'; use checkpoint tables, table_agg or stateless SQL",
-                name
-            ),
+            topology::Transform::table_agg(aggregate) => vec!["table_agg", &aggregate.sql],
+            topology::Transform::sql(sql) => vec!["sql", &sql.sql, &sql.primary_key],
+            // Never beside a durable backend: see `check_replayable`.
+            _ => Vec::new(),
         };
-        definitions.insert(name, parts);
+        transforms.insert(name, parts);
     }
     let mut sinks = BTreeMap::new();
     for (name, sink) in &topology.sinks {
         let identity = match sink {
-            topology::Sink::blackhole(s) => serde_json::json!(["blackhole", s.from]),
-            topology::Sink::postgres(s) if s.on_conflict == "update" => {
-                let pg = app.postgres_sink_for(name);
+            topology::Sink::blackhole(blackhole) => {
+                serde_json::json!(["blackhole", blackhole.from])
+            }
+            topology::Sink::postgres(postgres) => {
+                let database = app.postgres_sink_for(name);
                 serde_json::json!([
                     "postgres",
-                    pg.host,
-                    pg.port,
-                    pg.db,
-                    s.schema,
-                    s.table,
-                    s.from,
-                    s.primary_key,
-                    s.update_where,
-                    s.deduplicate
+                    database.host,
+                    database.port,
+                    database.db,
+                    postgres.schema,
+                    postgres.table,
+                    postgres.from,
+                    postgres.primary_key,
+                    postgres.update_where,
+                    postgres.deduplicate
                 ])
             }
-            _ => streamling_user_bail!(
-                "table recovery requires replayable sinks; use a Postgres upsert sink or blackhole for '{}'",
-                name
-            ),
+            // Never beside a durable backend: see `check_replayable`.
+            _ => serde_json::Value::Null,
         };
         sinks.insert(name, identity);
     }
-    Ok(Some(
-        serde_json::to_string(&(sources, definitions, sinks))
-            .streamling_context("encode recovery topology")?,
-    ))
+    serde_json::to_string(&(sources, transforms, sinks))
+        .streamling_context("failed to encode the table definition")
+}
+
+/// After a crash, the sources replay the input since the last checkpoint onto
+/// the rows of a durable table backend. Refuses what can't be replayed: a
+/// transform with state of its own, and a sink that would repeat its output.
+fn check_replayable(topology: &PipelineTopology) -> Result<()> {
+    for (name, transform) in &topology.transforms {
+        match transform {
+            topology::Transform::table(table)
+                if table.backend_type != TableBackendType::InMemory
+                    && table.on_schema_change == OnSchemaChange::Reset =>
+            {
+                streamling_user_bail!(
+                    "table '{}': on_schema_change: reset would lose the rows before the last checkpoint on a durable backend; use a new application ID to replay the input",
+                    name
+                )
+            }
+            topology::Transform::table(_)
+            | topology::Transform::table_agg(_)
+            | topology::Transform::sql(_) => {}
+            _ => streamling_user_bail!(
+                "transform '{}' can't be restored with tables on a durable backend; use table, table_agg and sql transforms",
+                name
+            ),
+        }
+    }
+    for (name, sink) in &topology.sinks {
+        match sink {
+            topology::Sink::blackhole(_) => {}
+            topology::Sink::postgres(postgres) if postgres.on_conflict == "update" => {}
+            _ => streamling_user_bail!(
+                "sink '{}' can't be replayed with tables on a durable backend; use a postgres sink with on_conflict: update, or blackhole",
+                name
+            ),
+        }
+    }
+    Ok(())
 }
 
 /// Represents the source of a primary key definition
@@ -1301,39 +1354,6 @@ impl Streamling {
         // physical planning; their execution futures are collected after it.
         let mut partitioned_plugins: Vec<Arc<PartitionedPlugin>> = Vec::new();
 
-        let mut checkpoint_coordinator = CheckpointCoordinator::new();
-        let recovery_topology = recovery_identity(&pipeline_topology, &app_config)?;
-        let uses_recovery = recovery_topology.is_some();
-        if let Some(identity) = recovery_topology {
-            let pg = app_config.table.postgres.as_ref().or_else(|| {
-                app_config.state_backend.postgres.as_ref().filter(|_| {
-                    matches!(
-                        app_config.state_backend.backend_type,
-                        streamling_config::StateBackendType::Postgres
-                    )
-                })
-            });
-            if !dry_run {
-                let pg = pg.ok_or_else(|| {
-                    streamling_user_err!(
-                        "table recovery requires table.postgres or a Postgres state_backend"
-                    )
-                })?;
-                let recovery = PipelineRecovery::open_with_budget(
-                    &pg.connection_url(),
-                    pg.state_schema_name.as_deref().unwrap_or("streamling"),
-                    &application_id,
-                    &identity,
-                    app_config.table.memory_budget_bytes,
-                )
-                .await?;
-                checkpoint_coordinator.enable_recovery(recovery)?;
-            }
-        }
-        // Control handle shared with bounded sources (to begin the terminal
-        // checkpoint) and sink futures (to signal completion). Valid before the
-        // coordinator is started since it shares the coordinator's state.
-        let checkpoint_control = checkpoint_coordinator.control();
         // Process-wide shutdown signal (streamling_core::shutdown). A single
         // SIGTERM/SIGINT handler flips it (installed below); every source
         // observes it and drains front-to-back, and deep call sites (sink
@@ -1353,12 +1373,68 @@ impl Streamling {
         let mut table_stores: Vec<Arc<TableStore>> = Vec::new();
 
         let node_contexts = Self::build_node_contexts(&pipeline_topology);
-        let metric_metadata_mapping = Self::build_pipeline_metric_metadata(
+        let mut metric_metadata_mapping = Self::build_pipeline_metric_metadata(
             &node_contexts,
             &pipeline_topology,
             &application_id,
         );
+        let table_backend = plugin_table_backend(&pipeline_topology)?;
+        let table_backend_name = format!("table_backend.{}", table_backend.unwrap_or_default());
+        let table_backend_metrics = metric_key(&application_id, &table_backend_name);
+        if table_backend.is_some() {
+            metric_metadata_mapping.insert(
+                table_backend_metrics.clone(),
+                PipelineMetricMetadata {
+                    node_context: NodeContext::new(
+                        TopologyNodeType::Transform,
+                        "table_backend",
+                        &table_backend_name,
+                    ),
+                    service_instance_id: application_id.clone(),
+                    additional_tags: BTreeMap::new(),
+                    children_metadata_ids: Vec::new(),
+                },
+            );
+        }
         initialize_metrics_recorder(metric_metadata_mapping);
+
+        // Forwards a plugin table backend's metrics until the plugins terminate.
+        let table_backend_scope = shutdown_controller.scope_at(
+            "plugin-table-backend",
+            streamling_core::shutdown::DrainStage::PostPlugin,
+        );
+        let mut checkpoint_coordinator = CheckpointCoordinator::new();
+        let mut durable_tables = false;
+        if let Some(id) = table_backend {
+            let tables = create_plugin_tables(
+                id,
+                TableBackendContext {
+                    application_id: application_id.clone(),
+                    definition: table_definition(&pipeline_topology, &app_config)?,
+                },
+                app_config
+                    .table
+                    .backends
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_default(),
+                table_backend_metrics,
+                DEFAULT_PLUGIN_METRICS_CHANNEL_CAPACITY,
+                &table_backend_scope,
+            )?;
+            durable_tables = tables.durable();
+            if durable_tables {
+                check_replayable(&pipeline_topology)?;
+            }
+            // Opening connects, and takes the tables from a running pipeline.
+            if !dry_run {
+                checkpoint_coordinator.set_tables(TableCheckpoints::open(tables).await?)?;
+            }
+        }
+        // Control handle shared with bounded sources (to begin the terminal
+        // checkpoint) and sink futures (to signal completion). Valid before the
+        // coordinator is started since it shares the coordinator's state.
+        let checkpoint_control = checkpoint_coordinator.control();
 
         let scan_sharing_registry = SharedSourceRegistry::new();
         // Shared-scan broadcast drivers spawn through this scope; they end
@@ -2003,20 +2079,36 @@ impl Streamling {
                             upstream
                         );
                     };
-                    let ratio = table
-                        .max_dead_ratio
-                        .unwrap_or(topology::DEFAULT_MAX_DEAD_RATIO);
-                    if table.journal_trim == JournalTrim::Never {
-                        warn!(
-                            "{}: journal_trim: never keeps all prior versions in memory",
-                            ctx.format()
-                        );
-                    }
-                    let backend = if let Some(recovery) = checkpoint_control.recovery() {
-                        recovery.table(&reference_name, ratio).await?
-                    } else {
-                        // Planning needs the schema only. Running always has a coordinator.
-                        Arc::new(InMemoryBackend::with_recovery(&reference_name, ratio)?)
+                    // `None` for an in_memory table, and in a dry run, which
+                    // only needs the table's schema.
+                    let checkpoints = match &table.backend_type {
+                        TableBackendType::InMemory => {
+                            if table.journal_trim == JournalTrim::Never {
+                                warn!(
+                                    "{}: journal_trim: never keeps every version of an in_memory table in memory, so its memory grows without bound",
+                                    ctx.format()
+                                );
+                            }
+                            None
+                        }
+                        TableBackendType::Plugin(_) => {
+                            if table.max_dead_ratio.is_some() {
+                                streamling_user_bail!(
+                                    "{}: max_dead_ratio only applies to backend_type: in_memory",
+                                    ctx.format()
+                                );
+                            }
+                            checkpoint_control.tables()
+                        }
+                    };
+                    let backend = match checkpoints {
+                        Some(checkpoints) => checkpoints.table(&reference_name).await?,
+                        None => Arc::new(InMemoryBackend::try_new(
+                            &reference_name,
+                            table
+                                .max_dead_ratio
+                                .unwrap_or(topology::DEFAULT_MAX_DEAD_RATIO),
+                        )?),
                     };
                     let store = Arc::new(TableStore::try_new(
                         &reference_name,
@@ -2032,14 +2124,15 @@ impl Streamling {
                     session_manager.tables().register_store(Arc::clone(&store));
                     table_stores.push(Arc::clone(&store));
 
-                    let side_output =
+                    let mut side_output =
                         TableSideOutput::try_new(store, &sql_plan, upstream.clone(), session_state)
                             .streamling_with_context(|| {
                                 format!("{}: unsupported table SQL", ctx.format())
                             })?;
-                    upstream_operator.add_side_output(Arc::new(
-                        side_output.with_recovery(checkpoint_control.recovery()),
-                    ));
+                    if let Some(checkpoints) = checkpoints {
+                        side_output = side_output.with_checkpoints(Arc::clone(checkpoints));
+                    }
+                    upstream_operator.add_side_output(Arc::new(side_output));
 
                     // The side output already applied every row, so the table's
                     // node is the table SQL, like a SQL transform.
@@ -2797,9 +2890,9 @@ impl Streamling {
                         &source_schema,
                     )?;
 
-                    if uses_recovery && pk_columns(&pk_metadata_opt).is_empty() {
+                    if durable_tables && pk_columns(&pk_metadata_opt).is_empty() {
                         streamling_user_bail!(
-                            "table recovery requires an upsert key for sink '{}'",
+                            "sink '{}' needs a primary_key to be replayed with tables on a durable backend",
                             reference_name
                         );
                     }
@@ -3623,7 +3716,7 @@ impl Streamling {
             };
             while !sink_set.is_empty() {
                 tokio::select! {
-                    error = checkpoint_control.recovery_failure(), if first_error.is_none() => {
+                    error = checkpoint_control.table_failure(), if first_error.is_none() => {
                         fail_drain(streamling_err!("table checkpoint failed: {error}"), &mut first_error);
                     }
                     Some(sink_res) = sink_set.next() => {
@@ -3687,7 +3780,7 @@ impl Streamling {
                 && timeout(remaining(), async {
                     tokio::select! {
                         _ = checkpoint_control.await_terminal_finalized() => {}
-                        _ = checkpoint_control.recovery_failure() => {}
+                        _ = checkpoint_control.table_failure() => {}
                     }
                 })
                 .await
@@ -3852,8 +3945,8 @@ impl Streamling {
         }
 
         app_result?;
-        if let Some(recovery) = checkpoint_control.recovery() {
-            recovery.epoch()?;
+        if let Some(tables) = checkpoint_control.tables() {
+            tables.epoch()?;
             if !checkpoint_control.is_terminal_finalized() {
                 return Err(streamling_err!(
                     "table checkpoint did not finalize before shutdown"
@@ -6215,27 +6308,21 @@ mod table_tests {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use streamling_config::StateBackendConfig;
+    use streamling_core::table::plugin::store_plugin_table_backends;
+    use streamling_plugin::PluginOptions;
+    use streamling_plugin::r#async::PluginAsyncRuntimeObj;
+    use streamling_plugin::ffi::PluginMetricsRecorder;
+    use streamling_plugin::table_backend::{
+        PluginTableBackendContext, PluginTableBackendDescriptor, TableBackendPluginFfiObj,
+        TableResult, create_table_backend,
+    };
+    use streamling_plugin::table_store::testing::{
+        FAIL_OPEN, LOCKED_OPENS, MemoryDatabase, MemoryTables, VOLATILE,
+    };
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
 
-    const TOKENS: &str =
-        "  tokens:\n    type: table\n    primary_key: id\n    sql: SELECT id, num FROM src\n";
-
-    #[test]
-    fn recovery_identity_includes_all_sources_and_sorts_plugin_options() {
-        let app = AppConfig::load().unwrap();
-        let identity = |topic: &str, options: &str| {
-            let yaml = format!(
-                "sources:\n  src: {{type: kafka, topic: {topic}}}\n  blocks: {{type: my_plugin, options: {options}}}\ntransforms:\n{TOKENS}sinks: {{}}\n"
-            );
-            let topology = PipelineTopology::load_from_string(&yaml).unwrap();
-            recovery_identity(&topology, &app).unwrap().unwrap()
-        };
-        let first = identity("a", "{x: 1, y: {a: 2, b: 3}}");
-        assert_eq!(first, identity("a", "{y: {b: 3, a: 2}, x: 1}"));
-        assert_ne!(first, identity("b", "{x: 1, y: {a: 2, b: 3}}"));
-        assert_ne!(first, identity("a", "{x: 2, y: {a: 2, b: 3}}"));
-    }
+    const TOKENS: &str = "  tokens:\n    type: table\n    backend_type: in_memory\n    primary_key: id\n    sql: SELECT id, num FROM src\n";
 
     fn csv_source() -> String {
         let dir = std::env::temp_dir().join(format!(
@@ -6257,13 +6344,52 @@ mod table_tests {
     /// Plans `transforms_and_sinks` over a bounded CSV source `src` (`id`,
     /// `num`) without running it.
     async fn dry_run(transforms_and_sinks: &str) -> Result<()> {
+        // Scan-sharing handles live in a process-wide registry keyed by metric key.
+        let application_id = format!("table_test_{}", SEQ.fetch_add(1, Ordering::SeqCst));
+        // A dry run never opens a table backend.
+        pipeline(
+            &application_id,
+            transforms_and_sinks,
+            &[(FAIL_OPEN, "panic")],
+        )?
+        .start_with(true)
+        .await
+    }
+
+    /// A pipeline whose table backend `memory` is a [`MemoryTables`] with
+    /// `options`.
+    fn pipeline(
+        application_id: &str,
+        transforms_and_sinks: &str,
+        options: &[(&str, &str)],
+    ) -> Result<Streamling> {
+        extern "C" fn create(
+            context: PluginTableBackendContext,
+            options: PluginOptions,
+            _: PluginAsyncRuntimeObj,
+            metrics: PluginMetricsRecorder,
+        ) -> TableResult<TableBackendPluginFfiObj> {
+            create_table_backend::<MemoryTables>(context, options, metrics)
+        }
+        let descriptor = PluginTableBackendDescriptor {
+            id: "memory".into(),
+            create,
+        };
+        store_plugin_table_backends(vec![descriptor].into());
+
         let yaml = format!("sources:\n{}{transforms_and_sinks}", csv_source());
         let topology = PipelineTopology::load_from_string(&yaml)?;
         let mut app_config = AppConfig::load().expect("embedded config must load");
         app_config.state_backend = StateBackendConfig::default();
-        // Scan-sharing handles live in a process-wide registry keyed by metric key.
-        app_config.application_id = format!("table_test_{}", SEQ.fetch_add(1, Ordering::SeqCst));
-        Streamling::new(app_config, topology).start_with(true).await
+        app_config.application_id = application_id.to_string();
+        let options = options
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()));
+        app_config
+            .table
+            .backends
+            .insert("memory".to_string(), options.collect());
+        Ok(Streamling::new(app_config, topology))
     }
 
     async fn dry_run_error(transforms_and_sinks: &str) -> String {
@@ -6276,7 +6402,7 @@ mod table_tests {
     #[test]
     fn find_source_consumers_counts_the_table_driver() {
         let topology = PipelineTopology::load_from_string(
-            "sources:\n  src: { type: kafka, topic: t, primary_key: id }\ntransforms:\n  tokens:\n    type: table\n    primary_key: id\n    sql: SELECT id FROM src\n  idle:\n    type: table\n    primary_key: id\n    sql: SELECT id FROM src\n  reader:\n    type: sql\n    primary_key: id\n    sql: SELECT id FROM tokens\nsinks:\n  out:\n    type: blackhole\n    from: tokens\n  reader_out:\n    type: blackhole\n    from: reader\n",
+            "sources:\n  src: { type: kafka, topic: t, primary_key: id }\ntransforms:\n  tokens:\n    type: table\n    backend_type: in_memory\n    primary_key: id\n    sql: SELECT id FROM src\n  idle:\n    type: table\n    backend_type: in_memory\n    primary_key: id\n    sql: SELECT id FROM src\n  reader:\n    type: sql\n    primary_key: id\n    sql: SELECT id FROM tokens\nsinks:\n  out:\n    type: print\n    from: tokens\n  reader_out:\n    type: print\n    from: reader\n",
         )
         .unwrap();
 
@@ -6316,7 +6442,7 @@ mod table_tests {
             "lookup_exists('volumes', 'num', num)",
         ] {
             dry_run(&format!(
-                "transforms:\n{TOKENS}{VOLUMES}  reader:\n    type: sql\n    primary_key: id\n    sql: SELECT id, {lookup} AS looked_up FROM src\nsinks:\n  out:\n    type: blackhole\n    from: reader\n"
+                "transforms:\n{TOKENS}{VOLUMES}  reader:\n    type: sql\n    primary_key: id\n    sql: SELECT id, {lookup} AS looked_up FROM src\nsinks:\n  out:\n    type: print\n    from: reader\n"
             ))
             .await
             .unwrap_or_else(|err| panic!("a table_agg read by {lookup} must plan: {err}"));
@@ -6328,7 +6454,7 @@ mod table_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plans_readers_of_lookups_bound_to_positions() {
         dry_run(&format!(
-            "transforms:\n{TOKENS}{VOLUMES}  reader:\n    type: sql\n    primary_key: id\n    sql: SELECT *, lookup_eq('tokens', 'id', id, 'num') AS token_num FROM src WHERE lookup_eq('volumes', 'num', num, 'n') > 0\n  downstream:\n    type: sql\n    primary_key: id\n    sql: SELECT * FROM reader\nsinks:\n  out:\n    type: blackhole\n    from: reader\n  downstream_out:\n    type: blackhole\n    from: downstream\n"
+            "transforms:\n{TOKENS}{VOLUMES}  reader:\n    type: sql\n    primary_key: id\n    sql: SELECT *, lookup_eq('tokens', 'id', id, 'num') AS token_num FROM src WHERE lookup_eq('volumes', 'num', num, 'n') > 0\n  downstream:\n    type: sql\n    primary_key: id\n    sql: SELECT * FROM reader\nsinks:\n  out:\n    type: print\n    from: reader\n  downstream_out:\n    type: print\n    from: downstream\n"
         ))
         .await
         .expect("readers of position-bound lookups must plan");
@@ -6337,8 +6463,8 @@ mod table_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rejects_reading_a_table_agg_by_name() {
         for readers in [
-            "  reader:\n    type: sql\n    primary_key: num\n    sql: SELECT num, n FROM volumes\nsinks:\n  out:\n    type: blackhole\n    from: reader\n",
-            "sinks:\n  out:\n    type: blackhole\n    from: volumes\n",
+            "  reader:\n    type: sql\n    primary_key: num\n    sql: SELECT num, n FROM volumes\nsinks:\n  out:\n    type: print\n    from: reader\n",
+            "sinks:\n  out:\n    type: print\n    from: volumes\n",
         ] {
             let err = dry_run_error(&format!("transforms:\n{TOKENS}{VOLUMES}{readers}")).await;
             assert!(
@@ -6353,7 +6479,7 @@ mod table_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plans_a_table_read_by_a_sql_transform_and_a_sink() {
         dry_run(&format!(
-            "transforms:\n{TOKENS}  big:\n    type: sql\n    primary_key: id\n    sql: SELECT id FROM tokens WHERE num > 5\nsinks:\n  out:\n    type: blackhole\n    from: tokens\n  big_out:\n    type: blackhole\n    from: big\n"
+            "transforms:\n{TOKENS}  big:\n    type: sql\n    primary_key: id\n    sql: SELECT id FROM tokens WHERE num > 5\nsinks:\n  out:\n    type: print\n    from: tokens\n  big_out:\n    type: print\n    from: big\n"
         ))
         .await
         .expect("a table with direct-scan readers must plan");
@@ -6362,7 +6488,7 @@ mod table_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plans_a_lookup_reader_before_its_table_in_name_order() {
         dry_run(
-            "transforms:\n  m_prep:\n    type: sql\n    primary_key: id\n    sql: SELECT id, num FROM src\n  z_rates:\n    type: table\n    primary_key: id\n    sql: SELECT id, num FROM m_prep\n  a_reader:\n    type: sql\n    primary_key: id\n    sql: SELECT id, lookup_eq('z_rates', 'id', id, 'num') AS rate FROM src\nsinks:\n  out:\n    type: blackhole\n    from: a_reader\n",
+            "transforms:\n  m_prep:\n    type: sql\n    primary_key: id\n    sql: SELECT id, num FROM src\n  z_rates:\n    type: table\n    backend_type: in_memory\n    primary_key: id\n    sql: SELECT id, num FROM m_prep\n  a_reader:\n    type: sql\n    primary_key: id\n    sql: SELECT id, lookup_eq('z_rates', 'id', id, 'num') AS rate FROM src\nsinks:\n  out:\n    type: print\n    from: a_reader\n",
         )
         .await
         .expect("a lookup reader must plan after its table");
@@ -6388,7 +6514,7 @@ mod table_tests {
             ),
         ] {
             let err = dry_run_error(&format!(
-                "transforms:\n  tokens:\n    type: table\n    primary_key: id\n    sql: {sql}\nsinks: {{}}\n"
+                "transforms:\n  tokens:\n    type: table\n    backend_type: in_memory\n    primary_key: id\n    sql: {sql}\nsinks: {{}}\n"
             ))
             .await;
             assert!(err.contains(expected), "{sql}: {err}");
@@ -6402,7 +6528,7 @@ mod table_tests {
             "SELECT unnest(make_array(id, num)) AS id, _gs_op FROM src",
         ] {
             let err = dry_run_error(&format!(
-                "transforms:\n  tokens:\n    type: table\n    primary_key: id\n    sql: {sql}\nsinks: {{}}\n"
+                "transforms:\n  tokens:\n    type: table\n    backend_type: in_memory\n    primary_key: id\n    sql: {sql}\nsinks: {{}}\n"
             ))
             .await;
             assert!(
@@ -6415,7 +6541,7 @@ mod table_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rejects_a_primary_key_missing_from_the_table_sql() {
         let err = dry_run_error(
-            "transforms:\n  tokens:\n    type: table\n    primary_key: address\n    sql: SELECT id, num FROM src\nsinks: {}\n",
+            "transforms:\n  tokens:\n    type: table\n    backend_type: in_memory\n    primary_key: address\n    sql: SELECT id, num FROM src\nsinks: {}\n",
         )
         .await;
         assert!(err.contains("not found in schema"), "{err}");
@@ -6424,7 +6550,7 @@ mod table_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rejects_a_blank_primary_key() {
         let err = dry_run_error(
-            "transforms:\n  tokens:\n    type: table\n    primary_key: \"\"\n    sql: SELECT id, num FROM src\nsinks: {}\n",
+            "transforms:\n  tokens:\n    type: table\n    backend_type: in_memory\n    primary_key: \"\"\n    sql: SELECT id, num FROM src\nsinks: {}\n",
         )
         .await;
         assert!(
@@ -6436,7 +6562,7 @@ mod table_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rejects_a_sql_transform_joining_a_table() {
         let err = dry_run_error(&format!(
-            "transforms:\n{TOKENS}  joined:\n    type: sql\n    primary_key: id\n    sql: SELECT s.id FROM src s JOIN tokens t ON s.id = t.id\nsinks:\n  out:\n    type: blackhole\n    from: joined\n"
+            "transforms:\n{TOKENS}  joined:\n    type: sql\n    primary_key: id\n    sql: SELECT s.id FROM src s JOIN tokens t ON s.id = t.id\nsinks:\n  out:\n    type: print\n    from: joined\n"
         ))
         .await;
         assert!(err.contains("JOIN queries not supported"), "{err}");
@@ -6448,9 +6574,164 @@ mod table_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plans_parallelism_on_a_sql_transform_reading_a_table() {
         dry_run(&format!(
-            "transforms:\n{TOKENS}  wide:\n    type: sql\n    primary_key: id\n    parallelism: 2\n    sql: SELECT id FROM tokens\nsinks:\n  out:\n    type: blackhole\n    from: wide\n"
+            "transforms:\n{TOKENS}  wide:\n    type: sql\n    primary_key: id\n    parallelism: 2\n    sql: SELECT id FROM tokens\nsinks:\n  out:\n    type: print\n    from: wide\n"
         ))
         .await
         .expect("a table reader with parallelism must plan");
+    }
+
+    fn table(name: &str, backend: &str, fields: &str) -> String {
+        format!(
+            "  {name}:\n    type: table\n    backend_type: {backend}\n    primary_key: id\n    sql: SELECT id, num FROM src\n{fields}"
+        )
+    }
+
+    const BLACKHOLE: &str = "sinks:\n  out:\n    type: blackhole\n    from: tokens\n";
+    const PRINT: &str = "sinks:\n  out:\n    type: print\n    from: tokens\n";
+    const RESET: &str = "    on_schema_change: reset\n";
+
+    /// `dry_run` configures the backend to panic if it is opened.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dry_run_checks_the_table_backend_without_opening_it() {
+        let durable = table("tokens", "memory", "");
+        let mixed = table("extra", "in_memory", RESET);
+        dry_run(&format!(
+            "transforms:\n{durable}{mixed}{VOLUMES}{BLACKHOLE}"
+        ))
+        .await
+        .expect("in_memory tables can stand beside one plugin backend");
+
+        let ratio = table("tokens", "memory", "    max_dead_ratio: 0.5\n");
+        let other = table("extra", "other", "");
+        let missing = table("tokens", "missing", "");
+        for (transforms_and_sinks, expected) in [
+            (
+                format!("{missing}{BLACKHOLE}"),
+                "no table backend 'missing'",
+            ),
+            (
+                format!("{durable}{other}{BLACKHOLE}"),
+                "tables use the backends [memory, other]",
+            ),
+            (
+                format!("{ratio}{BLACKHOLE}"),
+                "max_dead_ratio only applies to backend_type: in_memory",
+            ),
+        ] {
+            let err = dry_run_error(&format!("transforms:\n{transforms_and_sinks}")).await;
+            assert!(err.contains(expected), "{err}");
+        }
+
+        let invalid = [(LOCKED_OPENS, "many")];
+        let invalid = pipeline(
+            "invalid",
+            &format!("transforms:\n{durable}{BLACKHOLE}"),
+            &invalid,
+        );
+        let err = invalid.unwrap().start_with(true).await.unwrap_err();
+        assert!(
+            err.to_string().contains("locked_opens must be a number"),
+            "{err}"
+        );
+    }
+
+    /// What can't be replayed is only refused beside a durable backend.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn durable_tables_need_a_pipeline_that_can_be_replayed() {
+        let durable = table("tokens", "memory", "");
+        let seen = "  seen:\n    type: dynamic_table\n    backend_type: InMemory\n    backend_entity_name: seen\n";
+        for (transforms, sinks, expected) in [
+            (durable.clone(), PRINT, "sink 'out' can't be replayed"),
+            (
+                format!("{durable}{seen}"),
+                BLACKHOLE,
+                "transform 'seen' can't be restored",
+            ),
+            (
+                table("tokens", "memory", RESET),
+                BLACKHOLE,
+                "on_schema_change: reset",
+            ),
+        ] {
+            let transforms_and_sinks = format!("transforms:\n{transforms}{sinks}");
+            let err = dry_run_error(&transforms_and_sinks).await;
+            assert!(err.contains(expected), "{err}");
+            pipeline("volatile", &transforms_and_sinks, &[(VOLATILE, "")])
+                .unwrap()
+                .start_with(true)
+                .await
+                .expect("a volatile backend has nothing to replay onto");
+            dry_run(
+                &transforms_and_sinks.replace("backend_type: memory", "backend_type: in_memory"),
+            )
+            .await
+            .expect("neither has an in_memory table");
+        }
+    }
+
+    #[test]
+    fn a_table_definition_covers_the_input_and_ignores_the_order_of_options() {
+        let app = AppConfig::load().unwrap();
+        let definition = |topic: &str, options: &str, backend: &str| {
+            let table = table("tokens", backend, "");
+            let yaml = format!(
+                "sources:\n  src: {{type: kafka, topic: {topic}}}\n  blocks: {{type: my_plugin, options: {options}}}\ntransforms:\n{table}sinks: {{}}\n"
+            );
+            let topology = PipelineTopology::load_from_string(&yaml).unwrap();
+            table_definition(&topology, &app).unwrap()
+        };
+        let first = definition("a", "{x: 1, y: {a: 2, b: 3}}", "memory");
+        assert_eq!(first, definition("a", "{y: {b: 3, a: 2}, x: 1}", "memory"));
+        for other in [
+            definition("b", "{x: 1, y: {a: 2, b: 3}}", "memory"),
+            definition("a", "{x: 2, y: {a: 2, b: 3}}", "memory"),
+            definition("a", "{x: 1, y: {a: 2, b: 3}}", "in_memory"),
+        ] {
+            assert_ne!(first, other);
+        }
+    }
+
+    /// The end of a run shuts its process down, so it gets one of its own.
+    #[test]
+    fn a_run_commits_the_rows_of_durable_tables() {
+        const CHILD: &str = "STREAMLING_TABLE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("table_tests::a_run_commits_the_rows_of_durable_tables")
+                .env(CHILD, "")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let tables = [
+            table("tokens", "memory", ""),
+            table("extra", "in_memory", ""),
+        ]
+        .concat();
+        let transforms_and_sinks = format!("transforms:\n{tables}{VOLUMES}{BLACKHOLE}");
+        let options = [(LOCKED_OPENS, "1")];
+        let pipeline = pipeline("durable_run", &transforms_and_sinks, &options).unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(pipeline.start())
+            .unwrap();
+        let database = MemoryDatabase::of("durable_run");
+        assert!(database.epoch() > 0);
+        let rows = database.rows("tokens");
+        assert_eq!(
+            rows.len(),
+            3,
+            "the row, and its group's state and output: {rows:?}"
+        );
+        assert!(database.rows("extra").is_empty());
+        let commits = database.commits.lock();
+        assert!(commits.last().unwrap().2, "{commits:?}");
     }
 }

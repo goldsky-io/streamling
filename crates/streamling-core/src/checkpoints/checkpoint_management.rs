@@ -1,5 +1,6 @@
 use crate::checkpoints::channels::{SubscriberId, send, subscribe_with_id, unsubscribe};
-use crate::table::in_memory::recovery::postgres::PipelineRecovery;
+use crate::error::Result;
+use crate::table::checkpoints::TableCheckpoints;
 use crate::telemetry::recorder::{
     ControlPlaneMetricsRecorder, MetricsRecorder, get_control_plane_metrics_recorder,
 };
@@ -343,7 +344,8 @@ fn get_checkpoint_metrics_recorder() -> Arc<ControlPlaneMetricsRecorder> {
 }
 
 pub struct CheckpointCoordinator {
-    recovery: Option<Arc<PipelineRecovery>>,
+    /// The tables of a plugin backend, committed before a finalizer is sent.
+    tables: Option<Arc<TableCheckpoints>>,
     epochs: Arc<Mutex<BTreeMap<CheckpointEpoch, EpochState>>>,
     /// Monotonically increasing epoch counter. Never reuses epoch numbers,
     /// even if previous epochs are removed due to timeout.
@@ -382,7 +384,8 @@ pub struct CheckpointCoordinator {
 /// data-plane markers, acks, and finalizers.
 #[derive(Clone)]
 pub struct CheckpointControl {
-    recovery: Option<Arc<PipelineRecovery>>,
+    /// The tables of a plugin backend, committed before a finalizer is sent.
+    tables: Option<Arc<TableCheckpoints>>,
     epochs: Arc<Mutex<BTreeMap<CheckpointEpoch, EpochState>>>,
     expected_sinks: Arc<Mutex<HashSet<String>>>,
     next_epoch: Arc<AtomicU64>,
@@ -400,15 +403,16 @@ pub struct CheckpointControl {
 /// `epochs` then `expected_sinks`, so no method here may hold
 /// `expected_sinks` while acquiring `epochs`.
 impl CheckpointControl {
-    /// The table checkpoint store, when this pipeline uses one.
-    pub fn recovery(&self) -> Option<&Arc<PipelineRecovery>> {
-        self.recovery.as_ref()
+    /// The pipeline's plugin table backend, if it has one.
+    pub fn tables(&self) -> Option<&Arc<TableCheckpoints>> {
+        self.tables.as_ref()
     }
 
-    /// Surface a storage failure even when the sources are idle.
-    pub async fn recovery_failure(&self) -> String {
-        match &self.recovery {
-            Some(recovery) => recovery.failure().await,
+    /// Resolves with the reason once a table checkpoint failed, even while the
+    /// sources are idle.
+    pub async fn table_failure(&self) -> String {
+        match &self.tables {
+            Some(tables) => tables.failure().await,
             None => std::future::pending().await,
         }
     }
@@ -443,10 +447,10 @@ impl CheckpointControl {
             expected_snapshot.len()
         );
 
-        // Some sources finish without issuing a terminal marker. Once all
-        // participants drain cleanly the entire tail is safe to checkpoint.
-        // The subscriber still owns the durable decision and Finalizer.
-        if self.recovery.is_some() {
+        // Some sources end without a terminal marker. Once every sink drained,
+        // the terminal checkpoint covers the tables' last rows. The subscriber
+        // commits it and sends the finalizer.
+        if self.tables.is_some() {
             if expected_snapshot.is_empty() {
                 self.begin_terminal_checkpoint();
             }
@@ -611,7 +615,7 @@ impl CheckpointControl {
     ///   operator-initiated SIGTERM then drains it under the budget.
     pub async fn await_terminal_finalized_on_completion(&self) -> bool {
         tokio::select! {
-            _ = self.recovery_failure() => false,
+            _ = self.table_failure() => false,
             done = self.wait_on_completion() => done,
         }
     }
@@ -759,7 +763,7 @@ impl CheckpointCoordinator {
         Self {
             epochs: Arc::new(Mutex::new(BTreeMap::new())),
             next_epoch: Arc::new(AtomicU64::new(1)),
-            recovery: None,
+            tables: None,
             expected_sinks: Arc::new(Mutex::new(HashSet::new())),
             terminal_started: Arc::new(AtomicBool::new(false)),
             terminal_epoch: Arc::new(Mutex::new(None)),
@@ -771,16 +775,11 @@ impl CheckpointCoordinator {
         }
     }
 
-    /// Continue epoch numbering from the last durable decision.
-    pub fn enable_recovery(&mut self, recovery: Arc<PipelineRecovery>) -> anyhow::Result<()> {
-        self.next_epoch.store(
-            recovery
-                .epoch()?
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("checkpoint epoch overflow"))?,
-            Ordering::SeqCst,
-        );
-        self.recovery = Some(recovery);
+    /// Commits `tables` with every checkpoint. Epochs continue from their last
+    /// committed one.
+    pub fn set_tables(&mut self, tables: Arc<TableCheckpoints>) -> Result<()> {
+        self.next_epoch.store(tables.epoch()? + 1, Ordering::SeqCst);
+        self.tables = Some(tables);
         Ok(())
     }
 
@@ -790,7 +789,7 @@ impl CheckpointCoordinator {
     /// valid before or after [`CheckpointCoordinator::start`].
     pub fn control(&self) -> CheckpointControl {
         CheckpointControl {
-            recovery: self.recovery.clone(),
+            tables: self.tables.clone(),
             epochs: Arc::clone(&self.epochs),
             expected_sinks: Arc::clone(&self.expected_sinks),
             next_epoch: Arc::clone(&self.next_epoch),
@@ -823,7 +822,7 @@ impl CheckpointCoordinator {
 
         // Sanctioned: structured concurrency — the handle is stored on self
         // and joined by `stop()`, which the run loop awaits under the budget.
-        let recovery = self.recovery.clone();
+        let tables = self.tables.clone();
         #[allow(clippy::disallowed_methods)]
         let subscriber_handle = tokio::spawn(async move {
             let metrics_recorder = get_checkpoint_metrics_recorder();
@@ -881,7 +880,7 @@ impl CheckpointCoordinator {
                                             .lock()
                                             .iter()
                                             .all(|s| acked_sinks.contains(s));
-                                        if is_complete && recovery.is_none() {
+                                        if is_complete && tables.is_none() {
                                             finalized_epoch_duration = Some(ack_latency);
                                             *state = EpochState::Finalized;
                                         } else {
@@ -917,7 +916,7 @@ impl CheckpointCoordinator {
                                             .lock()
                                             .iter()
                                             .all(|s| acked_sinks.contains(s));
-                                        if is_complete && recovery.is_none() {
+                                        if is_complete && tables.is_none() {
                                             finalized_epoch_duration = Some(created_at.elapsed());
                                             *state = EpochState::Finalized;
                                         }
@@ -970,7 +969,7 @@ impl CheckpointCoordinator {
                         error!("Error receiving message: {:?}", e);
                     }
                 }
-                if let Some(recovery) = &recovery {
+                if let Some(tables) = &tables {
                     let ready = {
                         let epochs = epochs.lock();
                         let sinks = expected_sinks_sub.lock();
@@ -992,17 +991,17 @@ impl CheckpointCoordinator {
                             .map(|(epoch, started)| (epoch, started, sinks.clone()))
                     };
                     if let Some((epoch, created_at, live)) = ready {
-                        match recovery.commit_ready(epoch.0, &live).await {
+                        match tables.commit(epoch.0, &live).await {
                             Ok(false) => continue,
                             Ok(true) => {}
                             Err(error) => {
-                                error!("durable checkpoint {} failed: {error:#}", epoch.0);
+                                error!("table checkpoint {} failed: {error}", epoch.0);
                                 metrics_recorder.record_count("checkpoint_epochs_failed", 1);
-                                recovery.fail(format!("checkpoint {}: {error:#}", epoch.0));
+                                tables.fail(format!("checkpoint {}: {error}", epoch.0));
                                 break;
                             }
                         }
-                        // Terminal can cover an earlier timer epoch. Keep decisions monotone.
+                        // It covers every earlier epoch.
                         let mut guard = epochs.lock();
                         for (_, state) in guard.range_mut(..=epoch.clone()) {
                             *state = EpochState::Finalized;
@@ -1012,7 +1011,7 @@ impl CheckpointCoordinator {
                             .record_time("checkpoint_epoch_duration", created_at.elapsed());
                         metrics_recorder.record_count("checkpoint_finalizers_sent", 1);
                         record_in_flight_gauge(&epochs, &metrics_recorder);
-                        info!("Durable epoch finalized: {}", epoch.0);
+                        info!("Table checkpoint committed: {}", epoch.0);
                         let _ = send(
                             CHECKPOINT_COORDINATOR_CHANNEL,
                             CheckpointMessage::Finalizer(epoch),
@@ -1030,13 +1029,16 @@ impl CheckpointCoordinator {
         let next_epoch_counter = Arc::clone(&self.next_epoch);
         let expected_sinks_prod = Arc::clone(&expected_sinks);
         let terminal_started_prod = Arc::clone(&self.terminal_started);
-        let pressure = self.recovery.clone();
+        let tables = self.tables.clone();
 
         // Sanctioned: structured concurrency — the handle is stored on self
         // and joined by `stop()`, which the run loop awaits under the budget.
         #[allow(clippy::disallowed_methods)]
         let producer_handle = tokio::spawn(async move {
             let metrics_recorder = get_checkpoint_metrics_recorder();
+            // Kept across iterations until it resolves: a wakeup that arrives
+            // while an epoch is in flight must start the next one.
+            let mut wanted = tables.as_ref().map(|tables| tables.checkpoint_wanted());
 
             while running.load(Ordering::SeqCst) {
                 let sleep_start = Instant::now();
@@ -1046,14 +1048,19 @@ impl CheckpointCoordinator {
                 );
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(sender_interval_sec)) => {}
-                    _ = async {
-                        if let Some(recovery) = &pressure {
-                            recovery.memory_pressure().await;
-                        } else {
-                            std::future::pending::<()>().await;
+                    result = async {
+                        match &mut wanted {
+                            Some(wanted) => wanted.await,
+                            None => std::future::pending().await,
                         }
                     } => {
-                        info!("Table memory pressure requested an aligned checkpoint");
+                        let Some(tables) = &tables else { continue };
+                        if let Err(error) = result {
+                            tables.fail(error.to_string());
+                            break;
+                        }
+                        wanted = Some(tables.checkpoint_wanted());
+                        info!("The table backend asked for a checkpoint");
                     }
                     _ = async {
                         while running.load(Ordering::SeqCst) {
@@ -1413,6 +1420,7 @@ pub fn strip_checkpoint_messages(batch: &RecordBatch) -> RecordBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::test_plugins::plugin_tables;
 
     fn marker(epoch: u64) -> CheckpointMessage {
         CheckpointMessage::Marker {
@@ -1429,34 +1437,6 @@ mod tests {
                 _ => None,
             })
             .collect()
-    }
-
-    #[tokio::test]
-    #[ignore = "requires RECOVERY_TEST_DATABASE_URL"]
-    async fn recovery_checkpoints_the_tail_on_clean_eof_without_a_source_marker() {
-        let url = std::env::var("RECOVERY_TEST_DATABASE_URL").unwrap();
-        let schema = format!("eof_{}", uuid::Uuid::new_v4().simple());
-        let recovery = PipelineRecovery::open(&url, &schema, "eof", "test")
-            .await
-            .unwrap();
-        let mut coordinator = CheckpointCoordinator::new();
-        coordinator.enable_recovery(recovery).unwrap();
-        let control = coordinator.control();
-        control
-            .expected_sinks
-            .lock()
-            .extend(["table".into(), "out".into()]);
-        control.sink_completed("table");
-        assert!(control.terminal_epoch.lock().is_none());
-        control.sink_completed("out");
-        let terminal = control.terminal_epoch.lock().clone();
-        drop((control, coordinator));
-        let pool = sqlx::PgPool::connect(&url).await.unwrap();
-        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert_eq!(terminal, Some(CheckpointEpoch(1)));
     }
 
     #[test]
@@ -1613,6 +1593,8 @@ mod tests {
     use arrow::array::Int32Array;
     use arrow::datatypes::{DataType, Field, Fields};
     use serial_test::serial;
+    use streamling_plugin::api::table::TableBackend;
+    use streamling_plugin::table_store::testing::MemoryDatabase;
     use tokio::time::sleep;
 
     fn create_test_batch_with_metadata(
@@ -2163,5 +2145,170 @@ mod tests {
         }
 
         coordinator.stop().await;
+    }
+
+    const TABLE: &str = "tokens";
+    const SINK: &str = "out";
+    /// Longer than anything a checkpoint waits for.
+    const SETTLE: Duration = Duration::from_millis(500);
+
+    #[derive(Debug, PartialEq)]
+    enum Sent {
+        Marker(u64),
+        Finalizer(u64),
+    }
+
+    /// The coordinator of a table on the test plugin's backend and a sink.
+    struct TablePipeline {
+        coordinator: CheckpointCoordinator,
+        control: CheckpointControl,
+        table: Arc<dyn TableBackend>,
+        database: Arc<MemoryDatabase>,
+        messages: crossbeam::channel::Receiver<CheckpointMessage>,
+        subscriber: SubscriberId,
+    }
+
+    impl TablePipeline {
+        /// `application` keeps the test's database apart.
+        async fn start(application: &str) -> Self {
+            let tables = plugin_tables(application, &[]);
+            let tables = TableCheckpoints::open(tables).await.unwrap();
+            let table = tables.table(TABLE).await.unwrap();
+            let (messages, subscriber) = subscribe_with_id(CHECKPOINT_COORDINATOR_CHANNEL);
+            let mut coordinator = CheckpointCoordinator::new();
+            coordinator.set_tables(tables).unwrap();
+            coordinator.start(3600, vec![TABLE.to_string(), SINK.to_string()]);
+            Self {
+                control: coordinator.control(),
+                coordinator,
+                table,
+                database: MemoryDatabase::of(application),
+                messages,
+                subscriber,
+            }
+        }
+
+        /// The next marker or finalizer, `None` if none is sent for a while.
+        async fn next(&self) -> Option<Sent> {
+            let started = Instant::now();
+            while started.elapsed() < SETTLE {
+                match self.messages.try_recv() {
+                    Ok(CheckpointMessage::Marker { epoch, .. }) => {
+                        return Some(Sent::Marker(epoch.0));
+                    }
+                    Ok(CheckpointMessage::Finalizer(epoch)) => {
+                        return Some(Sent::Finalizer(epoch.0));
+                    }
+                    Ok(_) => {}
+                    Err(_) => sleep(Duration::from_millis(5)).await,
+                }
+            }
+            None
+        }
+
+        fn ack(&self, epoch: u64) {
+            for sink_id in [TABLE, SINK] {
+                let message = CheckpointMessage::Ack {
+                    epoch: CheckpointEpoch(epoch),
+                    sink_id: sink_id.to_string(),
+                };
+                send(CHECKPOINT_COORDINATOR_CHANNEL, message).unwrap();
+            }
+        }
+
+        fn commits(&self) -> Vec<(u64, Vec<String>, bool)> {
+            self.database.commits.lock().clone()
+        }
+
+        async fn stop(mut self) {
+            self.coordinator.stop().await;
+            unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, self.subscriber);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn the_finalizer_follows_the_commit_and_no_wakeup_is_lost() {
+        let pipeline = TablePipeline::start("commit_first").await;
+        assert_eq!(pipeline.next().await, None, "the interval is an hour");
+        pipeline.database.checkpoint_wanted.notify_one();
+        assert_eq!(pipeline.next().await, Some(Sent::Marker(1)));
+
+        let gate = pipeline.database.commit_gate.lock().await;
+        pipeline.table.prepare(1).await.unwrap();
+        pipeline.ack(1);
+        // Asked for while the epoch is in flight.
+        pipeline.database.checkpoint_wanted.notify_one();
+        assert_eq!(pipeline.next().await, None, "the commit hasn't returned");
+        drop(gate);
+        assert_eq!(pipeline.next().await, Some(Sent::Finalizer(1)));
+        assert_eq!(pipeline.commits(), [(1, vec![TABLE.to_string()], true)]);
+        assert_eq!(pipeline.next().await, Some(Sent::Marker(2)));
+        pipeline.stop().await;
+
+        let restarted = TablePipeline::start("commit_first").await;
+        restarted.database.checkpoint_wanted.notify_one();
+        assert_eq!(
+            restarted.next().await,
+            Some(Sent::Marker(2)),
+            "epochs continue from the last commit"
+        );
+        restarted.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_failed_commit_sends_no_finalizer_and_fails_an_idle_pipeline() {
+        let pipeline = TablePipeline::start("failed_commit").await;
+        pipeline.database.fail_commits.store(true, Ordering::SeqCst);
+        pipeline.database.checkpoint_wanted.notify_one();
+        assert_eq!(pipeline.next().await, Some(Sent::Marker(1)));
+        pipeline.table.prepare(1).await.unwrap();
+        pipeline.ack(1);
+        let failure = tokio::time::timeout(SETTLE, pipeline.control.table_failure());
+        let failure = failure.await.expect("the pipeline fails");
+        assert!(failure.contains("the disk is full"), "{failure}");
+        assert_eq!(pipeline.next().await, None);
+        // A source that ends now doesn't wait for a finalizer.
+        pipeline.control.begin_terminal_checkpoint();
+        let done = pipeline.control.await_terminal_finalized_on_completion();
+        assert!(!tokio::time::timeout(SETTLE, done).await.unwrap());
+        pipeline.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_later_epoch_covers_one_the_backend_skips() {
+        let pipeline = TablePipeline::start("skipped").await;
+        pipeline.database.checkpoint_wanted.notify_one();
+        assert_eq!(pipeline.next().await, Some(Sent::Marker(1)));
+        assert_eq!(pipeline.control.begin_terminal_checkpoint().0, 2);
+        pipeline.table.prepare(1).await.unwrap();
+        pipeline.table.prepare(2).await.unwrap();
+        pipeline.ack(1);
+        let sent = pipeline.next().await;
+        assert!(sent.is_none() || sent == Some(Sent::Marker(2)), "{sent:?}");
+        assert!(pipeline.commits().iter().all(|(_, _, done)| !done));
+        pipeline.ack(2);
+        assert_eq!(pipeline.next().await, Some(Sent::Finalizer(2)));
+        assert_eq!(pipeline.next().await, None, "one finalizer covers both");
+        pipeline.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn the_tail_is_committed_once_every_sink_ends_without_a_marker() {
+        let pipeline = TablePipeline::start("tail").await;
+        pipeline.control.sink_completed(TABLE);
+        assert_eq!(pipeline.commits(), [], "a sink is still running");
+        pipeline.control.sink_completed(SINK);
+        assert!(
+            pipeline
+                .control
+                .await_terminal_finalized_on_completion()
+                .await
+        );
+        assert_eq!(pipeline.commits(), [(1, Vec::new(), true)]);
+        pipeline.stop().await;
     }
 }

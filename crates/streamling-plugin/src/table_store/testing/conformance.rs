@@ -1,8 +1,7 @@
 //! Checks of the [`TableBackend`] contract. Run them with [`run`] on a
 //! multi-threaded Tokio runtime; a failed check panics.
 
-use super::backend::{Mark, NamespaceSpec, TableBackend};
-use crate::shutdown::ComponentScope;
+use crate::api::table::{Mark, NamespaceSpec, TableBackend};
 use arrow::array::{Array, AsArray, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use async_trait::async_trait;
@@ -174,8 +173,7 @@ async fn a_lookup_never_sees_a_partial_transaction(factory: &dyn BackendFactory)
         .await
         .expect("write");
     let reader = Arc::clone(&backend);
-    let lookup = ComponentScope::detached("table conformance")
-        .spawn(async move { names(reader.as_ref(), &[1, 2], None).await });
+    let lookup = tokio::spawn(async move { names(reader.as_ref(), &[1, 2], None).await });
     tokio::time::sleep(UNCOMMITTED_WINDOW).await;
     transaction
         .write(NAMESPACE, &rows(&[(2, "b2", None)]), &keys(&[]))

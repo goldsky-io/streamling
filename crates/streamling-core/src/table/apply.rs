@@ -4,7 +4,6 @@
 //! turns, in the order the input's partitions deliver them.
 
 use super::aggregate::{self, TableAggregate};
-use super::backend::{Mark, NamespaceSpec, TableBackend, TableTransaction, Version};
 use super::horizon::Horizons;
 use super::window::{WALL_CLOCK_COLUMN, WALL_CLOCK_TIME_ZONE, Window, WindowConfig};
 use super::{JournalTrim, Marks, OnSchemaChange, Table, VersionRetention};
@@ -23,6 +22,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use streamling_plugin::api::table::{Mark, NamespaceSpec, TableBackend, TableTransaction, Version};
 use tracing::warn;
 
 const OP_DELETE: &str = "d";
@@ -424,8 +424,7 @@ impl TableStore {
     /// replaces its key's row, and a delete removes it. `epochs` are the
     /// checkpoint markers the batch carried. Returns the marks the batch's
     /// readers see the table and its aggregates' outputs at: the end of this
-    /// apply. The side output aligns partitions before staging recovery state.
-    /// The coordinator commits it once all participants have acknowledged.
+    /// apply.
     pub async fn apply(&self, batch: &RecordBatch, epochs: &[CheckpointEpoch]) -> Result<Marks> {
         let mut state = self.state.lock().await;
         self.start_locked(&mut state).await?;
@@ -453,9 +452,6 @@ impl TableStore {
         }
         let mark = state.last_mark;
         state.horizons.record(epochs, mark);
-        if !epochs.is_empty() {
-            retry(&self.name, "checkpoint", || self.backend.checkpoint(mark)).await?;
-        }
         let gauges_due = state
             .last_gauges
             .is_none_or(|last| last.elapsed() >= GAUGE_INTERVAL);
@@ -476,13 +472,9 @@ impl TableStore {
             .collect())
     }
 
-    /// Notify the backend of the last mark before this partition reports EOF.
-    pub(super) async fn checkpoint_latest(&self) -> Result<()> {
-        let state = self.state.lock().await;
-        retry(&self.name, "checkpoint", || {
-            self.backend.checkpoint(state.last_mark)
-        })
-        .await
+    /// Stages every apply so far for `epoch`. No partition may be applying.
+    pub(super) async fn prepare(&self, epoch: u64) -> Result<()> {
+        self.backend.prepare(epoch).await
     }
 
     async fn finalize(&self, horizon: Mark) -> Result<()> {
@@ -746,7 +738,7 @@ impl TableStore {
     }
 
     /// The table namespace's stats.
-    pub(crate) async fn table_stats(&self) -> super::backend::NamespaceStats {
+    pub(crate) async fn table_stats(&self) -> streamling_plugin::api::table::NamespaceStats {
         self.backend
             .stats()
             .await
@@ -761,14 +753,13 @@ impl fmt::Debug for TableStore {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("TableStore")
             .field("name", &self.name)
-            .field("backend", &self.backend)
             .finish()
     }
 }
 
 /// Retries a backend call while it fails with a retriable error, until
 /// shutdown.
-async fn retry<T, F>(table: &str, operation: &str, call: impl FnMut() -> F) -> Result<T>
+pub(super) async fn retry<T, F>(table: &str, operation: &str, call: impl FnMut() -> F) -> Result<T>
 where
     F: Future<Output = Result<T>>,
 {

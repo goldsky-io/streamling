@@ -3,7 +3,7 @@
 //! carried marker `e`, and everything before it. Its horizon is the earliest mark
 //! among those batches: no reader still needs a version below it.
 
-use super::backend::Mark;
+use super::Mark;
 use crate::checkpoints::channels::{SubscriberId, subscribe_with_id, unsubscribe};
 use crate::checkpoints::checkpoint_management::{
     CHECKPOINT_COORDINATOR_CHANNEL, CheckpointEpoch, CheckpointMessage,

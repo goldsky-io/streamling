@@ -1,0 +1,415 @@
+//! For testing table backends: the checks every backend must pass, and
+//! [`MemoryTables`], a durable backend whose database is in memory.
+pub mod conformance;
+
+use super::*;
+use crate::api::table::{TableBackendContext, TableBackendPlugin};
+use crate::ffi::PluginMetricsRecorder;
+use parking_lot::Mutex;
+use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use streamling_common::streamling_retriable_err;
+use tokio::sync::Notify;
+
+/// The stored tables of one application. They outlive the backend, as in a
+/// database.
+#[derive(Default)]
+pub struct MemoryDatabase {
+    state: Mutex<Epochs>,
+    cold_reads: AtomicUsize,
+    /// The epoch, live tables and result of each finished
+    /// [`MemoryTables::commit`](TableBackendPlugin::commit).
+    pub commits: Mutex<Vec<(u64, Vec<String>, bool)>>,
+    pub fail_commits: AtomicBool,
+    /// Commits wait while a test holds it.
+    pub commit_gate: tokio::sync::Mutex<()>,
+    /// Asks for a checkpoint.
+    pub checkpoint_wanted: Notify,
+}
+
+#[derive(Default)]
+struct Epochs {
+    committed: Snapshot,
+    staged: Option<Snapshot>,
+}
+
+#[derive(Clone, Default)]
+struct Snapshot {
+    epoch: u64,
+    tables: BTreeMap<String, SavedTable>,
+}
+
+#[derive(Clone)]
+struct SavedTable {
+    catalog: Catalog,
+    rows: BTreeMap<(String, KeyHash), Vec<u8>>,
+}
+
+impl MemoryDatabase {
+    /// The process's database of `application_id`.
+    pub fn of(application_id: &str) -> Arc<Self> {
+        static DATABASES: LazyLock<Mutex<HashMap<String, Arc<MemoryDatabase>>>> =
+            LazyLock::new(Mutex::default);
+        let mut databases = DATABASES.lock();
+        Arc::clone(databases.entry(application_id.to_owned()).or_default())
+    }
+
+    /// The last committed epoch.
+    pub fn epoch(&self) -> u64 {
+        self.state.lock().committed.epoch
+    }
+
+    /// The epoch staged since.
+    pub fn staged(&self) -> Option<u64> {
+        self.state.lock().staged.as_ref().map(|staged| staged.epoch)
+    }
+
+    /// How many rows were read back from here.
+    pub fn cold_reads(&self) -> usize {
+        self.cold_reads.load(Ordering::Relaxed)
+    }
+
+    /// The committed rows of `table`, as JSON.
+    pub fn rows(&self, table: &str) -> Vec<String> {
+        let state = self.state.lock();
+        let mut rows: Vec<String> = state
+            .committed
+            .tables
+            .get(table)
+            .into_iter()
+            .flat_map(|table| table.rows.values())
+            .map(|row| String::from_utf8_lossy(row).into_owned())
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    /// Moves the head to `epoch`, as another writer would.
+    pub fn overtake(&self, epoch: u64) {
+        self.state.lock().committed.epoch = epoch;
+    }
+
+    /// Loses what is staged, as a crash does.
+    pub fn crash(&self) {
+        self.state.lock().staged = None;
+    }
+
+    /// Stages the table `name` unless `epoch` or a later one already is.
+    fn stage(&self, name: &str, epoch: u64, table: &mut LockedTable) -> Result<()> {
+        if epoch <= table.epoch() || table.staged() >= Some(epoch) {
+            return Ok(());
+        }
+        let mut state = self.state.lock();
+        let Epochs { committed, staged } = &mut *state;
+        let staged = staged.get_or_insert_with(|| committed.clone());
+        staged.epoch = staged.epoch.max(epoch);
+        let saved = staged
+            .tables
+            .entry(name.to_owned())
+            .or_insert_with(|| SavedTable {
+                catalog: table.catalog(),
+                rows: BTreeMap::new(),
+            });
+        saved.catalog = table.catalog();
+        for dropped in table.dropped_namespaces() {
+            saved.rows.retain(|(namespace, _), _| namespace != dropped);
+        }
+        for page in table.changes() {
+            let page = page?;
+            for (hash, row) in page.rows {
+                let key = (page.namespace.to_owned(), hash);
+                match row {
+                    Some(row) => saved.rows.insert(key, row),
+                    None => saved.rows.remove(&key),
+                };
+            }
+        }
+        table.mark_staged(epoch);
+        Ok(())
+    }
+
+    /// Commits `epoch` for `tables` at once. Returns false if a later one is
+    /// staged.
+    pub async fn commit(
+        &self,
+        epoch: u64,
+        tables: &[&MemoryTable],
+        budget: &Budget,
+    ) -> Result<bool> {
+        let mut locked = Vec::new();
+        for table in tables {
+            locked.push((&table.name, table.store.lock().await));
+        }
+        if self
+            .state
+            .lock()
+            .staged
+            .as_ref()
+            .is_some_and(|staged| staged.epoch > epoch)
+        {
+            return Ok(false);
+        }
+        for (name, table) in &mut locked {
+            self.stage(name, epoch, table)?;
+        }
+        {
+            let mut state = self.state.lock();
+            match state.staged.take() {
+                Some(staged) => state.committed = staged,
+                None => state.committed.epoch = epoch,
+            }
+        }
+        for (_, table) in &mut locked {
+            table.mark_committed(epoch)?;
+        }
+        drop(locked);
+        budget.committed()?;
+        Ok(true)
+    }
+
+    fn read(
+        &self,
+        table: &str,
+        read: impl FnOnce(&BTreeMap<(String, KeyHash), Vec<u8>>) -> Vec<(KeyHash, Vec<u8>)>,
+    ) -> ColdRows {
+        let state = self.state.lock();
+        let rows = state
+            .committed
+            .tables
+            .get(table)
+            .map_or_else(Vec::new, |table| read(&table.rows));
+        self.cold_reads.fetch_add(rows.len(), Ordering::Relaxed);
+        ColdRows {
+            epoch: state.committed.epoch,
+            rows,
+        }
+    }
+}
+
+struct MemoryStorage {
+    table: String,
+    database: Arc<MemoryDatabase>,
+}
+
+#[async_trait]
+impl ColdStorage for MemoryStorage {
+    async fn fetch(&self, namespace: &str, keys: &[KeyHash]) -> Result<ColdRows> {
+        Ok(self.database.read(&self.table, |rows| {
+            keys.iter()
+                .filter_map(|key| Some((*key, rows.get(&(namespace.to_owned(), *key))?.clone())))
+                .collect()
+        }))
+    }
+
+    async fn scan(
+        &self,
+        namespace: &str,
+        after: Option<&KeyHash>,
+        limit: usize,
+    ) -> Result<ColdRows> {
+        Ok(self.database.read(&self.table, |rows| {
+            rows.iter()
+                .filter(|((ns, key), _)| ns == namespace && after.is_none_or(|after| key > after))
+                .take(limit)
+                .map(|((_, key), row)| (*key, row.clone()))
+                .collect()
+        }))
+    }
+}
+
+/// An [`EvictingTable`] on a [`MemoryDatabase`].
+pub struct MemoryTable {
+    pub name: String,
+    pub store: EvictingTable,
+    database: Arc<MemoryDatabase>,
+    budget: Arc<Budget>,
+    /// Commit before every read and transaction, so with a tiny budget every
+    /// row they need was evicted.
+    pub evict_eagerly: bool,
+}
+
+impl MemoryTable {
+    /// The table at the last committed epoch.
+    pub async fn open(
+        name: &str,
+        database: &Arc<MemoryDatabase>,
+        budget: &Arc<Budget>,
+    ) -> Result<Self> {
+        let storage = Arc::new(MemoryStorage {
+            table: name.to_owned(),
+            database: Arc::clone(database),
+        });
+        let (epoch, saved) = {
+            let committed = &database.state.lock().committed;
+            (committed.epoch, committed.tables.get(name).cloned())
+        };
+        let store = EvictingTable::try_new(name, epoch, DEFAULT_MAX_DEAD_RATIO, storage, budget)?;
+        if let Some(saved) = saved {
+            let mut locked = store.lock().await;
+            locked.restore(saved.catalog)?;
+            for (namespace, key) in saved.rows.keys() {
+                locked.restore_key(namespace, key)?;
+            }
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            store,
+            database: Arc::clone(database),
+            budget: Arc::clone(budget),
+            evict_eagerly: false,
+        })
+    }
+
+    async fn before_read(&self) -> Result<()> {
+        if self.evict_eagerly {
+            let epoch = self.database.epoch() + 1;
+            self.database.commit(epoch, &[self], &self.budget).await?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl TableBackend for MemoryTable {
+    async fn open(&self) -> Result<StoredState> {
+        self.store.open().await
+    }
+
+    async fn create_namespace(&self, spec: &NamespaceSpec) -> Result<()> {
+        self.store.create_namespace(spec).await
+    }
+
+    async fn drop_namespace(&self, name: &str) -> Result<()> {
+        self.store.drop_namespace(name).await
+    }
+
+    async fn begin(&self) -> Result<Box<dyn TableTransaction>> {
+        self.before_read().await?;
+        self.store.begin().await
+    }
+
+    async fn lookup(
+        &self,
+        namespace: &str,
+        keys: &RecordBatch,
+        projection: &[usize],
+        mark: Option<Mark>,
+    ) -> Result<LookupRows> {
+        self.before_read().await?;
+        self.store.lookup(namespace, keys, projection, mark).await
+    }
+
+    async fn prepare(&self, epoch: u64) -> Result<()> {
+        let mut locked = self.store.lock().await;
+        self.database.stage(&self.name, epoch, &mut locked)
+    }
+
+    async fn finalize(&self, horizon: Mark, trim: bool) -> Result<()> {
+        self.store.finalize(horizon, trim).await
+    }
+
+    async fn stats(&self) -> Result<Vec<NamespaceStats>> {
+        self.store.stats().await
+    }
+}
+
+/// Set to any value for tables that are only in memory and not durable.
+pub const VOLATILE: &str = "volatile";
+/// `retriable`, `fatal` or `panic`: how `open` fails.
+pub const FAIL_OPEN: &str = "fail_open";
+/// How often `open` fails because another process still has the tables.
+pub const LOCKED_OPENS: &str = "locked_opens";
+/// Set to any value for [`MemoryTable::evict_eagerly`].
+pub const EVICT_EAGERLY: &str = "evict_eagerly";
+
+/// Tables that evict to the application's [`MemoryDatabase`] whatever was
+/// committed. Its options are the constants above.
+pub struct MemoryTables {
+    database: Arc<MemoryDatabase>,
+    budget: Arc<Budget>,
+    tables: Mutex<Vec<Arc<MemoryTable>>>,
+    options: HashMap<String, String>,
+    locked_opens: AtomicUsize,
+}
+
+#[async_trait]
+impl TableBackendPlugin for MemoryTables {
+    fn create(
+        context: TableBackendContext,
+        options: HashMap<String, String>,
+        _: PluginMetricsRecorder,
+    ) -> Result<Self> {
+        let locked_opens = match options.get(LOCKED_OPENS) {
+            Some(count) => count
+                .parse()
+                .map_err(|_| streamling_user_err!("{} must be a number", LOCKED_OPENS))?,
+            None => 0,
+        };
+        Ok(Self {
+            database: MemoryDatabase::of(&context.application_id),
+            budget: Budget::new(Some(NonZeroUsize::MIN)),
+            tables: Mutex::default(),
+            options,
+            locked_opens: AtomicUsize::new(locked_opens),
+        })
+    }
+
+    fn durable(&self) -> bool {
+        !self.options.contains_key(VOLATILE)
+    }
+
+    async fn open(&self) -> Result<u64> {
+        match self.options.get(FAIL_OPEN).map(String::as_str) {
+            Some("retriable") => return Err(streamling_retriable_err!("connection refused")),
+            Some("panic") => panic!("open blew up"),
+            Some(_) => streamling_bail!("bad credentials"),
+            None => {}
+        }
+        let decrement = |opens: usize| opens.checked_sub(1);
+        if self
+            .locked_opens
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, decrement)
+            .is_ok()
+        {
+            return Err(streamling_retriable_err!("another process has the tables"));
+        }
+        self.database.crash();
+        Ok(self.database.epoch())
+    }
+
+    async fn table(&self, name: &str) -> Result<Arc<dyn TableBackend>> {
+        if !self.durable() {
+            let table = InMemoryBackend::try_new(name, DEFAULT_MAX_DEAD_RATIO)?;
+            return Ok(Arc::new(table));
+        }
+        let mut table = MemoryTable::open(name, &self.database, &self.budget).await?;
+        table.evict_eagerly = self.options.contains_key(EVICT_EAGERLY);
+        let table = Arc::new(table);
+        self.tables.lock().push(Arc::clone(&table));
+        Ok(table)
+    }
+
+    async fn commit(&self, epoch: u64, live: &[String]) -> Result<bool> {
+        let _gate = self.database.commit_gate.lock().await;
+        if self.database.fail_commits.load(Ordering::SeqCst) {
+            streamling_bail!("the disk is full");
+        }
+        let tables = self.tables.lock().clone();
+        for table in &tables {
+            if live.contains(&table.name) && table.store.lock().await.staged() < Some(epoch) {
+                streamling_bail!("table '{}' isn't prepared for {}", table.name, epoch);
+            }
+        }
+        let refs: Vec<&MemoryTable> = tables.iter().map(Arc::as_ref).collect();
+        let committed = self.database.commit(epoch, &refs, &self.budget).await?;
+        let commit = (epoch, live.to_vec(), committed);
+        self.database.commits.lock().push(commit);
+        Ok(committed)
+    }
+
+    async fn checkpoint_wanted(&self) {
+        self.database.checkpoint_wanted.notified().await;
+    }
+}

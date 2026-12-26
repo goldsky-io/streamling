@@ -9,7 +9,7 @@
 //! on the row before the oldest of them.
 
 use super::RowLocation;
-use crate::table::backend::{Mark, Version};
+use crate::api::table::{Mark, Version};
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU64;
 

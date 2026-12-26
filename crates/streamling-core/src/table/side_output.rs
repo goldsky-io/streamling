@@ -5,11 +5,13 @@
 //! sibling branch, even one reading the same source, reads the latest rows.
 
 use crate::checkpoints::checkpoint_management::{CheckpointMessage, extract_checkpoint_messages};
+use crate::error::ResultExt;
 use crate::session::{SessionManager, create_simplified_physical_expr};
 use crate::side_output::{SideOutputPlacement, SourceSideOutput};
 use crate::streamling_err;
 use crate::table::TableStore;
-use crate::table::in_memory::recovery::{barrier::TableBarrier, postgres::PipelineRecovery};
+use crate::table::barrier::TableBarrier;
+use crate::table::checkpoints::TableCheckpoints;
 use crate::table::read::mark_stamps;
 use arrow::array::{AsArray, RecordBatch, RecordBatchOptions};
 use arrow::compute::filter_record_batch;
@@ -47,16 +49,6 @@ struct CompiledQuery {
 }
 
 impl TableSideOutput {
-    async fn align(&self, partition: usize, width: usize, epoch: Option<u64>) -> Result<()> {
-        if let Some(barrier) = &self.barrier {
-            barrier
-                .arrive(self.store.name(), partition, width, epoch)
-                .await
-                .map_err(|e| streamling_err!("table {} checkpoint: {e:#}", self.store.name()))?;
-        }
-        Ok(())
-    }
-
     /// `sql_plan` is the table's SQL over `upstream`: a projection with an
     /// optional filter.
     pub fn try_new(
@@ -78,10 +70,21 @@ impl TableSideOutput {
         })
     }
 
-    /// Align markers where rows enter the store, upstream of the driver's ACK.
-    pub fn with_recovery(mut self, recovery: Option<&Arc<PipelineRecovery>>) -> Self {
-        self.barrier = recovery.map(TableBarrier::new);
+    /// Prepares the table for `checkpoints` at each marker, before the marker
+    /// reaches any consumer, whose sink acknowledges it.
+    pub fn with_checkpoints(mut self, checkpoints: Arc<TableCheckpoints>) -> Self {
+        self.barrier = Some(TableBarrier::new(Arc::clone(&self.store), checkpoints));
         self
+    }
+
+    async fn align(&self, partition: usize, width: usize, epoch: Option<u64>) -> Result<()> {
+        if let Some(barrier) = &self.barrier {
+            barrier
+                .arrive(partition, width, epoch)
+                .await
+                .streamling_context(format!("table '{}' checkpoint", self.store.name()))?;
+        }
+        Ok(())
     }
 
     /// The table SQL's output for `batch`.
@@ -162,7 +165,6 @@ impl SourceSideOutput for TableSideOutput {
     }
 
     async fn finish_partition(&self, partition: usize, width: usize) -> Result<()> {
-        self.store.checkpoint_latest().await?;
         self.align(partition, width, None).await
     }
 

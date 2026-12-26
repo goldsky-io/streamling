@@ -318,6 +318,7 @@ mod tests {
 
     fn create_table_transform(sql: &str) -> topology::Transform {
         topology::Transform::table(topology::TableTransform {
+            backend_type: streamling_config::TableBackendType::InMemory,
             reduce_list: None,
             primary_key: "id".to_string(),
             max_dead_ratio: None,

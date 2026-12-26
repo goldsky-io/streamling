@@ -16,6 +16,7 @@ path = "src/main.rs"
 # Internal dependencies
 streamling-common = { workspace = true }
 streamling-core = { workspace = true }
+streamling-plugin = { workspace = true }
 streamling-connectors = { workspace = true }
 streamling-config = { workspace = true }
 streamling-state = { workspace = true }
@@ -43,6 +44,7 @@ libmimalloc-sys = { version = "0.1.49", default-features = false }
 
 [dev-dependencies]
 # Test dependencies
+streamling-plugin = { workspace = true, features = ["table-testing"] }
 serde.workspace = true
 serde_json.workspace = true
 # dlsym allocator-identity check in tests/allocator_override.rs.

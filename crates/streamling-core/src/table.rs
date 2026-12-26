@@ -7,12 +7,10 @@
 
 pub mod aggregate;
 mod apply;
-pub mod backend;
-#[cfg(test)]
-mod conformance;
+mod barrier;
+pub mod checkpoints;
 pub mod driver;
 mod horizon;
-pub mod in_memory;
 pub mod list_reduction;
 pub mod plugin;
 pub mod read;
@@ -22,8 +20,6 @@ mod window;
 
 pub use apply::TableStore;
 use apply::fingerprint;
-pub use backend::Mark;
-use backend::TableBackend;
 pub use window::{WALL_CLOCK_COLUMN, WindowConfig};
 
 use crate::error::{Result, ResultExt};
@@ -45,6 +41,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use streamling_common::utils::parse_primary_key_columns;
+pub use streamling_plugin::api::table::Mark;
+use streamling_plugin::api::table::{LookupRows, TableBackend};
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 /// Which version lookups read.
@@ -308,7 +306,7 @@ impl Table {
         keys: &RecordBatch,
         projection: &[usize],
         mark: Option<Mark>,
-    ) -> Result<backend::LookupRows> {
+    ) -> Result<LookupRows> {
         bridge(&format!("table '{}' lookup", self.name), || {
             self.backend.lookup(&self.namespace, keys, projection, mark)
         })
@@ -424,10 +422,8 @@ impl fmt::Debug for TableRegistry {
 /// Tables on `in_memory` backends, for tests.
 #[cfg(test)]
 pub(crate) mod testing {
-    use super::in_memory::InMemoryBackend;
     use super::*;
-
-    pub(crate) const MAX_DEAD_RATIO: f64 = 0.25;
+    use streamling_plugin::table_store::{DEFAULT_MAX_DEAD_RATIO, InMemoryBackend};
 
     /// Table `name` on a new `in_memory` backend, its journal trimmed on
     /// finalization.
@@ -456,7 +452,7 @@ pub(crate) mod testing {
         retention: VersionRetention,
         journal_trim: JournalTrim,
     ) -> Result<TableStore> {
-        let backend = Arc::new(InMemoryBackend::try_new(name, MAX_DEAD_RATIO)?);
+        let backend = Arc::new(InMemoryBackend::try_new(name, DEFAULT_MAX_DEAD_RATIO)?);
         store_on(
             name,
             input_schema,
@@ -501,11 +497,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::backend::{
-        LookupRows, NamespaceSpec, NamespaceStats, StoredState, TableTransaction,
-    };
-    use super::in_memory::InMemoryBackend;
-    use super::testing::{MAX_DEAD_RATIO, store, store_on, store_trimmed};
+    use super::testing::{store, store_on, store_trimmed};
     use super::*;
     use crate::checkpoints::checkpoint_management::CheckpointEpoch;
     use crate::data::COLUMN_NAME_OP;
@@ -518,6 +510,10 @@ mod tests {
     use datafusion::prelude::SessionContext;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use streamling_common::types::decimal_arb::DecimalArbType;
+    use streamling_plugin::api::table::{
+        NamespaceSpec, NamespaceStats, ScanCursor, StoredState, TableTransaction, Version,
+    };
+    use streamling_plugin::table_store::{DEFAULT_MAX_DEAD_RATIO, InMemoryBackend};
     use window::WALL_CLOCK_TIME_ZONE;
 
     const TABLE: &str = "tokens";
@@ -1707,9 +1703,8 @@ mod tests {
         assert!(!collected(&table, second));
     }
 
-    /// An `in_memory` backend that records the checkpoints and
-    /// finalizations it's asked for, and the keys of each lookup.
-    #[derive(Debug)]
+    /// An `in_memory` backend that records the finalizations it's asked for,
+    /// and the keys of each lookup.
     struct Recorder {
         backend: InMemoryBackend,
         calls: parking_lot::Mutex<Vec<String>>,
@@ -1719,7 +1714,7 @@ mod tests {
     impl Recorder {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                backend: InMemoryBackend::try_new(TABLE, MAX_DEAD_RATIO).unwrap(),
+                backend: InMemoryBackend::try_new(TABLE, DEFAULT_MAX_DEAD_RATIO).unwrap(),
                 calls: parking_lot::Mutex::new(Vec::new()),
                 lookups: parking_lot::Mutex::new(Vec::new()),
             })
@@ -1763,9 +1758,8 @@ mod tests {
             self.backend.lookup(namespace, keys, projection, mark).await
         }
 
-        async fn checkpoint(&self, mark: Mark) -> Result<()> {
-            self.calls.lock().push(format!("checkpoint {}", mark.0));
-            self.backend.checkpoint(mark).await
+        async fn prepare(&self, epoch: u64) -> Result<()> {
+            self.backend.prepare(epoch).await
         }
 
         async fn finalize(&self, horizon: Mark, trim: bool) -> Result<()> {
@@ -1825,31 +1819,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_batch_carrying_markers_returns_once_its_versions_are_checkpointed() {
-        let (table, recorder) = recorded(JournalTrim::OnFinalize);
-        apply(&table, &batch(&[(1, "a", "i")])).await;
-        assert!(
-            !recorder
-                .calls()
-                .iter()
-                .any(|call| call.starts_with("checkpoint")),
-            "no markers, no checkpoint"
-        );
-        let mark = apply_marked(&table, &batch(&[(1, "b", "u")]), &[1]).await;
-        assert_eq!(
-            recorder.calls().last(),
-            Some(&format!("checkpoint {}", mark.0))
-        );
-        let idle = apply_marked(&table, &batch(&[]), &[2]).await;
-        assert_eq!(idle, mark);
-        assert_eq!(
-            recorder.calls().last(),
-            Some(&format!("checkpoint {}", mark.0)),
-            "an idle batch's markers checkpoint the last mark"
-        );
-    }
-
-    #[tokio::test]
     async fn journal_trim_never_finalizes_every_cut_without_trimming() {
         for (journal_trim, trim) in [(JournalTrim::OnFinalize, true), (JournalTrim::Never, false)] {
             let (table, recorder) = recorded(journal_trim);
@@ -1899,7 +1868,7 @@ mod tests {
     #[tokio::test]
     async fn a_restart_restores_the_watermarks() {
         let backend: Arc<dyn TableBackend> =
-            Arc::new(InMemoryBackend::try_new(TABLE, MAX_DEAD_RATIO).unwrap());
+            Arc::new(InMemoryBackend::try_new(TABLE, DEFAULT_MAX_DEAD_RATIO).unwrap());
         let at = |hour: i64| Some(hour * HOUR_NANOS);
         let before = restarted(&backend, &timed_schema(), KEEP_LAST_HOUR_OF_DATA);
         apply(&before, &timed_batch(&[(1, "a", at(11))])).await;
@@ -1933,7 +1902,7 @@ mod tests {
     #[tokio::test]
     async fn a_restart_with_another_schema_fails_or_resets() {
         let backend: Arc<dyn TableBackend> =
-            Arc::new(InMemoryBackend::try_new(TABLE, MAX_DEAD_RATIO).unwrap());
+            Arc::new(InMemoryBackend::try_new(TABLE, DEFAULT_MAX_DEAD_RATIO).unwrap());
         let before = restarted(&backend, &timed_schema(), KEEP_LAST_HOUR);
         apply(&before, &timed_batch(&[(1, "a", Some(now_nanos()))])).await;
         drop(before);
@@ -1961,7 +1930,6 @@ mod tests {
 
     /// An `in_memory` backend whose next commits fail retriably, rolling
     /// their transactions back.
-    #[derive(Debug)]
     struct Flaky {
         backend: Arc<dyn TableBackend>,
         failing_commits: Arc<std::sync::atomic::AtomicUsize>,
@@ -2003,8 +1971,8 @@ mod tests {
             self.backend.lookup(namespace, keys, projection, mark).await
         }
 
-        async fn checkpoint(&self, mark: Mark) -> Result<()> {
-            self.backend.checkpoint(mark).await
+        async fn prepare(&self, epoch: u64) -> Result<()> {
+            self.backend.prepare(epoch).await
         }
 
         async fn finalize(&self, horizon: Mark, trim: bool) -> Result<()> {
@@ -2018,7 +1986,7 @@ mod tests {
 
     #[async_trait]
     impl TableTransaction for FlakyTransaction {
-        fn version(&self) -> backend::Version {
+        fn version(&self) -> Version {
             self.transaction.version()
         }
 
@@ -2051,9 +2019,9 @@ mod tests {
         async fn scan(
             &mut self,
             namespace: &str,
-            cursor: Option<backend::ScanCursor>,
+            cursor: Option<ScanCursor>,
             limit: usize,
-        ) -> Result<(RecordBatch, Option<backend::ScanCursor>)> {
+        ) -> Result<(RecordBatch, Option<ScanCursor>)> {
             self.transaction.scan(namespace, cursor, limit).await
         }
 
@@ -2085,7 +2053,7 @@ mod tests {
     #[tokio::test]
     async fn a_retriable_failure_reruns_the_whole_apply() {
         let backend: Arc<dyn TableBackend> =
-            Arc::new(InMemoryBackend::try_new(TABLE, MAX_DEAD_RATIO).unwrap());
+            Arc::new(InMemoryBackend::try_new(TABLE, DEFAULT_MAX_DEAD_RATIO).unwrap());
         let failing_commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let flaky: Arc<dyn TableBackend> = Arc::new(Flaky {
             backend: Arc::clone(&backend),

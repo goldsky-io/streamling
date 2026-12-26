@@ -1,21 +1,27 @@
-//! One working-set target across all tables owned by a checkpoint coordinator.
 use super::*;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
-pub(in crate::table::in_memory) struct Budget {
-    pub(super) limit: usize,
+/// A memory target shared by several [`EvictingTable`]s. Committed rows are
+/// evicted to stay under it. Uncommitted rows, untrimmed history and transient
+/// allocations can push usage above it.
+pub struct Budget {
+    limit: usize,
     used: AtomicUsize,
-    tables: parking_lot::Mutex<Vec<Weak<InMemoryBackend>>>,
+    tables: parking_lot::Mutex<Vec<Weak<RwLock<Store>>>>,
+    /// A checkpoint was requested and hasn't committed.
     pending: AtomicBool,
     pressure: Notify,
 }
 
 impl Budget {
-    pub(super) fn new(limit: Option<std::num::NonZeroUsize>) -> Arc<Self> {
-        let limit = limit.map_or_else(default_budget, std::num::NonZeroUsize::get);
+    /// `limit` in bytes defaults to a quarter of the smaller of the host's
+    /// memory and the container's limit. `NonZeroUsize::MAX` never evicts.
+    pub fn new(limit: Option<NonZeroUsize>) -> Arc<Self> {
+        let limit = limit.map_or_else(default_budget, NonZeroUsize::get);
         tracing::info!(memory_budget_bytes = limit, "Shared table memory target");
         Arc::new(Self {
             limit,
@@ -26,8 +32,17 @@ impl Budget {
         })
     }
 
-    pub(super) fn register(&self, table: &Arc<InMemoryBackend>) {
-        self.tables.lock().push(Arc::downgrade(table));
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Bytes the tables hold.
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn register(&self, store: &Arc<RwLock<Store>>) {
+        self.tables.lock().push(Arc::downgrade(store));
     }
 
     pub(super) fn account(&self, previous: usize, current: usize) {
@@ -38,7 +53,11 @@ impl Budget {
         }
     }
 
-    pub(super) async fn wait(&self) {
+    /// Resolves once per checkpoint interval, when only a commit can bring the
+    /// tables back under the target. Serve
+    /// [`TableBackendPlugin::checkpoint_wanted`](crate::api::table::TableBackendPlugin::checkpoint_wanted)
+    /// with it.
+    pub async fn pressure(&self) {
         loop {
             self.pressure.notified().await;
             if self.pending.load(Ordering::Acquire) {
@@ -47,13 +66,17 @@ impl Budget {
         }
     }
 
-    pub(super) fn committed(&self) {
+    /// Evicts what the last commit made evictable. Call it after the tables are
+    /// unlocked.
+    pub fn committed(&self) -> Result<()> {
         self.pending.store(false, Ordering::Release);
+        self.reclaim(false)
     }
 
-    /// Called after releasing the writer. Never wait for another transaction
-    /// or take a database connection in the reclamation path.
-    pub(in crate::table::in_memory) fn reclaim(&self, changed: bool) -> Result<()> {
+    /// Evicts committed rows while over the target, and asks for a checkpoint if
+    /// that isn't enough and `changed`. Runs after the caller unlocked its
+    /// store, and skips stores in use instead of waiting for them.
+    pub(super) fn reclaim(&self, changed: bool) -> Result<()> {
         if self.used.load(Ordering::Relaxed) <= self.limit || self.pending.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -61,34 +84,30 @@ impl Budget {
         let mut stores: Vec<_> = tables
             .iter()
             .filter_map(Weak::upgrade)
-            .filter_map(|backend| backend.store.clone().try_write_owned().ok())
+            .filter_map(|store| store.try_write_owned().ok())
             .collect();
         let mut candidates = Vec::new();
         for store in &mut stores {
             let Store {
                 namespaces,
-                recovery,
+                uncommitted,
                 ..
             } = &mut **store;
-            for (name, ns) in namespaces {
+            for ns in namespaces.values_mut() {
                 if let Some(cache) = &ns.cache {
-                    candidates.push((
-                        cache.last_used,
-                        ns,
-                        recovery.as_ref().and_then(|r| r.keys(name)),
-                    ));
+                    candidates.push((cache.last_used, ns, uncommitted.as_ref()));
                 }
             }
         }
         candidates.sort_unstable_by_key(|c| c.0);
         // Leave headroom to avoid a compaction on every subsequent insert.
         let target = self.limit - self.limit / 10;
-        for (_, ns, dirty) in candidates {
+        for (_, ns, uncommitted) in candidates {
             let used = self.used.load(Ordering::Relaxed);
             if used <= target {
                 break;
             }
-            ns.trim_cache(used - target, dirty)?;
+            ns.trim_cache(used - target, uncommitted)?;
         }
         let used = self.used.load(Ordering::Relaxed);
         if changed && used > self.limit && !self.pending.swap(true, Ordering::AcqRel) {

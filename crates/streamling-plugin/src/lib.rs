@@ -6,6 +6,7 @@ mod dispatch;
 pub mod ffi;
 pub mod shutdown;
 pub mod table_backend;
+pub mod table_store;
 
 use crate::api::PluginStateBackendFactory;
 pub use crate::api::{

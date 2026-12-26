@@ -763,7 +763,7 @@ pub fn register_plugin_table_backend(input: TokenStream) -> TokenStream {
             // Calls run on a runtime the library owns, as `create_table_backend` explains.
             _runtime: streamling_plugin::r#async::PluginAsyncRuntimeObj,
             metrics: streamling_plugin::ffi::PluginMetricsRecorder,
-        ) -> streamling_plugin::table_backend::TableResult<streamling_plugin::table_backend::TableBackendFfiObj> {
+        ) -> streamling_plugin::table_backend::TableResult<streamling_plugin::table_backend::TableBackendPluginFfiObj> {
             streamling_plugin::table_backend::create_table_backend::<#backend_type>(context, options, metrics)
         }
 

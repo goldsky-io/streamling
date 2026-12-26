@@ -4,7 +4,6 @@
 
 mod ordered_sum;
 
-use super::backend::{NamespaceSpec, TableTransaction};
 use super::{Table, TableRegistry, TableStore, fingerprint};
 use crate::data::COLUMN_NAME_OP;
 use crate::error::{Result, ResultExt, StreamlingError};
@@ -23,6 +22,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use streamling_common::grouped::{GroupInputs, GroupedQuery};
+use streamling_plugin::api::table::{NamespaceSpec, TableTransaction};
 
 /// The aggregate functions whose accumulators retract exactly what they added.
 const SUPPORTED_FUNCTIONS: [&str; 3] = ["count", "sum", "avg"];
@@ -708,17 +708,12 @@ impl std::fmt::Debug for TableAggregate {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    mod dex_pricing_trial;
-    mod recovery_trial;
     use super::*;
     use crate::checkpoints::checkpoint_management::CheckpointEpoch;
     use crate::data::COLUMN_NAME_OP;
     use crate::dynamic_table::DynamicTableRegistry;
     use crate::session::SessionManager;
-    use crate::table::backend::TableBackend;
-    use crate::table::in_memory::InMemoryBackend;
-    use crate::table::testing::{MAX_DEAD_RATIO, store_on};
+    use crate::table::testing::store_on;
     use crate::table::{JournalTrim, Mark, Marks, OnSchemaChange, VersionRetention, WindowConfig};
     use arrow::array::{
         Array, ArrayRef, AsArray, Decimal128Array, Float64Array, Int64Array, LargeBinaryArray,
@@ -736,6 +731,9 @@ mod tests {
     use streamling_common::types::decimal_arb::{
         DecimalArbArrayBuilder, DecimalArbType, DecimalArbValue,
     };
+    use streamling_plugin::api::table::TableBackend;
+    use streamling_plugin::table_store::testing::MemoryTable;
+    use streamling_plugin::table_store::{Budget, DEFAULT_MAX_DEAD_RATIO, InMemoryBackend};
 
     const BASE: &str = "transfers";
     const AGGREGATE: &str = "volumes";
@@ -763,7 +761,7 @@ mod tests {
             window: Option<&str>,
             retention: VersionRetention,
         ) -> Self {
-            let backend = Arc::new(InMemoryBackend::try_new(BASE, MAX_DEAD_RATIO).unwrap());
+            let backend = Arc::new(InMemoryBackend::try_new(BASE, DEFAULT_MAX_DEAD_RATIO).unwrap());
             Self::on_backend(amount, window, retention, backend).await
         }
 
@@ -1712,7 +1710,7 @@ mod tests {
         const COUNTS: &str = "SELECT address, count(*) AS n FROM transfers GROUP BY address";
         let amount = || Field::new("amount", DataType::Int64, true);
         let backend: Arc<dyn TableBackend> =
-            Arc::new(InMemoryBackend::try_new(BASE, MAX_DEAD_RATIO).unwrap());
+            Arc::new(InMemoryBackend::try_new(BASE, DEFAULT_MAX_DEAD_RATIO).unwrap());
         let before = Fixture::on_backend(
             amount(),
             None,
@@ -1765,5 +1763,68 @@ mod tests {
 
         after.apply(&[(3, Some("a"), Some(1), "i")]).await;
         assert_eq!((read(KEPT, "n"), read(ADDED, "n")), (3, 3));
+    }
+
+    /// Every batch is applied, lost in a crash, and replayed on the last
+    /// checkpoint, whose rows were all evicted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restarts_on_evicted_checkpoints_match_an_uninterrupted_run() {
+        const KEYS: [&str; 3] = ["a", "b", "c"];
+        async fn start(backend: Arc<dyn TableBackend>) -> Fixture {
+            let fixture = Fixture::on_backend(
+                Field::new("amount", DataType::Int64, true),
+                Some("amount >= watermark(amount) - 60"),
+                VersionRetention::Latest,
+                backend,
+            )
+            .await;
+            fixture
+                .register(
+                    "SELECT address, sum(amount) AS total, count(*) AS n, avg(amount) AS mean
+                     FROM transfers GROUP BY address",
+                )
+                .await
+                .unwrap();
+            fixture.base.start().await.unwrap();
+            fixture
+        }
+        fn groups(fixture: &Fixture) -> impl PartialEq + std::fmt::Debug {
+            (
+                fixture.ints(&KEYS, "total"),
+                fixture.ints(&KEYS, "n"),
+                fixture.floats(&KEYS, "mean"),
+            )
+        }
+
+        let database = Arc::default();
+        let budget = Budget::new(std::num::NonZeroUsize::new(1));
+        let backend = InMemoryBackend::try_new(BASE, DEFAULT_MAX_DEAD_RATIO).unwrap();
+        let uninterrupted = start(Arc::new(backend)).await;
+        let mut random = StdRng::seed_from_u64(7);
+        for epoch in 1..=30 {
+            let rows: Vec<_> = (0..8)
+                .map(|_| {
+                    let amount = epoch as i64 * 5 + random.gen_range(0..40);
+                    let op = if random.gen_bool(0.2) { "d" } else { "u" };
+                    let key = KEYS[random.gen_range(0..KEYS.len())];
+                    (random.gen_range(0..60), Some(key), Some(amount), op)
+                })
+                .collect();
+            uninterrupted.apply(&rows).await;
+            for crashes in [true, false] {
+                let table = MemoryTable::open(BASE, &database, &budget).await.unwrap();
+                let table = Arc::new(table);
+                let restarted = start(Arc::clone(&table) as Arc<dyn TableBackend>).await;
+                restarted.apply(&rows).await;
+                assert_eq!(groups(&restarted), groups(&uninterrupted), "epoch {epoch}");
+                table.prepare(epoch).await.unwrap();
+                if crashes {
+                    database.crash();
+                } else {
+                    assert!(database.commit(epoch, &[&table], &budget).await.unwrap());
+                }
+            }
+        }
+        assert!(database.cold_reads() > 0);
     }
 }
