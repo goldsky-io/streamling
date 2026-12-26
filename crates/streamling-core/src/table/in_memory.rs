@@ -57,12 +57,12 @@ use datafusion::common::ScalarValue;
 use datafusion::functions_aggregate::min_max::{MaxAccumulator, MinAccumulator};
 use datafusion::logical_expr::Accumulator;
 use journal::{ChangeRef, Journal};
-use parking_lot::RwLock;
-use parking_lot::lock_api::ArcRwLockWriteGuard;
+use recovery::cache::{ColdStore, RowCache};
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
 /// Floor of a cleaning step's budget, so tiny writes still merge old chunks
 /// into chunks of a useful size.
@@ -130,6 +130,7 @@ impl ColumnStatistics {
 
 /// The rows of one namespace.
 struct Namespace {
+    cache: Option<RowCache>,
     spec: NamespaceSpec,
     key_indices: Vec<usize>,
     /// Encodes keys, so equal keys yield equal bytes.
@@ -185,6 +186,7 @@ impl Namespace {
             .map(|column| spec.schema.index_of(column))
             .transpose()?;
         Ok(Self {
+            cache: None,
             spec: spec.clone(),
             key_indices,
             converter,
@@ -394,7 +396,16 @@ impl Namespace {
         mark: Option<Mark>,
     ) -> Result<LookupRows> {
         let encoded = self.encode_keys(table, keys.columns())?;
-        let locations = self.locate(&encoded, mark);
+        self.lookup_encoded(&encoded, projection, mark)
+    }
+
+    fn lookup_encoded(
+        &self,
+        encoded: &Rows,
+        projection: &[usize],
+        mark: Option<Mark>,
+    ) -> Result<LookupRows> {
+        let locations = self.locate(encoded, mark);
         let columns = projection
             .iter()
             .map(|&index| self.gather(index, &locations))
@@ -539,7 +550,7 @@ impl Namespace {
     fn stats(&self) -> NamespaceStats {
         NamespaceStats {
             namespace: self.spec.name.clone(),
-            live_rows: self.index.len() as u64,
+            live_rows: self.index.len() as u64 + self.cache.as_ref().map_or(0, RowCache::cold_rows),
             journal_rows: self.journal.as_ref().map_or(0, Journal::count) as u64,
             memory_bytes: Some((self.chunk_bytes + self.key_bytes) as u64),
             retired_bytes: Some(self.retired_bytes as u64),
@@ -557,6 +568,7 @@ struct Store {
 
 /// See the module docs.
 pub struct InMemoryBackend {
+    cache: Option<Arc<ColdStore>>,
     /// The table's name, for errors.
     table: String,
     /// Cleaning runs while dead rows exceed this fraction of the live rows.
@@ -575,6 +587,7 @@ impl InMemoryBackend {
             );
         }
         Ok(Self {
+            cache: None,
             table: table.to_string(),
             max_dead_ratio,
             store: Arc::new(RwLock::new(Store {
@@ -603,7 +616,7 @@ impl fmt::Debug for InMemoryBackend {
 #[async_trait]
 impl TableBackend for InMemoryBackend {
     async fn open(&self) -> Result<StoredState> {
-        let store = self.store.read();
+        let store = self.store.read().await;
         Ok(StoredState {
             next_version: store.next_version,
             floor: store.floor,
@@ -612,7 +625,7 @@ impl TableBackend for InMemoryBackend {
     }
 
     async fn create_namespace(&self, spec: &NamespaceSpec) -> Result<()> {
-        let mut store = self.store.write();
+        let mut store = self.store.write().await;
         if let Some(existing) = store.namespaces.get(&spec.name) {
             if existing.spec.schema.fields() != spec.schema.fields()
                 || existing.spec.key != spec.key
@@ -625,26 +638,27 @@ impl TableBackend for InMemoryBackend {
             }
             return Ok(());
         }
-        let namespace = Namespace::try_new(&self.table, spec)?;
+        let mut namespace = Namespace::try_new(&self.table, spec)?;
+        namespace.cache = self.cache.clone().map(RowCache::new);
         store.namespaces.insert(spec.name.clone(), namespace);
         if let Some(recovery) = &mut store.recovery {
-            recovery.reset();
+            recovery.namespace_changed(&spec.name, self.cache.is_some());
         }
         Ok(())
     }
 
     async fn drop_namespace(&self, name: &str) -> Result<()> {
-        let mut store = self.store.write();
+        let mut store = self.store.write().await;
         if store.namespaces.remove(name).is_some()
             && let Some(recovery) = &mut store.recovery
         {
-            recovery.reset();
+            recovery.namespace_changed(name, self.cache.is_some());
         }
         Ok(())
     }
 
     async fn begin(&self) -> Result<Box<dyn TableTransaction>> {
-        let store = self.store.write_arc();
+        let store = self.store.clone().write_owned().await;
         Ok(Box::new(InMemoryTransaction {
             table: self.table.clone(),
             max_dead_ratio: self.max_dead_ratio,
@@ -663,16 +677,34 @@ impl TableBackend for InMemoryBackend {
         projection: &[usize],
         mark: Option<Mark>,
     ) -> Result<LookupRows> {
-        let store = self.store.read();
-        if let Some(mark) = mark
-            && mark < store.floor
-        {
-            streamling_bail!(
-                "table '{}': no table version at mark {}: it was already collected",
-                self.table,
-                mark.0
-            );
+        if self.cache.is_some() {
+            let mut store = match self.store.try_write() {
+                Ok(store) => store,
+                Err(_) => self.store.write().await,
+            };
+            store.check_mark(&self.table, mark)?;
+            let Store {
+                namespaces,
+                recovery,
+                ..
+            } = &mut *store;
+            let ns = namespaces
+                .get_mut(namespace)
+                .ok_or_else(|| self.unknown_namespace(namespace))?;
+            let dirty = recovery.as_ref().and_then(|r| r.keys(namespace));
+            let encoded = ns.encode_keys(&self.table, keys.columns())?;
+            ns.load(&encoded, dirty, None).await?;
+            let result = ns.lookup_encoded(&encoded, projection, mark);
+            ns.trim_cache(dirty, self.max_dead_ratio)?;
+            return result;
         }
+        // The synchronous lookup bridge needs an uncontended read to finish
+        // on its first poll, even after Tokio's cooperative budget runs out.
+        let store = match self.store.try_read() {
+            Ok(store) => store,
+            Err(_) => self.store.read().await,
+        };
+        store.check_mark(&self.table, mark)?;
         store
             .namespaces
             .get(namespace)
@@ -689,7 +721,7 @@ impl TableBackend for InMemoryBackend {
         if !trim {
             return Ok(());
         }
-        let mut store = self.store.write();
+        let mut store = self.store.write().await;
         store.floor = store.floor.max(horizon);
         for namespace in store.namespaces.values_mut() {
             let Some(journal) = &mut namespace.journal else {
@@ -706,6 +738,7 @@ impl TableBackend for InMemoryBackend {
         Ok(self
             .store
             .read()
+            .await
             .namespaces
             .values()
             .map(Namespace::stats)
@@ -713,10 +746,26 @@ impl TableBackend for InMemoryBackend {
     }
 }
 
+impl Store {
+    fn check_mark(&self, table: &str, mark: Option<Mark>) -> Result<()> {
+        if let Some(mark) = mark
+            && mark < self.floor
+        {
+            streamling_bail!(
+                "table '{}': no table version at mark {}: it was already collected",
+                table,
+                mark.0
+            );
+        }
+        Ok(())
+    }
+}
+
 /// What a transaction changed in a namespace, to roll it back.
 struct NamespaceUndo {
     /// Chunks from this id on were appended by the transaction.
     first_new_chunk: usize,
+    loaded: Vec<Box<[u8]>>,
     journal_end: u64,
     /// Each key's index entry before the transaction first changed it.
     index: HashMap<Box<[u8]>, Option<IndexEntry>>,
@@ -731,6 +780,7 @@ impl NamespaceUndo {
     fn new(namespace: &Namespace) -> Self {
         Self {
             first_new_chunk: namespace.next_chunk_id(),
+            loaded: Vec::new(),
             journal_end: namespace.journal.as_ref().map_or(0, Journal::end),
             index: HashMap::new(),
             removed: HashMap::new(),
@@ -749,6 +799,13 @@ impl NamespaceUndo {
             }
         }
         for (key, before) in self.index {
+            if let Some(cache) = &mut namespace.cache {
+                if before.is_some() {
+                    cache.touch(&key);
+                } else {
+                    cache.forget(&key);
+                }
+            }
             if namespace.index.remove(&key).is_some() {
                 namespace.key_bytes -= key.len();
             }
@@ -758,6 +815,9 @@ impl NamespaceUndo {
                 namespace.key_bytes += key.len();
                 namespace.index.insert(key, before);
             }
+        }
+        for key in self.loaded {
+            namespace.unload(&key);
         }
         while namespace.next_chunk_id() > self.first_new_chunk {
             namespace.pop_back_chunk();
@@ -769,7 +829,7 @@ struct InMemoryTransaction {
     table: String,
     max_dead_ratio: f64,
     version: Version,
-    store: ArcRwLockWriteGuard<parking_lot::RawRwLock, Store>,
+    store: OwnedRwLockWriteGuard<Store>,
     undo: HashMap<String, NamespaceUndo>,
     /// Each meta key's value before the transaction first set it.
     meta_undo: HashMap<String, Option<Vec<u8>>>,
@@ -798,6 +858,9 @@ impl InMemoryTransaction {
         key: &[u8],
     ) -> Option<RowLocation> {
         let (key, entry) = namespace.index.remove_entry(key)?;
+        if let Some(cache) = &mut namespace.cache {
+            cache.forget(&key);
+        }
         undo.index.entry(key.clone()).or_insert(Some(entry));
         namespace.key_bytes -= key.len();
         if let Some(journal) = &mut namespace.journal {
@@ -825,6 +888,9 @@ impl InMemoryTransaction {
         key: &[u8],
         location: RowLocation,
     ) -> Option<RowLocation> {
+        if let Some(cache) = &mut namespace.cache {
+            cache.touch(key);
+        }
         match namespace.index.get_mut(key) {
             Some(entry) => {
                 undo.index.entry(key.into()).or_insert(Some(*entry));
@@ -879,9 +945,14 @@ impl TableTransaction for InMemoryTransaction {
 
     async fn get(&mut self, namespace: &str, keys: &RecordBatch) -> Result<LookupRows> {
         let table = self.table.clone();
+        let encoded = self
+            .namespace(namespace)?
+            .0
+            .encode_keys(&table, keys.columns())?;
+        self.load(namespace, &encoded).await?;
         let (namespace, _) = self.namespace(namespace)?;
         let projection: Vec<usize> = (0..namespace.spec.schema.fields().len()).collect();
-        namespace.lookup(&table, keys, &projection, None)
+        namespace.lookup_encoded(&encoded, &projection, None)
     }
 
     async fn write(
@@ -891,7 +962,8 @@ impl TableTransaction for InMemoryTransaction {
         deletes: &RecordBatch,
     ) -> Result<RecordBatch> {
         let (table, version) = (self.table.clone(), self.version);
-        let (namespace, undo) = self.namespace(namespace)?;
+        let name = namespace;
+        let (namespace, _) = self.namespace(name)?;
         let upserts = RecordBatch::try_new(
             Arc::clone(&namespace.spec.schema),
             upserts.columns().to_vec(),
@@ -904,6 +976,11 @@ impl TableTransaction for InMemoryTransaction {
         })?;
         let upserted_keys = namespace.encode_keys(&table, &namespace.stored_keys(&upserts))?;
         let deleted_keys = namespace.encode_keys(&table, deletes.columns())?;
+        if namespace.has_cold_rows() {
+            self.load(name, &upserted_keys).await?;
+            self.load(name, &deleted_keys).await?;
+        }
+        let (namespace, undo) = self.namespace(name)?;
         let mut removed = Vec::new();
         let new_chunk = namespace.next_chunk_id();
         if upserts.num_rows() > 0 {
@@ -938,6 +1015,16 @@ impl TableTransaction for InMemoryTransaction {
         inclusive: bool,
         limit: usize,
     ) -> Result<RecordBatch> {
+        if self
+            .store
+            .namespaces
+            .get(namespace)
+            .is_some_and(Namespace::has_cold_rows)
+        {
+            return self
+                .evict_cached(namespace, column, bound, inclusive, limit)
+                .await;
+        }
         let version = self.version;
         let (namespace, undo) = self.namespace(namespace)?;
         let column_index = namespace.spec.schema.index_of(column)?;
@@ -994,6 +1081,18 @@ impl TableTransaction for InMemoryTransaction {
         limit: usize,
     ) -> Result<(RecordBatch, Option<ScanCursor>)> {
         let table = self.table.clone();
+        // Resident cursors are 16 bytes. An empty cursor starts the cold
+        // pass, which subsequently resumes from a 32-byte key hash.
+        if let Some(ScanCursor(bytes)) = &cursor
+            && matches!(bytes.len(), 0 | 32)
+            && self
+                .store
+                .namespaces
+                .get(namespace)
+                .is_some_and(|ns| ns.cache.is_some())
+        {
+            return self.scan_cold(namespace, bytes.clone(), limit).await;
+        }
         let (namespace, _) = self.namespace(namespace)?;
         let (mut chunk, mut row) = match cursor {
             Some(ScanCursor(bytes)) => {
@@ -1040,11 +1139,13 @@ impl TableTransaction for InMemoryTransaction {
             }
             row = end;
         }
-        let next = (chunk < namespace.next_chunk_id()).then(|| {
-            let mut bytes = (chunk as u64).to_le_bytes().to_vec();
-            bytes.extend((row as u64).to_le_bytes());
-            ScanCursor(bytes)
-        });
+        let next = (chunk < namespace.next_chunk_id())
+            .then(|| {
+                let mut bytes = (chunk as u64).to_le_bytes().to_vec();
+                bytes.extend((row as u64).to_le_bytes());
+                ScanCursor(bytes)
+            })
+            .or_else(|| namespace.has_cold_rows().then(|| ScanCursor(Vec::new())));
         Ok((namespace.rows_at(&live)?, next))
     }
 
@@ -1058,12 +1159,17 @@ impl TableTransaction for InMemoryTransaction {
         self.committed = true;
         self.store.next_version = self.version + 1;
         let max_dead_ratio = self.max_dead_ratio;
+        let Store {
+            namespaces,
+            recovery,
+            ..
+        } = &mut *self.store;
         for (name, undo) in std::mem::take(&mut self.undo) {
-            if let Some(namespace) = self.store.namespaces.get_mut(&name) {
-                namespace.clean(max_dead_ratio, undo.written_rows)?;
-            }
-            if let Some(recovery) = &mut self.store.recovery {
-                recovery.record(name, undo.index.into_keys());
+            let namespace = namespaces.get_mut(&name).expect("transaction namespace");
+            namespace.clean(max_dead_ratio, undo.written_rows)?;
+            if let Some(recovery) = recovery {
+                recovery.record(name.clone(), undo.index.into_keys());
+                namespace.trim_cache(recovery.keys(&name), max_dead_ratio)?;
             }
         }
         Ok(())
@@ -1194,6 +1300,145 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires RECOVERY_TEST_DATABASE_URL"]
+    async fn postgres_cache_preserves_versions_and_window_deletes() {
+        use recovery::postgres::PipelineRecovery;
+        let url = std::env::var("RECOVERY_TEST_DATABASE_URL").unwrap();
+        let schema_name = format!("cache_{}", uuid::Uuid::new_v4().simple());
+        let open = || PipelineRecovery::open(&url, &schema_name, TABLE, "cache test");
+        let pg = open().await.unwrap();
+        let limit = std::num::NonZeroUsize::new(2);
+        let db = pg
+            .table_with_cache(TABLE, MAX_DEAD_RATIO, limit)
+            .await
+            .unwrap();
+        db.create_namespace(&NamespaceSpec {
+            name: NAMESPACE.to_owned(),
+            schema: schema(),
+            key: vec!["id".into()],
+            versioned: true,
+            range_column: Some("ts".into()),
+        })
+        .await
+        .unwrap();
+        let mut tx = db.begin().await.unwrap();
+        let initial = rows(&[
+            (1, "A", Some(1)),
+            (2, "B", Some(2)),
+            (3, "C", Some(3)),
+            (4, "D", Some(4)),
+        ]);
+        tx.write(NAMESPACE, &initial, &keys(&[])).await.unwrap();
+        tx.commit().await.unwrap();
+        let resident = |db: &InMemoryBackend| inspect(db, |ns| ns.index.len());
+        assert_eq!(resident(&db), 4);
+        pg.commit(1).await.unwrap();
+        assert_eq!(resident(&db), 2);
+        assert_eq!(db.stats().await.unwrap()[0].live_rows, 4);
+        assert_eq!(
+            names(&db, &[1, 2, 3, 4], Some(Mark(0))).await,
+            vec![None; 4]
+        );
+        assert_eq!(
+            names(&db, &[2, 2, 5, 1], None).await,
+            [Some("B".into()), Some("B".into()), None, Some("A".into())]
+        );
+        assert_eq!(resident(&db), 2);
+        // Drive the recency order explicitly, then inspect the resident keys.
+        for key in [1, 2, 1, 3] {
+            names(&db, &[key], None).await;
+        }
+        inspect(&db, |ns| {
+            let encoded = ns.encode_keys(TABLE, keys(&[1, 2, 3]).columns()).unwrap();
+            assert_eq!(
+                ns.locate(&encoded, None)
+                    .iter()
+                    .map(Option::is_some)
+                    .collect::<Vec<_>>(),
+                [true, false, true]
+            );
+        });
+        let mut tx = db.begin().await.unwrap();
+        let old = tx
+            .write(NAMESPACE, &rows(&[(2, "rollback", None)]), &keys(&[4]))
+            .await
+            .unwrap();
+        assert_eq!(old.num_rows(), 2);
+        assert!(!tx.get(NAMESPACE, &keys(&[4])).await.unwrap().found.value(0));
+        drop(tx);
+        assert_consistent(&db);
+        assert_eq!(resident(&db), 2);
+        assert_eq!(names(&db, &[2, 4], None).await, some(&["B", "D"]));
+        write(&db, &[(2, "new")], &[4]).await;
+        assert_eq!(names(&db, &[2, 4], None).await, [Some("new".into()), None]);
+        assert_eq!(names(&db, &[2, 4], Some(Mark(1))).await, some(&["B", "D"]));
+        names(&db, &[1], None).await;
+        names(&db, &[3], None).await;
+        pg.commit(2).await.unwrap();
+        assert_eq!(resident(&db), 2);
+        assert_eq!(names(&db, &[2, 4], Some(Mark(1))).await, some(&["B", "D"]));
+        db.finalize(Mark(2), true).await.unwrap();
+        assert!(
+            db.lookup(NAMESPACE, &keys(&[2]), &[1], Some(Mark(1)))
+                .await
+                .is_err()
+        );
+        drop(db);
+        drop(pg);
+
+        let pg = open().await.unwrap();
+        let db = pg
+            .table_with_cache(TABLE, MAX_DEAD_RATIO, limit)
+            .await
+            .unwrap();
+        assert_eq!(resident(&db), 0);
+        assert_eq!(db.stats().await.unwrap()[0].live_rows, 3);
+        let mut tx = db.begin().await.unwrap();
+        let mut ids = Vec::new();
+        let mut cursor = None;
+        loop {
+            let (page, next) = tx.scan(NAMESPACE, cursor, 1).await.unwrap();
+            ids.extend_from_slice(
+                page.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values(),
+            );
+            if next.is_none() {
+                break;
+            }
+            cursor = next;
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2, 3]);
+        let expired = tx
+            .evict_below(NAMESPACE, "ts", &ScalarValue::Int64(Some(2)), false, 10)
+            .await
+            .unwrap();
+        assert_eq!(expired.num_rows(), 2);
+        tx.commit().await.unwrap();
+        assert_eq!(
+            names(&db, &[1, 2, 3, 4], None).await,
+            [None, None, Some("C".into()), None]
+        );
+        pg.commit(3).await.unwrap();
+        drop(db);
+        drop(pg);
+        let pg = open().await.unwrap();
+        let db = pg.table(TABLE, MAX_DEAD_RATIO).await.unwrap();
+        assert_eq!(db.stats().await.unwrap()[0].live_rows, 1);
+        assert_eq!(names(&db, &[3], None).await, some(&["C"]));
+        drop(db);
+        drop(pg);
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::query(&format!("DROP SCHEMA {schema_name} CASCADE"))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn checkpoint_delta_tracks_only_committed_keys_and_resets_on_ddl() {
         let backend = InMemoryBackend::with_recovery(TABLE, MAX_DEAD_RATIO).unwrap();
@@ -1243,7 +1488,7 @@ mod tests {
 
     /// Reads the namespace's state.
     fn inspect<T>(backend: &InMemoryBackend, read: impl FnOnce(&Namespace) -> T) -> T {
-        read(&backend.store.read().namespaces[NAMESPACE])
+        read(&backend.store.try_read().expect("idle store").namespaces[NAMESPACE])
     }
 
     /// Every counter matches what it counts.

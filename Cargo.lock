@@ -7145,6 +7145,7 @@ dependencies = [
  "fixed_deque",
  "futures",
  "hashbrown 0.15.2",
+ "hashlink 0.10.0",
  "heck",
  "indexmap",
  "indoc",

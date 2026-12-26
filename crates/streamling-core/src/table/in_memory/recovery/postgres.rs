@@ -23,7 +23,7 @@ struct Catalog {
 /// only after the checkpoint decision is durable.
 pub struct PipelineRecovery {
     app: String,
-    conn: Mutex<PgConnection>,
+    conn: Arc<Mutex<PgConnection>>,
     tables: parking_lot::Mutex<BTreeMap<String, Arc<InMemoryBackend>>>,
     pending_files: parking_lot::Mutex<Vec<(String, String)>>,
     decision: watch::Sender<std::result::Result<u64, String>>,
@@ -90,7 +90,7 @@ impl PipelineRecovery {
         let (decision, _) = watch::channel(Ok(epoch.try_into()?));
         Ok(Arc::new(Self {
             app: app.into(),
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
             tables: Default::default(),
             pending_files: Default::default(),
             decision,
@@ -150,7 +150,26 @@ impl PipelineRecovery {
     /// Restore one table before it accepts inputs. SQL fetches fragments in key
     /// order; only one reconstructed row and a bounded decode page are retained.
     pub async fn table(&self, name: &str, ratio: f64) -> anyhow::Result<Arc<InMemoryBackend>> {
-        let backend = Arc::new(InMemoryBackend::with_recovery(name, ratio)?);
+        self.table_with_cache(name, ratio, None).await
+    }
+
+    /// A row budget enables lazy recovery and batched read-through of committed keys.
+    pub async fn table_with_cache(
+        &self,
+        name: &str,
+        ratio: f64,
+        cache_rows: Option<std::num::NonZeroUsize>,
+    ) -> anyhow::Result<Arc<InMemoryBackend>> {
+        let mut backend = InMemoryBackend::with_recovery(name, ratio)?;
+        backend.cache = cache_rows.map(|limit| {
+            Arc::new(ColdStore {
+                conn: self.conn.clone(),
+                app: self.app.clone(),
+                table: name.to_owned(),
+                limit: limit.get(),
+            })
+        });
+        let backend = Arc::new(backend);
         let mut conn = self.conn.lock().await;
         let catalog: Option<String> = sqlx::query_scalar(
             "SELECT catalog::text FROM aggregate_checkpoint_catalog WHERE app=$1 AND tbl=$2",
@@ -186,6 +205,28 @@ impl PipelineRecovery {
                         range_column: ns.range_column,
                     })
                     .await?;
+                if backend.cache.is_some() {
+                    let count: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM aggregate_checkpoint_rows
+                         WHERE app=$1 AND tbl=$2 AND ns=$3 AND part=0",
+                    )
+                    .bind(&self.app)
+                    .bind(name)
+                    .bind(&ns.name)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                    let mut store = backend.store.write().await;
+                    let namespace = store
+                        .namespaces
+                        .get_mut(&ns.name)
+                        .context("missing namespace")?;
+                    namespace
+                        .cache
+                        .as_mut()
+                        .context("missing cache")?
+                        .restored(count.try_into()?);
+                    continue;
+                }
                 let mut stream = sqlx::query_as::<_, (Vec<u8>, i32, Vec<u8>)>(
                     "SELECT key_hash, part, payload FROM aggregate_checkpoint_rows
                      WHERE app=$1 AND tbl=$2 AND ns=$3 ORDER BY key_hash, part",
@@ -224,7 +265,7 @@ impl PipelineRecovery {
                     hydrate(&backend, &ns.name, &schema, &empty, &page, count).await?;
                 }
             }
-            let mut store = backend.store.write();
+            let mut store = backend.store.write().await;
             store.next_version = catalog.mark;
             store.floor = Mark(catalog.mark);
             store.meta = catalog.meta;
@@ -246,15 +287,21 @@ impl PipelineRecovery {
     /// Commits a quiescent cut after its sinks acknowledged. Failure retains
     /// dirty keys and exposes the previous complete cut on restart.
     pub async fn commit(&self, epoch: u64) -> anyhow::Result<()> {
+        // Reads hold a table lock while fetching misses. Take the same lock
+        // order here and keep each dirty set fixed through the durable decision.
+        let tables = self.tables.lock().clone();
+        let mut stores = Vec::new();
+        for backend in tables.values() {
+            stores.push((backend, backend.store.write().await));
+        }
         let mut conn = self.conn.lock().await;
         let prior = self.epoch()?;
         if epoch <= prior {
             return Ok(());
         }
-        let tables = self.tables.lock().clone();
         let mut tx = conn.begin().await?;
-        for backend in tables.values() {
-            persist(&mut tx, &self.app, backend).await?;
+        for (backend, store) in &stores {
+            persist(&mut tx, &self.app, backend, store).await?;
         }
         let count = self.pending_files.lock().len();
         for start in (0..count).step_by(PAGE_ROWS) {
@@ -274,12 +321,20 @@ impl PipelineRecovery {
         ensure!(updated.rows_affected() == 1, "checkpoint head changed");
         tx.commit().await?;
         self.pending_files.lock().drain(..count);
-        for backend in tables.values() {
-            let mut store = backend.store.write();
-            store.recovery = Some(DirtyKeys {
-                since: Some(store.next_version),
-                ..Default::default()
-            });
+        for (backend, mut store) in stores {
+            let mark = store.next_version;
+            let dirty = store
+                .recovery
+                .replace(DirtyKeys {
+                    since: Some(mark),
+                    ..Default::default()
+                })
+                .context("missing dirty-key tracker")?;
+            if backend.cache.is_some() {
+                for (name, namespace) in &mut store.namespaces {
+                    namespace.after_checkpoint(dirty.keys(name), backend.max_dead_ratio)?;
+                }
+            }
         }
         let _ = self.decision.send_replace(Ok(epoch));
         Ok(())
@@ -301,7 +356,7 @@ async fn hydrate(
     tx.write(ns, &batch, empty).await?;
     tx.commit().await?;
     // All keys in this base are unique. Drop temporary journal entries as each page lands.
-    let mark = backend.store.read().next_version;
+    let mark = backend.store.read().await.next_version;
     backend.finalize(Mark(mark), true).await?;
     Ok(())
 }
@@ -310,8 +365,8 @@ async fn persist(
     conn: &mut PgConnection,
     app: &str,
     backend: &InMemoryBackend,
+    store: &Store,
 ) -> anyhow::Result<()> {
-    let store = backend.store.read_arc();
     let dirty = store
         .recovery
         .as_ref()
@@ -323,6 +378,16 @@ async fn persist(
             .bind(&backend.table)
             .execute(&mut *conn)
             .await?;
+    }
+    if !base {
+        for name in &dirty.dropped {
+            sqlx::query("DELETE FROM aggregate_checkpoint_rows WHERE app=$1 AND tbl=$2 AND ns=$3")
+                .bind(app)
+                .bind(&backend.table)
+                .bind(name)
+                .execute(&mut *conn)
+                .await?;
+        }
     }
     let mut namespaces = Vec::new();
     for (name, ns) in &store.namespaces {

@@ -1,5 +1,6 @@
 //! Experimental recovery images for an aligned, quiescent in-memory table.
 //! Images contain live state only. Existing readers and their marks end at restart.
+pub(super) mod cache;
 mod page;
 pub mod postgres;
 
@@ -17,11 +18,21 @@ use streamling_common::formats::{
 pub(super) struct DirtyKeys {
     since: Option<Version>,
     namespaces: HashMap<String, HashSet<Box<[u8]>>>,
+    dropped: HashSet<String>,
 }
 
 impl DirtyKeys {
-    pub(super) fn reset(&mut self) {
-        *self = Self::default();
+    pub(super) fn namespace_changed(&mut self, name: &str, cached: bool) {
+        if cached {
+            // A full rewrite would lose other namespaces' nonresident rows.
+            self.namespaces.remove(name);
+            self.dropped.insert(name.to_owned());
+        } else {
+            *self = Self::default();
+        }
+    }
+    pub(super) fn keys(&self, name: &str) -> Option<&HashSet<Box<[u8]>>> {
+        self.namespaces.get(name)
     }
 
     pub(super) fn record(&mut self, name: String, keys: impl Iterator<Item = Box<[u8]>>) {
@@ -75,14 +86,20 @@ impl InMemoryBackend {
     /// Enables dirty-key tracking for a recovery-only store.
     pub fn with_recovery(table: &str, max_dead_ratio: f64) -> Result<Self> {
         let backend = Self::try_new(table, max_dead_ratio)?;
-        backend.store.write().recovery = Some(DirtyKeys::default());
+        backend.store.try_write().expect("new store").recovery = Some(DirtyKeys::default());
         Ok(backend)
     }
 
     /// Freezes the current image. The caller owns it until staging succeeds,
     /// including on retry. A namespace change automatically forces a fresh base.
     pub fn freeze(&self, force_base: bool) -> Result<Image> {
-        let mut store = self.store.write();
+        if self.cache.is_some() {
+            streamling_bail!("cached tables require coordinator-owned checkpoints");
+        }
+        let mut store = self
+            .store
+            .try_write()
+            .map_err(|_| streamling_err!("freeze requires a quiescent table"))?;
         let dirty = store
             .recovery
             .as_ref()
@@ -177,6 +194,7 @@ impl InMemoryBackend {
                 if backend
                     .store
                     .read()
+                    .await
                     .namespaces
                     .get(&ns.name)
                     .is_none_or(|n| n.spec != spec)
@@ -201,7 +219,7 @@ impl InMemoryBackend {
         }
         let last = images.last().expect("checked nonempty chain");
         {
-            let mut store = backend.store.write();
+            let mut store = backend.store.write().await;
             store.next_version = last.mark;
             store.floor = Mark(last.mark);
             store.meta.clone_from(&last.meta);

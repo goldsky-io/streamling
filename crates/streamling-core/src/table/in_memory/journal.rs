@@ -46,7 +46,7 @@ pub(super) struct Journal {
     base: u64,
     /// In version order, so trimming pops from the front.
     changes: VecDeque<Change>,
-    /// The newest entry of each key that has no live row but still has a
+    /// The newest entry of each key that has no resident row but still has a
     /// journal. Live keys keep theirs in the namespace's index.
     removed: HashMap<Box<[u8]>, ChangeRef>,
 }
@@ -54,6 +54,10 @@ pub(super) struct Journal {
 impl Journal {
     pub(super) fn end(&self) -> u64 {
         self.base + self.changes.len() as u64
+    }
+
+    pub(super) fn active(&self, reference: ChangeRef) -> bool {
+        self.change(reference).is_some()
     }
 
     fn change(&self, reference: ChangeRef) -> Option<&Change> {

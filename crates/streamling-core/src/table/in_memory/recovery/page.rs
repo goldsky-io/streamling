@@ -45,18 +45,11 @@ pub(super) fn encode_page<'a>(
         );
     }
     let mut rows = encoded_rows.into_iter();
-    let parser = ns.converter.parser();
-    let columns = ns
-        .converter
-        .convert_rows(page_keys.iter().map(|k| parser.parse(k)))?;
-    let key_schema = Arc::new(ns.spec.schema.project(&ns.key_indices)?);
-    let typed = RecordBatch::try_new(key_schema, columns)?;
-    let encoded_keys = encode(&typed)?;
+    let hashes = hash_keys(ns, page_keys.iter().map(|key| key.as_ref()))?;
     page_keys
         .into_iter()
-        .zip(encoded_keys)
-        .map(|(key, key_json)| {
-            let hash = Sha256::digest(key_json.get().as_bytes()).to_vec();
+        .zip(hashes)
+        .map(|(key, hash)| {
             let row = if ns.index.contains_key(key) {
                 Some(rows.next().context("missing encoded checkpoint row")?)
             } else {
@@ -65,4 +58,19 @@ pub(super) fn encode_page<'a>(
             Ok((hash, row))
         })
         .collect()
+}
+
+/// Both reads and writes use the same schema-ordered, typed JSON key.
+pub(super) fn hash_keys<'a>(
+    ns: &Namespace,
+    keys: impl Iterator<Item = &'a [u8]>,
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    let parser = ns.converter.parser();
+    let columns = ns.converter.convert_rows(keys.map(|k| parser.parse(k)))?;
+    let key_schema = Arc::new(ns.spec.schema.project(&ns.key_indices)?);
+    let typed = RecordBatch::try_new(key_schema, columns)?;
+    Ok(encode(&typed)?
+        .iter()
+        .map(|row| Sha256::digest(row.get().as_bytes()).to_vec())
+        .collect())
 }

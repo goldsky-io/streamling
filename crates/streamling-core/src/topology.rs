@@ -565,6 +565,9 @@ pub struct ListReduction {
 pub struct TableTransform {
     /// Reduce each list of structs independently before storing its parent row.
     pub reduce_list: Option<ListReduction>,
+    /// Number of recently used rows per checkpoint_postgres namespace.
+    /// Uncommitted changes stay resident until the next durable checkpoint.
+    pub cache_rows: Option<std::num::NonZeroUsize>,
     pub backend_type: TableBackendType,
     /// Comma-separated for composite keys.
     pub primary_key: String,

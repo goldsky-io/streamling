@@ -2031,6 +2031,14 @@ impl Streamling {
                             upstream
                         );
                     };
+                    if table.cache_rows.is_some()
+                        && table.backend_type != TableBackendType::CheckpointPostgres
+                    {
+                        streamling_user_bail!(
+                            "{}: cache_rows requires checkpoint_postgres",
+                            ctx.format()
+                        );
+                    }
                     let backend: Arc<dyn TableBackend> = match &table.backend_type {
                         TableBackendType::InMemory => {
                             if table.journal_trim == JournalTrim::Never {
@@ -2051,7 +2059,9 @@ impl Streamling {
                                 .max_dead_ratio
                                 .unwrap_or(topology::DEFAULT_MAX_DEAD_RATIO);
                             if let Some(recovery) = checkpoint_control.recovery() {
-                                recovery.table(&reference_name, ratio).await?
+                                recovery
+                                    .table_with_cache(&reference_name, ratio, table.cache_rows)
+                                    .await?
                             } else {
                                 Arc::new(InMemoryBackend::with_recovery(&reference_name, ratio)?)
                             }
