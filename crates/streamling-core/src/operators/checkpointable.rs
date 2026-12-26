@@ -404,9 +404,11 @@ mod tests {
     use super::*;
     use crate::checkpoints::checkpoint_management::{
         CheckpointEpoch, CheckpointMessage, enrich_batch_metadata_with_checkpoints,
-        extract_checkpoint_messages,
+        extract_checkpoint_messages, strip_checkpoint_messages,
     };
     use crate::optimizer::StreamlingPhysicalOptimizerRules;
+    use crate::table::Mark;
+    use crate::table::read::{latest_mark_stamps, mark_stamps};
     use arrow::array::{BooleanArray, Int32Array, StringArray};
     use arrow::datatypes::{DataType, Field};
     use arrow::record_batch::RecordBatch;
@@ -590,6 +592,33 @@ mod tests {
             ),
             "Should have correct checkpoint epoch"
         );
+    }
+
+    /// Without the marks, a transform further down would read the table's latest
+    /// rows instead of those as of the batch.
+    #[tokio::test]
+    async fn a_batch_with_a_marker_keeps_its_table_marks() {
+        let marker = CheckpointMessage::Marker {
+            epoch: CheckpointEpoch(42),
+            created_at_ms: 0,
+        };
+        let batch = create_test_batch_with_checkpoint(&[marker]);
+        let marks = mark_stamps(vec![("tokens".into(), Mark(7))]);
+        let mut metadata = batch.schema().metadata().clone();
+        metadata.extend(marks.clone());
+        let plain = strip_checkpoint_messages(&batch);
+        let stamped = batch.schema().as_ref().clone().with_metadata(metadata);
+        let stamped = batch.with_schema(Arc::new(stamped)).unwrap();
+
+        // One batch per partition. The first one's schema is the plan's.
+        let source = Arc::new(TestSourceExec::new(vec![plain, stamped]));
+        let checkpointable = CheckpointableExec::new(source, 10, "test".to_string());
+        let stream = checkpointable.execute(1, SessionContext::new().task_ctx());
+        let batch = stream.unwrap().next().await.unwrap().unwrap();
+
+        let metadata = batch.schema().metadata().clone();
+        assert_eq!(latest_mark_stamps([&metadata]).unwrap(), marks);
+        assert_eq!(extract_checkpoint_messages(&metadata).len(), 1);
     }
 
     /// Test checkpoint propagation through SQL filter that returns partial rows
