@@ -51,6 +51,15 @@ pub(super) async fn continuous_provider(
     name: &str,
     parallelism: usize,
 ) -> (SessionManager, Arc<FileSourceTableProvider>) {
+    continuous_provider_feeding(None, path, name, parallelism).await
+}
+
+pub(super) async fn continuous_provider_feeding(
+    table: Option<TableFeed>,
+    path: &str,
+    name: &str,
+    parallelism: usize,
+) -> (SessionManager, Arc<FileSourceTableProvider>) {
     let session_manager = session_manager();
     let provider = FileSourceTableProvider::try_new(
         name,
@@ -64,7 +73,7 @@ pub(super) async fn continuous_provider(
                 .unwrap()
                 .create::<FileWatermark>(name),
         },
-        None,
+        table,
         &session_manager,
         None,
         10,

@@ -304,6 +304,7 @@ pub(super) async fn read_continuous_partition(
 mod tests {
     use super::*;
     use crate::table_providers::file::checkpoint::handle_checkpoint_message;
+    use crate::table_providers::file::provider::TableFeed;
     use crate::table_providers::file::test_support::*;
     use datafusion::arrow::array::{Array, StringArray};
     use datafusion::datasource::TableProvider;
@@ -894,6 +895,43 @@ mod tests {
             empty_batches >= 2,
             "idle partitions must emit empty heartbeat batches; got {empty_batches}"
         );
+    }
+
+    /// A listing's files are otherwise read at the same time, so the short ones
+    /// would overtake the long first one.
+    #[tokio::test]
+    async fn a_source_that_feeds_a_table_reads_the_files_of_a_listing_in_order() {
+        const LONG: i64 = 50_000;
+        let long = (0..LONG).map(|id| format!("{id},a\n")).collect::<String>();
+        let mut files = vec![("0.csv".to_string(), format!("id,name\n{long}"))];
+        files.extend((1..4).map(|file| {
+            let id = LONG + file - 1;
+            (format!("{file}.csv"), format!("id,name\n{id},a\n"))
+        }));
+        let dir = temp_dir_with("continuous_feeds_table", &files);
+        let (session_manager, provider) = continuous_provider_feeding(
+            Some(TableFeed { checkpoints: None }),
+            &format!("{}/", dir.to_str().unwrap()),
+            "ordered_src",
+            1,
+        )
+        .await;
+        let state = session_manager.session_state();
+        let plan = provider.scan(&state, None, &[], None).await.unwrap();
+        let mut stream = plan
+            .execute(0, session_manager.session_context().task_ctx())
+            .unwrap();
+        let mut ids = Vec::new();
+        while ids.len() < LONG as usize + 3 {
+            let batch = timeout(Duration::from_secs(30), stream.next())
+                .await
+                .expect("the source must send every row")
+                .unwrap()
+                .unwrap();
+            ids.extend(int64_values(&[batch], "id"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ids.is_sorted());
     }
 
     /// A path naming one exact object (no trailing slash) must be ingested by
