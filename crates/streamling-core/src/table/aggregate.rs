@@ -11,7 +11,7 @@ use crate::{streamling_bail, streamling_err, streamling_user_bail, streamling_us
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, RecordBatch, UInt32Array, UInt64Array, new_empty_array,
 };
-use arrow::compute::{filter, filter_record_batch, take};
+use arrow::compute::{filter, take};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt64Type};
 use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{Column, DFSchema, ScalarValue, TableReference};
@@ -512,7 +512,7 @@ impl TableAggregate {
                     }
                 }
                 return self
-                    .write_groups(transaction, state, values, &keys.slice(0, 0), None)
+                    .write_groups(transaction, state, values, &keys.slice(0, 0))
                     .await;
             }
         }
@@ -566,11 +566,11 @@ impl TableAggregate {
                         self.name
                     )
                 })?;
-            for (values, accumulator) in values.iter_mut().zip(&mut accumulators) {
-                values.push(accumulator.evaluate()?);
-            }
             rows.push(group_rows);
             if group_rows > 0 {
+                for (values, accumulator) in values.iter_mut().zip(&mut accumulators) {
+                    values.push(accumulator.evaluate()?);
+                }
                 let mut state = states.iter_mut();
                 for accumulator in &mut accumulators {
                     for value in accumulator.state()? {
@@ -585,8 +585,9 @@ impl TableAggregate {
 
         let live = BooleanArray::from_iter(rows.iter().map(|&rows| Some(rows > 0)));
         let deleted = arrow::compute::not(&live)?;
+        let live_keys = filter(&keys, &live)?;
         let mut state_columns = vec![
-            filter(&keys, &live)?,
+            Arc::clone(&live_keys),
             filter(&UInt64Array::from(rows), &live)?,
         ];
         for (values, field) in states
@@ -596,21 +597,17 @@ impl TableAggregate {
             state_columns.push(Self::to_array(values, field.data_type())?);
         }
         let deleted_keys = filter(&keys, &deleted)?;
-        let mut columns = vec![keys];
+        // Outputs are computed for live groups only: an expression can fail on
+        // an empty one, such as a division by count(*).
+        let mut columns = vec![live_keys];
         for (values, field) in values
             .into_iter()
             .zip(self.aggregate_schema.fields().iter().skip(1))
         {
             columns.push(Self::to_array(values, field.data_type())?);
         }
-        self.write_groups(
-            transaction,
-            state_columns,
-            columns,
-            &deleted_keys,
-            Some(&live),
-        )
-        .await
+        self.write_groups(transaction, state_columns, columns, &deleted_keys)
+            .await
     }
 
     async fn write_groups(
@@ -619,7 +616,6 @@ impl TableAggregate {
         state_columns: Vec<ArrayRef>,
         columns: Vec<ArrayRef>,
         deleted_keys: &ArrayRef,
-        live: Option<&BooleanArray>,
     ) -> Result<()> {
         let state_upserts = RecordBatch::try_new(Arc::clone(&self.state_schema), state_columns)
             .streamling_with_context(|| {
@@ -637,10 +633,6 @@ impl TableAggregate {
             .await?;
 
         let output = self.query.project(columns)?;
-        let output = match live {
-            Some(mask) => filter_record_batch(&output, mask)?,
-            None => output,
-        };
         let output_key_schema = Arc::new(self.output_schema.project(&[self.output_key])?);
         transaction
             .write(
@@ -1181,6 +1173,44 @@ mod tests {
                 "after {amount}"
             );
         }
+    }
+
+    const COUNTED_PERCENT: &str = "SELECT address, count(amount) * 100 / count(*) AS percent \
+         FROM transfers GROUP BY address";
+
+    /// `count(*)` is 0 in a group that just became empty, and only there.
+    #[tokio::test]
+    async fn outputs_are_not_evaluated_for_groups_that_became_empty() {
+        let fixture = Fixture::with_int_amounts(None).await;
+        fixture.register(COUNTED_PERCENT).await.unwrap();
+        let percents = |keys: &[&str]| fixture.ints(keys, "percent");
+        fixture
+            .apply(&[
+                (1, Some("a"), Some(1), "i"),
+                (2, Some("b"), Some(1), "i"),
+                (3, Some("b"), None, "i"),
+            ])
+            .await;
+        assert_eq!(percents(&["a", "b"]), [Some(100), Some(50)]);
+
+        fixture.apply(&[(1, None, None, "d")]).await;
+        assert_eq!(percents(&["a", "b"]), [None, Some(50)]);
+
+        fixture
+            .apply(&[(2, Some("c"), Some(1), "u"), (3, Some("c"), Some(1), "u")])
+            .await;
+        assert_eq!(percents(&["b", "c"]), [None, Some(100)]);
+    }
+
+    #[tokio::test]
+    async fn outputs_are_not_evaluated_for_groups_the_window_emptied() {
+        let fixture = Fixture::with_int_amounts(Some("amount >= watermark(amount) - 60")).await;
+        fixture.register(COUNTED_PERCENT).await.unwrap();
+        fixture.apply(&[(1, Some("a"), Some(0), "i")]).await;
+        assert_eq!(fixture.ints(&["a"], "percent"), [Some(100)]);
+
+        fixture.apply(&[(2, Some("b"), Some(100), "i")]).await;
+        assert_eq!(fixture.ints(&["a", "b"], "percent"), [None, Some(100)]);
     }
 
     fn mark_of(marks: &Marks, table: &str) -> Option<Mark> {
