@@ -1151,8 +1151,9 @@ A `table` transform keeps the latest row per primary key, built from a stateless
 transforms:
   tokens:
     type: table
+    backend_type: in_memory # required: in_memory, or a table backend's id from a plugin library
     primary_key: address # required; comma-separated for composite keys
-    max_dead_ratio: 0.25 # optional, default 0.25
+    max_dead_ratio: 0.25 # optional, default 0.25; in_memory only
     window: block_time >= watermark(block_time) - interval '1 hour' # optional
     lookup_versions: journal # optional: journal (default) or latest
     journal_trim: on_finalize # optional: on_finalize (default) or never
@@ -1170,12 +1171,13 @@ sinks:
 
 | Field          | Notes                                                                                                         |
 | -------------- | ------------------------------------------------------------------------------------------------------------- |
+| `backend_type` | Required. `in_memory`, or the id of a table backend a plugin library provides. See [Backends](#backends). |
 | `primary_key`  | Required. Key columns must be in the SQL output. A null key value fails the pipeline.                         |
-| `max_dead_ratio` | Default `0.25`. Storage stays within about (1 + `max_dead_ratio`) × the live rows. Each batch cleans up to (1 + 1/`max_dead_ratio`) stored rows per written row, at least 1024. Lower values use less memory and more CPU. |
+| `max_dead_ratio` | `in_memory` only; default `0.25`. Storage stays within about (1 + `max_dead_ratio`) × the live rows. Each batch cleans up to (1 + 1/`max_dead_ratio`) stored rows per written row, at least 1024. Lower values use less memory and more CPU. |
 | `window`       | Optional. A SQL predicate; the table keeps only the rows it is true for. See [Windows](#windows). |
 | `lookup_versions` | Default `journal`: a lookup reads the table as of its batch (see [Lookups](#lookups)). `latest`: every lookup reads the latest rows. |
-| `journal_trim` | The default `on_finalize` releases history after checkpoint finalization. `never` keeps history in memory for this process and can exhaust the memory budget. |
-| `on_schema_change` | Use the default `fail`. To change a stored schema, replay the input with a new application ID. |
+| `journal_trim` | Default `on_finalize`: the earlier versions lookups read are dropped once a checkpoint finalizes. `never` keeps every version; on `in_memory` the table's memory grows without bound, and startup logs a warning. |
+| `on_schema_change` | Default `fail`. What happens when a backend kept the table across a restart and the table's columns or primary key changed: `fail` stops startup, `reset` drops the stored table and its aggregates, logs a warning and starts empty. `in_memory` ignores it, and a durable backend accepts only `fail`; see [Table recovery](#table-recovery). |
 | `sql` | Required. Use projections and filters over one source or transform. |
 | `reduce_list` | Optional. Reduce a complete list of structs with a grouped query over `items` before storing the parent row. |
 | `telemetry` | Optional. Standard rules apply. |
@@ -1204,6 +1206,7 @@ Three functions read the row in `table` whose primary key `key` equals the value
 transforms:
   rates_mapping:
     type: table
+    backend_type: in_memory
     primary_key: address
     sql: SELECT address, amount FROM rates
   enriched:
@@ -1212,6 +1215,7 @@ transforms:
     sql: SELECT *, lookup_eq('rates_mapping', 'address', address, 'amount') AS calc_amount FROM transactions
   balances:
     type: table
+    backend_type: in_memory
     primary_key: address,token
     sql: SELECT address, token, amount, updated_at FROM balance_events
   payments_enriched:
@@ -1234,7 +1238,7 @@ transforms:
 - Lookups from other inputs read the table's latest state, not synchronized with it: a row processed before its key reaches the table gets `NULL`. This includes rows processed right after startup, and a node that reads the same source as the table's input without reading through it. For example, when the table reads transform `clean`, a transform reading `clean`'s source directly isn't synchronized.
 - With `lookup_versions: latest`, every lookup reads the latest rows instead, like a lookup from another input.
 - The table keeps the earlier versions of rows that changed, and the dropped chunks they live in, for a checkpoint interval plus the time to finalize the checkpoint (with `journal_trim: never`, for good). A checkpoint that doesn't finalize, such as one stuck on a slow sink, holds them until the next one does. No checkpoint finalizes after the final one starts, so a pipeline that keeps running past that point (one bounded source done, another still running) keeps every version until it stops. `table_versions` and `table_retired_bytes` show what's held.
-- On restart a cold lookup retrieves the last committed value from Postgres.
+- After a restart, a table on a durable backend holds its last committed rows. An `in_memory` table starts empty, so a lookup of a key that hasn't been written since the last checkpoint returns `NULL` until the key is written again.
 
 ### Windows
 
@@ -1275,7 +1279,7 @@ With `window: block_time >= watermark(block_time) - interval '1 hour'`, applying
 | B updated to @10:05 | 11:10 | B's old row is replaced, and the new one is outside the window, so B is gone. |
 | C deleted | 11:10 | The watermark stays. |
 | input idle for 3 hours | 11:10 | Nothing is evicted. |
-| restart | 11:10 | The committed watermark is restored. |
+| restart | 11:10, or `NULL` | A durable backend restores the committed watermark. On `in_memory` the replay rebuilds it. |
 
 - A lookup sees the window as it was at its own batch. Rows evicted by that batch or earlier ones are gone; rows evicted by later batches are still visible.
 - During a replay, the table holds the window that ends at the latest stored time, and a lookup reads the table [as of its own batch](#lookups). So lookups and [aggregates](#aggregates) give the results they gave live, within the limits there: rows later in the same batch, and how other partitions interleave.
@@ -1284,17 +1288,49 @@ With `window: block_time >= watermark(block_time) - interval '1 hour'`, applying
 - One timestamp far in the future moves the watermark there for good and evicts everything else. Cap it with the wall clock: `block_time >= least(watermark(block_time), now()) - interval '1 hour'`.
 - `watermark()` can only be used in a `window`.
 
+### Backends
+
+A backend stores the table and its aggregates. It decides what stays in memory, what it evicts, and whether the table survives a restart.
+
+`in_memory` is built in. It keeps every row in memory and nothing on disk. After a restart the table starts empty and its source replays from the last committed offsets, so keys written before the last checkpoint are missing until they are written again.
+
+Other backends come from plugin libraries (see [Table Backends](#table-backends) under the plugin system). `backend_type` takes the backend's id. Its settings go in the app config, not the pipeline, so credentials stay out of pipelines:
+
+```yaml
+# config.yaml
+table:
+  backends:
+    my_backend:
+      host: localhost
+      port: "5432"
+```
+
+Each setting reaches the backend as a string, and env vars override them: `STREAMLING__TABLE__BACKENDS__MY_BACKEND__PASSWORD`. All tables on a backend share its settings, and whatever limits it applies, such as a memory budget. The backend's documentation lists them. A `backend_type` that no loaded plugin provides fails startup, listing the backends that are loaded.
+
+A pipeline can mix `in_memory` tables with tables on one plugin backend. Two different plugin backends in one pipeline are rejected.
+
 ### Table recovery
 
-Tables use the standard Streamling checkpoint protocol. Each source owns its position and restart logic. A source must propagate markers on every live partition, including idle partitions, and advance durable progress only after a Finalizer. Configure durable source state separately when the connector requires it. Tables support stateless SQL, grouped aggregates, blackhole sinks and keyed Postgres upserts.
+A durable backend commits its tables together with the pipeline's checkpoints:
 
-Table state shares a memory target across all tables and aggregates. The default is a quarter of the smaller of host RAM and the container memory limit. Set `table.memory_budget_bytes` to override the estimate. The target covers table state only. Dirty rows, untrimmed history, batches in flight and transient allocations can push usage above it.
+1. A table waits until a checkpoint's marker has arrived on every live partition of its input, then has the backend prepare its changes.
+2. Once every table and sink has acknowledged the checkpoint, the backend commits the changes of all its tables at once.
+3. Only then is the checkpoint finalized, which is when sources save their positions.
 
-By default tables use the application's Postgres state backend. Set `table.postgres` to a Postgres connection configuration to use a separate recovery database, including when general state uses SQLite or memory. The writer holds one session lock. Up to four additional read-only connections load evicted rows on demand.
+So a source is never ahead of the tables. After a restart the tables hold their last committed rows, and the sources replay from that checkpoint or an earlier one. A failed commit stops the pipeline without finalizing the checkpoint. A backend can ask for a checkpoint before the next interval, for example to free memory. When every input finishes without a final marker, one last checkpoint commits the remaining rows.
 
-Under pressure the engine evicts committed rows and requests an early checkpoint. A table aligns markers across its live input partitions, writes its changed JSON fragments and metadata into the shared transaction, then forwards the marker. New writes stay dirty for the next checkpoint. If a source finishes without a terminal marker, the last clean drain triggers a final checkpoint. After every table and sink acknowledges or drains, the coordinator commits the transaction before broadcasting the Finalizer. The previous committed state remains visible to cold reads until then.
+Recovery is at least once: a crash between the commit and a source saving its position replays input onto tables that already hold it. The result converges when every key's changes replay in the same order. Lookups during the replay can return values they did not return the first time, and external side effects can repeat.
 
-Recovery is at least once. A crash after the table commit can replay input from an earlier source position. Stable primary keys and deterministic per-key ordering let updates retract the prior contribution and converge. External side effects and intermediate lookup results may repeat. A source that tracks whole files can replay an entire partial file. Keep inputs immutable and use a fresh application ID when changing the source definitions, table queries or sink targets.
+To keep that true, a pipeline with a table on a durable backend is checked at startup:
+
+- Transforms must be `sql`, `table` or `table_agg`.
+- Sinks must be `blackhole`, or `postgres` with `on_conflict: update` and a primary key, so replayed rows overwrite themselves.
+- `on_schema_change: reset` is rejected.
+- A durable backend refuses rows written under other sources, table queries or sinks. To change those, use a new application ID and replay the input.
+
+`in_memory` tables take no part in this, and pipelines without a durable backend have none of these restrictions.
+
+A source must send markers on every live partition, idle ones included, and must save its position only on finalization. Where its position is stored is configured separately (see `state`), and must survive a restart too.
 
 ### Aggregates
 
@@ -1304,6 +1340,7 @@ A `table_agg` transform keeps `SELECT <key>, <aggregates> FROM <table> GROUP BY 
 transforms:
   hour_window:
     type: table
+    backend_type: in_memory
     primary_key: tx_hash
     window: block_time >= watermark(block_time) - interval '1 hour'
     sql: SELECT tx_hash, address, amount, block_time FROM transfers
@@ -1339,7 +1376,7 @@ How it's maintained:
 - It's updated inside the table's apply, so a lookup has the same guarantees as a lookup on the table, and reads the aggregate at the same moment as a lookup on the table from the same batch: the aggregate equals its SQL over the table's rows at that moment, whichever partitions they came from. Evictions follow the table's GC passes: an expired row counts until a pass evicts it.
 - Retracting floating-point values accumulates rounding error. Integers and decimals, `decimal_arb` included, are exact.
 - Only lookups read a `table_agg`. Naming it in `FROM` or `from:` is rejected.
-- The aggregate and its table resume from the same committed checkpoint.
+- It shares its table's backend, so after a restart both resume from the same checkpoint, or on `in_memory` both start empty.
 
 ## Side Outputs
 
@@ -2103,7 +2140,20 @@ fn new(
 
 ### Table Backends
 
-The table backend interface describes the internal versioned keyed store. The checkpointed table transform manages storage directly. Registering a plugin does not expose a pipeline storage selector.
+A table backend stores the [`table`](#tables) transforms that select it with `backend_type: <id>`, and their aggregates. The host does the rest: it parses the changelog, runs the windows, maintains the aggregates and aligns checkpoint markers. What stays in memory, what is evicted and how tables survive a restart is up to the backend.
+
+Implement `streamling_plugin::api::table::TableBackendPlugin` and register it with `register_plugin_table_backend!`. There is one instance per pipeline, created with the app config's `table.backends.<id>` as options. Its `table(name)` returns each table's `TableBackend`, so tables can share a memory limit and one atomic commit:
+
+| Call | Purpose |
+| --- | --- |
+| `create(context, options, metrics)` | Checks the options. Must not connect: a dry run stops here. |
+| `durable()` | Whether tables survive a restart; default `true`. A durable backend's pipelines get the checks under [Table recovery](#table-recovery). |
+| `open()` | Takes ownership of the application's rows and returns the last committed epoch. Retried while it fails retriably, for example while the previous process still holds a lock. |
+| `table(name)` | The storage of one table, holding its last committed rows. |
+| `commit(epoch, live)` | Makes every prepared change durable at once. The finalizer is sent only after it returns `true`; `false` means a later prepared epoch covers this one. An error fails the pipeline. |
+| `checkpoint_wanted()` | Resolves when the backend wants a checkpoint early. |
+
+`context.definition` identifies the sources, table queries and sinks that produce the rows. A durable backend must store it and refuse rows of another definition.
 
 A store holds namespaces: keyed sets of rows with a schema. Every apply is one transaction (`begin`, then `write`, `evict_below`, `scan`, `get` and `set_meta`, then `commit`), and gets the next version; the mark of version `v` is `v + 1`. The contract:
 
@@ -2115,9 +2165,18 @@ A store holds namespaces: keyed sets of rows with a schema. Every apply is one t
 6. **Single writer.** A durable backend never lets two processes write one store: `open` waits for the store, failing retriably, and an apply fails once another writer shows up.
 7. **Errors** carry a `retriable` flag. Connection failures are retriable. A retriable failure leaves the store as if the transaction never began, or, after an unknown commit outcome, committed: the host re-runs the same apply either way.
 8. **Meta** is opaque bytes per key, written in transactions and returned by `open`.
-9. **Durability.** Once `checkpoint(M)` returns, every version below `M` survives a crash. `open` returns a state with every version below the last checkpoint's mark.
+9. **Durability.** `prepare(epoch)` stages every version committed so far; nothing commits until it returns. Once the plugin's `commit(epoch, ..)` returns, those versions survive a crash, together with every other table's. After a restart a store holds exactly the rows of the last committed epoch.
 
-`streamling-core`'s `table/conformance.rs` checks the in-memory backend against this contract; copy its checks to test a plugin's backend.
+#### Building on `table_store`
+
+`streamling_plugin::table_store` is an in-memory implementation of this contract to build on:
+
+- `InMemoryBackend` is a complete `TableBackend` that never evicts, with a no-op `prepare`. It is what `in_memory` runs on.
+- `EvictingTable` adds eviction and checkpoints for a durable backend. It tracks which rows changed since the last commit, and drops committed rows from memory, least recently used first, while the tables sharing its `Budget` are over their limit. Changed rows stay in memory until they are committed, so usage can exceed the limit until the next checkpoint. The backend supplies `ColdStorage`: fetch encoded rows by key hash, and page through them. A read of storage that has moved to another epoch fails rather than mixing rows.
+
+In a backend's `prepare`, lock the table with `EvictingTable::lock`, write `changes()`, `dropped_namespaces()` and `catalog()` to storage, then call `mark_staged(epoch)`. After its transaction commits, call `mark_committed(epoch)`. On restart, load the catalog and the key hashes with `restore` and `restore_key`. `Budget::pressure` resolves when evicting needs a checkpoint first, which is what `checkpoint_wanted` should wait for.
+
+With the `table-testing` feature, `table_store::testing::conformance` checks a backend against the contract above, and `testing::MemoryTables` is a small durable backend to copy from.
 
 ### Partitioned Plugins
 
