@@ -1,20 +1,20 @@
 # @streamling/cli
 
-Streamling CLI distributed via npm using platform-specific optional dependencies.
+Run the Streamling CLI with Node.js 18+ and npm. The launcher uses an optional dependency to install the native binary for your platform.
 
 ## Availability
 
-Use GitHub Releases or Cargo until the release notes confirm that the npm packages are available.
+[`@streamling/cli`](https://www.npmjs.com/package/@streamling/cli) is available starting with [v0.6.0](https://github.com/goldsky-io/streamling/releases/tag/v0.6.0). Keep optional dependencies enabled when installing.
 
 ## Usage
 
-Run directly without global installation:
+Run directly without a global installation.
 
 ```bash
 npx @streamling/cli --help
 ```
 
-Or install globally:
+Or install globally.
 
 ```bash
 npm install -g @streamling/cli
