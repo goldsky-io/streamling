@@ -565,9 +565,9 @@ pub struct ListReduction {
 pub struct TableTransform {
     /// Reduce each list of structs independently before storing its parent row.
     pub reduce_list: Option<ListReduction>,
-    /// Number of recently used rows per checkpoint_postgres namespace.
-    /// Uncommitted changes stay resident until the next durable checkpoint.
+    /// Compatibility ceiling for pipelines that set a per-namespace row limit.
     pub cache_rows: Option<std::num::NonZeroUsize>,
+    #[serde(default)]
     pub backend_type: TableBackendType,
     /// Comma-separated for composite keys.
     pub primary_key: String,
@@ -3567,7 +3567,6 @@ sources:
 transforms:
   tokens:
     type: table
-    backend_type: in_memory
     primary_key: chain, address
     sql: SELECT chain, address, symbol FROM src
 sinks: {}
@@ -3576,7 +3575,7 @@ sinks: {}
         let Transform::table(table) = &topology.transforms["tokens"] else {
             panic!("expected a table transform");
         };
-        assert_eq!(table.backend_type, TableBackendType::InMemory);
+        assert_eq!(table.backend_type, TableBackendType::CheckpointPostgres);
         assert_eq!(table.primary_key, "chain, address");
         assert_eq!(table.max_dead_ratio, None);
         assert_eq!(table.on_schema_change, OnSchemaChange::Fail);
@@ -3655,7 +3654,7 @@ sinks: {}
 
     #[test]
     fn table_transform_rejects_unknown_and_missing_fields() {
-        const REQUIRED: [&str; 3] = ["backend_type", "primary_key", "sql"];
+        const REQUIRED: [&str; 2] = ["primary_key", "sql"];
         let valid =
             "    backend_type: in_memory\n    primary_key: id\n    sql: SELECT id FROM src\n";
         let parse = |body: &str| {

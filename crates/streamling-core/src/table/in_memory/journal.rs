@@ -165,6 +165,11 @@ impl Journal {
             .collect()
     }
 
+    pub(super) fn memory_bytes(&self) -> usize {
+        self.changes.len() * size_of::<Change>()
+            + self.removed.len() * (size_of::<ChangeRef>() + size_of::<Box<[u8]>>())
+    }
+
     pub(super) fn count(&self) -> usize {
         self.changes.len()
     }

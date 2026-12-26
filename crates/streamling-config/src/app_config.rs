@@ -165,10 +165,11 @@ fn normalize_backend_type(value: &str) -> String {
 /// Storage backend of a `table` transform. Separate from
 /// [`DynamicTableBackendType`], which defaults to Postgres and would accept
 /// backends a table does not implement.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum TableBackendType {
     InMemory,
-    /// Live in-memory state with atomic Postgres checkpoints.
+    /// Adaptive in-memory state with atomic Postgres checkpoints.
+    #[default]
     CheckpointPostgres,
     /// The id of a table backend a plugin library provides.
     Plugin(String),
@@ -711,6 +712,9 @@ impl Default for FileSourceConfig {
 /// Tunables for `table` transforms.
 #[derive(Debug, Deserialize, Clone)]
 pub struct TableConfig {
+    /// Shared resident-state target for all checkpoint tables. Defaults to one
+    /// quarter of the container memory limit or host memory.
+    pub memory_budget_bytes: Option<NonZeroUsize>,
     /// Minimum time between a windowed table's GC passes, as a humantime
     /// duration (`"1s"`, `"500ms"`). Shorter evicts expired rows sooner, at
     /// the cost of more passes.

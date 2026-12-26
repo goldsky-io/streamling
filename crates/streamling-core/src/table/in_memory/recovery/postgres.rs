@@ -1,5 +1,6 @@
 //! Coordinator-owned recovery state. One fenced Postgres transaction updates
 //! changed fragments, completed input files and the authoritative epoch.
+use super::budget::Budget;
 use super::page::{PAGE_BYTES, PAGE_ROWS, encode_page};
 use super::*;
 use anyhow::{Context, ensure};
@@ -22,6 +23,7 @@ struct Catalog {
 /// Fences one pipeline, owns its recovery tables and releases parked inputs
 /// only after the checkpoint decision is durable.
 pub struct PipelineRecovery {
+    budget: Arc<Budget>,
     app: String,
     conn: Arc<Mutex<PgConnection>>,
     tables: parking_lot::Mutex<BTreeMap<String, Arc<InMemoryBackend>>>,
@@ -37,6 +39,17 @@ impl PipelineRecovery {
         schema: &str,
         app: &str,
         topology: &str,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::open_with_budget(url, schema, app, topology, None).await
+    }
+
+    /// Open the recovery store with a shared target for table working sets.
+    pub async fn open_with_budget(
+        url: &str,
+        schema: &str,
+        app: &str,
+        topology: &str,
+        memory_budget_bytes: Option<std::num::NonZeroUsize>,
     ) -> anyhow::Result<Arc<Self>> {
         let topology = format!("{:x}", Sha256::digest(topology.as_bytes()));
         let mut conn = PgConnection::connect(url)
@@ -89,12 +102,18 @@ impl PipelineRecovery {
         tx.commit().await?;
         let (decision, _) = watch::channel(Ok(epoch.try_into()?));
         Ok(Arc::new(Self {
+            budget: Budget::new(memory_budget_bytes),
             app: app.into(),
             conn: Arc::new(Mutex::new(conn)),
             tables: Default::default(),
             pending_files: Default::default(),
             decision,
         }))
+    }
+
+    /// Wake the normal checkpoint producer once per interval of memory pressure.
+    pub async fn memory_pressure(&self) {
+        self.budget.wait().await
     }
 
     /// Last durable epoch, including across previous processes.
@@ -147,13 +166,12 @@ impl PipelineRecovery {
         self.pending_files.lock().push(file);
     }
 
-    /// Restore one table before it accepts inputs. SQL fetches fragments in key
-    /// order; only one reconstructed row and a bounded decode page are retained.
+    /// Restore the catalog and key filter. Payloads are loaded on demand.
     pub async fn table(&self, name: &str, ratio: f64) -> anyhow::Result<Arc<InMemoryBackend>> {
         self.table_with_cache(name, ratio, None).await
     }
 
-    /// A row budget enables lazy recovery and batched read-through of committed keys.
+    /// Accept the earlier per-namespace row ceiling in addition to the shared byte target.
     pub async fn table_with_cache(
         &self,
         name: &str,
@@ -161,14 +179,13 @@ impl PipelineRecovery {
         cache_rows: Option<std::num::NonZeroUsize>,
     ) -> anyhow::Result<Arc<InMemoryBackend>> {
         let mut backend = InMemoryBackend::with_recovery(name, ratio)?;
-        backend.cache = cache_rows.map(|limit| {
-            Arc::new(ColdStore {
-                conn: self.conn.clone(),
-                app: self.app.clone(),
-                table: name.to_owned(),
-                limit: limit.get(),
-            })
-        });
+        backend.cache = Some(Arc::new(ColdStore {
+            conn: Arc::downgrade(&self.conn),
+            app: self.app.clone(),
+            table: name.to_owned(),
+            budget: self.budget.clone(),
+            limit: cache_rows.map_or(usize::MAX, std::num::NonZeroUsize::get),
+        }));
         let backend = Arc::new(backend);
         let mut conn = self.conn.lock().await;
         let catalog: Option<String> = sqlx::query_scalar(
@@ -190,12 +207,6 @@ impl PipelineRecovery {
             );
             for ns in catalog.namespaces {
                 let schema = Arc::new(ns.schema);
-                let keys = ns
-                    .key
-                    .iter()
-                    .map(|k| schema.index_of(k))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                let empty = RecordBatch::new_empty(Arc::new(schema.project(&keys)?));
                 backend
                     .create_namespace(&NamespaceSpec {
                         name: ns.name.clone(),
@@ -205,65 +216,27 @@ impl PipelineRecovery {
                         range_column: ns.range_column,
                     })
                     .await?;
-                if backend.cache.is_some() {
-                    let count: i64 = sqlx::query_scalar(
-                        "SELECT count(*) FROM aggregate_checkpoint_rows
-                         WHERE app=$1 AND tbl=$2 AND ns=$3 AND part=0",
-                    )
-                    .bind(&self.app)
-                    .bind(name)
-                    .bind(&ns.name)
-                    .fetch_one(&mut *conn)
-                    .await?;
-                    let mut store = backend.store.write().await;
-                    let namespace = store
-                        .namespaces
-                        .get_mut(&ns.name)
-                        .context("missing namespace")?;
-                    namespace
-                        .cache
-                        .as_mut()
-                        .context("missing cache")?
-                        .restored(count.try_into()?);
-                    continue;
-                }
-                let mut stream = sqlx::query_as::<_, (Vec<u8>, i32, Vec<u8>)>(
-                    "SELECT key_hash, part, payload FROM aggregate_checkpoint_rows
-                     WHERE app=$1 AND tbl=$2 AND ns=$3 ORDER BY key_hash, part",
+                let mut store = backend.store.write().await;
+                let namespace = store
+                    .namespaces
+                    .get_mut(&ns.name)
+                    .context("missing namespace")?;
+                let cache = namespace.cache.as_mut().context("missing cache")?;
+                let mut keys = sqlx::query_scalar::<_, Vec<u8>>(
+                    "SELECT key_hash FROM aggregate_checkpoint_rows
+                     WHERE app=$1 AND tbl=$2 AND ns=$3 AND part=0",
                 )
                 .bind(&self.app)
                 .bind(name)
                 .bind(&ns.name)
                 .fetch(&mut *conn);
-                let mut page = Vec::new();
                 let mut count = 0;
-                let mut key = Vec::new();
-                let mut next = 0;
-                while let Some((hash, part, bytes)) = stream.try_next().await? {
-                    if hash != key {
-                        if count > 0 {
-                            page.push(b'\n');
-                        }
-                        if page.len() >= PAGE_BYTES || count == PAGE_ROWS {
-                            hydrate(&backend, &ns.name, &schema, &empty, &page, count).await?;
-                            count = 0;
-                            page.clear();
-                        }
-                        key = hash;
-                        next = 0;
-                        count += 1;
-                    }
-                    ensure!(
-                        part == next,
-                        "missing checkpoint fragment for {name}/{}",
-                        ns.name
-                    );
-                    next += 1;
-                    page.extend(bytes);
+                while let Some(hash) = keys.try_next().await? {
+                    cache.remember(&hash);
+                    count += 1;
                 }
-                if count > 0 {
-                    hydrate(&backend, &ns.name, &schema, &empty, &page, count).await?;
-                }
+                cache.restored(count);
+                namespace.account(None);
             }
             let mut store = backend.store.write().await;
             store.next_version = catalog.mark;
@@ -274,13 +247,13 @@ impl PipelineRecovery {
                 ..Default::default()
             });
         }
+        let mut tables = self.tables.lock();
         ensure!(
-            self.tables
-                .lock()
-                .insert(name.into(), backend.clone())
-                .is_none(),
+            !tables.contains_key(name),
             "duplicate recovery table {name}"
         );
+        tables.insert(name.into(), backend.clone());
+        self.budget.register(&backend);
         Ok(backend)
     }
 
@@ -300,7 +273,7 @@ impl PipelineRecovery {
             return Ok(());
         }
         let mut tx = conn.begin().await?;
-        for (backend, store) in &stores {
+        for (backend, store) in &mut stores {
             persist(&mut tx, &self.app, backend, store).await?;
         }
         let count = self.pending_files.lock().len();
@@ -321,6 +294,7 @@ impl PipelineRecovery {
         ensure!(updated.rows_affected() == 1, "checkpoint head changed");
         tx.commit().await?;
         self.pending_files.lock().drain(..count);
+        drop(conn);
         for (backend, mut store) in stores {
             let mark = store.next_version;
             let dirty = store
@@ -330,42 +304,22 @@ impl PipelineRecovery {
                     ..Default::default()
                 })
                 .context("missing dirty-key tracker")?;
-            if backend.cache.is_some() {
-                for (name, namespace) in &mut store.namespaces {
-                    namespace.after_checkpoint(dirty.keys(name), backend.max_dead_ratio)?;
-                }
+            for (name, namespace) in &mut store.namespaces {
+                namespace.after_checkpoint(dirty.keys(name), backend.max_dead_ratio)?;
             }
         }
+        self.budget.committed();
+        self.budget.reclaim(false)?;
         let _ = self.decision.send_replace(Ok(epoch));
         Ok(())
     }
-}
-
-async fn hydrate(
-    backend: &InMemoryBackend,
-    ns: &str,
-    schema: &arrow::datatypes::SchemaRef,
-    empty: &RecordBatch,
-    page: &[u8],
-    count: usize,
-) -> anyhow::Result<()> {
-    let batch =
-        JsonToArrowConverter::try_new(schema.clone(), true, None, false)?.decode_ndjson(page)?;
-    ensure!(batch.num_rows() == count, "invalid recovery row count");
-    let mut tx = backend.begin().await?;
-    tx.write(ns, &batch, empty).await?;
-    tx.commit().await?;
-    // All keys in this base are unique. Drop temporary journal entries as each page lands.
-    let mark = backend.store.read().await.next_version;
-    backend.finalize(Mark(mark), true).await?;
-    Ok(())
 }
 
 async fn persist(
     conn: &mut PgConnection,
     app: &str,
     backend: &InMemoryBackend,
-    store: &Store,
+    store: &mut Store,
 ) -> anyhow::Result<()> {
     let dirty = store
         .recovery
@@ -390,7 +344,7 @@ async fn persist(
         }
     }
     let mut namespaces = Vec::new();
-    for (name, ns) in &store.namespaces {
+    for (name, ns) in &mut store.namespaces {
         namespaces.push(NamespaceImage {
             name: name.clone(),
             schema: ns.spec.schema.as_ref().clone(),
@@ -418,6 +372,9 @@ async fn persist(
             for (hash, row) in page {
                 let mut length = 0;
                 if let Some(row) = row {
+                    // A failed commit can only add false positives. Deletions
+                    // keep their bits until the next restart.
+                    ns.cache.as_mut().context("missing cache")?.remember(&hash);
                     let bytes = row.get().as_bytes();
                     let old: BTreeMap<i32, Vec<u8>> = if bytes.len() > PART && !base {
                         sqlx::query_as(

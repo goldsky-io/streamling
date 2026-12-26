@@ -164,7 +164,7 @@ async fn seed_groups(f: &Fixture) {
     f.apply(&seed).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires companion Postgres"]
 async fn materialized_aggregate_restart() {
     use crate::table::in_memory::recovery::postgres::PipelineRecovery;
@@ -562,10 +562,16 @@ async fn dex_trial(materialized: bool) {
         drop(recovery);
         db.reconnect().await;
         let started = Instant::now();
-        let recovered = if materialized {
-            let pg = PipelineRecovery::open(&url, &db.schema, store, "dex")
-                .await
-                .unwrap();
+        let reader = if materialized {
+            Some(
+                PipelineRecovery::open(&url, &db.schema, store, "dex")
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        let recovered = if let Some(pg) = &reader {
             assert_eq!(pg.epoch().unwrap(), expected as u64);
             assert!(
                 pg.covered_files(&[(pos.to_string(), String::new())])

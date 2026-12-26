@@ -1,16 +1,22 @@
 //! Read-through cache over the coordinator's last committed rows. Dirty keys
 //! (including deletions) always shadow Postgres until the decision is durable.
+use super::budget::Budget;
 use super::*;
 use anyhow::{Context, ensure};
+use datafusion::parquet::bloom_filter::Sbbf;
 use hashlink::LinkedHashSet;
 use sqlx::PgConnection;
+use std::time::Instant;
 use tokio::sync::Mutex;
 
 pub(in crate::table::in_memory) struct ColdStore {
-    pub(super) conn: Arc<Mutex<PgConnection>>,
+    // Only the coordinator owns the writer session. A retained SQL plan
+    // must not keep its advisory lock alive after the pipeline shuts down.
+    pub(super) conn: std::sync::Weak<Mutex<PgConnection>>,
     pub(super) app: String,
     pub(super) table: String,
     pub(super) limit: usize,
+    pub(in crate::table::in_memory) budget: Arc<Budget>,
 }
 
 pub(in crate::table::in_memory) struct RowCache {
@@ -18,18 +24,35 @@ pub(in crate::table::in_memory) struct RowCache {
     recent: LinkedHashSet<Box<[u8]>>,
     cold: u64,
     ready: bool,
+    pub(super) last_used: Instant,
+    accounted: usize,
+    filter: Sbbf,
+    filter_bytes: usize,
 }
 
 type Changes = HashSet<Box<[u8]>>;
 
 impl RowCache {
     pub(in crate::table::in_memory) fn new(db: Arc<ColdStore>) -> Self {
+        // A fixed-size filter stays bounded as cardinality grows. Saturation
+        // increases database probes, never changes the result of a lookup.
+        let filter_bytes = (db.budget.limit / 256)
+            .clamp(32, 2 * 1024 * 1024)
+            .next_power_of_two();
         Self {
             db,
+            last_used: Instant::now(),
+            accounted: 0,
+            filter: Sbbf::new_with_num_of_bytes(filter_bytes),
+            filter_bytes,
             recent: Default::default(),
             cold: 0,
             ready: false,
         }
+    }
+
+    pub(super) fn remember(&mut self, hash: &[u8]) {
+        self.filter.insert(hash);
     }
 
     pub(super) fn restored(&mut self, count: u64) {
@@ -41,6 +64,10 @@ impl RowCache {
         self.cold
     }
 
+    pub(in crate::table::in_memory) fn accessed(&mut self) {
+        self.last_used = Instant::now();
+    }
+
     pub(in crate::table::in_memory) fn touch(&mut self, key: &[u8]) {
         if !self.recent.to_back(key) {
             self.recent.insert(key.into());
@@ -49,6 +76,12 @@ impl RowCache {
 
     pub(in crate::table::in_memory) fn forget(&mut self, key: &[u8]) {
         self.recent.remove(key);
+    }
+}
+
+impl Drop for RowCache {
+    fn drop(&mut self) {
+        self.db.budget.account(self.accounted, 0);
     }
 }
 
@@ -86,9 +119,13 @@ impl ColdStore {
         query
             .push(" GROUP BY key_hash ORDER BY key_hash LIMIT ")
             .push_bind(i64::try_from(limit)?);
+        let conn = self
+            .conn
+            .upgrade()
+            .context("checkpoint coordinator stopped")?;
         let records = query
             .build_query_as::<(Vec<u8>, Vec<u8>, bool)>()
-            .fetch_all(&mut *self.conn.lock().await)
+            .fetch_all(&mut *conn.lock().await)
             .await
             .context("read checkpoint cache misses")?;
         if records.is_empty() {
@@ -138,6 +175,7 @@ impl Namespace {
         let Some(cache) = &mut self.cache else {
             return Ok(());
         };
+        cache.accessed();
         let mut missing = HashSet::new();
         for key in keys.iter() {
             let key = key.data();
@@ -152,7 +190,12 @@ impl Namespace {
         let db = cache.db.clone();
         let requests = missing.iter().copied().collect::<Vec<_>>();
         for page in requests.chunks(page::PAGE_ROWS) {
-            let hashes = page::hash_keys(self, page.iter().copied())?;
+            let mut hashes = page::hash_keys(self, page.iter().copied())?;
+            let cache = self.cache.as_ref().expect("cache enabled");
+            hashes.retain(|hash| cache.filter.check(hash.as_slice()));
+            if hashes.is_empty() {
+                continue;
+            }
             let (batch, _) = db.fetch(self, Some(&hashes), &[], hashes.len()).await?;
             if batch.num_rows() == 0 {
                 continue;
@@ -217,25 +260,76 @@ impl Namespace {
         }
     }
 
+    /// Arrow buffers include dead rows awaiting compaction. Count the index,
+    /// LRU, dirty-key copies, pending journal entries and retired chunks too.
+    pub(in crate::table::in_memory) fn account(&mut self, dirty: Option<&Changes>) {
+        let Some(cache) = &mut self.cache else { return };
+        let index = self.index.len() * (size_of::<IndexEntry>() + size_of::<Box<[u8]>>());
+        let recent = cache.recent.len() * (size_of::<Box<[u8]>>() + 2 * size_of::<usize>());
+        let journal = self.journal.as_ref().map_or(0, Journal::memory_bytes);
+        let pending = dirty.map_or(0, |keys| {
+            keys.len() * (size_of::<Box<[u8]>>() + self.key_bytes / self.index.len().max(1))
+        });
+        let bytes = self.chunk_bytes
+            + self.retired_bytes
+            + self.key_bytes * 2
+            + index
+            + recent
+            + journal
+            + pending
+            + cache.filter_bytes;
+        cache.db.budget.account(cache.accounted, bytes);
+        cache.accounted = bytes;
+    }
+
+    /// Honor both the shared byte target and any legacy row ceiling. Dirty
+    /// rows remain addressable and can only be unloaded after a durable cut.
     pub(in crate::table::in_memory) fn trim_cache(
         &mut self,
+        mut bytes: usize,
         dirty: Option<&Changes>,
         ratio: f64,
     ) -> Result<()> {
+        let Some(cache) = &self.cache else {
+            return Ok(());
+        };
+        let pressure = bytes > 0;
+        let mut remaining = if cache.ready { cache.recent.len() } else { 0 };
         let mut evicted = 0;
-        while let Some(cache) = &mut self.cache
-            && cache.ready
-            && cache.recent.len() > cache.db.limit
-        {
-            let key = cache.recent.pop_front().expect("over budget");
-            if !dirty.is_some_and(|d| d.contains(&key)) {
-                self.unload(&key);
-                evicted += 1;
+        while remaining > 0 {
+            let cache = self.cache.as_mut().expect("cache enabled");
+            let over_rows = cache.recent.len() > cache.db.limit;
+            if !over_rows && bytes == 0 {
+                break;
             }
+            remaining -= 1;
+            let key = cache.recent.pop_front().expect("nonempty LRU");
+            if dirty.is_some_and(|d| d.contains(&key)) {
+                if !over_rows {
+                    cache.recent.insert(key);
+                }
+                continue;
+            }
+            let Some(entry) = self.index.get(&key) else {
+                continue;
+            };
+            let chunk = self.chunk(entry.location.chunk);
+            let estimate =
+                chunk.bytes / chunk.batch.num_rows() + key.len() * 2 + size_of::<IndexEntry>();
+            self.unload(&key);
+            bytes = bytes.saturating_sub(estimate);
+            evicted += 1;
         }
         if evicted > 0 {
-            self.clean(ratio, evicted)?;
+            if pressure {
+                // A single oversized value can dominate the whole budget even
+                // when the ordinary dead-row threshold would keep its buffers.
+                self.clean_with_budget(0.0, self.total_rows)?;
+            } else {
+                self.clean(ratio, evicted)?;
+            }
         }
+        self.account(dirty);
         Ok(())
     }
 
@@ -244,8 +338,10 @@ impl Namespace {
             return Ok(());
         };
         cache.ready = true;
-        // Dirty rows that aged out of the LRU are now safe to release.
-        if let Some(keys) = dirty {
+        // Older configurations can also cap the LRU by row count.
+        if cache.db.limit != usize::MAX
+            && let Some(keys) = dirty
+        {
             for key in keys {
                 if !self
                     .cache
@@ -257,11 +353,9 @@ impl Namespace {
                     self.unload(key);
                 }
             }
-        }
-        self.trim_cache(None, ratio)?;
-        if let Some(keys) = dirty {
             self.clean(ratio, keys.len())?;
         }
+        self.trim_cache(0, None, ratio)?;
         // Release allocations from an unusually large interval once it is durable.
         if self.index.capacity() > self.index.len().saturating_mul(4) {
             self.index.shrink_to_fit();

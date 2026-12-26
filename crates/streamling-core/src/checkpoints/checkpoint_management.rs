@@ -1028,6 +1028,7 @@ impl CheckpointCoordinator {
         let next_epoch_counter = Arc::clone(&self.next_epoch);
         let expected_sinks_prod = Arc::clone(&expected_sinks);
         let terminal_started_prod = Arc::clone(&self.terminal_started);
+        let pressure = self.recovery.clone();
 
         // Sanctioned: structured concurrency — the handle is stored on self
         // and joined by `stop()`, which the run loop awaits under the budget.
@@ -1042,8 +1043,15 @@ impl CheckpointCoordinator {
                     sender_interval_sec
                 );
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(sender_interval_sec)) => {
-                        // Sleep completed normally
+                    _ = tokio::time::sleep(Duration::from_secs(sender_interval_sec)) => {}
+                    _ = async {
+                        if let Some(recovery) = &pressure {
+                            recovery.memory_pressure().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        info!("Table memory pressure requested an aligned checkpoint");
                     }
                     _ = async {
                         while running.load(Ordering::SeqCst) {

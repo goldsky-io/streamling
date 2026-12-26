@@ -84,6 +84,7 @@ struct IndexEntry {
 }
 
 struct Chunk {
+    bytes: usize,
     batch: RecordBatch,
     /// Rows of `batch` the index points to.
     live_rows: usize,
@@ -264,8 +265,10 @@ impl Namespace {
             .map(|index| ColumnStatistics::of(batch.column(index)))
             .transpose()?;
         self.total_rows += batch.num_rows();
-        self.chunk_bytes += batch.get_array_memory_size();
+        let bytes = batch.get_array_memory_size();
+        self.chunk_bytes += bytes;
         self.chunks.push_back(Chunk {
+            bytes,
             batch,
             live_rows,
             held: 0,
@@ -278,7 +281,7 @@ impl Namespace {
     /// it.
     fn pop_front_chunk(&mut self) {
         if let Some(chunk) = self.chunks.pop_front() {
-            let bytes = chunk.batch.get_array_memory_size();
+            let bytes = chunk.bytes;
             self.total_rows -= chunk.batch.num_rows();
             self.chunk_bytes -= bytes;
             if chunk.held > 0 {
@@ -296,7 +299,7 @@ impl Namespace {
     fn pop_back_chunk(&mut self) {
         if let Some(chunk) = self.chunks.pop_back() {
             self.total_rows -= chunk.batch.num_rows();
-            self.chunk_bytes -= chunk.batch.get_array_memory_size();
+            self.chunk_bytes -= chunk.bytes;
         }
     }
 
@@ -477,6 +480,10 @@ impl Namespace {
         let rows_per_write = 1.0 + 1.0 / max_dead_ratio;
         let budget =
             ((written_rows as f64 * rows_per_write).ceil() as usize).max(MIN_CLEANING_ROWS);
+        self.clean_with_budget(max_dead_ratio, budget)
+    }
+
+    fn clean_with_budget(&mut self, max_dead_ratio: f64, budget: usize) -> Result<()> {
         let target = self.next_chunk_id();
         // Moved rows as `(position in sources, row)`, in their order in `target`.
         let mut sources: Vec<RecordBatch> = Vec::new();
@@ -663,6 +670,7 @@ impl TableBackend for InMemoryBackend {
             table: self.table.clone(),
             max_dead_ratio: self.max_dead_ratio,
             version: store.next_version,
+            cache: self.cache.clone(),
             store,
             undo: HashMap::new(),
             meta_undo: HashMap::new(),
@@ -677,7 +685,7 @@ impl TableBackend for InMemoryBackend {
         projection: &[usize],
         mark: Option<Mark>,
     ) -> Result<LookupRows> {
-        if self.cache.is_some() {
+        if let Some(cache) = &self.cache {
             let mut store = match self.store.try_write() {
                 Ok(store) => store,
                 Err(_) => self.store.write().await,
@@ -695,7 +703,9 @@ impl TableBackend for InMemoryBackend {
             let encoded = ns.encode_keys(&self.table, keys.columns())?;
             ns.load(&encoded, dirty, None).await?;
             let result = ns.lookup_encoded(&encoded, projection, mark);
-            ns.trim_cache(dirty, self.max_dead_ratio)?;
+            ns.trim_cache(0, dirty, self.max_dead_ratio)?;
+            drop(store);
+            cache.budget.reclaim(false)?;
             return result;
         }
         // The synchronous lookup bridge needs an uncontended read to finish
@@ -723,13 +733,19 @@ impl TableBackend for InMemoryBackend {
         }
         let mut store = self.store.write().await;
         store.floor = store.floor.max(horizon);
-        for namespace in store.namespaces.values_mut() {
+        let Store {
+            namespaces,
+            recovery,
+            ..
+        } = &mut *store;
+        for (name, namespace) in namespaces {
             let Some(journal) = &mut namespace.journal else {
                 continue;
             };
             for location in journal.trim(horizon) {
                 namespace.unhold(location);
             }
+            namespace.account(recovery.as_ref().and_then(|r| r.keys(name)));
         }
         Ok(())
     }
@@ -826,6 +842,7 @@ impl NamespaceUndo {
 }
 
 struct InMemoryTransaction {
+    cache: Option<Arc<ColdStore>>,
     table: String,
     max_dead_ratio: f64,
     version: Version,
@@ -981,6 +998,9 @@ impl TableTransaction for InMemoryTransaction {
             self.load(name, &deleted_keys).await?;
         }
         let (namespace, undo) = self.namespace(name)?;
+        if let Some(cache) = &mut namespace.cache {
+            cache.accessed();
+        }
         let mut removed = Vec::new();
         let new_chunk = namespace.next_chunk_id();
         if upserts.num_rows() > 0 {
@@ -1169,8 +1189,12 @@ impl TableTransaction for InMemoryTransaction {
             namespace.clean(max_dead_ratio, undo.written_rows)?;
             if let Some(recovery) = recovery {
                 recovery.record(name.clone(), undo.index.into_keys());
-                namespace.trim_cache(recovery.keys(&name), max_dead_ratio)?;
+                namespace.trim_cache(0, recovery.keys(&name), max_dead_ratio)?;
             }
+        }
+        if let Some(cache) = self.cache.take() {
+            drop(self);
+            cache.budget.reclaim(true)?;
         }
         Ok(())
     }
@@ -1298,6 +1322,61 @@ mod tests {
             .iter()
             .map(|name| name.map(str::to_string))
             .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires RECOVERY_TEST_DATABASE_URL"]
+    async fn shared_budget_reclaims_cold_tables_and_requests_an_aligned_cut() {
+        use recovery::postgres::PipelineRecovery;
+        let url = std::env::var("RECOVERY_TEST_DATABASE_URL").unwrap();
+        let schema_name = format!("budget_{}", uuid::Uuid::new_v4().simple());
+        let pg = PipelineRecovery::open_with_budget(
+            &url,
+            &schema_name,
+            TABLE,
+            "budget test",
+            std::num::NonZeroUsize::new(32 * 1024),
+        )
+        .await
+        .unwrap();
+        let left = pg.table("left", MAX_DEAD_RATIO).await.unwrap();
+        let right = pg.table("right", MAX_DEAD_RATIO).await.unwrap();
+        for db in [&left, &right] {
+            db.create_namespace(&NamespaceSpec {
+                name: NAMESPACE.into(),
+                schema: schema(),
+                key: vec!["id".into()],
+                versioned: false,
+                range_column: None,
+            })
+            .await
+            .unwrap();
+        }
+        let resident = |db: &InMemoryBackend| inspect(db, |ns| ns.index.len());
+        let large = "x".repeat(19 * 1024);
+        write(&left, &[(1, &large)], &[]).await;
+        pg.commit(1).await.unwrap();
+        assert_eq!(resident(&left), 1);
+        write(&right, &[(1, &large)], &[]).await;
+        assert_eq!(resident(&left), 0, "an idle table can give up budget");
+        assert_eq!(resident(&right), 1);
+        write(&right, &[(2, &large)], &[]).await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), pg.memory_pressure())
+            .await
+            .unwrap();
+        assert_eq!(resident(&right), 2, "uncommitted changes stay pinned");
+        assert_eq!(pg.epoch().unwrap(), 1);
+        pg.commit(2).await.unwrap();
+        assert_eq!(resident(&right), 1);
+        assert_eq!(names(&left, &[1], None).await, some(&[&large]));
+        assert_eq!(resident(&right), 0);
+        assert_eq!(names(&right, &[1, 2], None).await, some(&[&large, &large]));
+        drop((left, right, pg));
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::query(&format!("DROP SCHEMA {schema_name} CASCADE"))
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

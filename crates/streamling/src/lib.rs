@@ -1342,11 +1342,12 @@ impl Streamling {
                 )
             }
             if !dry_run {
-                let recovery = PipelineRecovery::open(
+                let recovery = PipelineRecovery::open_with_budget(
                     &pg.connection_url(),
                     pg.state_schema_name.as_deref().unwrap_or("streamling"),
                     &application_id,
                     &identity,
+                    app_config.table.memory_budget_bytes,
                 )
                 .await?;
                 checkpoint_coordinator.enable_recovery(recovery)?;
