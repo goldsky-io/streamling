@@ -315,6 +315,10 @@ pub fn deduplicate_record_batch_by_version(
         .map(|(row, _)| row as i64)
         .collect();
     unique_indices.sort_unstable();
+    // Every row survived: skip the full copy, as `deduplicate_record_batch` does.
+    if unique_indices.len() == batch.num_rows() {
+        return Ok(batch.clone());
+    }
     let indices_array = Int64Array::from(unique_indices);
 
     let unique_columns: Vec<ArrayRef> = batch

@@ -1,5 +1,5 @@
 use crate::checkpoints::checkpoint_management::{
-    CheckpointMessage, extract_checkpoint_messages, now_ms,
+    CheckpointEpoch, CheckpointMessage, extract_checkpoint_messages, now_ms,
 };
 use crate::operators::filter::StreamingFilterExec;
 use crate::operators::inspect::LiveDataInspect;
@@ -8,14 +8,16 @@ use crate::operators::scan_sharing::{BroadcastingExec, SharedSourceHandle, Share
 use crate::session::{get_streamling_config, get_streamling_config_from_session};
 use crate::side_output::{SourceSideOutput, SupportsSideOutputs};
 use crate::telemetry::EventTimeReader;
+use crate::telemetry::delivery::{self, DeliveryStamp, SinkDeliveries};
 use crate::telemetry::node_time::{BankedCount, NodeTime, OwnWork};
+use crate::telemetry::provider::get_reference_name_from_metric_key;
 use crate::telemetry::recorder::{MetricsRecorder, get_metrics_recorder};
 use crate::telemetry::startup;
 use crate::telemetry::task_wait::TaskWaitMeter;
 use crate::telemetry::types::RowCountMeasurementType;
 use crate::telemetry::wake_timed::WakeTimed;
 use crate::topology::Telemetry;
-use crate::utils::dedup::deduplicate_record_batch;
+use crate::utils::dedup::{deduplicate_record_batch, deduplicate_record_batch_by_version};
 use arrow_schema::{Field as ArrowField, Schema as ArrowSchema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -29,10 +31,11 @@ use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{
     Expr, LogicalPlan, UserDefinedLogicalNode, UserDefinedLogicalNodeCore,
 };
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{Distribution, OrderingRequirements};
 use datafusion::physical_plan::execution_plan::{CardinalityEffect, InvariantLevel};
 use datafusion::physical_plan::metrics::MetricsSet;
-use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExprs};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, Statistics, execute_input_stream,
@@ -258,6 +261,13 @@ impl WrappingSourceTableProvider {
         input_rows_id: Option<String>,
         suppress_backpressure: bool,
     ) -> Arc<dyn ExecutionPlan> {
+        // A bounded scan (hybrid backfill phase, table scan) is not live delivery.
+        let delivery_stamp = event_time_instrumentation
+            .as_ref()
+            .filter(|_| delivery::enabled() && inner_exec.properties().boundedness.is_unbounded())
+            .map(|instrumentation| {
+                DeliveryStamp::new(reference_name, instrumentation.reader.clone())
+            });
         let below_filter = Self::wrap_below_filter(
             inner_exec,
             reference_name,
@@ -275,8 +285,62 @@ impl WrappingSourceTableProvider {
                 Vec::new(),
                 None,
             )
-            .with_role(WrappingRole::SourceOutput),
+            .with_role(WrappingRole::SourceOutput)
+            .with_delivery_stamp(delivery_stamp),
         )
+    }
+
+    /// `projection` widened to the columns this source's wrapper reads, and the
+    /// names of the requested columns to restore on top. Side outputs bind
+    /// column indices against the full schema, so they need every column; the
+    /// freshness and delivery stamps need only the event-time column.
+    fn with_observed_columns(
+        &self,
+        projection: Option<&Vec<usize>>,
+        side_outputs: &[Arc<dyn SourceSideOutput>],
+    ) -> (Option<Vec<usize>>, Option<Vec<String>>) {
+        let Some(requested) = projection else {
+            return (None, None);
+        };
+        let schema = self.inner.schema();
+        let widened = if side_outputs.is_empty() {
+            self.event_time_instrumentation
+                .as_ref()
+                .and_then(|inst| schema.index_of(inst.reader.column_name()).ok())
+                .and_then(|event_time| projection_with(requested, event_time))
+        } else {
+            let all: Vec<usize> = (0..schema.fields().len()).collect();
+            (*requested != all).then_some(all)
+        };
+        let Some(widened) = widened else {
+            return (Some(requested.clone()), None);
+        };
+        let names = requested
+            .iter()
+            .map(|&i| schema.field(i).name().clone())
+            .collect();
+        (Some(widened), Some(names))
+    }
+
+    /// The `columns` of `plan` by name, keeping batch metadata. By name, since
+    /// a provider may ignore the pushed projection and return every column.
+    fn project_columns(
+        plan: Arc<dyn ExecutionPlan>,
+        columns: &[String],
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let schema = plan.schema();
+        let exprs = columns
+            .iter()
+            .map(|name| {
+                let column: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
+                    Arc::new(Column::new(name, schema.index_of(name)?));
+                Ok((column, name.clone()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let projection = ProjectionExec::try_new(exprs, plan)?;
+        Ok(Arc::new(
+            StreamingProjectionExec::from_original(projection)?.with_source_owned(),
+        ))
     }
 
     /// The source's `SourceInput` wrapper measures its `node_wait` states, so it
@@ -377,6 +441,22 @@ impl WrappingSourceTableProvider {
             source_input(inner_exec, side_outputs, event_time_instrumentation)
         }
     }
+}
+
+/// `requested` with column `index` inserted in schema order, or `None` when it
+/// already holds it. Schema order matters: a connector appends synthesized
+/// columns (Kafka's `_gs_op`) after its payload columns.
+fn projection_with(requested: &[usize], index: usize) -> Option<Vec<usize>> {
+    if requested.contains(&index) {
+        return None;
+    }
+    let mut extended = requested.to_vec();
+    let at = extended
+        .iter()
+        .position(|&i| i > index)
+        .unwrap_or(extended.len());
+    extended.insert(at, index);
+    Some(extended)
 }
 
 impl SupportsSideOutputs for WrappingSourceTableProvider {
@@ -510,28 +590,11 @@ impl TableProvider for WrappingSourceTableProvider {
             )?))
         } else {
             let side_outputs = self.get_side_outputs();
-            // Side outputs bind column indices against the full source schema.
-            // A SQL scan may also prune the event-time column. In either case
-            // let the wrapper observe the original row before projecting it.
-            let deferred = projection.filter(|indices| {
-                let schema = self.inner.schema();
-                if indices.iter().copied().eq(0..schema.fields().len()) {
-                    return false;
-                }
-                !side_outputs.is_empty()
-                    || self
-                        .event_time_instrumentation
-                        .as_ref()
-                        .is_some_and(|inst| {
-                            schema
-                                .index_of(inst.reader.column_name())
-                                .is_ok_and(|i| !indices.contains(&i))
-                        })
-            });
-            let inner_projection = if deferred.is_some() { None } else { projection };
+            let (projection, requested_columns) =
+                self.with_observed_columns(projection, &side_outputs);
             let inner_exec = self
                 .inner
-                .scan(state, inner_projection, filters, limit)
+                .scan(state, projection.as_ref(), filters, limit)
                 .await?;
 
             // No scan sharing: single linear downstream — the optimizer rule
@@ -544,17 +607,10 @@ impl TableProvider for WrappingSourceTableProvider {
                 self.input_rows_id.clone(),
                 false,
             );
-            let Some(indices) = deferred else {
-                return Ok(wrapped);
-            };
-            let schema = wrapped.schema();
-            // ProjectionExprs::from_indices indexes fields directly.
-            schema.project(indices)?;
-            let exprs = ProjectionExprs::from_indices(indices, &schema);
-            let projected = ProjectionExec::try_new(exprs.iter().cloned(), wrapped)?;
-            Ok(Arc::new(
-                StreamingProjectionExec::from_original(projected)?.with_source_owned(),
-            ))
+            match requested_columns {
+                Some(columns) => Self::project_columns(wrapped, &columns),
+                None => Ok(wrapped),
+            }
         }
     }
 
@@ -625,6 +681,9 @@ pub struct WrappingExec {
     /// reconstruction so per-source watermark state survives DataFusion
     /// optimizer rewrites.
     event_time_instrumentation: Option<EventTimeInstrumentation>,
+    /// A live source's `SourceOutput` wrapper stamps its batches with their
+    /// delivery token.
+    delivery_stamp: Option<DeliveryStamp>,
     role: WrappingRole,
     /// Downstream-attribution role for `node_wait{state="blocked"}`. Defaults to
     /// `Unattributed`; the optimizer rule stamps `Edge`/`FanOutProducer`.
@@ -678,6 +737,7 @@ impl WrappingExec {
             forced_non_null_columns,
             adjusted_schema,
             event_time_instrumentation,
+            delivery_stamp: None,
             role: WrappingRole::Node,
             backpressure_role: BackpressureRole::Unattributed,
         }
@@ -690,6 +750,11 @@ impl WrappingExec {
 
     pub fn role(&self) -> &WrappingRole {
         &self.role
+    }
+
+    pub fn with_delivery_stamp(mut self, delivery_stamp: Option<DeliveryStamp>) -> Self {
+        self.delivery_stamp = delivery_stamp;
+        self
     }
 
     /// The node's `reference_name` (metric_key form `"{app}::{name}"`). The
@@ -798,6 +863,7 @@ impl ExecutionPlan for WrappingExec {
         // Preserve the downstream-attribution role across reconstructions so an
         // optimizer rewrite after the attribution pass cannot drop the stamp.
         rebuilt.backpressure_role = self.backpressure_role.clone();
+        rebuilt.delivery_stamp = self.delivery_stamp.clone();
         Ok(Arc::new(rebuilt))
     }
 
@@ -881,6 +947,7 @@ impl ExecutionPlan for WrappingExec {
         let is_sql_node = metrics_recorder.resolve_is_sql_node(&metric_metadata_id);
         let side_outputs = self.side_outputs.clone();
         let event_time_instrumentation = self.event_time_instrumentation.clone();
+        let delivery_stamp = self.delivery_stamp.clone();
 
         // `node_wait` series of this stream. A task-decoupled inner operator
         // claimed the meter in its `execute`, so the meter reports `starved`
@@ -1016,6 +1083,10 @@ impl ExecutionPlan for WrappingExec {
                             }
                         }
                         if role == WrappingRole::SourceOutput {
+                            let batch = match &delivery_stamp {
+                                Some(stamp) => stamp.stamp(batch),
+                                None => batch,
+                            };
                             yield Ok(batch);
                             continue;
                         }
@@ -1122,6 +1193,9 @@ pub struct WrappingDataSink {
     inner: Arc<dyn DataSink>,
     reference_name: String,
     primary_key: Option<String>,
+    /// When set, deduplication keeps the row with the highest value of this
+    /// column per key instead of the last row.
+    version_column: Option<String>,
     /// Per-sink event-time freshness instrumentation. `None` when the sink
     /// has no `telemetry.event_time` configured. When `Some`, emits the
     /// watermark gauge and lag histogram observed at sink ingress — the
@@ -1129,6 +1203,8 @@ pub struct WrappingDataSink {
     /// (source processing + all transforms + batch-flush behavior ahead of
     /// this point in the plan).
     event_time_instrumentation: Option<EventTimeInstrumentation>,
+    /// See [`Self::with_delivery_tracking`].
+    tracks_delivery: bool,
 }
 
 impl WrappingDataSink {
@@ -1142,8 +1218,30 @@ impl WrappingDataSink {
             inner,
             reference_name,
             primary_key,
+            version_column: None,
             event_time_instrumentation: EventTimeInstrumentation::from_telemetry(telemetry),
+            tracks_delivery: false,
         }
+    }
+
+    /// Record block-to-delivery latency at this sink's acks. Pass `true` only
+    /// when the sink and its write mode guarantee that an ack means the
+    /// destination accepted every row the sink received for that epoch: no
+    /// write mode that skips, drops, or no-ops a row while still acking.
+    /// Sinks that never opt in record nothing.
+    pub fn with_delivery_tracking(mut self, acks_mean_accepted: bool) -> Self {
+        self.tracks_delivery = acks_mean_accepted;
+        self
+    }
+
+    /// Whether this sink records block-to-delivery latency at its acks.
+    pub fn tracks_delivery(&self) -> bool {
+        self.tracks_delivery
+    }
+
+    pub fn with_version_column(mut self, version_column: Option<String>) -> Self {
+        self.version_column = version_column;
+        self
     }
 
     /// The sink's `reference_name` (metric_key form `"{app}::{name}"`). The
@@ -1174,8 +1272,12 @@ impl DataSink for WrappingDataSink {
         let metrics = self.metrics();
         let metrics_recorder = get_metrics_recorder().clone();
         let event_time_instrumentation = self.event_time_instrumentation.clone();
+        let mut deliveries = self
+            .tracks_delivery
+            .then(|| SinkDeliveries::new(get_reference_name_from_metric_key(&metric_metadata_id)));
 
         let primary_key = self.primary_key.clone();
+        let version_column = self.version_column.clone();
 
         // `starved`: the sink waiting on upstream, measured like
         // `WrappingExec`'s. `busy`: the sink holding a delivered batch until it
@@ -1212,6 +1314,20 @@ impl DataSink for WrappingDataSink {
                 };
                 match batch_result {
                     Ok(batch) => {
+                        let batch = match deliveries.as_mut() {
+                            Some(deliveries) => {
+                                let markers: Vec<CheckpointEpoch> =
+                                    extract_checkpoint_messages(batch.schema().metadata())
+                                        .into_iter()
+                                        .filter_map(|message| match message {
+                                            CheckpointMessage::Marker { epoch, .. } => Some(epoch),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                deliveries.observe(batch, &markers)
+                            }
+                            None => delivery::with_tokens(batch, &delivery::Tokens::new()),
+                        };
                         metrics_recorder.record_execution_plan_metrics(
                             metric_metadata_id.as_str(),
                             &batch,
@@ -1233,7 +1349,13 @@ impl DataSink for WrappingDataSink {
                         }
 
                         let deduped_batch = match if let Some(pk) = &primary_key {
-                            deduplicate_record_batch(&batch, pk).map_err(|e| {
+                            match &version_column {
+                                Some(version) => {
+                                    deduplicate_record_batch_by_version(&batch, pk, version, None)
+                                }
+                                None => deduplicate_record_batch(&batch, pk),
+                            }
+                            .map_err(|e| {
                                 DataFusionError::from(crate::streamling_err!(
                                     "deduplication failed: {}",
                                     e
@@ -2125,6 +2247,301 @@ mod tests {
             Some("block_timestamp"),
             "telemetry must round-trip through with_exprs_and_inputs",
         );
+    }
+
+    mod delivery_stamps {
+        use super::*;
+        use crate::telemetry::delivery::{Tokens, tokens};
+        use datafusion::catalog::streaming::StreamingTable;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{binary, col, lit};
+        use datafusion::physical_plan::filter::FilterExec;
+        use datafusion::physical_plan::streaming::PartitionStream;
+
+        #[derive(Debug)]
+        struct Live(RecordBatch);
+        impl PartitionStream for Live {
+            fn schema(&self) -> &SchemaRef {
+                self.0.schema_ref()
+            }
+            fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+                Box::pin(RecordBatchStreamAdapter::new(
+                    self.0.schema(),
+                    futures::stream::iter([Ok(self.0.clone())]),
+                ))
+            }
+        }
+
+        /// `id` and `block_timestamp` seconds.
+        fn blocks(seconds: &[i64]) -> RecordBatch {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("block_timestamp", DataType::Int64, true),
+            ]));
+            let ids: Vec<i64> = (0..seconds.len() as i64).collect();
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(Int64Array::from(seconds.to_vec())),
+                ],
+            )
+            .unwrap()
+        }
+
+        fn live_table(batch: RecordBatch) -> Arc<dyn TableProvider> {
+            Arc::new(
+                StreamingTable::try_new(batch.schema(), vec![Arc::new(Live(batch))])
+                    .unwrap()
+                    .with_infinite_table(true),
+            )
+        }
+
+        async fn run(plan: Arc<dyn ExecutionPlan>) -> Vec<RecordBatch> {
+            let ctx = SessionContext::new();
+            datafusion::physical_plan::collect(plan, ctx.task_ctx())
+                .await
+                .unwrap()
+        }
+
+        async fn scan(
+            provider: Arc<dyn TableProvider>,
+            projection: Option<Vec<usize>>,
+        ) -> Arc<dyn ExecutionPlan> {
+            let telemetry = telemetry_event_time_seconds("block_timestamp");
+            let wrapped = WrappingSourceTableProvider::new(
+                provider,
+                "app::blocks".into(),
+                None,
+                Some(&telemetry),
+            );
+            let ctx = SessionContext::new();
+            wrapped
+                .scan(&ctx.state(), projection.as_ref(), &[], None)
+                .await
+                .unwrap()
+        }
+
+        fn delivered(batches: &[RecordBatch]) -> Vec<Option<Tokens>> {
+            batches
+                .iter()
+                .map(|b| tokens(b.schema().metadata()))
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn live_scan_stamps_its_newest_event_time() {
+            let batches = run(scan(live_table(blocks(&[3, 9, 5])), None).await).await;
+            assert_eq!(
+                delivered(&batches),
+                vec![Some(Tokens::from([("app::blocks".to_string(), 9_000)]))]
+            );
+        }
+
+        #[tokio::test]
+        async fn projected_away_event_time_still_stamps() {
+            // `SELECT id FROM blocks`: the scan reads the timestamp for the stamp
+            // and still returns only `id`.
+            let plan = scan(live_table(blocks(&[3, 9, 5])), Some(vec![0])).await;
+            assert_eq!(plan.schema().fields().len(), 1);
+            let batches = run(plan).await;
+            assert_eq!(batches[0].num_columns(), 1);
+            assert_eq!(batches[0].schema().field(0).name(), "id");
+            assert_eq!(
+                delivered(&batches),
+                vec![Some(Tokens::from([("app::blocks".to_string(), 9_000)]))]
+            );
+        }
+
+        /// A provider that ignores the pushed projection and scans every column.
+        #[derive(Debug)]
+        struct IgnoresProjection(Arc<dyn TableProvider>);
+
+        #[async_trait]
+        impl TableProvider for IgnoresProjection {
+            fn schema(&self) -> SchemaRef {
+                self.0.schema()
+            }
+            fn table_type(&self) -> TableType {
+                self.0.table_type()
+            }
+            async fn scan(
+                &self,
+                state: &dyn Session,
+                _projection: Option<&Vec<usize>>,
+                filters: &[Expr],
+                limit: Option<usize>,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                self.0.scan(state, None, filters, limit).await
+            }
+        }
+
+        #[tokio::test]
+        async fn projection_is_restored_by_name_when_the_provider_ignores_it() {
+            // `[block_timestamp, id]`, queried as `SELECT id`.
+            let batch = blocks(&[3, 9, 5]);
+            let reordered = batch.project(&[1, 0]).unwrap();
+            let provider = Arc::new(IgnoresProjection(live_table(reordered)));
+            let plan = scan(provider, Some(vec![1])).await;
+            let expected = batch.project(&[0]).unwrap();
+            assert_eq!(plan.schema().fields(), expected.schema().fields());
+            let batches = run(plan).await;
+            assert_eq!(batches[0].schema().fields(), expected.schema().fields());
+            assert_eq!(batches[0].columns(), expected.columns());
+            assert_eq!(
+                delivered(&batches),
+                vec![Some(Tokens::from([("app::blocks".to_string(), 9_000)]))]
+            );
+        }
+
+        /// Records the projection the wrapper pushes down.
+        #[derive(Debug)]
+        struct RecordsProjection(Arc<dyn TableProvider>, Mutex<Option<Vec<usize>>>);
+
+        #[async_trait]
+        impl TableProvider for RecordsProjection {
+            fn schema(&self) -> SchemaRef {
+                self.0.schema()
+            }
+            fn table_type(&self) -> TableType {
+                self.0.table_type()
+            }
+            async fn scan(
+                &self,
+                state: &dyn Session,
+                projection: Option<&Vec<usize>>,
+                filters: &[Expr],
+                limit: Option<usize>,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                *self.1.lock().unwrap() = projection.cloned();
+                self.0.scan(state, projection, filters, limit).await
+            }
+        }
+
+        #[tokio::test]
+        async fn event_time_keeps_schema_order_ahead_of_synthesized_columns() {
+            // `[id, block_timestamp, _gs_op]`, queried as `SELECT id, _gs_op`.
+            let base = blocks(&[3, 9, 5]);
+            let schema = Arc::new(Schema::new(vec![
+                base.schema().field(0).clone(),
+                base.schema().field(1).clone(),
+                Field::new("_gs_op", DataType::Utf8, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                schema,
+                vec![
+                    base.column(0).clone(),
+                    base.column(1).clone(),
+                    Arc::new(datafusion::arrow::array::StringArray::from(vec![
+                        "c", "c", "u",
+                    ])),
+                ],
+            )
+            .unwrap();
+            let provider = Arc::new(RecordsProjection(
+                live_table(batch.clone()),
+                Mutex::new(None),
+            ));
+            let plan = scan(provider.clone(), Some(vec![0, 2])).await;
+            assert_eq!(*provider.1.lock().unwrap(), Some(vec![0, 1, 2]));
+
+            // Telemetry leaves the output exactly as the requested projection.
+            let expected = batch.project(&[0, 2]).unwrap();
+            assert_eq!(plan.schema().fields(), expected.schema().fields());
+            let batches = run(plan).await;
+            assert_eq!(batches[0].schema().fields(), expected.schema().fields());
+            assert_eq!(batches[0].columns(), expected.columns());
+            assert_eq!(
+                delivered(&batches),
+                vec![Some(Tokens::from([("app::blocks".to_string(), 9_000)]))]
+            );
+            assert_eq!(projection_with(&[0, 1], 1), None);
+        }
+
+        #[tokio::test]
+        async fn bounded_scan_stamps_nothing() {
+            let batch = blocks(&[3, 9, 5]);
+            let backfill = MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap();
+            let batches = run(scan(Arc::new(backfill), None).await).await;
+            assert!(delivered(&batches).iter().all(Option::is_none));
+        }
+
+        /// A live scan, whose batch carries the marker of `epoch`, under a
+        /// source filter `block_timestamp < max_seconds`.
+        async fn filtered(seconds: &[i64], max_seconds: i64, epoch: u64) -> Vec<RecordBatch> {
+            let batch = blocks(seconds);
+            let mut metadata = HashMap::new();
+            crate::checkpoints::checkpoint_management::enrich_batch_metadata_with_checkpoints(
+                &mut metadata,
+                &[CheckpointMessage::Marker {
+                    epoch: CheckpointEpoch(epoch),
+                    created_at_ms: 0,
+                }],
+            );
+            let schema = Arc::new(batch.schema().as_ref().clone().with_metadata(metadata));
+            let batch = batch.with_schema(schema.clone()).unwrap();
+            let ctx = SessionContext::new();
+            let live = live_table(batch)
+                .scan(&ctx.state(), None, &[], None)
+                .await
+                .unwrap();
+            let predicate = binary(
+                col("block_timestamp", &schema).unwrap(),
+                Operator::Lt,
+                lit(max_seconds),
+                &schema,
+            )
+            .unwrap();
+            let filter: Arc<dyn ExecutionPlan> = Arc::new(
+                StreamingFilterExec::from_original(FilterExec::try_new(predicate, live).unwrap())
+                    .unwrap(),
+            );
+            let instrumentation = EventTimeInstrumentation::from_telemetry(Some(
+                &telemetry_event_time_seconds("block_timestamp"),
+            ));
+            run(
+                WrappingSourceTableProvider::wrap_with_side_outputs_before_filter(
+                    filter,
+                    "app::blocks",
+                    Vec::new(),
+                    instrumentation,
+                    None,
+                    false,
+                ),
+            )
+            .await
+        }
+
+        fn markers(batches: &[RecordBatch]) -> Vec<u64> {
+            batches
+                .iter()
+                .flat_map(|b| extract_checkpoint_messages(b.schema().metadata()))
+                .filter_map(|m| match m {
+                    CheckpointMessage::Marker { epoch, .. } => Some(epoch.0),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn source_filter_stamps_only_the_rows_it_keeps() {
+            // The newest row is filtered out: the token is the newest row kept.
+            let batches = filtered(&[5, 50, 9], 10, 7).await;
+            assert_eq!(markers(&batches), vec![7]);
+            assert_eq!(
+                delivered(&batches),
+                vec![Some(Tokens::from([("app::blocks".to_string(), 9_000)]))]
+            );
+        }
+
+        #[tokio::test]
+        async fn source_filter_dropping_every_row_forwards_the_marker_without_a_token() {
+            let batches = filtered(&[5, 50, 9], 1, 8).await;
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].num_rows(), 0);
+            assert_eq!(markers(&batches), vec![8]);
+            assert_eq!(delivered(&batches), vec![None]);
+        }
     }
 
     #[test]
@@ -3462,6 +3879,79 @@ mod tests {
 
         let ids = ids_written.lock().unwrap();
         ids.clone()
+    }
+
+    /// Writes one batch from `source`, stamped 5s old and carrying the marker of
+    /// `epoch`, through `sink`, acks the epoch, and returns the source's
+    /// delivery samples at the sink.
+    async fn delivery_samples(sink: WrappingDataSink, source: &str, epoch: u64) -> u64 {
+        use crate::telemetry::delivery::{DELIVERY_LAG, Tokens, record_ack, with_tokens};
+        use crate::telemetry::recorder::test_support;
+        let schema: SchemaRef =
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let mut metadata = HashMap::new();
+        crate::checkpoints::checkpoint_management::enrich_batch_metadata_with_checkpoints(
+            &mut metadata,
+            &[CheckpointMessage::Marker {
+                epoch: CheckpointEpoch(epoch),
+                created_at_ms: 0,
+            }],
+        );
+        let schema = Arc::new(schema.as_ref().clone().with_metadata(metadata));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1i64]))])
+                .unwrap();
+        let batch = with_tokens(
+            batch,
+            &Tokens::from([(source.to_string(), now_ms() - 5_000)]),
+        );
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::iter(vec![Ok(batch)]),
+        ));
+        let sink_id = get_reference_name_from_metric_key(sink.reference_name());
+        sink.write_all(stream, &Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+        record_ack(&CheckpointEpoch(epoch), &sink_id);
+        test_support::histogram_samples(DELIVERY_LAG, source, &sink_id).1
+    }
+
+    fn recording_sink(name: &str) -> WrappingDataSink {
+        WrappingDataSink::new(
+            Arc::new(RecordingSink {
+                schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                ids_written: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+            format!("app::{name}"),
+            None,
+            None,
+        )
+    }
+
+    /// Only a sink that opts in records delivery at its acks.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn sink_acks_record_delivery_only_when_the_ack_means_written() {
+        use crate::telemetry::recorder::test_support;
+        let _guard = test_support::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        test_support::init_recorder_with_nodes(&["delivery_written_src", "delivery_skipped_src"]);
+
+        let written = delivery_samples(
+            recording_sink("delivery_written_sink").with_delivery_tracking(true),
+            "delivery_written_src",
+            9_100_001,
+        )
+        .await;
+        let skipped = delivery_samples(
+            recording_sink("delivery_skipped_sink"),
+            "delivery_skipped_src",
+            9_100_002,
+        )
+        .await;
+        assert_eq!((written, skipped), (1, 0));
     }
 
     /// A sink waiting on its upstream is starved just like any other node:

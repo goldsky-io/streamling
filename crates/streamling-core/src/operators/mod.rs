@@ -24,6 +24,7 @@ use crate::checkpoints::checkpoint_management::{
     CheckpointEpoch, CheckpointMessage, MarkerAligner, enrich_batch_metadata_with_checkpoints,
     extract_checkpoint_messages, last_marker_epoch, strip_checkpoint_messages,
 };
+use crate::telemetry::delivery;
 use crate::telemetry::task_wait::TaskWaitMeter;
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
@@ -130,11 +131,16 @@ pub(crate) fn spawn_marker_preserving_forwarder(
                     // Create output batch with checkpoint messages preserved in schema metadata
                     // Preserve existing metadata from output_schema and merge with checkpoint messages
                     let output_batch = if !checkpoint_messages.is_empty() {
-                        RecordBatch::try_new(
+                        let tokens = delivery::tokens(batch.schema().metadata());
+                        let output_batch = RecordBatch::try_new(
                             schema_with_messages(&output_schema, &checkpoint_messages),
                             batch.columns().to_vec(),
                         )
-                        .unwrap_or(batch)
+                        .unwrap_or(batch);
+                        match tokens {
+                            Some(tokens) => delivery::with_tokens(output_batch, &tokens),
+                            None => output_batch,
+                        }
                     } else {
                         batch
                     };
