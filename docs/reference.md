@@ -1536,12 +1536,15 @@ A self-contained npm package without platform metadata gets a lock entry only fo
 For example, a package added on an Apple Silicon Mac can lack a Linux lock entry even if it ships both
 libraries. To prepare that lockfile for Linux CI, follow these steps.
 
-1. On a host matching the CI platform, use the committed manifest and lockfile. Check that the package
-   resolves to the same registry URL recorded in the lockfile, including any scope override in `.npmrc`.
-   A different registry can cause an unlocked install to select a newer version and replace existing entries.
-2. Run `streamling plugin install` once. Check `git diff -- streamling-plugins.lock` for just the new Linux
-   asset. The pinned version and Mac entry should stay unchanged.
-3. Commit the updated lockfile and use `streamling plugin install --locked` in CI.
+1. Start with the manifest and lockfile that work together on the Mac. In `streamling-plugins.yaml`,
+   keep exact versions and semver ranges that match the locked versions. Replace any npm tag such as
+   `next` with the exact version from `streamling-plugins.lock`. An unlocked install resolves tags again
+   and can drop the Mac entry even if the version stays the same.
+2. On a host matching the CI platform, check that each plugin uses the registry URL recorded in the
+   lockfile, including any scope override in `.npmrc`. Changing registries can select a newer version.
+3. Run `streamling plugin install` once. Verify that `git diff -- streamling-plugins.lock` shows only
+   the new Linux assets and preserves the locked versions and Mac entries.
+4. Commit the updated lockfile and any manifest edits. Run `streamling plugin install --locked` in CI.
 
 Streamling checks the libraries again at startup. Setting `plugin.auto_install` to `true` downloads missing
 libraries only for platforms already in the lockfile.
