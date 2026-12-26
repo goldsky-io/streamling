@@ -6,7 +6,7 @@
 
 use crate::checkpoints::checkpoint_management::{CheckpointMessage, extract_checkpoint_messages};
 use crate::error::ResultExt;
-use crate::session::{SessionManager, create_simplified_physical_expr};
+use crate::session::{SessionManager, simplify_context};
 use crate::side_output::{SideOutputPlacement, SourceSideOutput};
 use crate::streamling_err;
 use crate::table::TableStore;
@@ -21,6 +21,7 @@ use datafusion::common::{DFSchema, Result};
 use datafusion::error::DataFusionError;
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::{Expr, LogicalPlan};
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_expr::PhysicalExpr;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -135,8 +136,16 @@ impl TableSideOutput {
     fn compile(&self, schema: &SchemaRef) -> Result<CompiledQuery> {
         let df_schema =
             DFSchema::try_from_qualified_schema(self.upstream.as_str(), schema.as_ref())?;
+        // The table's own node goes through the optimizer, whose simplifier can
+        // change what a cast matches. The rows it hands to readers and the rows
+        // stored here must agree, so this uses the same simplifier.
+        let simplifier = ExprSimplifier::new(simplify_context(
+            &self.session_state,
+            Arc::new(df_schema.clone()),
+        ));
         let compile = |expr: &Expr| {
-            create_simplified_physical_expr(&self.session_state, expr.clone(), &df_schema)
+            let expr = simplifier.simplify(simplifier.coerce(expr.clone(), &df_schema)?)?;
+            self.session_state.create_physical_expr(expr, &df_schema)
         };
         Ok(CompiledQuery {
             fields: schema.fields().clone(),

@@ -22,7 +22,7 @@ use crate::error::Result as StreamlingResult;
 use crate::{streamling_err, streamling_user_err};
 
 use crate::dynamic_table::postgres::PostgresDynamicTableBackendFactory;
-use crate::session::{SessionManager, create_simplified_physical_expr};
+use crate::session::{SessionManager, create_side_output_expr};
 use crate::side_output::SourceSideOutput;
 use crate::topology::{DynamicTableTransform, PipelineTopology, Transform};
 pub use in_memory::InMemoryDynamicTableBackend;
@@ -260,18 +260,14 @@ impl DynamicTableSideOutput {
             .into());
         }
 
-        let projection_expr = create_simplified_physical_expr(
+        let projection_expr = create_side_output_expr(
             session_state,
             projection_logical_exprs[0].clone(),
             df_schema,
         )?;
 
         let filter_expr = if let Some(filter) = filter_logical_expr {
-            Some(create_simplified_physical_expr(
-                session_state,
-                filter,
-                df_schema,
-            )?)
+            Some(create_side_output_expr(session_state, filter, df_schema)?)
         } else {
             None
         };
@@ -989,7 +985,7 @@ mod tests {
         assert!(boolean_array.value(0), "Backend should contain 'Alice'");
     }
 
-    /// `arrow_cast` fails if invoked: the simplifier rewrites it to a cast.
+    /// `arrow_cast` fails if invoked: planning rewrites it to a cast.
     #[tokio::test]
     async fn test_dynamic_table_side_output_applies_functions_the_simplifier_rewrites() {
         let backend = Arc::new(InMemoryDynamicTableBackend::new(
@@ -1034,6 +1030,46 @@ mod tests {
             .unwrap();
         let contains = contains.as_any().downcast_ref::<BooleanArray>().unwrap();
         assert_eq!(contains, &BooleanArray::from(vec![false, true]));
+    }
+
+    /// DataFusion 54's simplifier would unwrap the cast into `amount = 4.00`,
+    /// which drops 3.99.
+    #[tokio::test]
+    async fn a_lossy_cast_comparison_keeps_what_the_cast_matches() {
+        use datafusion::arrow::array::Decimal128Array;
+
+        let backend = Arc::new(InMemoryDynamicTableBackend::new(
+            "test_table".to_string(),
+            None,
+            None,
+            None,
+            1000, // max_batch_size
+        ));
+        let session_state = create_test_session_manager().session_state();
+        let amounts = Decimal128Array::from(vec![399, 400, 460])
+            .with_precision_and_scale(38, 2)
+            .unwrap();
+        let names = StringArray::from(vec!["3.99", "4.00", "4.60"]);
+        let batch = RecordBatch::try_from_iter([
+            ("name", Arc::new(names.clone()) as ArrayRef),
+            ("amount", Arc::new(amounts)),
+        ])
+        .unwrap();
+        let df_schema = DFSchema::try_from(batch.schema()).unwrap();
+        let expr = |sql: &str| session_state.create_logical_expr(sql, &df_schema).unwrap();
+        let side_output = DynamicTableSideOutput::new(
+            backend.clone(),
+            vec![expr("name")],
+            Some(expr("CAST(amount AS DECIMAL(10, 0)) = 4")),
+            &session_state,
+            &df_schema,
+        )
+        .unwrap();
+        side_output.process(&batch).await.unwrap();
+
+        let contains = backend.contains(Arc::new(names)).await.unwrap();
+        let contains = contains.as_any().downcast_ref::<BooleanArray>().unwrap();
+        assert_eq!(contains, &BooleanArray::from(vec![true, true, false]));
     }
 
     #[tokio::test]

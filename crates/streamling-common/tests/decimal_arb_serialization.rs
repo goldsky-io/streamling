@@ -399,7 +399,7 @@ fn ipc_nested_echo_to_avro_preserves_1000() {
     let input = nested_decimal(80, 0, "1000");
     let output = bridge_ipc(&input, input.schema()).unwrap();
     let schema = to_avro("Test", output.schema().fields());
-    let actual = avro_first_decimal(&serialize(&schema, &output)[0]);
+    let actual = avro_first_decimal(&serialize(&schema, &output).unwrap()[0]);
     assert_eq!(actual, BigInt::from(1000));
 }
 #[test]
@@ -583,7 +583,7 @@ fn avro_twos_complement_precision_scale_boundary_grid() {
             second
                 .register_writer_schema(2, &serde_json::to_string(&writer).unwrap())
                 .unwrap();
-            for value in serialize(&writer, &output) {
+            for value in serialize(&writer, &output).unwrap() {
                 let mut framed = vec![0, 0, 0, 0, 2];
                 framed.extend(apache_avro::to_avro_datum(&writer, value).unwrap());
                 second.decode(&framed).unwrap();

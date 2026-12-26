@@ -5,7 +5,7 @@ use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::datasource::TableProvider;
 use datafusion::datasource::{ViewTable, provider_as_source};
 use datafusion::logical_expr::{Extension, LogicalPlan, LogicalPlanBuilder, dml::InsertOp};
-use datafusion::physical_plan::{collect, displayable};
+use datafusion::physical_plan::{ExecutionPlan, displayable, execute_stream};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -20,7 +20,9 @@ use streamling_connectors::table_providers::hybrid::HybridTableProvider;
 use streamling_connectors::table_providers::kafka::{KafkaFormat, KafkaSourceTableProvider};
 use streamling_connectors::table_providers::memory::MemoryTableProvider;
 use streamling_connectors::table_providers::postgres::PostgresSinkTableProvider;
-use streamling_connectors::table_providers::postgres::query_builder::validate_update_where;
+use streamling_connectors::table_providers::postgres::query_builder::{
+    apply_conditional_upsert_column, validate_update_where,
+};
 use streamling_connectors::table_providers::print::PrintTableProvider;
 use streamling_core::checkpoints::checkpoint_management::{
     CheckpointControl, CheckpointCoordinator,
@@ -30,7 +32,9 @@ use streamling_core::functions::lookup::LOOKUP_NAMES;
 use streamling_core::node_context::{NodeContext, TopologyNodeType, init_node_registry};
 use streamling_core::operators::broadcast::{MultiSinkEntry, MultiSinkLogicalNode};
 use streamling_core::operators::checkpointable::CheckpointableNode;
-use streamling_core::operators::external_handlers::{ExternalHandlerConfig, ExternalHandlerNode};
+use streamling_core::operators::external_handlers::{
+    ExternalHandlerConfig, ExternalHandlerNode, egress_guard_from_config,
+};
 use streamling_core::operators::wasm_runner::WasmRunnerNode;
 use streamling_core::session::{SessionManager, SubqueryHandling};
 use streamling_core::table::aggregate as table_aggregate;
@@ -41,6 +45,7 @@ use streamling_core::table::{
     JournalTrim, OnSchemaChange, TableStore, VersionRetention, WindowConfig,
 };
 use streamling_core::topology::PipelineTopology;
+use streamling_core::utils::pg::PgTypeOptions;
 use streamling_core::{streamling_bail, streamling_err, streamling_user_bail, streamling_user_err};
 use streamling_plugin::api::table::TableBackendContext;
 use streamling_plugin::table_store::InMemoryBackend;
@@ -68,6 +73,7 @@ use streamling_core::telemetry::provider::{
 };
 
 pub mod error_format;
+pub mod plugin_manager;
 mod topology_sort;
 pub mod validate;
 use streamling_core::plugin::operator::PluginNode;
@@ -83,6 +89,7 @@ use streamling_core::plugin::{
 use streamling_core::side_output::SupportsSideOutputs;
 use streamling_core::sql_parse::extract_table_references_from_sql;
 use streamling_core::telemetry::recorder::{get_metrics_recorder, initialize_metrics_recorder};
+use streamling_core::telemetry::startup::{self, ProcessStartup};
 use streamling_state::{StateBackendFactories, StateOperatorBackendFactory};
 
 /// The table backend plugin the pipeline's tables use, if any. In-memory tables
@@ -163,6 +170,7 @@ fn table_definition(topology: &PipelineTopology, app: &AppConfig) -> Result<Stri
                     postgres.from,
                     postgres.primary_key,
                     postgres.update_where,
+                    postgres.conditional_upsert_column,
                     postgres.deduplicate
                 ])
             }
@@ -208,6 +216,21 @@ fn check_replayable(topology: &PipelineTopology) -> Result<()> {
                 name
             ),
         }
+    }
+    Ok(())
+}
+
+/// Drive a root physical plan to completion, dropping each emitted batch
+/// immediately rather than accumulating the entire stream into a `Vec` like
+/// `datafusion::physical_plan::collect`.
+async fn drain_physical_plan(
+    plan: Arc<dyn ExecutionPlan>,
+    task_ctx: Arc<datafusion::execution::TaskContext>,
+) -> datafusion::common::Result<()> {
+    use futures::StreamExt as _;
+    let mut stream = execute_stream(plan, task_ctx)?;
+    while let Some(batch) = stream.next().await {
+        batch?;
     }
     Ok(())
 }
@@ -736,6 +759,7 @@ async fn build_source_providers(
                         hybrid.bounded_sources,
                         hybrid.unbounded_source,
                         hybrid.offset_table,
+                        hybrid.primary_key,
                         &app_config,
                         state_backend_factory.as_ref(),
                         session_manager,
@@ -753,6 +777,7 @@ async fn build_source_providers(
             }
             topology::Source::file(file) => {
                 let file = file.clone();
+                let metric_id = metric_key(application_id, reference_name.as_str());
                 let session_manager = session_manager.clone();
                 let state_backend_factory = Arc::clone(state_backend_factory);
                 let namespace = app_config.state_backend_namespace().to_string();
@@ -795,6 +820,7 @@ async fn build_source_providers(
                     };
                     let provider: Arc<dyn TableProvider> = FileSourceTableProvider::try_new(
                         &name,
+                        metric_id,
                         &file.path,
                         file.format,
                         mode,
@@ -911,6 +937,7 @@ pub struct Streamling {
     pub app_config: AppConfig,
     pub pipeline_topology: PipelineTopology,
     side_output_operators: Arc<RwLock<HashMap<String, Arc<dyn SupportsSideOutputs>>>>,
+    startup: ProcessStartup,
 }
 
 /// Per-sink record in the fan-in mapping. Carries the sink's reference name,
@@ -1252,7 +1279,15 @@ impl Streamling {
             app_config,
             pipeline_topology,
             side_output_operators: Arc::new(RwLock::new(HashMap::new())),
+            startup: ProcessStartup::new(std::time::Instant::now()),
         }
+    }
+
+    /// Times `total_to_execute` and the later process phases on `startup`,
+    /// which holds the process start and the phases already ended.
+    pub fn with_startup(mut self, startup: ProcessStartup) -> Self {
+        self.startup = startup;
+        self
     }
 
     /// Register a per-table side-output operator.
@@ -1284,6 +1319,7 @@ impl Streamling {
 
     pub async fn start_with(&self, dry_run: bool) -> Result<()> {
         info!("Starting Streamling...");
+        let mut process_startup = self.startup.clone();
 
         let app_config = self.app_config.clone();
         debug!("Application config: {:?}", app_config);
@@ -1344,7 +1380,8 @@ impl Streamling {
             app_config.internal_buffer_size,
             dynamic_table_registry.clone(),
             max_declared_parallelism,
-        )?;
+        )?
+        .with_max_batch_bytes(app_config.max_batch_bytes as usize);
 
         let pk_registry = PrimaryKeyRegistry::new(app_config.enforce_primary_keys);
 
@@ -1366,6 +1403,10 @@ impl Streamling {
         let shutdown_controller =
             streamling_core::shutdown::ShutdownController::new(Self::shutdown_budget());
         let mut checkpoint_sink_names: Vec<String> = Vec::new();
+        // A job only backfills: its deliveries are not live delivery latency.
+        if self.app_config.job_mode {
+            streamling_core::telemetry::delivery::disable();
+        }
 
         let mut pipeline_plans: HashMap<String, LogicalPlan> = HashMap::new();
         // (table name, plan) for each table's driver future.
@@ -1397,13 +1438,15 @@ impl Streamling {
             );
         }
         initialize_metrics_recorder(metric_metadata_mapping);
+        process_startup.attach(get_metrics_recorder());
 
         // Forwards a plugin table backend's metrics until the plugins terminate.
         let table_backend_scope = shutdown_controller.scope_at(
             "plugin-table-backend",
             streamling_core::shutdown::DrainStage::PostPlugin,
         );
-        let mut checkpoint_coordinator = CheckpointCoordinator::new();
+        let mut checkpoint_coordinator =
+            CheckpointCoordinator::with_timeout(app_config.checkpoint_timeout_sec);
         let mut durable_tables = false;
         if let Some(id) = table_backend {
             let tables = create_plugin_tables(
@@ -1469,6 +1512,7 @@ impl Streamling {
         // concurrently. Registration below mutates shared state (session
         // catalog, primary-key registry, side outputs) and is cheap, so it
         // stays sequential, in name order.
+        let build_sources_at = std::time::Instant::now();
         let mut prepared_sources = build_source_providers(
             &pipeline_topology_clone,
             &node_contexts,
@@ -1480,6 +1524,8 @@ impl Streamling {
             &checkpoint_control,
         )
         .await?;
+        process_startup.end_phase(startup::BUILD_SOURCES, build_sources_at);
+        let plan_at = std::time::Instant::now();
 
         let mut source_names: Vec<&String> = pipeline_topology_clone.sources.keys().collect();
         source_names.sort();
@@ -1600,16 +1646,22 @@ impl Streamling {
                             .with_scope(
                                 shutdown_controller
                                     .scope(format!("clickhouse-source:{reference_name}")),
-                            ),
+                            )
+                            .with_checkpoint_control(checkpoint_control.clone()),
                     );
                     let extracted_pk = clickhouse_source_provider.get_extracted_primary_key();
 
-                    let provider_with_telemetry = Arc::new(WrappingSourceTableProvider::new(
-                        clickhouse_source_provider,
-                        metric_key(&application_id, reference_name.as_str()),
-                        scan_sharing.clone(),
-                        clickhouse.telemetry.as_ref(),
-                    ));
+                    // The ClickHouse exec counts its input rows itself, before its
+                    // version dedup.
+                    let provider_with_telemetry = Arc::new(
+                        WrappingSourceTableProvider::new(
+                            clickhouse_source_provider,
+                            metric_key(&application_id, reference_name.as_str()),
+                            scan_sharing.clone(),
+                            clickhouse.telemetry.as_ref(),
+                        )
+                        .with_input_rows_id(None),
+                    );
 
                     self.register_operator_for_side_outputs(
                         reference_name.as_str(),
@@ -1675,15 +1727,19 @@ impl Streamling {
                             .with_shutdown(shutdown_rx.clone()),
                     );
 
-                    let provider_with_telemetry = Arc::new(WrappingSourceTableProvider::new(
-                        hybrid_source_provider.clone(),
-                        metric_key(&application_id, reference_name.as_str()),
-                        scan_sharing.clone(),
-                        // Outer wrapping passes None — telemetry is handled
-                        // by the per-phase inner providers above; emitting
-                        // here would double-count.
-                        None,
-                    ));
+                    let provider_with_telemetry = Arc::new(
+                        WrappingSourceTableProvider::new(
+                            hybrid_source_provider.clone(),
+                            metric_key(&application_id, reference_name.as_str()),
+                            scan_sharing.clone(),
+                            // Outer wrapping passes None — telemetry is handled
+                            // by the per-phase inner providers above; emitting
+                            // here would double-count.
+                            None,
+                        )
+                        // The phases count the rows they pull in as this node's input.
+                        .with_input_rows_id(None),
+                    );
                     hybrid_providers
                         .push((hybrid_source_provider, provider_with_telemetry.clone()));
 
@@ -1822,17 +1878,23 @@ impl Streamling {
                             )
                         }
                     };
-                    let plugin_source_provider: Arc<PluginSourceProvider> =
-                        Arc::new(PluginSourceProvider::new(
-                            output_schema,
-                            instances,
-                            app_config.internal_buffer_size,
-                            metric_key(&application_id, reference_name.as_str()),
-                            shutdown_controller.scope_at(
-                                format!("plugin-forwarders:{reference_name}"),
-                                streamling_core::shutdown::DrainStage::PostPlugin,
-                            ),
-                        ));
+                    let plugin_source_provider = PluginSourceProvider::new(
+                        output_schema,
+                        instances,
+                        app_config.internal_buffer_size,
+                        metric_key(&application_id, reference_name.as_str()),
+                        shutdown_controller.scope_at(
+                            format!("plugin-forwarders:{reference_name}"),
+                            streamling_core::shutdown::DrainStage::PostPlugin,
+                        ),
+                    );
+                    // Same terminal checkpointing as the Kafka source: under
+                    // the drain policy a SIGTERM checkpoints the shutdown point.
+                    let plugin_source_provider = Arc::new(if drain_on_shutdown {
+                        plugin_source_provider.with_checkpoint_control(checkpoint_control.clone())
+                    } else {
+                        plugin_source_provider
+                    });
 
                     let provider_with_telemetry = Arc::new(WrappingSourceTableProvider::new(
                         plugin_source_provider,
@@ -2208,7 +2270,10 @@ impl Streamling {
                         .expect("node context must exist");
                     let sql = &sql_transform.sql;
                     let (sql_plan, source_name) = session_manager
-                        .create_supported_logical_plan(sql.clone())
+                        .create_supported_logical_plan_with_identifier_case(
+                            sql.clone(),
+                            sql_transform.preserve_identifier_case,
+                        )
                         .await
                         .streamling_with_context(|| {
                             format!(
@@ -2339,6 +2404,7 @@ impl Streamling {
                         schema_override: schema_override.clone(),
                         buffer_size: config.buffer_size,
                         metric_metadata_id: metric_key(&application_id, reference_name.as_str()),
+                        egress_guard: egress_guard_from_config(&config),
                     };
 
                     // Resolved before the node is built because the exchange
@@ -2765,6 +2831,7 @@ impl Streamling {
                         one_row_per_request,
                         payload_version,
                         skip_on_error,
+                        webhook.compact_decimals,
                         source_schema.clone(),
                         app_config.num_records_before_stop,
                         from.clone(),
@@ -2879,9 +2946,26 @@ impl Streamling {
                     let batch_size = postgres.batch_size;
                     let primary_key_opt = &postgres.primary_key;
                     let on_conflict = &postgres.on_conflict;
-                    let update_where = &postgres.update_where;
                     let (source_plan, source_schema) =
                         Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                    let (update_where, dedup_version_column) = apply_conditional_upsert_column(
+                        postgres.update_where.as_ref(),
+                        postgres.conditional_upsert_column.as_deref(),
+                        &source_schema,
+                        &reference_name,
+                    )?;
+                    if let Some(column) = &postgres.conditional_upsert_column {
+                        info!(
+                            "postgres sink '{}': conditional_upsert_column '{}' {}",
+                            reference_name,
+                            column,
+                            if dedup_version_column.is_some() {
+                                "applies"
+                            } else {
+                                "is not in the sink input and has no effect"
+                            }
+                        );
+                    }
 
                     let pk_metadata_opt = pk_registry.track_primary_key_for_transform_or_sink(
                         primary_key_opt,
@@ -2896,8 +2980,14 @@ impl Streamling {
                             reference_name
                         );
                     }
-                    if let Some(uw) = update_where {
+                    if let Some(uw) = &update_where {
                         validate_update_where(uw, &source_schema, &reference_name)?;
+                    }
+                    if postgres.native_arrays {
+                        streamling_core::utils::pg::validate_native_arrays(
+                            &source_schema,
+                            &reference_name,
+                        )?;
                     }
 
                     validate_sink_decimal_arb(
@@ -2916,23 +3006,30 @@ impl Streamling {
                         reference_name, postgres_config
                     );
 
-                    let postgres_sink_provider = Arc::new(PostgresSinkTableProvider::new(
-                        metric_key(&application_id, reference_name.as_str()),
-                        source_schema.clone(),
-                        postgres_config.clone(),
-                        table.clone(),
-                        schema.clone(),
-                        app_config.num_records_before_stop,
-                        pk_metadata_opt.as_ref().map(|pk| pk.to_str()),
-                        on_conflict.clone(),
-                        update_where.clone(),
-                        false, // append_only_mode (normal Postgres sink)
-                        false, // checkpoint_truncation (disabled for normal sink)
-                        postgres.deduplicate,
-                        reference_name.clone(),
-                        postgres.parallelism,
-                        sink_telemetry.clone(),
-                    ));
+                    let postgres_sink_provider = Arc::new(
+                        PostgresSinkTableProvider::new(
+                            metric_key(&application_id, reference_name.as_str()),
+                            source_schema.clone(),
+                            postgres_config.clone(),
+                            table.clone(),
+                            schema.clone(),
+                            app_config.num_records_before_stop,
+                            pk_metadata_opt.as_ref().map(|pk| pk.to_str()),
+                            on_conflict.clone(),
+                            update_where,
+                            false, // append_only_mode (normal Postgres sink)
+                            false, // checkpoint_truncation (disabled for normal sink)
+                            postgres.deduplicate,
+                            PgTypeOptions {
+                                compact_decimals: postgres.compact_decimals,
+                                native_arrays: postgres.native_arrays,
+                            },
+                            reference_name.clone(),
+                            postgres.parallelism,
+                            sink_telemetry.clone(),
+                        )
+                        .with_dedup_version_column(dedup_version_column),
+                    );
 
                     session_manager
                         .register_table(reference_name.as_str(), postgres_sink_provider.clone())?;
@@ -3064,6 +3161,7 @@ impl Streamling {
                         true, // append_only_mode (aggregation sink)
                         true, // checkpoint_truncation (enabled for aggregation sink)
                         postgres.deduplicate,
+                        PgTypeOptions::default(), // no type options on the aggregation sink
                         reference_name.clone(),
                         postgres.parallelism,
                         sink_telemetry.clone(),
@@ -3186,6 +3284,17 @@ impl Streamling {
                         _ => streamling_common::types::decimal_arb_capability::ConnectorKind::KafkaJson,
                     };
                     validate_sink_decimal_arb(&source_schema, kafka_kind, None, &reference_name)?;
+                    if kafka_sink.compact_decimals
+                        && matches!(
+                            kafka_kind,
+                            streamling_common::types::decimal_arb_capability::ConnectorKind::KafkaAvro { .. }
+                        )
+                    {
+                        streamling_user_bail!(
+                            "sink '{}': compact_decimals applies to data_format json only; an Avro decimal keeps the scale declared in its schema",
+                            reference_name
+                        );
+                    }
 
                     let kafka_sink_provider = Arc::new(KafkaSinkTableProvider::new(
                         metric_key(&application_id, reference_name.as_str()),
@@ -3201,6 +3310,7 @@ impl Streamling {
                         kafka_sink.message_max_bytes,
                         kafka_sink.compression,
                         kafka_sink.deduplicate,
+                        kafka_sink.compact_decimals,
                         sink_telemetry.clone(),
                     ));
                     session_manager
@@ -3266,6 +3376,16 @@ impl Streamling {
                             &source_schema,
                             clickhouse_sink.schema_override.as_ref(),
                         );
+                    // `compact_decimals` re-declares wide decimal_arb columns
+                    // as Decimal(76, s); validate what the sink will write.
+                    let validated_schema = if clickhouse_sink.compact_decimals {
+                        streamling_connectors::table_providers::clickhouse::ClickHouseClient::cap_wide_decimal_arb(
+                            &validated_schema,
+                            app_config.clickhouse_sink.connection.columns.as_deref(),
+                        )?
+                    } else {
+                        validated_schema
+                    };
                     validate_sink_decimal_arb(
                         &validated_schema,
                         streamling_common::types::decimal_arb_capability::ConnectorKind::ClickHouse,
@@ -3287,6 +3407,7 @@ impl Streamling {
                         clickhouse_sink.schema_override.clone(),
                         clickhouse_sink.compression,
                         clickhouse_sink.compression_level,
+                        clickhouse_sink.compact_decimals,
                         reference_name.clone(),
                         sink_telemetry.clone(),
                     )?);
@@ -3442,7 +3563,7 @@ impl Streamling {
         // propagate as typed, contextualized errors via `?` — inside a
         // closure they could only unwrap, panicking the run loop on a
         // sink/source schema mismatch instead of failing it.
-        for (_, (source_plan, mut sinks)) in sources_to_sinks {
+        for (producer_name, (source_plan, mut sinks)) in sources_to_sinks.into_iter() {
             let future_name = sinks
                 .iter()
                 .map(|e| e.name.as_str())
@@ -3469,10 +3590,18 @@ impl Streamling {
                         rebatch_config: e.rebatch_config,
                     })
                     .collect();
+                // The map key is the producer's `from` reference name; its
+                // metric_key is the BroadcastStream's upstream_metadata_id so
+                // per-sink blocked-send is attributed to the producer node.
+                let upstream_metadata_id: Option<Arc<str>> = Some(Arc::from(metric_key(
+                    &application_id,
+                    producer_name.as_str(),
+                )));
                 LogicalPlan::Extension(Extension {
                     node: Arc::new(MultiSinkLogicalNode::new(
                         partitioned_plan,
                         entries,
+                        upstream_metadata_id,
                         shutdown_controller.scope(format!("multi-sink:{future_name}")),
                     )),
                 })
@@ -3536,7 +3665,7 @@ impl Streamling {
             );
             let checkpoint_control = checkpoint_control.clone();
             let sink_future = async move {
-                let result = collect(physical_plan, task_ctx).await;
+                let result = drain_physical_plan(physical_plan, task_ctx).await;
                 match &result {
                     Ok(_) => {
                         // The sink has SUCCESSFULLY drained its input and
@@ -3600,6 +3729,7 @@ impl Streamling {
                 )));
             }
         }
+        process_startup.end_phase(startup::PLAN, plan_at);
 
         // Start checkpoint coordinator only if not in dry_run mode
         if !dry_run {
@@ -3679,6 +3809,8 @@ impl Streamling {
             .into_iter()
             .map(|(plugin_id, fut)| Box::pin(async move { (plugin_id, fut.await) }) as _)
             .collect();
+
+        process_startup.end_total();
 
         // Drive to completion. The terminal condition is "all sinks drained"
         // (every source ended its stream, via bounded completion or shutdown).
@@ -4738,6 +4870,42 @@ mod tests {
     }
     use super::*;
 
+    /// A SQL transform with `preserve_identifier_case` outputs `camelCase`, so
+    /// its `primary_key: camelCase` must resolve; without the option the
+    /// column is `camelcase` and the key is rejected.
+    #[tokio::test]
+    async fn a_mixed_case_primary_key_matches_a_case_preserving_transform() {
+        use arrow_schema::{DataType, Field, Schema};
+        use streamling_core::dynamic_table::DynamicTableRegistry;
+        use streamling_core::session::SessionManager;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let session_manager = SessionManager::new(100, 10, DynamicTableRegistry::new(), 1).unwrap();
+        session_manager
+            .register_table(
+                "src",
+                Arc::new(datafusion::datasource::MemTable::try_new(schema, vec![vec![]]).unwrap()),
+            )
+            .unwrap();
+
+        for (preserve_identifier_case, resolves) in [(true, true), (false, false)] {
+            let (plan, source) = session_manager
+                .create_supported_logical_plan_with_identifier_case(
+                    "SELECT id AS camelCase FROM src".to_string(),
+                    preserve_identifier_case,
+                )
+                .await
+                .unwrap();
+            let tracked = PrimaryKeyRegistry::new(true).track_primary_key_for_transform_or_sink(
+                &Some("camelCase".to_string()),
+                source,
+                "t".to_string(),
+                plan.schema().inner(),
+            );
+            assert_eq!(tracked.is_ok(), resolves, "{tracked:?}");
+        }
+    }
+
     fn sink_entry(name: &str, placement: Placement, parallelism: Option<usize>) -> SinkEntry {
         let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
             "id",
@@ -4948,6 +5116,7 @@ mod tests {
                     schema_override: None,
                     buffer_size: 1,
                     metric_metadata_id: "app::enrich".to_string(),
+                    egress_guard: None,
                 },
             )),
         });
@@ -6733,5 +6902,181 @@ mod table_tests {
         assert!(database.rows("extra").is_empty());
         let commits = database.commits.lock();
         assert!(commits.last().unwrap().2, "{commits:?}");
+    }
+}
+
+#[cfg(test)]
+mod drain_physical_plan_tests {
+    use super::*;
+
+    /// `drain_physical_plan` must drop each yielded `RecordBatch` immediately
+    /// rather than buffering the entire stream in a `Vec` like `collect()`, and
+    /// must still surface mid-stream errors.
+    #[tokio::test]
+    async fn drain_physical_plan_drops_batches_without_retaining_them() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+        use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
+        use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use datafusion::physical_plan::{
+            DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct TrackingExec {
+            schema: SchemaRef,
+            cache: Arc<PlanProperties>,
+            live_batches: Arc<AtomicUsize>,
+            peak_live: Arc<AtomicUsize>,
+            retained_after_yield: Arc<AtomicBool>,
+            fail_on_third: bool,
+        }
+
+        impl DisplayAs for TrackingExec {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter,
+            ) -> std::fmt::Result {
+                write!(f, "TrackingExec")
+            }
+        }
+
+        impl ExecutionPlan for TrackingExec {
+            fn name(&self) -> &'static str {
+                "TrackingExec"
+            }
+
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.cache
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![]
+            }
+
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+
+            fn execute(
+                &self,
+                _partition: usize,
+                _context: Arc<TaskContext>,
+            ) -> datafusion::common::Result<SendableRecordBatchStream> {
+                let schema = Arc::clone(&self.schema);
+                let live = Arc::clone(&self.live_batches);
+                let peak = Arc::clone(&self.peak_live);
+                let retained_after_yield = Arc::clone(&self.retained_after_yield);
+                let fail_on_third = self.fail_on_third;
+
+                struct State {
+                    i: i64,
+                    prev: Option<std::sync::Weak<Int64Array>>,
+                    done: bool,
+                }
+
+                let stream = futures::stream::unfold(
+                    State {
+                        i: 0,
+                        prev: None,
+                        done: false,
+                    },
+                    move |mut state| {
+                        let schema = Arc::clone(&schema);
+                        let live = Arc::clone(&live);
+                        let peak = Arc::clone(&peak);
+                        let retained_after_yield = Arc::clone(&retained_after_yield);
+                        async move {
+                            if state.done {
+                                return None;
+                            }
+                            if let Some(prev) = state.prev.take() {
+                                if prev.strong_count() > 0 {
+                                    retained_after_yield.store(true, Ordering::SeqCst);
+                                } else {
+                                    live.fetch_sub(1, Ordering::SeqCst);
+                                }
+                            }
+                            if state.i >= 10 {
+                                return None;
+                            }
+                            if fail_on_third && state.i == 2 {
+                                state.done = true;
+                                return Some((
+                                    Err(datafusion::common::DataFusionError::Execution(
+                                        "boom on batch 2".to_string(),
+                                    )),
+                                    state,
+                                ));
+                            }
+                            let arr = Arc::new(Int64Array::from(vec![state.i; 64]));
+                            state.prev = Some(Arc::downgrade(&arr));
+                            let cur = live.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(cur, Ordering::SeqCst);
+                            let batch =
+                                RecordBatch::try_new(schema, vec![arr as ArrayRef]).unwrap();
+                            state.i += 1;
+                            Some((Ok(batch), state))
+                        }
+                    },
+                );
+
+                Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    Arc::clone(&self.schema),
+                    stream,
+                )))
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let cache = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&schema)),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+
+        let peak_live = Arc::new(AtomicUsize::new(0));
+        let retained_after_yield = Arc::new(AtomicBool::new(false));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(TrackingExec {
+            schema: Arc::clone(&schema),
+            cache: Arc::clone(&cache),
+            live_batches: Arc::new(AtomicUsize::new(0)),
+            peak_live: Arc::clone(&peak_live),
+            retained_after_yield: Arc::clone(&retained_after_yield),
+            fail_on_third: false,
+        });
+        let ctx = datafusion::prelude::SessionContext::new();
+        drain_physical_plan(plan, ctx.task_ctx()).await.unwrap();
+        assert!(
+            !retained_after_yield.load(Ordering::SeqCst),
+            "previous batch must be dropped before the next batch is pulled"
+        );
+        assert_eq!(
+            peak_live.load(Ordering::SeqCst),
+            1,
+            "at most 1 batch should be live at a time while draining"
+        );
+
+        let failing_plan: Arc<dyn ExecutionPlan> = Arc::new(TrackingExec {
+            schema,
+            cache,
+            live_batches: Arc::new(AtomicUsize::new(0)),
+            peak_live: Arc::new(AtomicUsize::new(0)),
+            retained_after_yield: Arc::new(AtomicBool::new(false)),
+            fail_on_third: true,
+        });
+        let err = drain_physical_plan(failing_plan, ctx.task_ctx())
+            .await
+            .expect_err("mid-stream error must propagate");
+        assert!(err.to_string().contains("boom on batch 2"), "{err}");
     }
 }

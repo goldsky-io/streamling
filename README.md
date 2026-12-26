@@ -86,51 +86,27 @@ Streamling is a single-node engine. Scale horizontally with Kafka consumer group
 
 ## Quick start
 
-This is the simplest path to a running pipeline. Most production flows add plugin stages and multiple transforms. See [Common patterns](#common-patterns).
+Run a local CSV → SQL → print pipeline without any external services.
+
+Once the release notes confirm npm availability, users with Node.js 18+ can install the runtime with `npm install -g @streamling/cli` or try `npx @streamling/cli --help`. See [supported npm platforms](npm/cli/README.md#supported-platforms). Until then, use the installer below.
 
 ```bash
-# 1. Install the runtime (macOS/Linux)
+# Install the runtime on macOS or Linux
 curl -fsSL https://www.streamling.dev/install.sh | bash
 
-# 2. Create some data to read
-mkdir -p data
-cat > data/transactions.csv <<'EOF'
-id,amount
-1,500
-2,1500
-3,2500
-4,750
-EOF
-
-# 3. Write a pipeline
-cat > pipeline.yaml <<'EOF'
-sources:
-  raw_transactions:
-    type: file
-    path: ./data/
-    format: csv
-    primary_key: id
-    mode:
-      type: bounded
-transforms:
-  large_transactions:
-    type: sql
-    primary_key: id
-    sql: |
-      SELECT *
-      FROM raw_transactions
-      WHERE amount > 1000
-sinks:
-  print_large:
-    type: print
-    from: large_transactions
-EOF
-
-# 4. Run it
+streamling init my-demo
+cd my-demo
+streamling pipeline.yaml --validate
 streamling pipeline.yaml
 ```
 
-The bounded file source reads `data/transactions.csv` once, the SQL transform keeps the rows with `amount > 1000`, and the print sink writes them to stdout before the pipeline terminates on its own. Change `type: bounded` to `type: continuous` to keep polling the folder for new files.
+The pipeline reads four rows from `data/transactions.csv`, prints the two transactions with amounts **1500** and **2500**, then exits. Change `amount > 1000` to `amount > 2000` in `pipeline.yaml` and run it again. Only the **2500** transaction should appear.
+
+Use `streamling init` in an empty directory or pass a new directory name. If a pipeline file named `init` already exists, the bare command still runs that file. Use `streamling init my-demo` to create the example alongside it.
+
+The sample's `config.yaml` keeps checkpoints in memory so each run rereads the CSV. Use [durable state](#state-backends) for pipelines that need to resume after a restart.
+
+If your installed version predates `init`, copy the [quickstart files](crates/streamling/quickstart/) into an empty directory and run the same validation and pipeline commands there.
 
 You can also swap the print sink for [Postgres](#postgres-sink) or [webhook](#webhook-http-sink), or switch the source to [Kafka](#kafka-source) for a live stream, in production.
 
@@ -323,6 +299,7 @@ serialization. It's implemented as a custom DataFusion Table Provider (`TablePro
 - **Message Processing**:
   - Converts Avro- or JSON-encoded messages to Arrow `RecordBatch`es.
     - The size of the batches is controlled by the `record_batch_size` and `record_batch_interval_ms` parameters.
+    - A sink or transform that rebatches also flushes a batch at `max_batch_bytes` (`STREAMLING__MAX_BATCH_BYTES`, default 64 MiB, must stay under 2 GiB), counted with string and binary values copied out per row, so wide rows cannot grow a batch without bound below its `batch_size`.
   - Adds operation type column (`_gs_op`) to track INSERT/UPDATE/DELETE operations (see `Upsert Semantics` section
     below). The operation type is determined by the `dbz.op` header value.
   - Tombstone records (null/empty payloads, e.g. CDC deletes-as-tombstones) are **not supported** in any format
@@ -522,6 +499,11 @@ transforms:
     primary_key: id
 ```
 
+`preserve_identifier_case: true` keeps the case of unquoted identifiers and resolves them case-sensitively, as Flink SQL
+does, for pipelines migrated from Mirror: `SELECT x AS camelCase` outputs `camelCase`, not `camelcase`, and
+`SELECT Amount` no longer finds a column `amount`. Function names stay case-insensitive. A later transform that reads
+a mixed-case name from an earlier one also needs the option (or quoted names). Default: `false`.
+
 #### HTTP Handler Transform
 
 The HTTP Handler transform allows sending records to an external HTTP endpoint for processing. The transformed data is
@@ -551,6 +533,12 @@ following key features:
   - Supports concurrent request execution with configurable buffer size (via `external_http_handler.buffer_size`
     parameter).
   - Integrates with Streamling's checkpointing system.
+
+- **Destination Guard** (applies to the HTTP handler transform and the Webhook sink):
+  - Off by default. With `external_http_handler.block_private_destinations: true`, requests to loopback, private,
+    link-local, shared, multicast, or reserved addresses are refused, whether the URL names an IP directly, a host that
+    resolves to one, or a redirect target. A refusal fails the node instead of being retried.
+  - `external_http_handler.allowed_private_hosts` (list or comma-separated string) exempts exact host names.
 
 Sample configuration:
 
@@ -673,6 +661,12 @@ The PostgreSQL sink allows writing data to PostgreSQL tables. It create sink tab
 
 When a `primary_key` is set, each batch is collapsed to the latest row per key before writing; set `deduplicate: false`
 to disable that (see `Batch Deduplication` below).
+
+`conditional_upsert_column: <integer column>` (Mirror's `conditionalUpsertColumn`, e.g. `vid`): when the sink input
+has the column, each batch keeps the row with its highest value per key instead of the latest row (ties go to the later
+row, deletes included), an upsert changes a stored row only when the value is not lower, and a delete removes a stored row
+only when its value is not higher. When the input lacks the
+column, the option has no effect.
 
 Sample configuration:
 
@@ -1738,6 +1732,48 @@ The primary key still drives everything else it is used for — `ALTER TABLE ...
 ordering in ClickHouse, `ON CONFLICT` targeting in Postgres, message keying in Kafka. `deduplicate: false` turns off
 the batch collapse and nothing else.
 
+### Compact Decimals
+
+`compact_decimals: true` on a `postgres`, `webhook`, `kafka` (`data_format: json`) or `clickhouse` sink writes
+`decimal_arb` values without fractional trailing zeros, as Mirror sinks do. Subgraph CDC topics carry every
+graph-node number as `decimal(100, 18)`, so it is meant for pipelines migrated from Mirror. Default: `false`.
+
+| Sink | `false` (default) | `true` |
+|---|---|---|
+| `postgres` | `NUMERIC(p, s)`, `5.000000000000000000` | `NUMERIC` (new tables), `5`, `1.5`; also for `DECIMAL(p, s)` columns (`Decimal128`/`Decimal256`), so a table the sink creates gets plain `NUMERIC` for them too |
+| `webhook`, `kafka` json | `"5.000000000000000000"` | `"5"`, `"1.5"` (still JSON strings) |
+| `clickhouse` | p > 76 rejected without `coerce_to: string` | p > 76 → `Decimal(76, s)`; a value that does not fit fails the batch. `coerce_to: string` columns get `"5"`, `"1.5"` |
+
+A `kafka` sink with `data_format: avro` rejects the option: an Avro decimal keeps the scale its schema declares.
+
+uint256-sized values (for example max approvals, 78 digits) exceed `Decimal(76, 18)`, so a `clickhouse` column that
+can hold them needs `coerce_to: string`, which writes compact text.
+
+Do not turn the option on for an existing `clickhouse` table whose key includes a `coerce_to: string` decimal column:
+new rows get key text `"5"` where old rows hold `"5.000000000000000000"`, so `ReplacingMergeTree` keeps both and
+deletes miss the old row.
+
+### Native Arrays
+
+`native_arrays: true` on a `postgres` sink writes a list column as a native Postgres array instead of `JSONB`, as
+Mirror sinks do, so a pipeline migrated from Mirror can write into the `text[]` / `bigint[]` columns of the table Mirror
+created. Default: `false`.
+
+| Column | `false` (default) | `true` |
+|---|---|---|
+| list of a scalar (`List`, `LargeList`, `FixedSizeList`) | `JSONB` | `<element type>[]`, e.g. `TEXT[]`, `BIGINT[]`, `NUMERIC[]` |
+| struct, map, list (or list of lists) of structs or maps | `JSONB` | `JSONB` (unchanged) |
+| list of lists of a scalar, list of retired `streamling.u256` / `streamling.i256` | `JSONB` | rejected at plan time |
+
+As in Mirror:
+
+- A null list is written as an empty array `{}`, not `NULL`.
+- A decimal element goes into plain `NUMERIC[]` and loses fractional trailing zeros (`1.50` → `1.5`).
+- Text elements lose NUL characters.
+
+A binary element goes into `BYTEA[]`. Any other element type follows the mapping of a top-level column of that type.
+Timestamp elements are written as UTC.
+
 ## Plugin System
 
 ### Overview
@@ -2050,6 +2086,17 @@ plugin:
     my_preprocessor:
       key: value
 ```
+
+Each preprocessor's options are passed to the plugin. The host also reads one key
+from them:
+
+- `topology_response_timeout_secs`: how long the host waits for the plugin's
+  topology response, as a positive integer of seconds. Default: `120`. Any other
+  value fails startup with a configuration error.
+
+Set an option through the environment with
+`STREAMLING__PLUGIN__PREPROCESSOR_OPTIONS__<PREPROCESSOR_ID>__<KEY>`, for example
+`STREAMLING__PLUGIN__PREPROCESSOR_OPTIONS__SUBGRAPH_ENTITY_PREPROCESSOR__TOPOLOGY_RESPONSE_TIMEOUT_SECS=600`.
 
 Preprocessors run in the configured order. An id that is not registered by the
 loaded plugin bundle is skipped with a warning. This allows shared configuration
@@ -2712,6 +2759,30 @@ Streamling exports two variants of the `output_rows` metric with different tempo
 - **`output_rows_total`** (Cumulative): Reports the cumulative total of rows since process start. Use this for rate calculations in Prometheus/Grafana with functions like `rate()` and `increase()`.
 
 - **`output_rows_delta`** (Delta): Reports incremental rows since the last export interval. Use this for billing and aggregation use cases in time-series databases like ClickHouse, where you can simply `SUM()` the values without worrying about resets or lag compensation.
+
+`input_rows` has the same pair: **`input_rows_total`** (Cumulative) and **`input_rows_delta`** (Delta). Both count the rows entering a node:
+
+- Source: the rows the source pulls in, before its `filter:`. A ClickHouse source pushes its filter into the query, so it counts only the rows ClickHouse returns, before the source deduplicates them by version. A Parquet file source skips the row groups that a pushed-down filter rules out, so it does not count their rows. A hybrid source counts the rows of its bounded and unbounded phases on the hybrid node itself.
+- Transform: the `output_rows` of its upstream nodes, which is what it receives.
+- Sink: the rows it receives, before primary-key deduplication.
+
+A source's `output_rows` counts the rows it emits after its `filter:`, so `input_rows` minus `output_rows` is what the filter dropped.
+
+Filter on `topology_node_type` when you sum them, because a row counts once on every node it enters.
+
+Byte metrics (Delta):
+
+- **`input_bytes_delta`** on sources: the bytes the source reads, whatever columns the pipeline selects and whatever its `filter:`:
+  - Kafka: the payload bytes of each consumed message.
+  - ClickHouse: the HTTP response body of each emitted page; a page re-read after an overflow counts once.
+  - File: each file's full size when the source opens it, even when Parquet row-group pruning or a record limit reads less of it. A file re-read after a stop or restart counts again, as its rows do.
+  - Plugin: the Arrow size of the plugin's batches (see below), because a plugin exposes no wire bytes.
+  - Hybrid: its Kafka and ClickHouse phases report on the hybrid node itself.
+- **`output_bytes_delta`** on sinks: the Arrow size of the rows each sink wrote, after primary-key deduplication.
+
+A sink counts `output_rows` and `output_bytes_delta` only after the destination confirms the write: a committed ClickHouse or Postgres write, an HTTP delivery, a Kafka broker ack (`acks=all`), or a plugin's successful `process_batch`. When only part of a batch lands (skipped HTTP deliveries, failed Kafka messages), the sink counts the delivered rows and the same share of the batch's bytes.
+
+An Arrow size is the size the rows would have if copied into fresh Arrow arrays of the same types. A slice counts only its own rows at every nesting level. Dictionary and run-end encoded columns count their decoded values.
 
 ### Adding Telemetry to Custom Operators
 

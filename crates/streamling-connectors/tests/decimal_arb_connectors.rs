@@ -446,6 +446,7 @@ async fn clickhouse_default_native_pk_projection_is_deduplicable() {
         None,
         None,
         None,
+        false,
         "decimal_arb".into(),
         None,
     )

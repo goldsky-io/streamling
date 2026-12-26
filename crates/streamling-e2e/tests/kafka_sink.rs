@@ -626,10 +626,11 @@ sinks:
 // ============================================================================
 
 /// Verifies Kafka source startup does not fail when no message arrives within
-/// the initial fetch timeout. We force a 1s timeout, delay the first message so
-/// at least one retry occurs, and assert the retry debug log is present.
+/// the initial fetch timeout: the first record is produced only after startup,
+/// with a 1s fetch timeout, and must still reach the sink. Unit tests cover the
+/// retry itself; startup may legitimately finish on assignment before any retry.
 #[tokio::test]
-async fn test_kafka_source_initial_fetch_timeout_retries() {
+async fn test_kafka_source_idle_topic_startup_delivers_delayed_record() {
     init_tracing();
 
     let ctx = TestContext::new()
@@ -703,11 +704,17 @@ sinks:
         output.stderr
     );
 
-    let logs = format!("{}\n{}", output.stdout, output.stderr);
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+    let messages = ctx
+        .consume_kafka_messages(&output_topic.topic, 10)
+        .await
+        .expect("Failed to consume messages from output topic");
     assert!(
-        logs.contains("initial message fetch timed out after 1s")
-            && logs.contains("no new records yet; retrying"),
-        "Expected debug retry log for initial fetch timeout.\nLogs:\n{}",
-        logs
+        messages
+            .iter()
+            .any(|(_, _, id_str)| id_str.starts_with("id=1,")),
+        "Delayed record should reach the sink, got {:?}",
+        messages
     );
 }

@@ -2,6 +2,7 @@ pub mod arrow;
 pub mod batch;
 pub mod dedup;
 pub mod metrics;
+pub mod timestamp_format;
 
 /// Parse a comma-delimited primary key string into a vector of column names.
 /// Handles whitespace trimming and filters out empty strings.

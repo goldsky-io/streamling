@@ -236,3 +236,105 @@ sinks:
          (1.234567890123456789), got sample:\n{sample}",
     );
 }
+
+// ============================================================================
+// ClickHouse decimal_arb sink fanned out alongside another sink
+// ============================================================================
+
+/// Regression: the ClickHouse sink stacks its decimal_arb conversion on top of
+/// its `_gs_op` → `is_deleted` projection. In a multi-sink fan-out the
+/// broadcast used to replace only the top node's child, so the pipeline
+/// panicked at start ("Input field name _gs_op does not match with the
+/// projection expression is_deleted") before writing a row. Both sinks must
+/// receive the converted value.
+#[tokio::test]
+async fn test_clickhouse_wide_decimal_arb_in_multi_sink_fan_out() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+
+    ctx.kafka
+        .produce_decimal_record(WIDE_DECIMAL_SCHEMA, 1, "amount", "1234567890123456789")
+        .await
+        .expect("Failed to produce decimal record");
+
+    let pipeline = format!(
+        r#"
+sources:
+  payments_in:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  payments_ch:
+    type: clickhouse
+    from: payments_in
+    table: payments_fan_out
+    primary_key: id
+
+  payments_pg:
+    type: postgres
+    from: payments_in
+    table: payments_fan_out
+    schema: public
+    primary_key: id
+"#,
+        topic = ctx.kafka_topic,
+    );
+
+    let mut opts = PipelineOpts::new()
+        .record_limit(1)
+        .timeout(std::time::Duration::from_secs(60))
+        .env("STREAMLING__PLUGIN__PATH", "")
+        .env("STREAMLING__PLUGIN__PREPROCESSOR_IDS", "")
+        .env("STREAMLING__PLUGIN__SIDE_OUTPUT_IDS", "");
+    for (k, v) in clickhouse_env(&ctx) {
+        opts = opts.env(&k, &v);
+    }
+    opts = opts.env(
+        "STREAMLING__CLICKHOUSE_SINK__COLUMNS",
+        r#"[{"name":"amount","coerce_to":"string"}]"#,
+    );
+
+    let output = ctx
+        .run_pipeline_raw(&pipeline, opts)
+        .await
+        .expect("pipeline binary should run");
+
+    assert!(
+        output.status.success(),
+        "fan-out with a decimal_arb ClickHouse sink should succeed. stdout:\n{}\nstderr:\n{}",
+        output.stdout,
+        output.stderr,
+    );
+
+    let clickhouse = ctx
+        .clickhouse
+        .as_ref()
+        .expect("ClickHouse should be enabled");
+    let sample = clickhouse
+        .get_sample_data_formatted("payments_fan_out", 1)
+        .await
+        .expect("should read back ClickHouse sample data");
+    assert!(
+        sample.contains("1.234567890123456789"),
+        "ClickHouse must store canonical decimal text, got sample:\n{sample}",
+    );
+
+    let pg_amounts: Vec<(String,)> = ctx
+        .postgres
+        .query("SELECT amount::text FROM public.payments_fan_out")
+        .await
+        .expect("should read back Postgres rows");
+    assert_eq!(
+        pg_amounts,
+        vec![("1.234567890123456789".to_string(),)],
+        "Postgres must receive the same decimal value",
+    );
+}

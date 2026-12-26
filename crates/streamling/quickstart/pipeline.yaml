@@ -1,0 +1,23 @@
+sources:
+  raw_transactions:
+    type: file
+    path: ./data/transactions.csv
+    format: csv
+    primary_key: id
+    mode:
+      type: bounded
+
+transforms:
+  large_transactions:
+    type: sql
+    primary_key: id
+    # Change 1000 to 2000 and rerun to see just one transaction.
+    sql: |
+      SELECT *
+      FROM raw_transactions
+      WHERE amount > 1000
+
+sinks:
+  print_large:
+    type: print
+    from: large_transactions

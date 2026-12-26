@@ -1,7 +1,7 @@
 use crate::formats::FromArrowConverter;
 use crate::formats::json::FromArrowToJsonConverter;
 use crate::functions::util::{get_array_from_arg, validate_arg_count};
-use datafusion::arrow::array::StringBuilder;
+use datafusion::arrow::array::{AsArray, StringBuilder};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::Result;
@@ -30,49 +30,43 @@ impl JsonStringFunc {
             signature: Signature::new(TypeSignature::Any(1), Volatility::Immutable),
         }
     }
-}
 
-impl ScalarUDFImpl for JsonStringFunc {
-    fn name(&self) -> &str {
-        "json_string"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Err(streamling_err!("return_field_from_args should be called instead").into())
-    }
-
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<arrow_schema::FieldRef> {
+    /// `return_field_from_args` shared with [`JsonStringCompactDecimalsFunc`].
+    fn utf8_field(name: &str, args: ReturnFieldArgs) -> Result<arrow_schema::FieldRef> {
         if args.arg_fields.len() != 1 {
-            streamling_user_bail!("{} expects exactly 1 argument", self.name());
+            streamling_user_bail!("{} expects exactly 1 argument", name);
         }
-        Ok(Arc::new(Field::new(self.name(), DataType::Utf8, true)))
+        Ok(Arc::new(Field::new(name, DataType::Utf8, true)))
     }
 
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        validate_arg_count(&args, 1, None, self.name())?;
+    /// `invoke_with_args` shared with [`JsonStringCompactDecimalsFunc`].
+    fn render_json(
+        name: &str,
+        args: ScalarFunctionArgs,
+        compact_decimals: bool,
+    ) -> Result<ColumnarValue> {
+        validate_arg_count(&args, 1, None, name)?;
         let array = get_array_from_arg(&args.args[0])?;
 
-        // If Utf8/LargeUtf8, produce JSON-quoted strings
-        if matches!(array.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
+        // If Utf8/LargeUtf8/Utf8View, produce JSON-quoted strings directly.
+        if matches!(
+            array.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ) {
             let mut builder = StringBuilder::new();
             let len = array.len();
             for i in 0..len {
                 if array.is_null(i) {
                     builder.append_null();
                 } else {
-                    // Safe to use ScalarValue to extract string representation
-                    let v = datafusion::common::ScalarValue::try_from_array(array.as_ref(), i)?;
-                    let s = match v {
-                        datafusion::common::ScalarValue::Utf8(Some(s)) => s,
-                        datafusion::common::ScalarValue::LargeUtf8(Some(s)) => s,
+                    let s: &str = match array.data_type() {
+                        DataType::Utf8 => array.as_string::<i32>().value(i),
+                        DataType::LargeUtf8 => array.as_string::<i64>().value(i),
+                        DataType::Utf8View => array.as_string_view().value(i),
                         _ => unreachable!("type checked above"),
                     };
-                    // JSON-quote the string
-                    let quoted = serde_json::Value::String(s).to_string();
+                    let quoted = serde_json::to_string(s)
+                        .map_err(|e| streamling_err!("Failed to JSON-quote string: {}", e))?;
                     builder.append_value(quoted);
                 }
             }
@@ -91,7 +85,7 @@ impl ScalarUDFImpl for JsonStringFunc {
             .unwrap_or_default();
         let field = Field::new("v", array.data_type().clone(), true).with_metadata(metadata);
         let schema = Arc::new(Schema::new(vec![field]));
-        let converter = FromArrowToJsonConverter::new();
+        let converter = FromArrowToJsonConverter::new().with_compact_decimals(compact_decimals);
 
         let batch = RecordBatch::try_new(schema.clone(), vec![array.clone()])?;
         let rows = converter.convert_from_batch(&batch)?; // one JSON object per row
@@ -112,6 +106,72 @@ impl ScalarUDFImpl for JsonStringFunc {
         }
 
         Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+    }
+}
+
+impl ScalarUDFImpl for JsonStringFunc {
+    fn name(&self) -> &str {
+        "json_string"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Err(streamling_err!("return_field_from_args should be called instead").into())
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<arrow_schema::FieldRef> {
+        JsonStringFunc::utf8_field(self.name(), args)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        JsonStringFunc::render_json(self.name(), args, false)
+    }
+}
+
+/// [`JsonStringFunc`] rendering nested `decimal_arb` leaves without
+/// fractional trailing zeros: the sink-internal projection for
+/// `compact_decimals`. Not a SQL function.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct JsonStringCompactDecimalsFunc {
+    signature: Signature,
+}
+
+impl Default for JsonStringCompactDecimalsFunc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JsonStringCompactDecimalsFunc {
+    pub fn new() -> Self {
+        Self {
+            signature: Signature::new(TypeSignature::Any(1), Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for JsonStringCompactDecimalsFunc {
+    fn name(&self) -> &str {
+        "json_string_compact_decimals"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Err(streamling_err!("return_field_from_args should be called instead").into())
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<arrow_schema::FieldRef> {
+        JsonStringFunc::utf8_field(self.name(), args)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        JsonStringFunc::render_json(self.name(), args, true)
     }
 }
 
@@ -174,6 +234,30 @@ mod tests {
     }
 
     #[test]
+    fn test_gs_json_string_utf8_view_array() {
+        use datafusion::arrow::array::StringViewArray;
+
+        let func = JsonStringFunc::new();
+        let long_calldata = "0x1234567890abcdef\"quoted\"\\slash";
+        let arr: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("short"),
+            None,
+            Some(long_calldata),
+        ]));
+        let args = make_args_from_array(arr, "v");
+        let out = func.invoke_with_args(args).unwrap();
+        let s = match out {
+            ColumnarValue::Array(a) => a,
+            _ => panic!("expected array"),
+        };
+        let s = s.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(s.len(), 3);
+        assert_eq!(s.value(0), "\"short\"");
+        assert!(s.is_null(1));
+        assert_eq!(s.value(2), serde_json::to_string(long_calldata).unwrap());
+    }
+
+    #[test]
     fn test_gs_json_string_struct() {
         let func = JsonStringFunc::new();
         // Build a struct with fields a:int and b:utf8 for two rows
@@ -195,5 +279,37 @@ mod tests {
         // Order of fields is deterministic as constructed
         assert_eq!(s.value(0), "{\"a\":1,\"b\":\"foo\"}");
         assert_eq!(s.value(1), "{\"a\":2,\"b\":\"bar\"}");
+    }
+
+    #[test]
+    fn compact_variant_drops_fractional_trailing_zeros_in_nested_decimal_arb() {
+        use crate::types::decimal_arb::{DecimalArbArrayBuilder, DecimalArbType};
+        let amount = DecimalArbType::field("amount", 100, 18, true).unwrap();
+        let mut builder = DecimalArbArrayBuilder::with_capacity(2, "amount", 100, 18).unwrap();
+        builder.append_str("5").unwrap();
+        builder.append_str("-1.5").unwrap();
+        let amounts: ArrayRef = Arc::new(builder.finish().into_inner().0);
+        let structs: ArrayRef =
+            Arc::new(StructArray::try_new(vec![amount].into(), vec![amounts], None).unwrap());
+        let render = |func: &dyn ScalarUDFImpl| {
+            let out = func
+                .invoke_with_args(make_args_from_array(structs.clone(), "v"))
+                .unwrap();
+            let ColumnarValue::Array(out) = out else {
+                panic!("expected array")
+            };
+            let out = out.as_any().downcast_ref::<StringArray>().unwrap().clone();
+            (0..out.len())
+                .map(|i| out.value(i).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            render(&JsonStringCompactDecimalsFunc::new()),
+            [r#"{"amount":"5"}"#, r#"{"amount":"-1.5"}"#]
+        );
+        assert_eq!(
+            render(&JsonStringFunc::new())[0],
+            r#"{"amount":"5.000000000000000000"}"#
+        );
     }
 }
