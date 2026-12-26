@@ -637,6 +637,34 @@ impl PreparedSource {
             _ => None,
         }
     }
+
+    /// Whether a checkpoint saved a position of this source.
+    async fn has_saved_position(&self) -> Result<bool> {
+        Ok(match self {
+            PreparedSource::Kafka(provider) => provider.has_any_persisted_offset().await,
+            PreparedSource::Clickhouse(provider) => provider.has_persisted_source_state(),
+            PreparedSource::Hybrid(provider) => provider.has_saved_position().await,
+            PreparedSource::File(provider) => provider.has_saved_position().await?,
+        })
+    }
+}
+
+/// What is wrong if the tables start at `epoch` and a source that feeds them
+/// has a saved position, or not. Only a warning: a crash between a commit and
+/// the save of the position leaves a healthy pipeline here.
+fn position_mismatch(epoch: u64, has_saved_position: bool) -> Option<&'static str> {
+    match (epoch, has_saved_position) {
+        (0, true) => Some(
+            "the tables are empty, but the source resumes from a saved position: \
+             the tables miss all rows before it. Use a new application ID to read them",
+        ),
+        (1.., false) => Some(
+            "the tables hold rows of an earlier run, but the source has no saved position: \
+             the tables miss the rows that it skips, and return to older values while it \
+             rereads others. Use a new application ID to start over",
+        ),
+        _ => None,
+    }
 }
 
 /// Runs a synchronous source constructor on the blocking pool.
@@ -1567,6 +1595,19 @@ impl Streamling {
         )
         .await?;
         process_startup.end_phase(startup::BUILD_SOURCES, build_sources_at);
+        if durable_tables && let Some(tables) = checkpoint_control.tables() {
+            let epoch = tables.epoch()?;
+            for (name, source) in &prepared_sources {
+                if table_sources.contains(name)
+                    && let Some(problem) =
+                        position_mismatch(epoch, source.has_saved_position().await?)
+                {
+                    warn!(
+                        "source '{name}' and the tables don't match (checkpoint {epoch}): {problem}"
+                    );
+                }
+            }
+        }
         let plan_at = std::time::Instant::now();
 
         let mut source_names: Vec<&String> = pipeline_topology_clone.sources.keys().collect();
