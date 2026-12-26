@@ -238,7 +238,8 @@ serialization. It's implemented as a custom DataFusion Table Provider (`TablePro
 `parallelism` sets the number of consumers per instance (default 1). Each consumer feeds one output partition.
 **Total parallelism across the consumer group must stay within the topic's partition count.**
 Count all running and starting replicas, including overlap during rollouts. Streamling caps consumers per
-process when it can read the partition count. A consumer that gets no partition times out at startup.
+process when it can read the partition count. A consumer without a partition can wait indefinitely at startup
+because Streamling retries the initial fetch after each timeout.
 
 For a four-partition topic, use this source on each of two replicas. Stop one replica before starting its replacement
 so the group stays within four consumers.
@@ -1532,10 +1533,15 @@ On a new host or in CI, run `streamling plugin install --locked` before starting
 versions and checksums and requires a lockfile entry for every plugin on the target platform.
 
 A self-contained npm package without platform metadata gets a lock entry only for the current host.
-If the package includes both macOS and Linux libraries and you added it on an Apple Silicon Mac, run
-`streamling plugin install` once on a matching Linux host with the existing manifest and lockfile.
-This adds the Linux entry at the pinned version and preserves the Mac entry. Commit the updated
-`streamling-plugins.lock` before running `streamling plugin install --locked` in CI.
+For example, a package added on an Apple Silicon Mac can lack a Linux lock entry even if it ships both
+libraries. To prepare that lockfile for Linux CI, follow these steps.
+
+1. On a host matching the CI platform, use the committed manifest and lockfile. Check that the package
+   resolves to the same registry URL recorded in the lockfile, including any scope override in `.npmrc`.
+   A different registry can cause an unlocked install to select a newer version and replace existing entries.
+2. Run `streamling plugin install` once. Check `git diff -- streamling-plugins.lock` for just the new Linux
+   asset. The pinned version and Mac entry should stay unchanged.
+3. Commit the updated lockfile and use `streamling plugin install --locked` in CI.
 
 Streamling checks the libraries again at startup. Setting `plugin.auto_install` to `true` downloads missing
 libraries only for platforms already in the lockfile.
