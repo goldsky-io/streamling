@@ -6,8 +6,10 @@ use super::*;
 use crate::api::table::{TableBackendContext, TableBackendPlugin};
 use crate::ffi::PluginMetricsRecorder;
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use streamling_common::streamling_retriable_err;
@@ -23,8 +25,12 @@ pub struct MemoryDatabase {
     /// [`MemoryTables::commit`](TableBackendPlugin::commit).
     pub commits: Mutex<Vec<(u64, Vec<String>, bool)>>,
     pub fail_commits: AtomicBool,
+    /// Transactions wait while a test holds it.
+    pub write_gate: tokio::sync::Mutex<()>,
     /// Commits wait while a test holds it.
     pub commit_gate: tokio::sync::Mutex<()>,
+    /// Finished commits don't return while a test holds it.
+    pub committed_gate: tokio::sync::Mutex<()>,
     /// Asks for a checkpoint.
     pub checkpoint_wanted: Notify,
 }
@@ -33,18 +39,56 @@ pub struct MemoryDatabase {
 struct Epochs {
     committed: Snapshot,
     staged: Option<Snapshot>,
+    file: Option<PathBuf>,
 }
 
-#[derive(Clone, Default)]
+impl Epochs {
+    fn save(&self) -> Result<()> {
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        let tables = serde_json::to_vec(&self.committed)
+            .streamling_context("failed to encode the tables")?;
+        let new = file.with_extension("new");
+        std::fs::write(&new, tables)
+            .and_then(|()| std::fs::rename(&new, file))
+            .streamling_context("failed to write the tables")
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Snapshot {
     epoch: u64,
     tables: BTreeMap<String, SavedTable>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct SavedTable {
     catalog: Catalog,
-    rows: BTreeMap<(String, KeyHash), Vec<u8>>,
+    #[serde(with = "rows_as_list")]
+    rows: Rows,
+}
+
+/// Encoded rows by namespace and key hash.
+type Rows = BTreeMap<(String, KeyHash), Vec<u8>>;
+
+/// JSON has only string keys.
+mod rows_as_list {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        rows: &Rows,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_seq(rows)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Rows, D::Error> {
+        Vec::deserialize(deserializer).map(BTreeMap::from_iter)
+    }
 }
 
 impl MemoryDatabase {
@@ -91,6 +135,19 @@ impl MemoryDatabase {
         self.state.lock().committed.epoch = epoch;
     }
 
+    /// Reads what an earlier process committed from `file`, if it exists, and
+    /// writes every later commit there.
+    pub fn keep_in(&self, file: &Path) -> Result<()> {
+        let mut state = self.state.lock();
+        if file.exists() {
+            let saved = std::fs::read(file).streamling_context("failed to read the tables")?;
+            state.committed =
+                serde_json::from_slice(&saved).streamling_context("failed to decode the tables")?;
+        }
+        state.file = Some(file.to_owned());
+        Ok(())
+    }
+
     /// Loses what is staged, as a crash does.
     pub fn crash(&self) {
         self.state.lock().staged = None;
@@ -102,7 +159,9 @@ impl MemoryDatabase {
             return Ok(());
         }
         let mut state = self.state.lock();
-        let Epochs { committed, staged } = &mut *state;
+        let Epochs {
+            committed, staged, ..
+        } = &mut *state;
         let staged = staged.get_or_insert_with(|| committed.clone());
         staged.epoch = staged.epoch.max(epoch);
         let saved = staged
@@ -160,6 +219,7 @@ impl MemoryDatabase {
                 Some(staged) => state.committed = staged,
                 None => state.committed.epoch = epoch,
             }
+            state.save()?;
         }
         for (_, table) in &mut locked {
             table.mark_committed(epoch)?;
@@ -286,6 +346,7 @@ impl TableBackend for MemoryTable {
     }
 
     async fn begin(&self) -> Result<Box<dyn TableTransaction>> {
+        drop(self.database.write_gate.lock().await);
         self.before_read().await?;
         self.store.begin().await
     }
@@ -324,6 +385,12 @@ pub const LOCKED_OPENS: &str = "locked_opens";
 /// Set to any value for [`MemoryTable::evict_eagerly`].
 pub const EVICT_EAGERLY: &str = "evict_eagerly";
 
+/// A file that keeps the tables for a later process.
+pub const FILE: &str = "file";
+/// `prepared:<epoch>` or `committed:<epoch>`: aborts the process right before or
+/// after the commit of that epoch, or of the first later one.
+pub const CRASH: &str = "crash";
+
 /// Tables that evict to the application's [`MemoryDatabase`] whatever was
 /// committed. Its options are the constants above.
 pub struct MemoryTables {
@@ -332,6 +399,18 @@ pub struct MemoryTables {
     tables: Mutex<Vec<Arc<MemoryTable>>>,
     options: HashMap<String, String>,
     locked_opens: AtomicUsize,
+    crash: Option<(String, u64)>,
+}
+
+impl MemoryTables {
+    fn reach(&self, step: &str, epoch: u64) {
+        if let Some((at, from)) = &self.crash
+            && at == step
+            && epoch >= *from
+        {
+            std::process::abort();
+        }
+    }
 }
 
 #[async_trait]
@@ -347,7 +426,19 @@ impl TableBackendPlugin for MemoryTables {
                 .map_err(|_| streamling_user_err!("{} must be a number", LOCKED_OPENS))?,
             None => 0,
         };
+        let crash = match options.get(CRASH) {
+            Some(crash) => {
+                let parsed = crash
+                    .split_once(':')
+                    .and_then(|(step, epoch)| Some((step.to_owned(), epoch.parse().ok()?)));
+                Some(parsed.ok_or_else(|| {
+                    streamling_user_err!("{} must be <step>:<epoch>, not '{}'", CRASH, crash)
+                })?)
+            }
+            None => None,
+        };
         Ok(Self {
+            crash,
             database: MemoryDatabase::of(&context.application_id),
             budget: Budget::new(Some(NonZeroUsize::MIN)),
             tables: Mutex::default(),
@@ -376,6 +467,9 @@ impl TableBackendPlugin for MemoryTables {
             return Err(streamling_retriable_err!("another process has the tables"));
         }
         self.database.crash();
+        if let Some(file) = self.options.get(FILE) {
+            self.database.keep_in(Path::new(file))?;
+        }
         Ok(self.database.epoch())
     }
 
@@ -402,10 +496,13 @@ impl TableBackendPlugin for MemoryTables {
                 streamling_bail!("table '{}' isn't prepared for {}", table.name, epoch);
             }
         }
+        self.reach("prepared", epoch);
         let refs: Vec<&MemoryTable> = tables.iter().map(Arc::as_ref).collect();
         let committed = self.database.commit(epoch, &refs, &self.budget).await?;
+        self.reach("committed", epoch);
         let commit = (epoch, live.to_vec(), committed);
         self.database.commits.lock().push(commit);
+        drop(self.database.committed_gate.lock().await);
         Ok(committed)
     }
 

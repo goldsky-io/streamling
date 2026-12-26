@@ -212,6 +212,9 @@ fn check_replayable(topology: &PipelineTopology) -> Result<()> {
     for (name, sink) in &topology.sinks {
         match sink {
             topology::Sink::blackhole(_) => {}
+            // Keeps every write, which is what the restart tests compare.
+            #[cfg(test)]
+            topology::Sink::memory(_) => {}
             topology::Sink::postgres(postgres) if postgres.on_conflict == "update" => {}
             _ => streamling_user_bail!(
                 "sink '{}' can't be replayed with tables on a durable backend; use a postgres sink with on_conflict: update, or blackhole",
@@ -6570,6 +6573,9 @@ mod source_build_tests {
 }
 
 #[cfg(test)]
+mod table_restart_tests;
+
+#[cfg(test)]
 mod table_tests {
     use super::*;
     use std::io::Write as _;
@@ -6623,11 +6629,20 @@ mod table_tests {
         .await
     }
 
-    /// A pipeline whose table backend `memory` is a [`MemoryTables`] with
-    /// `options`.
     fn pipeline(
         application_id: &str,
         transforms_and_sinks: &str,
+        options: &[(&str, &str)],
+    ) -> Result<Streamling> {
+        let yaml = format!("sources:\n{}{transforms_and_sinks}", csv_source());
+        pipeline_of(application_id, &yaml, options)
+    }
+
+    /// A pipeline whose table backend `memory` is a [`MemoryTables`] with
+    /// `options`.
+    pub(super) fn pipeline_of(
+        application_id: &str,
+        yaml: &str,
         options: &[(&str, &str)],
     ) -> Result<Streamling> {
         extern "C" fn create(
@@ -6644,8 +6659,7 @@ mod table_tests {
         };
         store_plugin_table_backends(vec![descriptor].into());
 
-        let yaml = format!("sources:\n{}{transforms_and_sinks}", csv_source());
-        let topology = PipelineTopology::load_from_string(&yaml)?;
+        let topology = PipelineTopology::load_from_string(yaml)?;
         let mut app_config = AppConfig::load().expect("embedded config must load");
         app_config.state_backend = StateBackendConfig::default();
         app_config.application_id = application_id.to_string();
