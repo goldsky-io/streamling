@@ -122,17 +122,22 @@ sinks:
     )
 }
 
-/// The rows the sink got so far, as `(seq, running)`.
-fn sink_rows() -> Vec<(u64, u64)> {
+/// The rows the memory sink `name` got so far, as JSON.
+pub(super) fn sink_json(name: &str) -> Vec<String> {
     let mut json = Vec::new();
     let mut writer = LineDelimitedWriter::new(&mut json);
-    for batch in get_memory_sink_results("out").unwrap_or_default() {
+    for batch in get_memory_sink_results(name).unwrap_or_default() {
         writer.write(&batch).unwrap();
     }
     writer.finish().unwrap();
-    String::from_utf8(json)
-        .unwrap()
-        .lines()
+    let json = String::from_utf8(json).unwrap();
+    json.lines().map(str::to_owned).collect()
+}
+
+/// The rows the sink got so far, as `(seq, running)`.
+fn sink_rows() -> Vec<(u64, u64)> {
+    sink_json("out")
+        .iter()
         .map(|line| {
             let row: serde_json::Value = serde_json::from_str(line).unwrap();
             let number = |name: &str| row[name].to_string().trim_matches('"').parse().unwrap();

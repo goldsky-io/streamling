@@ -16,6 +16,7 @@ pub mod projection;
 pub mod rebatch;
 pub mod repartition;
 pub mod scan_sharing;
+pub mod table_output;
 pub mod unnest;
 pub mod wasm_runner;
 pub mod wrapping;

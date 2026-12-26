@@ -548,18 +548,12 @@ impl SessionManager {
             LogicalPlan::Extension(extension) => {
                 let name = extension.node.name();
                 match name {
-                    "WrappingNode" => Self::validate_plan_and_extract_source_name(
-                        extension.node.inputs()[0],
-                        subquery_handling,
-                    ),
-                    "Checkpointable" => Self::validate_plan_and_extract_source_name(
-                        extension.node.inputs()[0],
-                        subquery_handling,
-                    ),
-                    "Plugin" => Self::validate_plan_and_extract_source_name(
-                        extension.node.inputs()[0],
-                        subquery_handling,
-                    ),
+                    "WrappingNode" | "Checkpointable" | "Plugin" | "TableOutput" => {
+                        Self::validate_plan_and_extract_source_name(
+                            extension.node.inputs()[0],
+                            subquery_handling,
+                        )
+                    }
                     _ => Err(streamling_user_err!("unsupported extension: {}", name).into()),
                 }
             }

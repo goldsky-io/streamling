@@ -3,16 +3,18 @@
 //! The apply's marks are stamped on the batch, so every node downstream of
 //! the upstream reads the table as of the batch it is processing. A node on a
 //! sibling branch, even one reading the same source, reads the latest rows.
+//! The table's own node emits the applied rows too: see [`TableRows`].
 
 use crate::checkpoints::checkpoint_management::{CheckpointMessage, extract_checkpoint_messages};
 use crate::error::ResultExt;
+use crate::operators::table_output::TableRows;
 use crate::session::{SessionManager, simplify_context};
 use crate::side_output::{SideOutputPlacement, SourceSideOutput};
 use crate::streamling_err;
 use crate::table::TableStore;
 use crate::table::barrier::TableBarrier;
 use crate::table::checkpoints::TableCheckpoints;
-use crate::table::read::mark_stamps;
+use crate::table::read::{bind_table_marks, mark_stamps};
 use arrow::array::{AsArray, RecordBatch, RecordBatchOptions};
 use arrow::compute::filter_record_batch;
 use arrow::datatypes::{Fields, SchemaRef};
@@ -40,6 +42,7 @@ pub struct TableSideOutput {
     upstream: String,
     session_state: SessionState,
     compiled_query: Mutex<Option<Arc<CompiledQuery>>>,
+    rows: Arc<TableRows>,
 }
 
 /// `projection` and `filter` compiled against one set of upstream fields.
@@ -60,6 +63,7 @@ impl TableSideOutput {
     ) -> Result<Self> {
         let (projection, filter) = SessionManager::extract_expressions_from_sql_query(sql_plan)?;
         Ok(Self {
+            rows: Arc::new(TableRows::new(store.name())),
             store,
             barrier: None,
             projection,
@@ -76,6 +80,11 @@ impl TableSideOutput {
     pub fn with_checkpoints(mut self, checkpoints: Arc<TableCheckpoints>) -> Self {
         self.barrier = Some(TableBarrier::new(Arc::clone(&self.store), checkpoints));
         self
+    }
+
+    /// Every applied batch's rows, which the table's node has to take.
+    pub fn rows(&self) -> Arc<TableRows> {
+        Arc::clone(&self.rows)
     }
 
     async fn align(&self, partition: usize, width: usize, epoch: Option<u64>) -> Result<()> {
@@ -136,16 +145,15 @@ impl TableSideOutput {
     fn compile(&self, schema: &SchemaRef) -> Result<CompiledQuery> {
         let df_schema =
             DFSchema::try_from_qualified_schema(self.upstream.as_str(), schema.as_ref())?;
-        // The table's own node goes through the optimizer, whose simplifier can
-        // change what a cast matches. The rows it hands to readers and the rows
-        // stored here must agree, so this uses the same simplifier.
+        // A SQL transform goes through the optimizer, whose simplifier can
+        // change what a cast matches. The same SQL must give the same rows here.
         let simplifier = ExprSimplifier::new(simplify_context(
             &self.session_state,
             Arc::new(df_schema.clone()),
         ));
         let compile = |expr: &Expr| {
             let expr = simplifier.simplify(simplifier.coerce(expr.clone(), &df_schema)?)?;
-            self.session_state.create_physical_expr(expr, &df_schema)
+            bind_table_marks(self.session_state.create_physical_expr(expr, &df_schema)?)
         };
         Ok(CompiledQuery {
             fields: schema.fields().clone(),
@@ -165,8 +173,11 @@ impl SourceSideOutput for TableSideOutput {
                 _ => None,
             })
             .collect();
-        let marks = self.store.apply(&self.evaluate(batch)?, &epochs).await?;
-        Ok(mark_stamps(marks))
+        let rows = self.evaluate(batch)?;
+        let marks = self.store.apply(&rows, &epochs).await?;
+        let mut stamps = mark_stamps(marks);
+        stamps.extend([self.rows.put(rows)]);
+        Ok(stamps)
     }
 
     async fn checkpoint_partition(&self, partition: usize, width: usize, epoch: u64) -> Result<()> {

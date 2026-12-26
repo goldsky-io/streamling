@@ -1337,6 +1337,7 @@ mod tests {
         "SideOutputExec",      // reports no metrics; its input is a boundary
         "ExternalHandlerExec", // this node's HTTP transform
         "RebatchExec",         // this node's rebatch; nested WrappingExec still bounds
+        "TableOutputExec",     // reports no metrics; its input is a boundary
         "WasmRunnerExec",      // this node's wasm transform
         // Parallel-execution plumbing: these carry the plan's own partitions
         // rather than wrapping another topology node's subtree, so the metric

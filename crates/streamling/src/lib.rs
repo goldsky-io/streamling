@@ -67,6 +67,7 @@ use streamling_core::operators::pg_aggregation::PostgresAggregator;
 use streamling_core::operators::rebatch::{RebatchConfig, RebatchNode};
 use streamling_core::operators::repartition::{Placement, RepartitionNode};
 use streamling_core::operators::scan_sharing::SharedSourceRegistry;
+use streamling_core::operators::table_output::TableOutputNode;
 use streamling_core::operators::wrapping::{WrappingNode, WrappingSourceTableProvider};
 
 use streamling_core::telemetry::PipelineMetricMetadata;
@@ -2290,13 +2291,16 @@ impl Streamling {
                     if let Some(checkpoints) = checkpoints {
                         side_output = side_output.with_checkpoints(Arc::clone(checkpoints));
                     }
+                    // The side output evaluates the table's SQL, and the table's
+                    // node emits the rows it applied.
+                    let output = LogicalPlan::Extension(Extension {
+                        node: Arc::new(TableOutputNode::new(sql_plan, side_output.rows())),
+                    });
                     upstream_operator.add_side_output(Arc::new(side_output));
 
-                    // The side output already applied every row, so the table's
-                    // node is the table SQL, like a SQL transform.
                     let logical_plan = LogicalPlan::Extension(Extension {
                         node: Arc::new(CheckpointableNode::new(
-                            sql_plan,
+                            output,
                             app_config.internal_buffer_size,
                             reference_name.clone(),
                         )),
@@ -6598,6 +6602,11 @@ mod table_tests {
     const TOKENS: &str = "  tokens:\n    type: table\n    backend_type: in_memory\n    primary_key: id\n    sql: SELECT id, num FROM src\n";
 
     fn csv_source() -> String {
+        csv_source_of(&["1,10".to_string()])
+    }
+
+    /// `src`, a bounded CSV source with the `rows` of `id,num`.
+    fn csv_source_of(rows: &[String]) -> String {
         let dir = std::env::temp_dir().join(format!(
             "streamling-table-{}-{}",
             std::process::id(),
@@ -6606,8 +6615,7 @@ mod table_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("src.csv");
         let mut file = std::fs::File::create(&path).unwrap();
-        writeln!(file, "id,num").unwrap();
-        writeln!(file, "1,10").unwrap();
+        writeln!(file, "id,num\n{}", rows.join("\n")).unwrap();
         format!(
             "  src:\n    type: file\n    path: {}\n    format: csv\n    mode:\n      type: bounded\n    primary_key: id\n",
             path.display()
@@ -6987,23 +6995,78 @@ mod table_tests {
         }
     }
 
-    /// The end of a run shuts its process down, so it gets one of its own.
+    /// The end of a run shuts its process down, so it gets one of its own: runs
+    /// `test` in a child process and returns whether this is the child.
+    fn in_a_child_process(test: &str) -> bool {
+        const CHILD: &str = "STREAMLING_TABLE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(format!("table_tests::{test}"))
+            .env(CHILD, "")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    #[test]
+    fn a_table_emits_the_rows_it_stored() {
+        if !in_a_child_process("a_table_emits_the_rows_it_stored") {
+            return;
+        }
+        let rows: Vec<String> = (0..64).map(|id| format!("{id},{id}")).collect();
+        let yaml = format!(
+            "sources:
+{}transforms:
+  other:
+    type: table
+    backend_type: in_memory
+    primary_key: id
+    sql: SELECT id, random() AS r FROM src
+  tokens:
+    type: table
+    backend_type: memory
+    primary_key: id
+    sql: SELECT id, random() AS r, lookup_eq('other', 'id', id, 'r') AS other_r FROM src WHERE random() < 0.5
+  read:
+    type: sql
+    primary_key: id
+    sql: SELECT id, r = lookup_eq('tokens', 'id', id, 'r') AS same, other_r = lookup_eq('other', 'id', id, 'r') AS other_same FROM tokens
+sinks:
+  out: {{ type: memory, from: read }}
+",
+            csv_source_of(&rows)
+        );
+        let pipeline = pipeline_of("emitted_rows", &yaml, &[]).unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(pipeline.start())
+            .unwrap();
+        let emitted: Vec<String> = table_restart_tests::sink_json("out");
+        assert!(!emitted.is_empty());
+        for row in &emitted {
+            assert!(
+                row.contains(r#""same":true,"other_same":true"#),
+                "{row} isn't the stored row: {emitted:?}"
+            );
+        }
+        assert_eq!(
+            emitted.len(),
+            MemoryDatabase::of("emitted_rows").rows("tokens").len()
+        );
+    }
+
     #[test]
     fn a_run_commits_the_rows_of_durable_tables() {
-        const CHILD: &str = "STREAMLING_TABLE_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "--nocapture"])
-                .arg("table_tests::a_run_commits_the_rows_of_durable_tables")
-                .env(CHILD, "")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if !in_a_child_process("a_run_commits_the_rows_of_durable_tables") {
             return;
         }
         let tables = [

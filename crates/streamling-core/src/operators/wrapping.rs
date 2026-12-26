@@ -1312,10 +1312,17 @@ impl ExecutionPlan for SideOutputExec {
                     }
                 };
                 let work = side_output_time.start();
-                let mut metadata = HashMap::new();
+                let mut batch = batch;
                 for side_output in &side_outputs {
-                    match side_output.process(&batch).await {
-                        Ok(entries) => metadata.extend(entries),
+                    // Stamped at once: a table's SQL can look up a table that an
+                    // earlier side output applied.
+                    let stamped = match side_output.process(&batch).await {
+                        Ok(entries) if entries.is_empty() => continue,
+                        Ok(entries) => with_metadata(batch, entries).map_err(DataFusionError::from),
+                        Err(e) => Err(e),
+                    };
+                    batch = match stamped {
+                        Ok(batch) => batch,
                         Err(e) => {
                             debug!("SideOutputExec [{}]: Side output error, stream will terminate: {}", reference_name, e);
                             yield Err(DataFusionError::from(crate::streamling_err!(
@@ -1334,21 +1341,8 @@ impl ExecutionPlan for SideOutputExec {
                         }
                     }
                 }
-                let stamped = if metadata.is_empty() {
-                    Ok(batch)
-                } else {
-                    with_metadata(batch, metadata)
-                };
-                match stamped {
-                    Ok(batch) => {
-                        work.finish();
-                        yield Ok(batch);
-                    }
-                    Err(e) => {
-                        yield Err(e.into());
-                        return;
-                    }
-                }
+                work.finish();
+                yield Ok(batch);
             }
             for side_output in &side_outputs {
                 if let Err(err) = side_output.finish_partition(partition, width).await {
