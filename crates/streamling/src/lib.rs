@@ -1573,6 +1573,7 @@ impl Streamling {
                     };
                     let kafka_source_provider = Arc::new(
                         kafka_source_provider
+                            .with_tables(checkpoint_control.tables().cloned())
                             // Helper tasks (lag reporter) spawn through the scope
                             // so the teardown drain ladder tracks them.
                             .with_scope(

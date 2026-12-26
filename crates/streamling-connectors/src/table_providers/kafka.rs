@@ -6,8 +6,7 @@ use streamling_config::{KafkaCompression, KafkaConfig};
 use streamling_core::checkpoints::channels::{subscribe_with_id, unsubscribe};
 use streamling_core::checkpoints::checkpoint_management::{
     CHECKPOINT_COORDINATOR_CHANNEL, CheckpointControl, CheckpointEpoch, CheckpointMessage,
-    enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages, now_ms,
-    report_marker_at_sink, send_checkpoint_ack,
+    extract_checkpoint_messages, now_ms, report_marker_at_sink, send_checkpoint_ack,
 };
 use streamling_core::data::{COLUMN_NAME_OP, RowKind};
 use streamling_core::error::{ResultExt, StreamlingError};
@@ -54,6 +53,7 @@ use streamling_core::operators::filter::StreamingFilterExec;
 use streamling_core::operators::projection::StreamingProjectionExec;
 use streamling_core::schema::arrow_schema_from_type_map;
 use streamling_core::session::SessionManager;
+use streamling_core::table::checkpoints::TableCheckpoints;
 use streamling_core::topology::SchemaIdOverride;
 use streamling_state::StateBackendErrorKind;
 use streamling_state::StateKey;
@@ -208,6 +208,9 @@ static WATCHDOG_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// constructor, which planning calls from an async context — it blocks a Tokio
 /// worker thread for its duration.
 static PARTITION_COUNT_FETCH_TIMEOUT_SEC: u64 = 10;
+/// How often a source that assigns its own partitions looks for new ones, as
+/// librdkafka does for a consumer group.
+const NEW_PARTITIONS_INTERVAL: Duration = Duration::from_secs(300);
 
 static DEFAULT_NUM_PARTITIONS: i32 = 4;
 
@@ -444,6 +447,36 @@ fn startup_seek_list(
         list.set_partition_offset(tp.topic(), tp.partition(), tp.offset())?;
     }
     Ok(list)
+}
+
+/// The partitions that consumer `instance` of `parallelism` reads.
+fn partition_share(partitions: &[i32], instance: usize, parallelism: usize) -> BTreeSet<i32> {
+    let parallelism = parallelism.max(1);
+    partitions
+        .iter()
+        .copied()
+        .filter(|partition| usize::try_from(*partition).is_ok_and(|p| p % parallelism == instance))
+        .collect()
+}
+
+/// `position` with the offset of `start` for each partition that no row was
+/// read from yet.
+fn position_or_start(
+    position: KafkaTopicPartitionList,
+    start: &KafkaTopicPartitionList,
+) -> rdkafka::error::KafkaResult<KafkaTopicPartitionList> {
+    for mut element in position.elements() {
+        if element.offset() == Offset::Invalid
+            && let Some(start) = start.find_partition(element.topic(), element.partition())
+        {
+            element.set_offset(start.offset())?;
+        }
+    }
+    Ok(position)
+}
+
+fn list_partitions(list: &KafkaTopicPartitionList) -> BTreeSet<i32> {
+    list.elements().iter().map(|tp| tp.partition()).collect()
 }
 
 fn partition_state_key(reference_name: &str, topic: &str, partition: i32) -> String {
@@ -837,6 +870,8 @@ struct KafkaSourceExec {
     /// sinks ack it. Absent in contexts that manage their own terminal epoch
     /// (the hybrid source's Kafka phase).
     checkpoint_control: Option<CheckpointControl>,
+    /// The checkpoints of the pipeline's table backend.
+    tables: Option<Arc<TableCheckpoints>>,
     /// Present when the run loop owns a ShutdownController: helper tasks
     /// (the lag reporter) are spawned through the scope so the drain ladder
     /// tracks them. Absent = legacy raw-spawn path (hybrid inner providers,
@@ -902,6 +937,7 @@ impl KafkaSourceExec {
         shutdown_rx: watch::Receiver<bool>,
         metric_metadata_id: String,
         checkpoint_control: Option<CheckpointControl>,
+        tables: Option<Arc<TableCheckpoints>>,
         scope: Arc<streamling_core::shutdown::ComponentScope>,
         parallelism: usize,
     ) -> Self {
@@ -940,6 +976,7 @@ impl KafkaSourceExec {
             state_backend,
             shutdown_rx,
             checkpoint_control,
+            tables,
             scope,
             parallelism,
             group_id,
@@ -994,6 +1031,9 @@ impl KafkaSourceExec {
         // finalize slice so a dead backend cannot eat the shutdown budget;
         // the in-loop caller passes a generous liveness bound.
         state_put_timeout: Duration,
+        // The tables hold the epoch's rows, so its offsets are saved even if
+        // the broker takes no commit.
+        has_tables: bool,
     ) -> streamling_core::error::Result<bool> {
         let Some(position) = consumer_offsets.get(epoch) else {
             // Expected for epochs whose Marker never reached this source.
@@ -1057,7 +1097,17 @@ impl KafkaSourceExec {
                     );
                 }
                 match commit_result {
-                    Ok(_) => {
+                    Err(e) if !has_tables => {
+                        error!("Failed to commit position {:?}: {}", position, e);
+                        broker_commit_failed = true;
+                    }
+                    committed => {
+                        if let Err(e) = committed {
+                            warn!(
+                                "Failed to commit position {:?} to the broker: {}",
+                                position, e
+                            );
+                        }
                         // Saving the position to the state backend as ONE
                         // batched write: this runs on every checkpoint
                         // finalize, and per-partition round trips measured
@@ -1181,10 +1231,6 @@ impl KafkaSourceExec {
 
                         *committed_offsets = Some(position.clone());
                     }
-                    Err(e) => {
-                        error!("Failed to commit position {:?}: {}", position, e);
-                        broker_commit_failed = true;
-                    }
                 }
             } else {
                 debug!("No valid offsets to commit");
@@ -1263,6 +1309,189 @@ impl KafkaSourceExec {
             }
             None
         })
+    }
+
+    /// Takes this instance's share of the topic's partitions, each from its
+    /// saved offset or `start_at`. Returns the share with those offsets, and
+    /// the saved ones.
+    ///
+    /// What `start_at` means is saved too, under a key of its own: a restart
+    /// before the first checkpoint would otherwise read "latest" again and skip
+    /// the rows this run read.
+    ///
+    /// Pipelines with a table backend do this instead of joining a consumer
+    /// group:
+    /// - An instance that waits at a table for the markers of the others
+    ///   doesn't poll, so a group can't rebalance and the others never get
+    ///   partitions to send theirs.
+    /// - A rebalance rereads the rows after the last commit, which the tables
+    ///   already hold.
+    async fn assign_share<C: ConsumerContext + 'static>(
+        consumer: &StreamConsumer<C>,
+        state_backend: Arc<dyn StateOperatorBackend<TopicPartitionOffset>>,
+        reference_name: &str,
+        topic: &str,
+        start_at: Option<&str>,
+        instance: usize,
+        parallelism: usize,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> streamling_core::error::Result<(KafkaTopicPartitionList, KafkaTopicPartitionList)> {
+        let deadline = Instant::now() + Duration::from_secs(CONSUMER_ASSIGNMENT_TIMEOUT_SEC);
+        let share = loop {
+            let error = match Self::fetch_share(consumer, topic, instance, parallelism) {
+                Ok(Some(share)) => break share,
+                Ok(None) => "the topic has no partitions".to_string(),
+                Err(e) => e.to_string(),
+            };
+            if Instant::now() >= deadline {
+                return Err(streamling_retriable_err!(
+                    "reading the partitions of topic '{}' failed for {}s: {}",
+                    topic,
+                    CONSUMER_ASSIGNMENT_TIMEOUT_SEC,
+                    error
+                ));
+            }
+            debug!("Reading the partitions of topic '{}': {}", topic, error);
+            tokio::select! {
+                _ = sleep(Duration::from_secs(1)) => {}
+                _ = shutdown.wait_for(|requested| *requested) => {
+                    return Err(streamling_retriable_err!(
+                        "Kafka source startup for topic '{}' cancelled by shutdown",
+                        topic
+                    ));
+                }
+            }
+        };
+        let mut start = KafkaTopicPartitionList::new();
+        let mut saved = KafkaTopicPartitionList::new();
+        let mut first_starts = Vec::new();
+        for partition in share {
+            let state_key = partition_state_key(reference_name, topic, partition);
+            let start_key = StateKey::from(format!("{state_key}:start"));
+            let read = async |key: StateKey| -> streamling_core::error::Result<Option<Offset>> {
+                let state = state_backend
+                    .get(key)
+                    .await
+                    .streamling_with_context(|| format!("reading the offsets of '{topic}'"))?;
+                Ok(state.map(|state| Offset::Offset(state.offset)))
+            };
+            let offset = if let Some(offset) = read(StateKey::from(state_key)).await? {
+                saved
+                    .add_partition_offset(topic, partition, offset)
+                    .streamling_with_context(|| format!("saved offset of '{topic}'"))?;
+                offset
+            } else if let Some(offset) = read(start_key.clone()).await? {
+                offset
+            } else {
+                let (low, high) = block_in_place_if_multi_thread(|| {
+                    consumer.fetch_watermarks(
+                        topic,
+                        partition,
+                        Duration::from_secs(PARTITION_COUNT_FETCH_TIMEOUT_SEC),
+                    )
+                })
+                .map_err(|e| {
+                    streamling_retriable_err!(
+                        "reading the offsets of topic '{}' partition {}: {}",
+                        topic,
+                        partition,
+                        e
+                    )
+                })?;
+                let offset = if start_at == Some("latest") {
+                    high
+                } else {
+                    low
+                };
+                let updated_at = now_ms();
+                first_starts.push((start_key, TopicPartitionOffset { offset, updated_at }));
+                Offset::Offset(offset)
+            };
+            start
+                .add_partition_offset(topic, partition, offset)
+                .streamling_with_context(|| format!("start offset of '{topic}'"))?;
+        }
+        if !first_starts.is_empty() {
+            state_backend
+                .put_many(first_starts)
+                .await
+                .streamling_with_context(|| format!("saving the start of '{topic}'"))?;
+        }
+        consumer
+            .assign(&start)
+            .streamling_with_context(|| format!("failed to assign partitions of '{topic}'"))?;
+        Ok((start, saved))
+    }
+
+    /// The partitions of the topic that `instance` of `parallelism` reads;
+    /// `None` if the topic has none.
+    fn fetch_share<C: ConsumerContext + 'static>(
+        consumer: &StreamConsumer<C>,
+        topic: &str,
+        instance: usize,
+        parallelism: usize,
+    ) -> rdkafka::error::KafkaResult<Option<BTreeSet<i32>>> {
+        let metadata = block_in_place_if_multi_thread(|| {
+            consumer.fetch_metadata(
+                Some(topic),
+                Duration::from_secs(PARTITION_COUNT_FETCH_TIMEOUT_SEC),
+            )
+        })?;
+        let partitions: Vec<i32> = metadata
+            .topics()
+            .iter()
+            .filter(|t| t.name() == topic)
+            .flat_map(|t| t.partitions())
+            .map(|partition| partition.id())
+            .collect();
+        Ok((!partitions.is_empty()).then(|| partition_share(&partitions, instance, parallelism)))
+    }
+
+    /// Adds the partitions the topic got since `assigned`, which hold only new
+    /// rows, and returns whether it got any.
+    fn assign_new_partitions<C: ConsumerContext + 'static>(
+        consumer: &StreamConsumer<C>,
+        topic: &str,
+        instance: usize,
+        parallelism: usize,
+        assigned: &mut KafkaTopicPartitionList,
+    ) -> streamling_core::error::Result<bool> {
+        let share = match Self::fetch_share(consumer, topic, instance, parallelism) {
+            Ok(share) => share.unwrap_or_default(),
+            Err(e) => {
+                warn!("Failed to look for new partitions of topic '{topic}': {e}");
+                return Ok(false);
+            }
+        };
+        let mut new = KafkaTopicPartitionList::new();
+        for partition in share {
+            if assigned.find_partition(topic, partition).is_none() {
+                for list in [&mut new, &mut *assigned] {
+                    list.add_partition_offset(topic, partition, Offset::Offset(0))
+                        .streamling_with_context(|| format!("topic '{topic}'"))?;
+                }
+            }
+        }
+        if new.count() == 0 {
+            return Ok(false);
+        }
+        info!("Reading {} new partitions of topic '{topic}'", new.count());
+        consumer
+            .incremental_assign(&new)
+            .streamling_with_context(|| format!("failed to assign partitions of '{topic}'"))?;
+        Ok(true)
+    }
+
+    /// Where `consumer` reads next. With `share`, every partition has an offset.
+    fn position<C: ConsumerContext + 'static>(
+        consumer: &StreamConsumer<C>,
+        share: Option<&KafkaTopicPartitionList>,
+    ) -> rdkafka::error::KafkaResult<KafkaTopicPartitionList> {
+        let position = consumer.position()?;
+        match share {
+            Some(share) => position_or_start(position, share),
+            None => Ok(position),
+        }
     }
 
     async fn wait_for_assignment<C: ConsumerContext + 'static>(
@@ -1909,9 +2138,15 @@ impl ExecutionPlan for KafkaSourceExec {
             },
         ));
         let subscribed_at = StdInstant::now();
-        consumer
-            .subscribe(&[&*self.topic])
-            .streamling_with_context(|| format!("failed to subscribe to topic '{}'", self.topic))?;
+        let tables = self.tables.clone();
+        // With tables, `assign_share` takes the partitions.
+        if tables.is_none() {
+            consumer
+                .subscribe(&[&*self.topic])
+                .streamling_with_context(|| {
+                    format!("failed to subscribe to topic '{}'", self.topic)
+                })?;
+        }
 
         let mut consumer_offsets: BTreeMap<CheckpointEpoch, KafkaTopicPartitionList> =
             BTreeMap::new();
@@ -2032,6 +2267,7 @@ impl ExecutionPlan for KafkaSourceExec {
             ))
         });
         let topic = self.topic.clone();
+        let parallelism = self.parallelism;
         let assignments = self.assignments.clone();
         let partition_lags = self.partition_lags.clone();
         let stall_watchdog_timeout = Duration::from_secs(Self::stall_watchdog_timeout_sec());
@@ -2070,101 +2306,143 @@ impl ExecutionPlan for KafkaSourceExec {
                 assignments.clone(),
                 partition,
             );
-            // first, wait for the consumer to be assigned partitions and then check the offsets
-            // in the state backend
-
-            // We have to call "poll" on a consumer to get the assignment
-            // Unfortunately, the high-level StreamConsumer doesn't expose this method
-            // So, instead, we trigger it indirectly by calling "next" on the stream
-            // We'll seek to the correct position afterward based on state backend or config
-            if let Err(e) = task_wait
-                .wait_input(Self::wait_for_initial_assignment_or_message(&consumer, &topic))
-                .await
-            {
-                if Self::shutdown_requested_during_startup(&shutdown_rx) {
-                    Self::stop_before_first_record(consumer, &reference_name, checkpoint_subscriber_id);
-                    return Ok(());
+            // The partitions `assign_share` took, with the offsets they start at.
+            let mut share: Option<KafkaTopicPartitionList> = None;
+            if tables.is_some() {
+                let assigned = task_wait
+                    .wait_input(Self::assign_share(
+                        &consumer,
+                        state_backend.clone(),
+                        &reference_name,
+                        &topic,
+                        start_at.as_deref(),
+                        partition,
+                        parallelism,
+                        streamling_core::shutdown::subscribe(),
+                    ))
+                    .await;
+                let (assigned, saved) = match assigned {
+                    Ok(assigned) => assigned,
+                    Err(_) if Self::shutdown_requested_during_startup(&shutdown_rx) => {
+                        Self::stop_before_first_record(consumer, &reference_name, checkpoint_subscriber_id);
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                info!(
+                    "Reading {} partitions of topic '{}', {} from saved offsets and the others from start_at {:?}",
+                    assigned.count(),
+                    topic,
+                    saved.count(),
+                    start_at
+                );
+                assignments.set(partition, list_partitions(&assigned));
+                metrics_recorder.record_node_startup_phase(
+                    startup::KAFKA_ASSIGNMENT,
+                    subscribed_at.elapsed(),
+                    &metric_metadata_id,
+                );
+                if saved.count() > 0 {
+                    committed_offsets = Some(saved);
                 }
-                return Err(e.into());
-            }
+                share = Some(assigned);
+            } else {
+                // first, wait for the consumer to be assigned partitions and then check the offsets
+                // in the state backend
 
-            // A blocking call to wait for the assignment to finish
-            let kafka_topic_partition_list =
-                task_wait.wait_input(Self::wait_for_assignment(&consumer)).await?;
-            let state_read_at = StdInstant::now();
-            let (assignment, assignment_wait) = assignment_phases(
-                subscribed_at,
-                first_assigned_at.get().copied(),
-                state_read_at,
-            );
-            metrics_recorder.record_node_startup_phase(
-                startup::KAFKA_ASSIGNMENT,
-                assignment,
-                &metric_metadata_id,
-            );
-            metrics_recorder.record_node_startup_phase(
-                startup::KAFKA_ASSIGNMENT_WAIT,
-                assignment_wait,
-                &metric_metadata_id,
-            );
-            let assignment_at_startup = kafka_topic_partition_list.clone();
-            let kafka_topic_partition_list_to_seek = Self::find_offsets_in_state_backend(
-                state_backend.clone(),
-                reference_name.clone(),
-                kafka_topic_partition_list,
-            ).await;
-            metrics_recorder.record_node_startup_phase(
-                startup::KAFKA_STATE_READ,
-                state_read_at.elapsed(),
-                &metric_metadata_id,
-            );
+                // We have to call "poll" on a consumer to get the assignment
+                // Unfortunately, the high-level StreamConsumer doesn't expose this method
+                // So, instead, we trigger it indirectly by calling "next" on the stream
+                // We'll seek to the correct position afterward based on state backend or config
+                if let Err(e) = task_wait
+                    .wait_input(Self::wait_for_initial_assignment_or_message(&consumer, &topic))
+                    .await
+                {
+                    if Self::shutdown_requested_during_startup(&shutdown_rx) {
+                        Self::stop_before_first_record(consumer, &reference_name, checkpoint_subscriber_id);
+                        return Ok(());
+                    }
+                    return Err(e.into());
+                }
 
-            let seek_at = StdInstant::now();
-            let partitions_to_seek = startup_seek_list(
-                &assignment_at_startup,
-                &kafka_topic_partition_list_to_seek,
-                start_at.as_deref(),
-            )
-            .streamling_with_context(|| format!("failed to build the startup seek list (topic: {})", topic))?;
-            for topic_partition in partitions_to_seek.elements() {
-                debug!(
-                    "Seeking to topic: {}, partition: {}, offset: {:?}",
-                    topic_partition.topic(),
-                    topic_partition.partition(),
-                    topic_partition.offset()
+                // A blocking call to wait for the assignment to finish
+                let kafka_topic_partition_list =
+                    task_wait.wait_input(Self::wait_for_assignment(&consumer)).await?;
+                let state_read_at = StdInstant::now();
+                let (assignment, assignment_wait) = assignment_phases(
+                    subscribed_at,
+                    first_assigned_at.get().copied(),
+                    state_read_at,
+                );
+                metrics_recorder.record_node_startup_phase(
+                    startup::KAFKA_ASSIGNMENT,
+                    assignment,
+                    &metric_metadata_id,
+                );
+                metrics_recorder.record_node_startup_phase(
+                    startup::KAFKA_ASSIGNMENT_WAIT,
+                    assignment_wait,
+                    &metric_metadata_id,
+                );
+                let assignment_at_startup = kafka_topic_partition_list.clone();
+                let kafka_topic_partition_list_to_seek = Self::find_offsets_in_state_backend(
+                    state_backend.clone(),
+                    reference_name.clone(),
+                    kafka_topic_partition_list,
+                ).await;
+                metrics_recorder.record_node_startup_phase(
+                    startup::KAFKA_STATE_READ,
+                    state_read_at.elapsed(),
+                    &metric_metadata_id,
+                );
+
+                let seek_at = StdInstant::now();
+                let partitions_to_seek = startup_seek_list(
+                    &assignment_at_startup,
+                    &kafka_topic_partition_list_to_seek,
+                    start_at.as_deref(),
+                )
+                .streamling_with_context(|| format!("failed to build the startup seek list (topic: {})", topic))?;
+                for topic_partition in partitions_to_seek.elements() {
+                    debug!(
+                        "Seeking to topic: {}, partition: {}, offset: {:?}",
+                        topic_partition.topic(),
+                        topic_partition.partition(),
+                        topic_partition.offset()
+                    );
+                }
+                // One info! summary so the multi-partition case doesn't dump N
+                // info! lines on startup.
+                info!(
+                    "Seeking {} partitions of topic '{}' from persisted state, {} to start_at {:?}",
+                    kafka_topic_partition_list_to_seek.count(),
+                    topic,
+                    partitions_to_seek.count() - kafka_topic_partition_list_to_seek.count(),
+                    start_at
+                );
+                if kafka_topic_partition_list_to_seek.count() > 0 {
+                    // if the seek succeeds, the offsets from the state were committed
+                    committed_offsets = Some(kafka_topic_partition_list_to_seek);
+                }
+
+                let shutdown = streamling_core::shutdown::subscribe();
+                if let Err(e) = task_wait
+                    .wait_input(Self::seek_partitions_once_started(&consumer, partitions_to_seek, &topic, shutdown))
+                    .await
+                {
+                    if Self::shutdown_requested_during_startup(&shutdown_rx) {
+                        Self::stop_before_first_record(consumer, &reference_name, checkpoint_subscriber_id);
+                        return Ok(());
+                    }
+                    error!("{}", e);
+                    return Err(e.into());
+                }
+                metrics_recorder.record_node_startup_phase(
+                    startup::KAFKA_SEEK,
+                    seek_at.elapsed(),
+                    &metric_metadata_id,
                 );
             }
-            // One info! summary so the multi-partition case doesn't dump N
-            // info! lines on startup.
-            info!(
-                "Seeking {} partitions of topic '{}' from persisted state, {} to start_at {:?}",
-                kafka_topic_partition_list_to_seek.count(),
-                topic,
-                partitions_to_seek.count() - kafka_topic_partition_list_to_seek.count(),
-                start_at
-            );
-            if kafka_topic_partition_list_to_seek.count() > 0 {
-                // if the seek succeeds, the offsets from the state were committed
-                committed_offsets = Some(kafka_topic_partition_list_to_seek);
-            }
-
-            let shutdown = streamling_core::shutdown::subscribe();
-            if let Err(e) = task_wait
-                .wait_input(Self::seek_partitions_once_started(&consumer, partitions_to_seek, &topic, shutdown))
-                .await
-            {
-                if Self::shutdown_requested_during_startup(&shutdown_rx) {
-                    Self::stop_before_first_record(consumer, &reference_name, checkpoint_subscriber_id);
-                    return Ok(());
-                }
-                error!("{}", e);
-                return Err(e.into());
-            }
-            metrics_recorder.record_node_startup_phase(
-                startup::KAFKA_SEEK,
-                seek_at.elapsed(),
-                &metric_metadata_id,
-            );
 
             // now, enter the main loop and start processing messages
             let metrics_recorder = get_metrics_recorder().clone();
@@ -2193,17 +2471,14 @@ impl ExecutionPlan for KafkaSourceExec {
             // below is skipped when the receiver is already gone, since no
             // sink could ever ack it and the wait would just burn budget.
             let mut graceful_exit = false;
+            let mut partitions_checked_at = Instant::now();
 
             'outer: loop {
                 // A shutdown requested before this iteration started (e.g.
                 // before the first poll, or while sending the previous batch)
                 // would not wake `changed()` below — the subscription has
-                // already observed the value. Check it explicitly. No DATA is
-                // buffered at the top of an iteration, but
-                // `checkpoint_messages_buffer` may hold Markers/Finalizers
-                // that arrived after the last batch was built (they ride the
-                // NEXT batch, which never comes) — the post-loop flush below
-                // delivers them on a synthetic batch.
+                // already observed the value. Check it explicitly. Nothing is
+                // buffered at the top of an iteration.
                 if drain_and_stop || *global_shutdown_rx.borrow() {
                     info!("Kafka source '{}': shutdown requested; stopping", reference_name);
                     graceful_exit = true;
@@ -2212,6 +2487,15 @@ impl ExecutionPlan for KafkaSourceExec {
 
                 watchdog.refresh_lag();
                 watchdog.check_and_alert(&topic);
+
+                if let Some(share) = &mut share
+                    && partitions_checked_at.elapsed() >= NEW_PARTITIONS_INTERVAL
+                {
+                    partitions_checked_at = Instant::now();
+                    if Self::assign_new_partitions(&consumer, &topic, partition, parallelism, share)? {
+                        assignments.set(partition, list_partitions(share));
+                    }
+                }
 
                 let outer_loop_start_at = Instant::now();
                 let deadline = Instant::now() + batch_interval;
@@ -2298,17 +2582,7 @@ impl ExecutionPlan for KafkaSourceExec {
                     meta.clear();
                 }
 
-                // Enrich schema metadata with checkpoint messages
-                let mut batch_metadata = HashMap::new();
-                enrich_batch_metadata_with_checkpoints(&mut batch_metadata, &checkpoint_messages_buffer);
-                let enriched_schema = Arc::new(Schema::new_with_metadata(
-                    full_schema.fields.clone(),
-                    batch_metadata,
-                ));
-
-                let record_batch = RecordBatch::try_new(enriched_schema, record_columns)?;
-                // Clear checkpoint messages buffer after enriching the batch
-                checkpoint_messages_buffer.clear();
+                let record_batch = RecordBatch::try_new(full_schema.clone(), record_columns)?;
 
                 // XXX: looks like we get lots of empty record batches
                 if record_batch.num_rows() != 0 {
@@ -2338,7 +2612,7 @@ impl ExecutionPlan for KafkaSourceExec {
                             debug!("Received epoch marker: {:?}", epoch);
                             checkpoint_messages_buffer.push(CheckpointMessage::Marker { epoch: epoch.clone(), created_at_ms });
 
-                            match consumer.position() {
+                            match Self::position(&consumer, share.as_ref()) {
                                 Ok(position) => {
                                     debug!("Current position: {:?}", position);
                                     consumer_offsets.insert(epoch.clone(), position);
@@ -2369,6 +2643,7 @@ impl ExecutionPlan for KafkaSourceExec {
                                 &mut committed_offsets,
                                 &epoch,
                                 Duration::from_secs(60),
+                                tables.is_some(),
                             ).await?;
                         }
                         // SourceComplete no longer arrives on the coordinator
@@ -2382,9 +2657,14 @@ impl ExecutionPlan for KafkaSourceExec {
                     }
                 }
 
-                match task_wait.send(tx.send(Ok(record_batch))).await {
-                    Ok(_) => {}
-                    Err(e) => {
+                // The markers go between this batch, which the positions
+                // recorded for them cover, and the rows read after it.
+                let markers = crate::table_providers::clickhouse::build_checkpoint_flush_batch(
+                    &mut checkpoint_messages_buffer,
+                    full_schema.clone(),
+                );
+                for batch in std::iter::once(record_batch).chain(markers) {
+                    if let Err(e) = task_wait.send(tx.send(Ok(batch))).await {
                         // this could simply mean shutdown
                         warn!("Error sending record batch: {:?}", e);
                         break 'outer;
@@ -2406,7 +2686,7 @@ impl ExecutionPlan for KafkaSourceExec {
             let terminal_epoch = match (&checkpoint_control, graceful_exit) {
                 (Some(control), true) => {
                     let terminal = control.begin_terminal_checkpoint();
-                    match consumer.position() {
+                    match Self::position(&consumer, share.as_ref()) {
                         Ok(position) => {
                             consumer_offsets.insert(terminal.clone(), position);
                         }
@@ -2429,15 +2709,7 @@ impl ExecutionPlan for KafkaSourceExec {
                 _ => None,
             };
 
-            // Flush any checkpoint messages buffered to ride the next batch —
-            // no exit path from the loop above produces one. Without this, a
-            // Marker/Finalizer that arrived after the last batch was built is
-            // silently dropped: the sinks never see it, the epoch cannot
-            // collect this branch's acks, and its offsets are never committed
-            // before teardown (replayed on restart, but the clean drain is
-            // lost). Mirrors the end-of-stream flush in the ClickHouse and
-            // hybrid sources. The terminal Marker minted above (if any) rides
-            // this same batch, after all real data.
+            // The terminal Marker minted above (if any) follows all real data.
             {
                 let flush_batch = crate::table_providers::clickhouse::build_checkpoint_flush_batch(
                     &mut checkpoint_messages_buffer,
@@ -2453,6 +2725,7 @@ impl ExecutionPlan for KafkaSourceExec {
                 }
             }
 
+            let mut last_committed = None;
             // Wait (bounded, always under the watchdog budget) for the sinks
             // to ack the terminal epoch, then commit the drained tail's
             // offsets — closing the streaming-restart duplicate window. On
@@ -2468,13 +2741,8 @@ impl ExecutionPlan for KafkaSourceExec {
                 // persistence that follows.
                 let wait_started = std::time::Instant::now();
                 // A wait on the sinks is neither input, work, nor a send.
-                if tokio::time::timeout(
-                    finalize_timeout,
-                    task_wait.untimed(control.await_terminal_finalized()),
-                )
-                .await
-                .is_ok()
-                {
+                let last = task_wait.untimed(control.final_epoch_on_completion()).await;
+                if last.as_ref() == Some(&terminal) {
                     let waited = wait_started.elapsed();
                     let commit_started = std::time::Instant::now();
                     // The commit spends what the finalize wait did not use of
@@ -2494,6 +2762,7 @@ impl ExecutionPlan for KafkaSourceExec {
                         &mut committed_offsets,
                         &terminal,
                         commit_timeout,
+                        tables.is_some(),
                     )
                     .await
                     {
@@ -2529,7 +2798,29 @@ impl ExecutionPlan for KafkaSourceExec {
                         "Kafka source '{}': terminal epoch {} did not finalize within {:?}; offsets stay uncommitted (tail replays on restart)",
                         reference_name, terminal.0, finalize_timeout
                     );
+                    last_committed = last;
                 }
+            } else if graceful_exit && let Some(tables) = &tables {
+                last_committed = tables.close().await.ok().map(CheckpointEpoch);
+            }
+            // Its finalizer may not have come yet.
+            if let Some(epoch) = last_committed
+                && let Err(e) = Self::commit_offsets_for_finalized_epoch(
+                    &consumer,
+                    &state_backend,
+                    &reference_name,
+                    &mut consumer_offsets,
+                    &mut committed_offsets,
+                    &epoch,
+                    streamling_core::shutdown::terminal_checkpoint_finalize_timeout(),
+                    true,
+                )
+                .await
+            {
+                error!(
+                    "Kafka source '{}': failed to save the offsets of epoch {}, which the tables hold: {}",
+                    reference_name, epoch.0, e
+                );
             }
 
             info!("Shutting down Kafka consumer: unsubscribing and unassigning");
@@ -2574,6 +2865,7 @@ pub struct KafkaSourceTableProvider {
     shutdown_rx: watch::Receiver<bool>,
     extracted_primary_key: Option<String>,
     checkpoint_control: Option<CheckpointControl>,
+    tables: Option<Arc<TableCheckpoints>>,
     scope: Arc<streamling_core::shutdown::ComponentScope>,
     parallelism: usize,
 }
@@ -2745,6 +3037,7 @@ impl KafkaSourceTableProvider {
             shutdown_rx,
             extracted_primary_key,
             checkpoint_control: None,
+            tables: None,
             scope: streamling_core::shutdown::ComponentScope::detached("kafka-source"),
             parallelism: Self::effective_parallelism(
                 &config_for_metadata,
@@ -2762,6 +3055,13 @@ impl KafkaSourceTableProvider {
     /// which manages its own terminal epoch.
     pub fn with_checkpoint_control(mut self, control: CheckpointControl) -> Self {
         self.checkpoint_control = Some(control);
+        self
+    }
+
+    /// The checkpoints of the pipeline's table backend, if it has one: the
+    /// offsets saved for an epoch then cover exactly the rows of its tables.
+    pub fn with_tables(mut self, tables: Option<Arc<TableCheckpoints>>) -> Self {
+        self.tables = tables;
         self
     }
 
@@ -2940,6 +3240,7 @@ impl KafkaSourceTableProvider {
             self.shutdown_rx.clone(),
             self.metric_metadata_id.clone(),
             self.checkpoint_control.clone(),
+            self.tables.clone(),
             self.scope.clone(),
             self.parallelism,
         ));
@@ -3970,6 +4271,93 @@ mod tests {
             list.add_partition("t", *p);
         }
         list
+    }
+
+    #[test]
+    fn a_partition_without_rows_keeps_its_start_offset() {
+        let mut position = assignment(&[0, 1]);
+        position
+            .set_partition_offset("t", 0, Offset::Offset(12))
+            .unwrap();
+        let mut start = assignment(&[0, 1]);
+        start.set_all_offsets(Offset::Offset(10)).unwrap();
+        assert_eq!(
+            offsets(&position_or_start(position, &start).unwrap()),
+            [(0, Offset::Offset(12)), (1, Offset::Offset(10))]
+        );
+    }
+
+    /// No consumer group: a consumer that a table holds at a marker doesn't
+    /// poll, and a rebalance would wait for it. Each instance must get its
+    /// partitions although no other one polls.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_instances_of_a_source_with_tables_share_the_partitions_without_a_group() {
+        use rdkafka::producer::{FutureProducer, FutureRecord};
+        use streamling_state::StateOperatorBackendFactory;
+        use streamling_state::in_memory::InMemoryStateOperatorBackendFactory;
+
+        let topic = "shared-topic";
+        let cluster = rdkafka::mocking::MockCluster::new(1).expect("mock cluster");
+        cluster.create_topic(topic, 5, 1).expect("mock topic");
+        let mut config = test_kafka_config();
+        config.brokers = cluster.bootstrap_servers();
+        let producer: FutureProducer = KafkaCommon::build_client(&config).create().unwrap();
+        let produce = async |partition: i32| {
+            let record = FutureRecord::<str, str>::to(topic)
+                .partition(partition)
+                .payload("row");
+            producer
+                .send(record, StdDuration::from_secs(10))
+                .await
+                .expect("produce")
+        };
+        for partition in 0..5 {
+            produce(partition).await;
+        }
+
+        let state = InMemoryStateOperatorBackendFactory::new()
+            .unwrap()
+            .create::<TopicPartitionOffset>("shared-topic");
+        let saved = TopicPartitionOffset {
+            offset: 7,
+            updated_at: 0,
+        };
+        let key = partition_state_key("source", topic, 3);
+        state.put(StateKey::from(key), saved).await.unwrap();
+        let (_shutdown, stopping) = tokio::sync::watch::channel(false);
+        let assign = async |instance| {
+            let consumer: StreamConsumer = KafkaCommon::build_client(&config)
+                .set("group.id", "shared-topic")
+                .create()
+                .expect("consumer");
+            let (start, saved) = KafkaSourceExec::assign_share(
+                &consumer,
+                state.clone(),
+                "source",
+                topic,
+                Some("latest"),
+                instance,
+                2,
+                stopping.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(consumer.assignment().unwrap().count(), start.count());
+            (offsets(&start), offsets(&saved))
+        };
+        let at = |offsets: &[(i32, i64)]| -> Vec<(i32, Offset)> {
+            offsets
+                .iter()
+                .map(|(partition, offset)| (*partition, Offset::Offset(*offset)))
+                .collect()
+        };
+        let even = (at(&[(0, 1), (2, 1), (4, 1)]), at(&[]));
+        assert_eq!(assign(0).await, even);
+        assert_eq!(assign(1).await, (at(&[(1, 1), (3, 7)]), at(&[(3, 7)])));
+
+        // A restart before the first checkpoint means the same "latest".
+        produce(0).await;
+        assert_eq!(assign(0).await, even);
     }
 
     #[test]
