@@ -311,6 +311,12 @@ everything related to partition assignment, rebalancing, etc. As a result, it do
 one partition from the DataFusion perspective). So, in order to scale, increase the number of pods in the Kubernetes
 deployment (which will coordinate using the same consumer group name).
 
+In a pipeline with [tables](#tables) on a plugin backend, the source assigns its partitions itself, a fixed share to
+each of its `parallelism` instances: a table holds the instance whose checkpoint marker arrives first until the others
+sent theirs, and a consumer group can't rebalance while one of its members is held. So a second pod reads all
+partitions too, instead of sharing them. Offsets are still committed to the group, and new partitions are found every 5
+minutes.
+
 **Reliability**:
 
 - Integrates with Streamling's checkpointing system (see `Checkpointing` section below).
@@ -451,6 +457,10 @@ sources:
 ```
 
 `parallelism` reads newly discovered files across that many output partitions (default 1), which transforms and sinks inherit. The partitions share one queue of discovered files and one listing per `poll_interval`; rows from different files interleave across partitions.
+
+**Sources of tables.** A [`table`](#tables) keeps the version of a key that arrives last. So a source whose rows reach one reads one file at a time, in path order in bounded mode and in `(last_modified, path)` order in continuous mode, and `parallelism` defaults to 1 in both. A higher `parallelism` logs a warning: its partitions read files at the same time, so an older file can overwrite the rows of a newer one, unless each key stays in one file.
+
+With tables on a plugin backend, a checkpoint can fall within a file. It then saves how many of the file's rows the tables hold, and a restart continues after them. If the file changed in the meantime, the restart reads it again from its start and logs a warning, so don't rewrite files in place.
 
 **Discovery semantics & caveats (continuous mode).** Discovery is **polling-based** and tracked with a **scalar `last_modified` watermark** plus a small set of paths already ingested at that exact timestamp. Understand these limits before relying on it:
 
@@ -1307,15 +1317,19 @@ A pipeline can mix `in_memory` tables with tables on one plugin backend. Two dif
 
 A durable backend commits its tables together with the pipeline's checkpoints:
 
-1. A table waits until a checkpoint's marker has arrived on every live partition of its input, then has the backend prepare its changes.
+1. A source sends a checkpoint's marker right after the rows that the position it will save covers. A table waits until the marker has arrived on every live partition of its input, then has the backend prepare its changes, which are exactly those of these rows.
 2. Once every table and sink has acknowledged the checkpoint, the backend commits the changes of all its tables at once.
 3. Only then is the checkpoint finalized, which is when sources save their positions.
 
 A checkpoint that every table prepared doesn't time out, however long a sink takes to acknowledge it, and the next one starts only after it commits. `checkpoint_timeout_sec` applies while a table still waits for the marker.
 
-So a source is never ahead of the tables. After a restart the tables hold their last committed rows, and the sources replay from that checkpoint or an earlier one. A failed commit stops the pipeline without finalizing the checkpoint. A backend can ask for a checkpoint before the next interval, for example to free memory. When every input finishes without a final marker, one last checkpoint commits the remaining rows.
+So a source is never ahead of the tables. After a restart the tables hold their last committed rows, and the sources replay from that checkpoint or an earlier one. A failed commit stops the pipeline without finalizing the checkpoint. A backend can ask for a checkpoint before the next interval, for example to free memory.
 
-Recovery is at least once: a crash between the commit and a source saving its position replays input onto tables that already hold it. The result converges when every key's changes replay in the same order. Lookups during the replay can return values they did not return the first time, and external side effects can repeat.
+When every input ends, one last checkpoint commits the remaining rows. A shutdown doesn't end the inputs: the tables stay at the last committed checkpoint, the process exits cleanly, and a restart replays the rows after it. They would otherwise hold rows that no saved position covers.
+
+So a restart after a shutdown, or after a crash before the commit, continues from tables and positions that agree. Recovery is still at least once: a crash between the commit and a source saving its position replays that checkpoint's input onto tables that already hold it. The tables converge when every key's changes replay in the same order. Lookups during the replay can return values they did not return the first time, and external side effects can repeat.
+
+At startup, a warning says if the tables are empty but a source that feeds them has a saved position, or the reverse: one of the two stores was lost or replaced. The pipeline runs, since a crash right after the first commit looks the same, but its tables miss the rows that the source skips. Use a new application ID to start over. The positions of plugin sources are not checked.
 
 To keep that true, a pipeline with a table on a durable backend is checked at startup:
 
@@ -1326,7 +1340,7 @@ To keep that true, a pipeline with a table on a durable backend is checked at st
 
 `in_memory` tables take no part in this, and pipelines without a durable backend have none of these restrictions.
 
-A source must send markers on every live partition, idle ones included, and must save its position only on finalization. Where its position is stored is configured separately (see `state`), and must survive a restart too.
+A source must send markers on every live partition, idle ones included, and must save its position only on finalization. A plugin source must save the position it had when `process_checkpoint_marker` was called for that checkpoint, which covers the batches that `generate_batch` returned until then and no others. One built with `streamling-plugin` 0.2.5 or older has to be rebuilt: its marker lets the next batch into the checkpoint. Where its position is stored is configured separately (see `state`), and must survive a restart too.
 
 ### Aggregates
 

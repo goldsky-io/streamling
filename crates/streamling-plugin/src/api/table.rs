@@ -135,6 +135,9 @@ pub trait TableBackendPlugin: Send + Sync + 'static {
     /// is. `live` names the tables still receiving input, each prepared for
     /// `epoch`. The others ended, and their last rows belong to this epoch.
     ///
+    /// A pipeline that stops before its inputs end doesn't commit the rows after
+    /// the last epoch. They replay, so the store must drop what it staged of them.
+    ///
     /// Returns false, having committed nothing, when a later epoch was already
     /// prepared, which then covers this one. Not retried.
     async fn commit(&self, epoch: u64, live: &[String]) -> Result<bool>;
