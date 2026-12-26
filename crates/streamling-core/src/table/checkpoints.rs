@@ -6,17 +6,22 @@ use super::plugin::PluginTables;
 use crate::checkpoints::channels::{SubscriberId, next_subscriber_id, subscribed_since};
 use crate::checkpoints::checkpoint_management::CHECKPOINT_COORDINATOR_CHANNEL;
 use crate::error::Result;
+use crate::side_output::SourceSideOutput;
 use crate::streamling_err;
+use async_trait::async_trait;
+use datafusion::arrow::array::RecordBatch;
+use datafusion::error::Result as DataFusionResult;
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use streamling_plugin::api::table::TableBackend;
 use tokio::sync::watch;
+use tracing::info;
 
 pub struct TableCheckpoints {
     backend: PluginTables,
@@ -27,6 +32,9 @@ pub struct TableCheckpoints {
     late_subscribers: AtomicU64,
     /// The last committed epoch, or why checkpoints failed.
     state: watch::Sender<std::result::Result<u64, String>>,
+    /// Held during a commit.
+    committing: tokio::sync::Mutex<()>,
+    closed: AtomicBool,
 }
 
 struct Stage {
@@ -46,6 +54,8 @@ impl TableCheckpoints {
             tables: Mutex::default(),
             late_subscribers: AtomicU64::new(SubscriberId::MAX),
             state: watch::channel(Ok(epoch)).0,
+            committing: tokio::sync::Mutex::default(),
+            closed: AtomicBool::new(false),
         }))
     }
 
@@ -131,10 +141,14 @@ impl TableCheckpoints {
     }
 
     /// Commits `epoch`, which every sink of `live` acknowledged. Returns false
-    /// if a later epoch covers it.
+    /// if a later epoch covers it, or the tables closed.
     pub(crate) async fn commit(&self, epoch: u64, live: &HashSet<String>) -> Result<bool> {
+        let _committing = self.committing.lock().await;
         if epoch <= self.epoch()? {
             return Ok(true);
+        }
+        if self.is_closed() {
+            return Ok(false);
         }
         let live = {
             let tables = self.tables.lock();
@@ -152,6 +166,22 @@ impl TableCheckpoints {
             });
         }
         Ok(committed)
+    }
+
+    /// Lets no further epoch commit, and returns the last that did. A source
+    /// that stops on shutdown calls this before it ends its stream, then saves
+    /// its position at the returned epoch: the epoch's finalizer may come too
+    /// late, and rows committed later would replay into tables that hold them.
+    pub async fn close(&self) -> Result<u64> {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            info!("The tables take no further checkpoints: a source stopped");
+        }
+        let _committing = self.committing.lock().await;
+        self.epoch()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     pub(crate) fn checkpoint_wanted(&self) -> BoxFuture<'static, Result<()>> {
@@ -184,11 +214,43 @@ impl TableCheckpoints {
     }
 }
 
+/// Closes the tables when a source's stream ends on shutdown, before any
+/// consumer sees the end, for a source that doesn't do so itself.
+#[derive(Debug)]
+pub struct CloseOnShutdown {
+    tables: Arc<TableCheckpoints>,
+    shutdown: watch::Receiver<bool>,
+}
+
+impl CloseOnShutdown {
+    pub fn new(tables: Arc<TableCheckpoints>) -> Self {
+        Self {
+            tables,
+            shutdown: crate::shutdown::subscribe(),
+        }
+    }
+}
+
+#[async_trait]
+impl SourceSideOutput for CloseOnShutdown {
+    async fn process(&self, _batch: &RecordBatch) -> DataFusionResult<HashMap<String, String>> {
+        Ok(HashMap::new())
+    }
+
+    async fn finish_partition(&self, _partition: usize, _width: usize) -> DataFusionResult<()> {
+        if *self.shutdown.borrow() {
+            self.tables.close().await?;
+        }
+        Ok(())
+    }
+}
+
 impl fmt::Debug for TableCheckpoints {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("TableCheckpoints")
             .field("backend", &self.backend.name())
             .field("state", &*self.state.borrow())
+            .field("closed", &self.is_closed())
             .finish()
     }
 }

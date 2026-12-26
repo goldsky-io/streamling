@@ -38,7 +38,7 @@ use streamling_core::operators::external_handlers::{
 use streamling_core::operators::wasm_runner::WasmRunnerNode;
 use streamling_core::session::{SessionManager, SubqueryHandling};
 use streamling_core::table::aggregate as table_aggregate;
-use streamling_core::table::checkpoints::TableCheckpoints;
+use streamling_core::table::checkpoints::{CloseOnShutdown, TableCheckpoints};
 use streamling_core::table::plugin::create_plugin_tables;
 use streamling_core::table::side_output::TableSideOutput;
 use streamling_core::table::{
@@ -1889,7 +1889,8 @@ impl Streamling {
                             format!("plugin-forwarders:{reference_name}"),
                             streamling_core::shutdown::DrainStage::PostPlugin,
                         ),
-                    );
+                    )
+                    .with_tables(checkpoint_control.tables().cloned());
                     // Same terminal checkpointing as the Kafka source: under
                     // the drain policy a SIGTERM checkpoints the shutdown point.
                     let plugin_source_provider = Arc::new(if drain_on_shutdown {
@@ -1968,6 +1969,14 @@ impl Streamling {
             for (hybrid, outer_wrapping) in &hybrid_providers {
                 for side_output in outer_wrapping.get_side_outputs() {
                     hybrid.add_side_output_to_inner_sources(side_output);
+                }
+            }
+
+            // Not for a hybrid source's phases, which end before it does, and
+            // ahead of the tables' own side outputs, which end the tables.
+            if let Some(tables) = checkpoint_control.tables() {
+                for source in operators.values() {
+                    source.add_side_output(Arc::new(CloseOnShutdown::new(Arc::clone(tables))));
                 }
             }
         }
@@ -4080,8 +4089,12 @@ impl Streamling {
 
         app_result?;
         if let Some(tables) = checkpoint_control.tables() {
-            tables.epoch()?;
-            if !checkpoint_control.is_terminal_finalized() {
+            let epoch = tables.epoch()?;
+            if checkpoint_control.is_terminal_finalized() {
+                info!("The tables hold every row, at checkpoint {epoch}");
+            } else if tables.is_closed() {
+                info!("The tables stay at checkpoint {epoch}; a restart replays the rows after it");
+            } else {
                 return Err(streamling_err!(
                     "table checkpoint did not finalize before shutdown"
                 ));

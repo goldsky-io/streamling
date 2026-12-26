@@ -29,6 +29,7 @@ use tokio::sync::watch;
 use crate::checkpoints::channels::{send, subscribe_with_id, unsubscribe};
 use crate::operators::wrapping::WrappingDataSink;
 use crate::plugin::telemetry::process_plugin_metrics;
+use crate::table::checkpoints::TableCheckpoints;
 use crate::telemetry::provider::get_reference_name_from_metric_key;
 use crate::telemetry::recorder::get_metrics_recorder;
 use crate::topology::Telemetry;
@@ -95,6 +96,10 @@ struct PluginSourceExec {
     /// Present under the drain policy: on shutdown each partition runs the
     /// terminal checkpoint through its plugin before ending its stream.
     checkpoint_control: Option<CheckpointControl>,
+    /// The checkpoints of the pipeline's table backend: on shutdown without a
+    /// terminal checkpoint, the plugin still persists its position at the last
+    /// one the tables committed.
+    tables: Option<Arc<TableCheckpoints>>,
     /// The process-wide shutdown signal; a field so tests can flip their own.
     shutdown: watch::Receiver<bool>,
     /// Bound on the whole terminal exchange (marker round trip, sink acks,
@@ -111,6 +116,7 @@ impl PluginSourceExec {
         metric_metadata_id: String,
         scope: Arc<crate::shutdown::ComponentScope>,
         checkpoint_control: Option<CheckpointControl>,
+        tables: Option<Arc<TableCheckpoints>>,
     ) -> Self {
         let cached_properties = Self::compute_properties(schema.clone(), instances.len());
         Self {
@@ -122,6 +128,7 @@ impl PluginSourceExec {
             metric_metadata_id,
             scope,
             checkpoint_control,
+            tables,
             shutdown: crate::shutdown::subscribe(),
             terminal_timeout: crate::shutdown::terminal_checkpoint_finalize_timeout(),
         }
@@ -154,6 +161,9 @@ struct TerminalCheckpoint {
     /// plugin emits after it belongs to no epoch that will finalize, so it is
     /// dropped and replays on restart.
     marker_sent: bool,
+    /// The epoch is instead the last one the tables committed, and only the
+    /// plugin's Finalizer of it is awaited.
+    committed: bool,
     dropped_batches: u64,
 }
 
@@ -230,6 +240,7 @@ impl ExecutionPlan for PluginSourceExec {
         let projection = self.projection.clone();
         let schema_for_flush = self.schema.clone();
         let checkpoint_control = self.checkpoint_control.clone();
+        let tables = self.tables.clone();
         let shutdown_rx = self.shutdown.clone();
         let terminal_timeout = self.terminal_timeout;
 
@@ -271,11 +282,59 @@ impl ExecutionPlan for PluginSourceExec {
             // forwarded before the stream ends.
             let mut drain_remaining: Option<usize> = None;
             let mut terminal: Option<TerminalCheckpoint> = None;
+            // The last epochs the plugin echoed the marker of, was sent the
+            // finalizer of, and echoed that finalizer of.
+            let mut last_marker = 0;
+            let mut last_finalizer = 0;
+            let mut last_persisted = 0;
 
             'outer: loop {
                 loop {
                     let dispatcher_exited = instance_exit.has_exited();
-                    if drain_remaining.is_none() && terminal.is_none() && *shutdown_rx.borrow() {
+                    let stopping =
+                        drain_remaining.is_none() && terminal.is_none() && *shutdown_rx.borrow();
+                    // With tables, a stream without a terminal checkpoint stops
+                    // at the last one the tables committed: they would hold rows
+                    // past the plugin's position after a later one.
+                    if let Some(tables) = &tables
+                        && match &terminal {
+                            None => stopping && (checkpoint_control.is_none() || tables.is_closed()),
+                            Some(t) => {
+                                !t.committed
+                                    && (tables.is_closed()
+                                        || tokio::time::Instant::now() >= t.deadline)
+                            }
+                        }
+                    {
+                        let last = tables.close().await?;
+                        // Without a marker, the epoch is one of an earlier run.
+                        if last_marker < last || last_persisted >= last {
+                            break 'outer;
+                        }
+                        if last_finalizer < last {
+                            last_finalizer = last;
+                            crate::plugin::send_to_plugin(
+                                &plugin_input_sender,
+                                NonExhaustive::new(PluginMsg::CheckpointFinalizer {
+                                    epoch: PluginCheckpointEpoch(last),
+                                }),
+                                &plugin_label,
+                                &instance_exit,
+                            )
+                            .await?;
+                        }
+                        info!(
+                            "PluginSourceExec: shutdown requested; ending stream once plugin {} persisted its position at epoch {}",
+                            plugin_label, last
+                        );
+                        terminal = Some(TerminalCheckpoint {
+                            epoch: last,
+                            deadline: tokio::time::Instant::now() + terminal_timeout,
+                            marker_sent: true,
+                            committed: true,
+                            dropped_batches: 0,
+                        });
+                    } else if stopping {
                         if let Some(control) = &checkpoint_control {
                             let epoch = control.begin_terminal_checkpoint();
                             info!(
@@ -296,6 +355,7 @@ impl ExecutionPlan for PluginSourceExec {
                                 epoch: epoch.0,
                                 deadline: tokio::time::Instant::now() + terminal_timeout,
                                 marker_sent: false,
+                                committed: false,
                                 dropped_batches: 0,
                             });
                         } else {
@@ -408,6 +468,7 @@ impl ExecutionPlan for PluginSourceExec {
                                         "Buffering checkpoint marker with epoch {} from plugin",
                                         epoch.0,
                                     );
+                                    last_marker = epoch.0;
                                     // Use stored created_at_ms or current time if not found
                                     // Remove entry to prevent unbounded HashMap growth
                                     let created_at_ms =
@@ -439,6 +500,7 @@ impl ExecutionPlan for PluginSourceExec {
                                         "Buffering checkpoint finalizer with epoch {} from plugin",
                                         epoch.0
                                     );
+                                    last_persisted = epoch.0;
                                     checkpoint_buffer.push(CheckpointMessage::Finalizer(
                                         CheckpointEpoch(epoch.0),
                                     ));
@@ -577,6 +639,10 @@ impl ExecutionPlan for PluginSourceExec {
                                 "Propagating checkpoint Finalizer with epoch {} to plugin",
                                 epoch.0
                             );
+                            if epoch.0 <= last_finalizer {
+                                continue;
+                            }
+                            last_finalizer = epoch.0;
                             crate::plugin::send_to_plugin(
                                 &plugin_input_sender,
                                 NonExhaustive::new(PluginMsg::CheckpointFinalizer {
@@ -652,6 +718,8 @@ pub struct PluginSourceProvider {
     scope: Arc<crate::shutdown::ComponentScope>,
     /// See [`PluginSourceExec::checkpoint_control`].
     checkpoint_control: Option<CheckpointControl>,
+    /// See [`PluginSourceExec::tables`].
+    tables: Option<Arc<TableCheckpoints>>,
 }
 
 impl PluginSourceProvider {
@@ -669,7 +737,14 @@ impl PluginSourceProvider {
             metric_metadata_id,
             scope,
             checkpoint_control: None,
+            tables: None,
         }
+    }
+
+    /// Keep the plugin's position at the pipeline's last table checkpoint.
+    pub fn with_tables(mut self, tables: Option<Arc<TableCheckpoints>>) -> Self {
+        self.tables = tables;
+        self
     }
 
     /// Run a terminal checkpoint through the plugin on shutdown, so a restart
@@ -701,6 +776,7 @@ impl PluginSourceProvider {
             self.metric_metadata_id.clone(),
             self.scope.clone(),
             self.checkpoint_control.clone(),
+            self.tables.clone(),
         )))
     }
 }
@@ -1197,7 +1273,7 @@ mod tests {
     use crate::plugin::partitioned::{PartitionedPlugin, PluginInstances, PluginKind};
     use crate::plugin::test_plugins::{
         self, ACK_DELAY_MS, FAIL_BATCHES_AT, FAIL_MARKERS, ID_STRIDE, NODE, PREFERRED, ROWS, SINK,
-        SLOW_ACK_AT, SOURCE, batch, ids, marker, shut_down, source_schema,
+        SLOW_ACK_AT, SOURCE, batch, ids, marker, plugin_tables, shut_down, source_schema,
     };
     use abi_stable::external_types::crossbeam_channel as ffi_channel;
     use arrow_schema::{DataType, Field, Schema};
@@ -1404,6 +1480,7 @@ mod tests {
             format!("app::{key}"),
             crate::shutdown::ComponentScope::detached("test"),
             Some(control),
+            None,
         );
         exec.shutdown = watch::channel(true).1;
         exec.terminal_timeout = terminal_timeout;
@@ -1522,6 +1599,65 @@ mod tests {
         assert!(!control.is_terminal_finalized());
         let terminal = control.begin_terminal_checkpoint().0;
         assert_eq!(*received.lock(), vec![("marker", terminal)]);
+
+        stop.store(true, Ordering::SeqCst);
+        plugin.join().expect("test plugin thread panicked");
+    }
+
+    /// A source that stops without a terminal checkpoint must leave its plugin
+    /// at the last epoch the tables committed, though that epoch's finalizer
+    /// comes too late, and no later epoch may commit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn a_stopped_source_saves_the_last_epoch_of_the_tables() {
+        let channels = test_channels();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (plugin, received) = spawn_fake_source_plugin(channels.clone(), true, stop.clone());
+        let tables = plugin_tables("stopped_plugin_source", &[]);
+        let tables = TableCheckpoints::open(tables, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let control =
+            crate::checkpoints::checkpoint_management::CheckpointCoordinator::new().control();
+        let timeout = Duration::from_secs(5);
+        let (mut exec, _execution) =
+            shut_down_source("stopped_source", &channels, control, timeout);
+        exec.checkpoint_control = None;
+        exec.tables = Some(tables.clone());
+        let (shutdown, stopping) = watch::channel(false);
+        exec.shutdown = stopping;
+        let mut stream = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+
+        send(
+            CHECKPOINT_COORDINATOR_CHANNEL,
+            CheckpointMessage::Marker {
+                epoch: CheckpointEpoch(1),
+                created_at_ms: 0,
+            },
+        )
+        .expect("marker");
+        let marked = async {
+            while let Some(batch) = stream.next().await {
+                if marker_epochs(&batch.expect("stream error")).contains(&1) {
+                    return;
+                }
+            }
+            panic!("the stream ended without the marker");
+        };
+        tokio::time::timeout(timeout, marked).await.unwrap();
+        let live = std::collections::HashSet::new();
+        assert!(tables.commit(1, &live).await.unwrap());
+        shutdown.send_replace(true);
+
+        let rest = stream.map(|batch| ids(&batch.expect("stream error")));
+        let rest: Vec<Vec<i64>> = tokio::time::timeout(timeout, rest.collect())
+            .await
+            .expect("the stream must end once the plugin saved its position");
+        assert!(rest.concat().is_empty(), "rows past the epoch: {rest:?}");
+        assert_eq!(*received.lock(), [("marker", 1), ("finalizer", 1)]);
+        assert!(!tables.commit(2, &live).await.unwrap());
 
         stop.store(true, Ordering::SeqCst);
         plugin.join().expect("test plugin thread panicked");

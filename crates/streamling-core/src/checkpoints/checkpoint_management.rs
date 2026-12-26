@@ -465,8 +465,8 @@ impl CheckpointControl {
         // Some sources end without a terminal marker. Once every sink drained,
         // the terminal checkpoint covers the tables' last rows. The subscriber
         // commits it and sends the finalizer.
-        if self.tables.is_some() {
-            if expected_snapshot.is_empty() {
+        if let Some(tables) = &self.tables {
+            if expected_snapshot.is_empty() && !tables.is_closed() {
                 self.begin_terminal_checkpoint();
             }
             return;
@@ -577,7 +577,8 @@ impl CheckpointControl {
     }
 
     /// Resolve once the terminal checkpoint has finalized (all live sinks
-    /// acked it). Returns immediately if no terminal checkpoint was begun.
+    /// acked it). Returns immediately if no terminal checkpoint was begun, or
+    /// once a source closed the tables' checkpoints without one.
     ///
     /// Ordering requirement: this is "wait for the terminal checkpoint that
     /// EXISTS", not "wait for one to appear" — a caller that races ahead of
@@ -597,6 +598,12 @@ impl CheckpointControl {
                     if matches!(self.epochs.lock().get(&epoch), Some(EpochState::Finalized)) {
                         return;
                     }
+                    if let Some(tables) = &self.tables
+                        && tables.is_closed()
+                        && tables.close().await.is_ok_and(|last| last < epoch.0)
+                    {
+                        return;
+                    }
                 }
             }
             // Wake immediately on a finalization (every transition to
@@ -613,9 +620,18 @@ impl CheckpointControl {
         }
     }
 
-    /// Wait for the terminal checkpoint on a source's completion path, returning
-    /// whether it finalized. Same ordering requirement as
-    /// [`Self::await_terminal_finalized`].
+    /// Whether the terminal checkpoint finalized; see
+    /// [`Self::final_epoch_on_completion`].
+    pub async fn await_terminal_finalized_on_completion(&self) -> bool {
+        self.final_epoch_on_completion().await;
+        self.is_terminal_finalized()
+    }
+
+    /// Wait for the terminal checkpoint on a source's completion path, and
+    /// return the epoch the source saves its position at: the terminal one if
+    /// it finalized. If not, the last epoch the pipeline's tables committed,
+    /// and no later one will commit; `None` without tables. Same ordering
+    /// requirement as [`Self::await_terminal_finalized`].
     ///
     /// How long to wait depends on WHY the source is completing:
     /// - Shutdown requested (SIGTERM): the watchdog is armed, so the wait must
@@ -628,29 +644,29 @@ impl CheckpointControl {
     ///   A sink wedged forever with no shutdown request keeps the pipeline
     ///   alive-but-stalled, exactly as an unacked epoch does on main; the
     ///   operator-initiated SIGTERM then drains it under the budget.
-    pub async fn await_terminal_finalized_on_completion(&self) -> bool {
-        tokio::select! {
-            _ = self.table_failure() => false,
-            done = self.wait_on_completion() => done,
-        }
+    pub async fn final_epoch_on_completion(&self) -> Option<CheckpointEpoch> {
+        self.final_epoch_after(crate::shutdown::subscribe()).await
     }
 
-    async fn wait_on_completion(&self) -> bool {
-        let mut shutdown = crate::shutdown::subscribe();
+    async fn final_epoch_after(
+        &self,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<CheckpointEpoch> {
         let finalize_timeout = crate::shutdown::terminal_checkpoint_finalize_timeout();
-        if *shutdown.borrow() {
-            return tokio::time::timeout(finalize_timeout, self.await_terminal_finalized())
-                .await
-                .is_ok();
-        }
+        let deadline = async {
+            let _ = shutdown.wait_for(|requested| *requested).await;
+            tokio::time::sleep(finalize_timeout).await;
+        };
         tokio::select! {
-            _ = self.await_terminal_finalized() => true,
-            _ = shutdown.changed() => {
-                tokio::time::timeout(finalize_timeout, self.await_terminal_finalized())
-                    .await
-                    .is_ok()
-            }
+            _ = self.table_failure() => {}
+            _ = self.await_terminal_finalized() => {}
+            _ = deadline => {}
         }
+        if self.is_terminal_finalized() {
+            return self.terminal_epoch.lock().clone();
+        }
+        let last = self.tables.as_ref()?.close().await.ok()?;
+        Some(CheckpointEpoch(last))
     }
 
     /// Sink ids still expected to ack the terminal epoch, sorted. Empty when
@@ -957,6 +973,7 @@ impl CheckpointCoordinator {
         let epochs = Arc::clone(&self.epochs);
         let running = Arc::clone(&self.running);
         let expected_sinks_sub = Arc::clone(&expected_sinks);
+        let terminal_epoch = Arc::clone(&self.terminal_epoch);
         let finalized_notify_sub = Arc::clone(&self.finalized_notify);
 
         // Sanctioned: structured concurrency — the handle is stored on self
@@ -1127,17 +1144,16 @@ impl CheckpointCoordinator {
                         error!("Error receiving message: {:?}", e);
                     }
                 }
-                if let Some(tables) = &tables {
+                if let Some(tables) = tables.as_ref().filter(|tables| !tables.is_closed()) {
                     let ready = {
                         let epochs = epochs.lock();
+                        let terminal = terminal_epoch.lock().clone();
                         let sinks = expected_sinks_sub.lock();
                         epochs
                             .iter()
                             .filter_map(|(epoch, state)| {
                                 let (acked, created_at) = match state {
-                                    EpochState::Started { created_at } => {
-                                        (sinks.is_empty(), created_at)
-                                    }
+                                    EpochState::Started { created_at } => (false, created_at),
                                     EpochState::InProgress {
                                         acked_sinks,
                                         created_at,
@@ -1148,7 +1164,14 @@ impl CheckpointCoordinator {
                                     } => (sinks.is_subset(acked_sinks), created_at),
                                     EpochState::Finalized => return None,
                                 };
-                                acked.then(|| (epoch.clone(), *created_at))
+                                // With no sink left the commit takes the tables'
+                                // last rows, which only the terminal epoch covers.
+                                let ready = if sinks.is_empty() {
+                                    terminal.as_ref() == Some(epoch)
+                                } else {
+                                    acked
+                                };
+                                ready.then(|| (epoch.clone(), *created_at))
                             })
                             .next_back()
                             .map(|(epoch, started)| (epoch, started, sinks.clone()))
@@ -2710,8 +2733,8 @@ mod tests {
         assert_eq!(pipeline.next().await, None);
         // A source that ends now doesn't wait for a finalizer.
         pipeline.control.begin_terminal_checkpoint();
-        let done = pipeline.control.await_terminal_finalized_on_completion();
-        assert!(!tokio::time::timeout(SETTLE, done).await.unwrap());
+        let done = pipeline.control.final_epoch_on_completion();
+        assert_eq!(tokio::time::timeout(SETTLE, done).await.unwrap(), None);
         pipeline.stop().await;
     }
 
@@ -2828,13 +2851,100 @@ mod tests {
         pipeline.control.sink_completed(TABLE);
         assert_eq!(pipeline.commits(), [], "a sink is still running");
         pipeline.control.sink_completed(SINK);
-        assert!(
-            pipeline
-                .control
-                .await_terminal_finalized_on_completion()
-                .await
-        );
+        let last = pipeline.control.final_epoch_on_completion().await;
+        assert_eq!(last, Some(CheckpointEpoch(1)));
         assert_eq!(pipeline.commits(), [(1, Vec::new(), true)]);
+        pipeline.stop().await;
+    }
+
+    /// The tables hold rows past the last marker, and the sources that read
+    /// them saved no position there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_stopped_source_leaves_the_tables_at_the_last_committed_epoch() {
+        for marker_in_flight in [false, true] {
+            let application = format!("stopped_{marker_in_flight}");
+            let pipeline = TablePipeline::start(&application).await;
+            pipeline.database.checkpoint_wanted.notify_one();
+            assert_eq!(pipeline.next().await, Some(Sent::Marker(1)));
+            pipeline.stage(TABLE, 1).await;
+            pipeline.ack(1);
+            assert_eq!(pipeline.next().await, Some(Sent::Finalizer(1)));
+            if marker_in_flight {
+                // No source delivers it.
+                pipeline.database.checkpoint_wanted.notify_one();
+                assert_eq!(pipeline.next().await, Some(Sent::Marker(2)));
+            }
+
+            assert_eq!(pipeline.tables.close().await.unwrap(), 1);
+            pipeline.control.sink_completed(TABLE);
+            pipeline.control.sink_completed(SINK);
+            assert_eq!(pipeline.next().await, None);
+            assert_eq!(pipeline.commits(), [(1, vec![TABLE.to_string()], true)]);
+            let done = pipeline.control.await_terminal_finalized();
+            tokio::time::timeout(SETTLE, done).await.unwrap();
+            pipeline.stop().await;
+        }
+    }
+
+    /// The commit of an epoch that a source delivered before it stopped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_stopping_source_learns_of_the_commit_in_flight() {
+        let pipeline = TablePipeline::start("stopping").await;
+        pipeline.database.checkpoint_wanted.notify_one();
+        assert_eq!(pipeline.next().await, Some(Sent::Marker(1)));
+        let gate = pipeline.database.commit_gate.lock().await;
+        pipeline.stage(TABLE, 1).await;
+        pipeline.ack(1);
+        assert_eq!(pipeline.next().await, None);
+        let mut close = Box::pin(pipeline.tables.close());
+        assert!(futures::poll!(&mut close).is_pending());
+        drop(gate);
+        assert_eq!(close.await.unwrap(), 1);
+        pipeline.stop().await;
+    }
+
+    /// Every sink drained after the marker of epoch 1, whose position the
+    /// sources save without the rows after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn only_the_terminal_epoch_takes_the_rows_after_the_last_marker() {
+        let pipeline = TablePipeline::start("after_the_marker").await;
+        pipeline.database.checkpoint_wanted.notify_one();
+        assert_eq!(pipeline.next().await, Some(Sent::Marker(1)));
+        // The last sink is gone, and the terminal epoch isn't begun yet.
+        let sinks = std::mem::take(&mut *pipeline.control.expected_sinks.lock());
+        pipeline.ack(1);
+        assert_eq!(pipeline.next().await, None);
+        *pipeline.control.expected_sinks.lock() = sinks;
+
+        pipeline.control.sink_completed(TABLE);
+        pipeline.control.sink_completed(SINK);
+        assert_eq!(pipeline.next().await, Some(Sent::Finalizer(2)));
+        assert_eq!(pipeline.commits(), [(2, Vec::new(), true)]);
+        pipeline.stop().await;
+    }
+
+    /// As when its sinks can't keep up with the shutdown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_source_that_gives_up_on_the_terminal_epoch_gets_the_last_one() {
+        let pipeline = TablePipeline::start("gave_up").await;
+        pipeline.database.checkpoint_wanted.notify_one();
+        assert_eq!(pipeline.next().await, Some(Sent::Marker(1)));
+        pipeline.stage(TABLE, 1).await;
+        pipeline.ack(1);
+        assert_eq!(pipeline.next().await, Some(Sent::Finalizer(1)));
+        assert_eq!(pipeline.control.begin_terminal_checkpoint().0, 2);
+        // Another source gave up first.
+        pipeline.tables.close().await.unwrap();
+        let last = pipeline.control.final_epoch_on_completion();
+        let last = tokio::time::timeout(SETTLE, last).await.unwrap();
+        assert_eq!(last, Some(CheckpointEpoch(1)));
+        pipeline.stage(TABLE, 2).await;
+        pipeline.ack(2);
+        assert_eq!(pipeline.next().await, None);
         pipeline.stop().await;
     }
 
