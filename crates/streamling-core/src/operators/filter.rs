@@ -27,7 +27,7 @@ use crate::operators::projection::StreamingProjectionExec;
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::compute::filter_record_batch;
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
-use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::cast::as_boolean_array;
 use datafusion::common::stats::Precision;
 use datafusion::common::{
@@ -680,6 +680,8 @@ fn filter_and_project(
     projection: Option<&Vec<usize>>,
     output_schema: &SchemaRef,
 ) -> Result<RecordBatch> {
+    // Explicit, since a batch without columns cannot infer its row count.
+    let row_count = |rows| RecordBatchOptions::new().with_row_count(Some(rows));
     predicate
         .evaluate(batch)
         .and_then(|v| v.into_array(batch.num_rows()))
@@ -693,7 +695,11 @@ fn filter_and_project(
                         filtered.columns(),
                         batch.schema().metadata().clone(),
                     );
-                    RecordBatch::try_new(enriched_schema, filtered.columns().to_vec())?
+                    RecordBatch::try_new_with_options(
+                        enriched_schema,
+                        filtered.columns().to_vec(),
+                        &row_count(filtered.num_rows()),
+                    )?
                 }
                 (Ok(filter_array), Some(projection)) => {
                     let projected_columns: Vec<ArrayRef> = projection
@@ -705,8 +711,11 @@ fn filter_and_project(
                         &projected_columns,
                         batch.schema().metadata().clone(),
                     );
-                    let projected_batch =
-                        RecordBatch::try_new(Arc::clone(&enriched_schema), projected_columns)?;
+                    let projected_batch = RecordBatch::try_new_with_options(
+                        enriched_schema,
+                        projected_columns,
+                        &row_count(batch.num_rows()),
+                    )?;
                     filter_record_batch(&projected_batch, filter_array)?
                 }
                 (Err(_), _) => {
@@ -931,6 +940,35 @@ mod tests {
             rebuilt.is_source_owned(),
             "with_new_children must not drop the topology-boundary mark"
         );
+    }
+
+    /// `SELECT 'x' AS id FROM src WHERE dynamic_table_check('t', 'x')` reads no
+    /// source column: the filter gets batches that have rows but no columns.
+    #[test]
+    fn filter_keeps_rows_and_markers_of_a_zero_column_batch() {
+        let markers = [CheckpointMessage::Marker {
+            epoch: CheckpointEpoch(7),
+            created_at_ms: 0,
+        }];
+        let full = create_test_batch_with_checkpoint(&markers);
+        let active: Arc<dyn PhysicalExpr> = Arc::new(Column::new("active", 2));
+        let empty = full.project(&[]).unwrap();
+        let empty_schema = empty.schema();
+
+        // Unprojected, and with every column projected away by the filter.
+        for (batch, predicate, projection, rows) in [
+            (&empty, &lit(true), None, 5),
+            (&empty, &lit(false), None, 0),
+            (&full, &active, Some(&vec![]), 3),
+        ] {
+            let out = filter_and_project(batch, predicate, projection, &empty_schema).unwrap();
+            assert_eq!((out.num_columns(), out.num_rows()), (0, rows));
+            assert_eq!(
+                extract_checkpoint_messages(out.schema().metadata()).len(),
+                1,
+                "the marker must survive"
+            );
+        }
     }
 
     #[test]
