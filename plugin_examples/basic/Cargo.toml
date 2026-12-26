@@ -11,7 +11,7 @@ name = "plugin_example_basic"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-streamling-plugin = { path = "../../crates/streamling-plugin" }
+streamling-plugin = { path = "../../crates/streamling-plugin", features = ["table-testing"] }
 
 abi_stable = "0.11.3"
 arrow = { version = "58.3.0" }

@@ -1,10 +1,11 @@
-//! `table` transform e2e tests, on the `in_memory` backend. The scenarios
-//! live in `streamling_e2e::table_scenarios`, so a table backend plugin runs
-//! them too.
+//! `table` transform e2e tests, on the `in_memory` backend, and restarts on the
+//! durable `file_tables` of the example plugin. The scenarios live in
+//! `streamling_e2e::table_scenarios`, so a table backend plugin runs them too.
 
 #![cfg(unix)]
 
 use streamling_e2e::table_scenarios::{self, TableBackend};
+use streamling_e2e::{build_basic_example_plugin, TestContext};
 
 #[tokio::test]
 async fn test_table_output_to_postgres() {
@@ -70,4 +71,43 @@ async fn test_table_reads_a_sql_transform() {
 #[tokio::test]
 async fn test_table_over_a_filtered_source() {
     table_scenarios::table_over_a_filtered_source(&TableBackend::in_memory()).await;
+}
+
+/// The example plugin's durable backend.
+async fn file_tables() -> TableBackend {
+    fn env(ctx: &TestContext) -> Vec<(String, String)> {
+        let file = ctx.temp_dir.path().join("tables");
+        vec![(
+            "STREAMLING__TABLE__BACKENDS__FILE_TABLES__FILE".to_string(),
+            file.display().to_string(),
+        )]
+    }
+    let plugin = build_basic_example_plugin().await;
+    TableBackend::plugin(&["backend_type: file_tables"], env).library(plugin)
+}
+
+const CRASH: &str = "STREAMLING__TABLE__BACKENDS__FILE_TABLES__CRASH";
+
+#[tokio::test]
+async fn test_a_graceful_restart_repeats_the_uninterrupted_run() {
+    let wrong = table_scenarios::wrong_totals_after_a_restart(&file_tables().await, None).await;
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Every table is staged and every sink acked, but the epoch isn't committed.
+#[tokio::test]
+async fn test_a_crash_before_a_commit_repeats_the_uninterrupted_run() {
+    let crash = Some((CRASH, "prepared:3"));
+    let wrong = table_scenarios::wrong_totals_after_a_restart(&file_tables().await, crash).await;
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// The window that is left: Kafka's offsets are saved after the commit, so the
+/// epoch's rows replay into tables that hold them, and see later ones. Storing
+/// the offsets in the commit of the tables closes it.
+#[tokio::test]
+async fn test_a_crash_after_a_commit_repeats_the_epoch_with_later_totals() {
+    let crash = Some((CRASH, "committed:3"));
+    let wrong = table_scenarios::wrong_totals_after_a_restart(&file_tables().await, crash).await;
+    assert!(!wrong.is_empty(), "the window is closed");
 }

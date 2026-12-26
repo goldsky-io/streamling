@@ -5,6 +5,9 @@
 use crate::resources::KafkaResource;
 use crate::{init_tracing, PipelineOpts, TestContext, TestContextOptions};
 use serde::Serialize;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Indentation of a table's fields in the scenarios' pipelines.
@@ -20,6 +23,7 @@ pub struct TableBackend {
     fields: Vec<String>,
     /// Set for a plugin backend.
     plugin_env: Option<BackendEnv>,
+    library: Option<PathBuf>,
 }
 
 impl TableBackend {
@@ -27,6 +31,7 @@ impl TableBackend {
         Self {
             fields: vec!["backend_type: in_memory".to_string()],
             plugin_env: None,
+            library: None,
         }
     }
 
@@ -38,7 +43,14 @@ impl TableBackend {
         Self {
             fields: fields.iter().map(|field| field.to_string()).collect(),
             plugin_env: Some(env),
+            library: None,
         }
+    }
+
+    /// The plugin library, instead of the one in `STREAMLING__PLUGIN__PATH`.
+    pub fn library(mut self, path: PathBuf) -> Self {
+        self.library = Some(path);
+        self
     }
 
     /// A test context whose pipelines load the backend's plugin.
@@ -54,7 +66,11 @@ impl TableBackend {
 
     /// Options for a pipeline of `ctx`, with the backend's settings.
     pub fn pipeline_opts(&self, ctx: &TestContext) -> PipelineOpts {
-        let env = self.plugin_env.map(|env| env(ctx)).unwrap_or_default();
+        let mut env = self.plugin_env.map(|env| env(ctx)).unwrap_or_default();
+        if let Some(library) = &self.library {
+            let library = library.display().to_string();
+            env.push(("STREAMLING__PLUGIN__PATH".to_string(), library));
+        }
         env.into_iter()
             .fold(PipelineOpts::new(), |opts, (key, value)| {
                 opts.env(key, value)
@@ -1628,4 +1644,193 @@ sinks:
         0,
         "every lookup must see the row being processed"
     );
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct Amount {
+    seq: i64,
+    id: i64,
+    k: i64,
+    num: i64,
+}
+
+const AMOUNT_SCHEMA: &str = r#"{
+    "type": "record",
+    "name": "Amount",
+    "fields": [
+        {"name": "seq", "type": "long"},
+        {"name": "id", "type": "long"},
+        {"name": "k", "type": "long"},
+        {"name": "num", "type": "long"}
+    ]
+}"#;
+
+/// Later rows replace earlier ones of the same `id`, so a row that is applied
+/// twice or out of order changes the totals of its group `k`.
+fn amount(seq: i64) -> Amount {
+    let id = seq * 7 % 80;
+    Amount {
+        seq,
+        id,
+        k: id % 5,
+        num: seq * seq % 101,
+    }
+}
+
+/// Stops a pipeline in the middle of its input, restarts it, and returns the
+/// `seq` of every row whose running total isn't that of an uninterrupted run.
+/// Needs a durable backend. Fails if a row is missing.
+///
+/// `crash` is a setting that makes the backend kill the first run's process;
+/// without one the run gets a SIGTERM.
+///
+/// Each partition of the topic has a consumer of its own, and the one that gets
+/// a checkpoint's marker first waits for the other at the table. In a consumer
+/// group the other would get its partition only while the first one polls.
+pub async fn wrong_totals_after_a_restart(
+    backend: &TableBackend,
+    crash: Option<(&str, &str)>,
+) -> Vec<i64> {
+    const PARTITIONS: i32 = 2;
+    const ROWS_AT_ONCE: i64 = 10;
+    /// Some checkpoints fit in between, at one per second.
+    const ROWS_BEFORE_SIGTERM: i64 = 500;
+    const ROWS_AFTER_THE_STOP: i64 = 100;
+    const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
+    const EXIT_DEADLINE: Duration = Duration::from_secs(30);
+
+    init_tracing();
+    let ctx = backend.context().await;
+    let topic = ctx
+        .create_kafka_topic_with_partitions("amounts", PARTITIONS)
+        .await
+        .expect("Failed to create the topic");
+    topic
+        .register_schema(AMOUNT_SCHEMA)
+        .await
+        .expect("Failed to register the schema");
+    let pipeline = format!(
+        r#"
+sources:
+  amounts:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: seq
+    parallelism: {PARTITIONS}
+transforms:
+  latest:
+    type: table
+{table_backend}
+    primary_key: id
+    sql: SELECT seq, id, k, num FROM amounts
+  totals:
+    type: table_agg
+    sql: SELECT k, sum(num) AS total FROM latest GROUP BY k
+  running:
+    type: sql
+    primary_key: seq
+    sql: SELECT seq, lookup_eq('totals', 'k', k, 'total') AS total FROM latest
+sinks:
+  out:
+    type: postgres
+    from: running
+    table: running_totals
+    schema: public
+    primary_key: seq
+    on_conflict: update
+    batch_flush_interval: 100ms
+"#,
+        topic = topic.topic,
+        table_backend = backend.yaml_fields(),
+    );
+    let state = ctx.temp_dir.path().join("state.db");
+    let opts = backend
+        .pipeline_opts(&ctx)
+        .timeout(LOAD_TIMEOUT)
+        .env("STREAMLING__APPLICATION_ID", &ctx.test_id)
+        .env("STREAMLING__STATE_BACKEND__BACKEND_TYPE", "Sqlite")
+        .env(
+            "STREAMLING__STATE_BACKEND__SQLITE__DATABASE_PATH",
+            state.display().to_string(),
+        )
+        .env("STREAMLING__CHECKPOINT_INTERVAL_SEC", "1")
+        // Rows of one batch see each other's totals.
+        .env("STREAMLING__RECORD_BATCH_SIZE", "1");
+
+    let stopped = AtomicBool::new(false);
+    let produce = async |from: i64| {
+        let rows: Vec<Amount> = (from..from + ROWS_AT_ONCE).map(amount).collect();
+        // Rows of one group stay in order in one partition.
+        topic
+            .produce_avro_records_keyed(&rows, |row| row.k.to_string())
+            .await
+            .expect("Failed to produce records");
+        from + ROWS_AT_ONCE
+    };
+    let produce_until_stopped = async {
+        let mut rows = 0;
+        while !stopped.load(Ordering::SeqCst) {
+            rows = produce(rows).await;
+        }
+        rows
+    };
+    let sink_has = |rows: i64| {
+        let query = format!("SELECT least(count(*), {rows}) FROM public.running_totals");
+        let ctx = &ctx;
+        async move { wait_for_count(ctx, &query, rows, LOAD_TIMEOUT).await }
+    };
+    let first_run = async {
+        if let Some((key, value)) = crash {
+            let run = ctx.run_pipeline_with_opts(&pipeline, opts.clone().env(key, value));
+            let run = run.await.map_err(|e| e.to_string());
+            // A signal ended the process, so it has no exit code.
+            assert!(
+                run.as_ref().is_err_and(|e| e.ends_with("status: None")),
+                "the first run must crash: {run:?}"
+            );
+        } else {
+            let enough = async {
+                assert!(sink_has(ROWS_BEFORE_SIGTERM).await, "no rows");
+            };
+            let (status, _) = ctx
+                .run_pipeline_with_sigterm_when(&pipeline, opts.clone(), enough, EXIT_DEADLINE)
+                .await
+                .expect("The first run failed");
+            assert!(status.success());
+        }
+        stopped.store(true, Ordering::SeqCst);
+    };
+    let (mut rows, ()) = tokio::join!(produce_until_stopped, first_run);
+    let end = rows + ROWS_AFTER_THE_STOP;
+    while rows < end {
+        rows = produce(rows).await;
+    }
+    let all = async {
+        assert!(sink_has(rows).await, "not every row reached the sink");
+    };
+    let (status, _) = ctx
+        .run_pipeline_with_sigterm_when(&pipeline, opts, all, EXIT_DEADLINE)
+        .await
+        .expect("The second run failed");
+    assert!(status.success());
+
+    let mut nums = HashMap::new();
+    let expected = (0..rows).map(amount).map(|Amount { seq, id, k, num }| {
+        nums.insert(id, (k, num));
+        let group = nums.values().filter(|(group, _)| *group == k);
+        (seq, group.map(|(_, num)| num).sum::<i64>())
+    });
+    let query = "SELECT seq::text, total::text FROM public.running_totals r ORDER BY r.seq";
+    let totals = ctx.postgres.query_rows_as_text(query).await;
+    let totals: Vec<(i64, i64)> = totals
+        .expect("Failed to read the totals")
+        .iter()
+        .map(|row| (row[0].parse().unwrap(), row[1].parse().unwrap()))
+        .collect();
+    assert_eq!(totals.len() as i64, rows);
+    let wrong = expected
+        .zip(totals)
+        .filter(|(expected, total)| expected != total);
+    wrong.map(|((seq, _), _)| seq).collect()
 }
