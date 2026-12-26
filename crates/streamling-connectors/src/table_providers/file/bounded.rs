@@ -178,16 +178,6 @@ pub(super) async fn read_bounded_partition(
     checkpoint_control: Option<CheckpointControl>,
     tx: Sender<DataFusionResult<RecordBatch>>,
 ) -> DataFusionResult<()> {
-    if let Some(control) = checkpoint_control.as_ref()
-        && control.recovery().is_some()
-    {
-        let tracker = plan.tracker.clone();
-        let partition = plan.partition;
-        return super::recovery::read_partition(plan, reader, inbox, control, &tx, move || {
-            tracker.finish(partition)
-        })
-        .await;
-    }
     let end = read_rounds(&mut plan, &mut reader, &mut inbox, &tx).await;
     let is_last = plan.tracker.finish(plan.partition);
     let end = end?;

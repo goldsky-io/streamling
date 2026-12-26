@@ -24,7 +24,7 @@ use tracing::log::info;
 /// Note: nanoseconds is intentionally omitted — integer columns rarely carry
 /// nanosecond precision in practice. Use an Arrow `Timestamp(Nanosecond)`
 /// column instead, which the `EventTimeReader` handles natively.
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum EventTimeUnit {
     /// Seconds since the unix epoch. Typical for blockchain
@@ -47,7 +47,7 @@ pub enum EventTimeUnit {
 /// its own series, letting operators observe how freshness evolves across
 /// pipeline stages (e.g. source watermark vs sink watermark reveals
 /// transform+batch-flush delay).
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct EventTimeConfig {
     /// Name of the node's output column carrying the event timestamp.
@@ -62,7 +62,9 @@ pub struct EventTimeConfig {
 /// without affecting its runtime behavior. Today: `event_time` (drives
 /// `streamling_event_time_*` series) and `labels` (attaches identity tags
 /// to every metric the node emits).
-#[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    serde::Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct Telemetry {
     pub event_time: Option<EventTimeConfig>,
@@ -87,7 +89,7 @@ impl Telemetry {
     }
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct HybridBoundedSource {
     pub source_type: String,
@@ -97,7 +99,7 @@ pub struct HybridBoundedSource {
     pub start_at: Option<String>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct HybridUnboundedSource {
     pub source_type: String,
@@ -122,14 +124,14 @@ pub struct HybridUnboundedSource {
 /// sharing a name across versions). Applied at decode time before Avro parsing — the bytes
 /// at positions 1..5 of a payload whose embedded id matches `from` are rewritten to `to`,
 /// causing the decoder to fetch and use schema `to` instead.
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct SchemaIdOverride {
     pub from: u32,
     pub to: u32,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct HybridOffsetTable {
     pub topic_name: String,
@@ -151,7 +153,7 @@ impl HybridOffsetTable {
     }
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct KafkaSource {
     pub topic: String,
@@ -211,7 +213,7 @@ pub struct KafkaSource {
     pub skip_schema_resolution_for_reader_schema_ids: Option<Vec<u32>>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct ClickhouseSource {
     pub table_name: String,
@@ -222,7 +224,7 @@ pub struct ClickhouseSource {
     pub telemetry: Option<Telemetry>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct HybridSource {
     pub bounded_sources: Vec<HybridBoundedSource>,
@@ -232,7 +234,7 @@ pub struct HybridSource {
     pub telemetry: Option<Telemetry>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone)]
 pub struct PluginSource {
     pub r#type: String,
     pub options: Option<HashMap<String, serde_yaml::Value>>,
@@ -255,7 +257,7 @@ impl PluginSource {
 /// local path or a remote object store URL (`s3://`, `gs://`); remote
 /// credentials come from the environment. The `mode` selects between a
 /// continuous poll-for-new-files read (the default) and a bounded one-shot read.
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct FileSource {
     pub path: String,
@@ -289,7 +291,7 @@ fn default_file_poll_interval() -> String {
 ///   checkpointed per file, so a restarted job resumes where the last finalized
 ///   checkpoint left it; rerunning a finished job is a no-op until its state is
 ///   cleared.
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum FileSourceMode {
     Bounded,
@@ -312,7 +314,7 @@ impl Default for FileSourceMode {
 
 /// Named `FileSourceFormat` to avoid colliding with DataFusion's `FileFormat`
 /// trait. A closed enum so unknown formats fail at config-parse time.
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FileSourceFormat {
     Parquet,
@@ -478,7 +480,7 @@ macro_rules! define_typed_enum {
 
 define_typed_enum!(
     #[allow(non_camel_case_types)]
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, serde::Serialize)]
     pub enum Source {
         kafka(KafkaSource),
         clickhouse(ClickhouseSource),

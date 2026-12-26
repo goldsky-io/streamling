@@ -1,5 +1,6 @@
 //! Experimental recovery images for an aligned, quiescent in-memory table.
 //! Images contain live state only. Existing readers and their marks end at restart.
+pub(in crate::table) mod barrier;
 pub(super) mod budget;
 pub(super) mod cache;
 mod page;

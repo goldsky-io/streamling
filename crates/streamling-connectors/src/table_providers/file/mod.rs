@@ -31,7 +31,6 @@ mod discovery;
 mod progress;
 mod provider;
 mod reader;
-mod recovery;
 #[cfg(test)]
 mod test_support;
 
@@ -151,9 +150,9 @@ fn pushable_filters(filters: &[Expr], table_schema: &Schema) -> Vec<Expr> {
 
 fn to_df_err<E>(e: E) -> DataFusionError
 where
-    E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    E: std::error::Error + Send + Sync + 'static,
 {
-    DataFusionError::External(e.into())
+    DataFusionError::External(Box::new(e))
 }
 
 #[cfg(test)]

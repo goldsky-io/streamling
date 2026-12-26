@@ -1,7 +1,7 @@
 //! Coordinator-owned recovery state. One fenced Postgres transaction updates
-//! changed fragments, completed input files and the authoritative epoch.
+//! changed fragments and the authoritative epoch. Sources own their positions.
 use super::budget::Budget;
-use super::page::{PAGE_BYTES, PAGE_ROWS, encode_page};
+use super::page::{PAGE_BYTES, encode_page};
 use super::*;
 use anyhow::{Context, ensure};
 use futures::TryStreamExt;
@@ -20,18 +20,14 @@ struct Catalog {
     namespaces: Vec<NamespaceImage>,
 }
 
-/// Fences one pipeline, owns its recovery tables and releases parked inputs
-/// only after the checkpoint decision is durable.
+/// One fenced session stages all tables until the coordinator decides.
 pub struct PipelineRecovery {
     budget: Arc<Budget>,
     app: String,
-    conn: Mutex<PgConnection>,
+    conn: Mutex<Writer>,
     pub(in crate::table::in_memory) readers: PgPool,
     pub(super) read_epoch: std::sync::atomic::AtomicI64,
-    // One entry per partially emitted file. Never store offsets for completed files.
-    offsets: parking_lot::Mutex<BTreeMap<String, (String, i64)>>,
     tables: parking_lot::Mutex<BTreeMap<String, Arc<InMemoryBackend>>>,
-    pending_files: parking_lot::Mutex<Vec<(String, String)>>,
     decision: watch::Sender<std::result::Result<u64, String>>,
 }
 
@@ -103,15 +99,6 @@ impl PipelineRecovery {
             saved == topology,
             "recovery topology changed for {app}; use a new application ID for a new input or table set"
         );
-        let offsets = sqlx::query_as::<_, (String, String, i64)>(
-            "SELECT path,fingerprint,consumed FROM aggregate_checkpoint_offsets WHERE app=$1",
-        )
-        .bind(app)
-        .fetch_all(&mut *tx)
-        .await?
-        .into_iter()
-        .map(|(path, stamp, n)| (path, (stamp, n)))
-        .collect();
         tx.commit().await?;
         // Keep the fenced session exclusively for decisions. No idle read
         // connections are needed when the working set fits in memory.
@@ -136,11 +123,12 @@ impl PipelineRecovery {
             read_epoch: std::sync::atomic::AtomicI64::new(epoch),
             budget: Budget::new(memory_budget_bytes),
             app: app.into(),
-            conn: Mutex::new(conn),
+            conn: Mutex::new(Writer {
+                session: conn,
+                epoch: None,
+            }),
             readers,
-            offsets: parking_lot::Mutex::new(offsets),
             tables: Default::default(),
-            pending_files: Default::default(),
             decision,
         }))
     }
@@ -155,95 +143,16 @@ impl PipelineRecovery {
         self.decision.borrow().clone().map_err(anyhow::Error::msg)
     }
 
-    /// Unblocks every parked source with the same failure.
+    /// Wake the host on an unrecoverable checkpoint error.
     pub fn fail(&self, message: String) {
         let _ = self.decision.send_replace(Err(message));
     }
 
-    /// Wait for this or a later durable cut. A timed-out cut fails the read.
-    pub async fn wait(&self, epoch: u64) -> anyhow::Result<()> {
+    /// Observe errors even when no more markers reach the data plane.
+    pub async fn failure(&self) -> String {
         let mut rx = self.decision.subscribe();
-        let state = rx
-            .wait_for(|s| s.as_ref().is_ok_and(|e| *e >= epoch) || s.is_err())
-            .await?
-            .clone();
-        state.map(|_| ()).map_err(anyhow::Error::msg)
-    }
-
-    /// Drop checkpointed files from this listing page. Reusing a path with
-    /// different object metadata makes its stored position ambiguous.
-    pub async fn covered_files(
-        &self,
-        files: &[(String, String)],
-    ) -> anyhow::Result<HashSet<String>> {
-        let mut conn = self.conn.lock().await;
-        let (paths, stamps): (Vec<_>, Vec<_>) =
-            files.iter().map(|(p, s)| (p.as_str(), s.as_str())).unzip();
-        let mut stream = sqlx::query_as::<_, (String, bool)>(
-            "SELECT f.path,f.fingerprint=k.stamp FROM aggregate_checkpoint_files f
-             JOIN unnest($2::text[], $3::text[]) k(path,stamp) USING(path) WHERE f.app=$1",
-        )
-        .bind(&self.app)
-        .bind(paths)
-        .bind(stamps)
-        .fetch(&mut *conn);
-        let mut covered = HashSet::new();
-        while let Some((path, matches)) = stream.try_next().await? {
-            ensure!(matches, "checkpointed input file changed: {path}");
-            covered.insert(path);
-        }
-        Ok(covered)
-    }
-
-    /// Readers can resume at a row boundary even when the batch size changes.
-    pub fn resume_at(&self, file: &(String, String)) -> anyhow::Result<usize> {
-        let offsets = self.offsets.lock();
-        let Some((stamp, n)) = offsets.get(&file.0) else {
-            return Ok(0);
-        };
-        ensure!(
-            stamp == &file.1,
-            "checkpointed input file changed: {}",
-            file.0
-        );
-        Ok((*n).try_into()?)
-    }
-
-    /// A missing partial file would silently discard the unconsumed suffix.
-    pub fn validate_listing(&self, paths: &HashSet<&str>) -> anyhow::Result<()> {
-        for path in self.offsets.lock().keys() {
-            ensure!(
-                paths.contains(path.as_str()),
-                "partially read input file missing: {path}"
-            );
-        }
-        Ok(())
-    }
-
-    /// Record the emitted prefix immediately before sending a marker.
-    pub fn file_prefix(&self, file: &(String, String), rows: usize) -> anyhow::Result<()> {
-        if rows > 0 {
-            self.offsets
-                .lock()
-                .insert(file.0.clone(), (file.1.clone(), rows.try_into()?));
-        }
-        Ok(())
-    }
-
-    /// Bound default reader fanout under small memory targets.
-    pub fn memory_target(&self) -> usize {
-        self.budget.limit
-    }
-
-    /// Stop admitting data while a pressure marker is being issued.
-    pub fn under_pressure(&self) -> bool {
-        self.budget.under_pressure()
-    }
-
-    /// Called only after the complete file has been emitted.
-    pub fn file_emitted(&self, file: (String, String)) {
-        self.offsets.lock().remove(&file.0);
-        self.pending_files.lock().push(file);
+        let _ = rx.wait_for(|state| state.is_err()).await;
+        rx.borrow().as_ref().expect_err("failed decision").clone()
     }
 
     /// Restore the catalog and key filter. Payloads are loaded on demand.
@@ -266,7 +175,7 @@ impl PipelineRecovery {
         )
         .bind(&self.app)
         .bind(name)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(&mut conn.session)
         .await?;
         ensure!(
             catalog.is_some() || self.epoch()? == 0,
@@ -302,7 +211,7 @@ impl PipelineRecovery {
                 .bind(&self.app)
                 .bind(name)
                 .bind(&ns.name)
-                .fetch(&mut *conn);
+                .fetch(&mut conn.session);
                 let mut count = 0;
                 while let Some(hash) = keys.try_next().await? {
                     cache.remember(&hash);
@@ -330,11 +239,55 @@ impl PipelineRecovery {
         Ok(backend)
     }
 
-    /// Commits a quiescent cut after its sinks acknowledged. Failure retains
-    /// dirty keys and exposes the previous complete cut on restart.
-    pub async fn commit(&self, epoch: u64) -> anyhow::Result<()> {
-        // Reads hold a table lock while fetching misses. Take the same lock
-        // order here and keep each dirty set fixed through the durable decision.
+    /// Stage the aligned prefix before forwarding its marker. The read pool
+    /// continues to see the prior epoch until all participants acknowledge.
+    pub(crate) async fn prepare(&self, table: &str, epoch: u64) -> anyhow::Result<()> {
+        let backend = self
+            .tables
+            .lock()
+            .get(table)
+            .cloned()
+            .context("unknown recovery table")?;
+        let mut store = backend.store.write().await;
+        let mut conn = self.conn.lock().await;
+        if epoch <= self.epoch()? || store.staged.as_ref().is_some_and(|(e, _)| *e >= epoch) {
+            return Ok(());
+        }
+        let result = async {
+            conn.begin_cut(epoch).await?;
+            persist(&mut conn.session, &self.app, &backend, &mut store).await
+        }
+        .await;
+        if let Err(error) = result {
+            self.fail(format!("stage {table} at epoch {epoch}: {error:#}"));
+            return Err(error);
+        }
+        store.staged = Some((
+            epoch,
+            DirtyKeys {
+                since: Some(store.next_version),
+                ..Default::default()
+            },
+        ));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn commit(&self, epoch: u64) -> anyhow::Result<()> {
+        ensure!(
+            self.commit_ready(epoch, &HashSet::new()).await?,
+            "checkpoint superseded"
+        );
+        Ok(())
+    }
+
+    /// A terminal marker can overtake a timer while acknowledgements are
+    /// in flight. Never publish a newer table under the earlier epoch.
+    pub(crate) async fn commit_ready(
+        &self,
+        epoch: u64,
+        live: &HashSet<String>,
+    ) -> anyhow::Result<bool> {
         let tables = self.tables.lock().clone();
         let mut stores = Vec::new();
         for backend in tables.values() {
@@ -343,35 +296,25 @@ impl PipelineRecovery {
         let mut conn = self.conn.lock().await;
         let prior = self.epoch()?;
         if epoch <= prior {
-            return Ok(());
+            return Ok(true);
         }
-        let mut tx = conn.begin().await?;
+        if conn.epoch.is_some_and(|pending| pending > epoch) {
+            return Ok(false);
+        }
+        conn.begin_cut(epoch).await?;
+        let tx = &mut conn.session;
         for (backend, store) in &mut stores {
-            persist(&mut tx, &self.app, backend, store).await?;
-        }
-        // The coordinator has parked every live reader. Persist partial
-        // positions in the same transaction as the rows they produced.
-        let offsets = self.offsets.lock().clone();
-        sqlx::query("DELETE FROM aggregate_checkpoint_offsets WHERE app=$1")
-            .bind(&self.app)
-            .execute(&mut *tx)
-            .await?;
-        for (path, (stamp, n)) in offsets {
-            sqlx::query("INSERT INTO aggregate_checkpoint_offsets VALUES ($1,$2,$3,$4)")
-                .bind(&self.app)
-                .bind(path)
-                .bind(stamp)
-                .bind(n)
-                .execute(&mut *tx)
-                .await?;
-        }
-        let count = self.pending_files.lock().len();
-        for start in (0..count).step_by(PAGE_ROWS) {
-            let page = self.pending_files.lock()[start..count.min(start + PAGE_ROWS)].to_vec();
-            let (paths, stamps): (Vec<_>, Vec<_>) = page.into_iter().unzip();
-            sqlx::query(
-                "INSERT INTO aggregate_checkpoint_files SELECT $1,* FROM unnest($2::text[],$3::text[])",
-            ).bind(&self.app).bind(paths).bind(stamps).execute(&mut *tx).await?;
+            if store.staged.as_ref().is_none_or(|(e, _)| *e != epoch) {
+                // A clean EOF removes a driver from the expected ACK set.
+                // Its final rows then belong to every later checkpoint.
+                ensure!(
+                    !live.contains(&backend.table),
+                    "table {} acknowledged epoch {epoch} without staging it",
+                    backend.table
+                );
+                persist(tx, &self.app, backend, store).await?;
+                store.staged = None;
+            }
         }
         let updated =
             sqlx::query("UPDATE aggregate_checkpoint_head SET epoch=$1 WHERE app=$2 AND epoch=$3")
@@ -381,17 +324,22 @@ impl PipelineRecovery {
                 .execute(&mut *tx)
                 .await?;
         ensure!(updated.rows_affected() == 1, "checkpoint head changed");
-        tx.commit().await?;
-        self.pending_files.lock().drain(..count);
+        sqlx::query("COMMIT").execute(&mut *tx).await?;
+        conn.epoch = None;
         drop(conn);
         for (_, store) in &mut stores {
-            store.recovery = Some(DirtyKeys {
-                since: Some(store.next_version),
-                ..Default::default()
-            });
-            for namespace in store.namespaces.values_mut() {
-                namespace.after_checkpoint();
+            let later = store
+                .staged
+                .take()
+                .map(|(_, keys)| keys)
+                .unwrap_or_else(|| DirtyKeys {
+                    since: Some(store.next_version),
+                    ..Default::default()
+                });
+            for (name, namespace) in &mut store.namespaces {
+                namespace.after_checkpoint(later.keys(name));
             }
+            store.recovery = Some(later);
         }
         // Publish the epoch while still holding the table guards so cold
         // queries always check the head corresponding to their overlay.
@@ -401,6 +349,25 @@ impl PipelineRecovery {
         self.budget.committed();
         self.budget.reclaim(false)?;
         let _ = self.decision.send_replace(Ok(epoch));
+        Ok(true)
+    }
+}
+
+// The transaction spans multiple marker callbacks. Dropping this dedicated
+// connection on cancellation or failure rolls back an undecided checkpoint.
+struct Writer {
+    session: PgConnection,
+    epoch: Option<u64>,
+}
+
+impl Writer {
+    async fn begin_cut(&mut self, epoch: u64) -> anyhow::Result<()> {
+        if self.epoch.is_none() {
+            sqlx::query("BEGIN").execute(&mut self.session).await?;
+        }
+        // Record the highest marker before its first write. Even a cancelled
+        // prepare must prevent an earlier ACK from publishing a partial cut.
+        self.epoch = Some(self.epoch.unwrap_or_default().max(epoch));
         Ok(())
     }
 }

@@ -45,8 +45,6 @@ pub(super) trait ReadPlan: Send {
     async fn next_round(&mut self) -> DataFusionResult<RoundOutcome>;
     /// Records a round as fully emitted.
     fn advance(&mut self, round: &[PartitionedFile]);
-    /// Update discovery only. The coordinator owns durable progress.
-    fn recovery_advance(&mut self, _round: &[PartitionedFile]) {}
     /// Captures the current progress for `epoch` on its `Marker`.
     fn snapshot(&mut self, epoch: &CheckpointEpoch);
     /// Durably persists the progress captured for `epoch`, on its `Finalizer`.
@@ -82,7 +80,7 @@ pub(super) struct PartitionReader {
 impl PartitionReader {
     /// Process shutdown (SIGTERM, or a record-limit sink), a provider shutdown,
     /// or this source's own record limit.
-    pub(super) fn stop_requested(&self, global_shutdown_rx: &watch::Receiver<bool>) -> bool {
+    fn stop_requested(&self, global_shutdown_rx: &watch::Receiver<bool>) -> bool {
         *global_shutdown_rx.borrow()
             || *self.shutdown_rx.borrow()
             || self
@@ -90,7 +88,7 @@ impl PartitionReader {
                 .is_some_and(|limit| self.records_emitted.load(Ordering::SeqCst) >= limit)
     }
 
-    pub(super) fn open_round(
+    fn open_round(
         &self,
         files: Vec<PartitionedFile>,
         limit: Option<usize>,

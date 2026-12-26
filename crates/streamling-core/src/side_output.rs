@@ -22,8 +22,18 @@ pub trait SourceSideOutput: Send + Sync + Debug {
     /// it yields it.
     async fn process(&self, batch: &RecordBatch) -> Result<HashMap<String, String>>;
 
+    /// Called after applying a marker batch, before forwarding it downstream.
+    async fn checkpoint_partition(
+        &self,
+        _partition: usize,
+        _width: usize,
+        _epoch: u64,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Finish this partition's writes before its stream reports a clean end.
-    async fn finish_partition(&self) -> Result<()> {
+    async fn finish_partition(&self, _partition: usize, _width: usize) -> Result<()> {
         Ok(())
     }
 

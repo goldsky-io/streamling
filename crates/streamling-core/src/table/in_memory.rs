@@ -567,6 +567,9 @@ impl Namespace {
 
 struct Store {
     recovery: Option<recovery::DirtyKeys>,
+    // The full overlay stays pinned until COMMIT. Record later changes
+    // separately so committing the marker cannot clear a newer write.
+    staged: Option<(u64, recovery::DirtyKeys)>,
     next_version: Version,
     floor: Mark,
     meta: HashMap<String, Vec<u8>>,
@@ -600,6 +603,7 @@ impl InMemoryBackend {
             store: Arc::new(RwLock::new(Store {
                 next_version: 0,
                 recovery: None,
+                staged: None,
                 floor: Mark::default(),
                 meta: HashMap::new(),
                 namespaces: HashMap::new(),
@@ -1182,12 +1186,16 @@ impl TableTransaction for InMemoryTransaction {
         let Store {
             namespaces,
             recovery,
+            staged,
             ..
         } = &mut *self.store;
         for (name, undo) in std::mem::take(&mut self.undo) {
             let namespace = namespaces.get_mut(&name).expect("transaction namespace");
             namespace.clean(max_dead_ratio, undo.written_rows)?;
             if let Some(recovery) = recovery {
+                if let Some((_, later)) = staged {
+                    later.record(name.clone(), undo.index.keys().cloned());
+                }
                 recovery.record(name.clone(), undo.index.into_keys());
                 namespace.account(recovery.keys(&name));
             }
@@ -1322,6 +1330,74 @@ mod tests {
             .iter()
             .map(|name| name.map(str::to_string))
             .collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RECOVERY_TEST_DATABASE_URL"]
+    async fn postgres_marker_isolates_later_replacements_and_deletes() {
+        use recovery::postgres::PipelineRecovery;
+        let url = std::env::var("RECOVERY_TEST_DATABASE_URL").unwrap();
+        let schema_name = format!("cut_{}", uuid::Uuid::new_v4().simple());
+        let open = || PipelineRecovery::open(&url, &schema_name, TABLE, "cut");
+        let pg = open().await.unwrap();
+        let db = pg.table(TABLE, MAX_DEAD_RATIO).await.unwrap();
+        db.create_namespace(&NamespaceSpec {
+            name: NAMESPACE.into(),
+            schema: schema(),
+            key: vec!["id".into()],
+            versioned: false,
+            range_column: None,
+        })
+        .await
+        .unwrap();
+        write(&db, &[(1, "old"), (2, "keep")], &[]).await;
+        {
+            let barrier = recovery::barrier::TableBarrier::new(&pg);
+            let first = barrier.arrive(TABLE, 0, 2, Some(1));
+            tokio::pin!(first);
+            assert!(futures::poll!(&mut first).is_pending());
+            barrier.arrive(TABLE, 1, 2, None).await.unwrap();
+            first.await.unwrap();
+        }
+        write(&db, &[(1, "new"), (3, "added")], &[2]).await;
+        pg.commit(1).await.unwrap();
+        assert_eq!(
+            names(&db, &[1, 2, 3], None).await,
+            vec![Some("new".into()), None, Some("added".into())]
+        );
+        let rows = || {
+            sqlx::query_scalar::<_, Vec<u8>>(
+                "SELECT payload FROM aggregate_checkpoint_rows ORDER BY payload",
+            )
+        };
+        let saved = rows().fetch_all(&pg.readers).await.unwrap();
+        assert_eq!(saved.len(), 2);
+        assert!(
+            saved
+                .iter()
+                .any(|r| String::from_utf8_lossy(r).contains("old"))
+        );
+        pg.prepare(TABLE, 2).await.unwrap();
+        assert_eq!(rows().fetch_all(&pg.readers).await.unwrap(), saved);
+        pg.commit(2).await.unwrap();
+        write(&db, &[(1, "uncommitted")], &[]).await;
+        pg.prepare(TABLE, 3).await.unwrap();
+        pg.prepare(TABLE, 4).await.unwrap();
+        assert!(!pg.commit_ready(3, &Default::default()).await.unwrap());
+        drop((db, pg));
+        let pg = open().await.unwrap();
+        assert_eq!(pg.epoch().unwrap(), 2);
+        let db = pg.table(TABLE, MAX_DEAD_RATIO).await.unwrap();
+        assert_eq!(
+            names(&db, &[1, 2, 3], None).await,
+            vec![Some("new".into()), None, Some("added".into())]
+        );
+        drop((db, pg));
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::query(&format!("DROP SCHEMA {schema_name} CASCADE"))
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -55,11 +55,6 @@ impl CheckpointInbox {
         Ok(source_complete)
     }
 
-    /// Drains messages without updating the standalone file cursor.
-    pub(super) fn receive(&self) -> Vec<CheckpointMessage> {
-        self.receiver.try_iter().collect()
-    }
-
     /// Attaches the buffered messages to `batch` and clears the buffer.
     pub(super) fn attach(&mut self, batch: RecordBatch) -> RecordBatch {
         let batch = enrich_with_checkpoints(batch, &self.buffer);

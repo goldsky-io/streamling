@@ -1286,13 +1286,15 @@ With `window: block_time >= watermark(block_time) - interval '1 hour'`, applying
 
 ### Table recovery
 
-Use one bounded or continuous file source and immutable input files. Checkpointed tables support stateless SQL, grouped aggregates, blackhole sinks and keyed Postgres upserts. Use one reader when conflicting updates require deterministic order. Publish complete files atomically. Keep the same file paths and metadata across restarts.
+Tables use the standard Streamling checkpoint protocol. Each source owns its position and restart logic. A source must propagate markers on every live partition, including idle partitions, and advance durable progress only after a Finalizer. Configure durable source state separately when the connector requires it. Tables support stateless SQL, grouped aggregates, blackhole sinks and keyed Postgres upserts.
 
 Table state shares a memory target across all tables and aggregates. The default is a quarter of the smaller of host RAM and the container memory limit. Set `table.memory_budget_bytes` to override the estimate. The target covers table state only. Dirty rows, untrimmed history, batches in flight and transient allocations can push usage above it.
 
 By default tables use the application's Postgres state backend. Set `table.postgres` to a Postgres connection configuration to use a separate recovery database, including when general state uses SQLite or memory. The writer holds one session lock. Up to four additional read-only connections load evicted rows on demand.
 
-Under pressure, the engine evicts committed rows and requests an early checkpoint if necessary. File readers pause at batch boundaries. The coordinator commits emitted row positions, completed files, watermarks and changed JSON fragments together after sink acknowledgements. External sink writes may repeat across a crash. A partial file is read from the beginning on restart and the committed row prefix is skipped, even when batch size changes.
+Under pressure the engine evicts committed rows and requests an early checkpoint. A table aligns markers across its live input partitions, writes its changed JSON fragments and metadata into the shared transaction, then forwards the marker. New writes stay dirty for the next checkpoint. If a source finishes without a terminal marker, the last clean drain triggers a final checkpoint. After every table and sink acknowledges or drains, the coordinator commits the transaction before broadcasting the Finalizer. The previous committed state remains visible to cold reads until then.
+
+Recovery is at least once. A crash after the table commit can replay input from an earlier source position. Stable primary keys and deterministic per-key ordering let updates retract the prior contribution and converge. External side effects and intermediate lookup results may repeat. A source that tracks whole files can replay an entire partial file. Keep inputs immutable and use a fresh application ID when changing the source definitions, table queries or sink targets.
 
 ### Aggregates
 

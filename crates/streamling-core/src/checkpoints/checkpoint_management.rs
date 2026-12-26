@@ -400,32 +400,17 @@ pub struct CheckpointControl {
 /// `epochs` then `expected_sinks`, so no method here may hold
 /// `expected_sinks` while acquiring `epochs`.
 impl CheckpointControl {
-    /// The atomic table and source checkpoint, when this pipeline uses one.
+    /// The table checkpoint store, when this pipeline uses one.
     pub fn recovery(&self) -> Option<&Arc<PipelineRecovery>> {
         self.recovery.as_ref()
     }
 
-    /// Read the outstanding cut at a file boundary. A reader that subscribed
-    /// after the timer broadcast must still park and contribute its marker.
-    pub fn pending_marker(
-        &self,
-        delivered: Option<&CheckpointEpoch>,
-    ) -> Option<(CheckpointEpoch, u64)> {
-        let guard = self.epochs.lock();
-        let (epoch, state) = guard.last_key_value()?;
-        if delivered.is_some_and(|last| last >= epoch) {
-            return None;
+    /// Surface a storage failure even when the sources are idle.
+    pub async fn recovery_failure(&self) -> String {
+        match &self.recovery {
+            Some(recovery) => recovery.failure().await,
+            None => std::future::pending().await,
         }
-        let created_at = match state {
-            EpochState::Started { created_at } | EpochState::InProgress { created_at, .. } => {
-                created_at
-            }
-            EpochState::Finalized => return None,
-        };
-        Some((
-            epoch.clone(),
-            now_ms().saturating_sub(created_at.elapsed().as_millis() as u64),
-        ))
     }
 
     /// Mark a sink as drained: it will never ack again, so drop it from the
@@ -458,8 +443,13 @@ impl CheckpointControl {
             expected_snapshot.len()
         );
 
-        // The subscriber owns the durable decision, including after a sink drains.
+        // Some sources finish without issuing a terminal marker. Once all
+        // participants drain cleanly the entire tail is safe to checkpoint.
+        // The subscriber still owns the durable decision and Finalizer.
         if self.recovery.is_some() {
+            if expected_snapshot.is_empty() {
+                self.begin_terminal_checkpoint();
+            }
             return;
         }
         let newly_finalized = finalize_ready_epochs(&self.epochs, &expected_snapshot);
@@ -620,6 +610,13 @@ impl CheckpointControl {
     ///   alive-but-stalled, exactly as an unacked epoch does on main; the
     ///   operator-initiated SIGTERM then drains it under the budget.
     pub async fn await_terminal_finalized_on_completion(&self) -> bool {
+        tokio::select! {
+            _ = self.recovery_failure() => false,
+            done = self.wait_on_completion() => done,
+        }
+    }
+
+    async fn wait_on_completion(&self) -> bool {
         let mut shutdown = crate::shutdown::subscribe();
         let finalize_timeout = crate::shutdown::terminal_checkpoint_finalize_timeout();
         if *shutdown.borrow() {
@@ -992,13 +989,18 @@ impl CheckpointCoordinator {
                                 _ => None,
                             })
                             .next_back()
+                            .map(|(epoch, started)| (epoch, started, sinks.clone()))
                     };
-                    if let Some((epoch, created_at)) = ready {
-                        if let Err(error) = recovery.commit(epoch.0).await {
-                            error!("durable checkpoint {} failed: {error:#}", epoch.0);
-                            metrics_recorder.record_count("checkpoint_epochs_failed", 1);
-                            recovery.fail(format!("checkpoint {}: {error:#}", epoch.0));
-                            break;
+                    if let Some((epoch, created_at, live)) = ready {
+                        match recovery.commit_ready(epoch.0, &live).await {
+                            Ok(false) => continue,
+                            Ok(true) => {}
+                            Err(error) => {
+                                error!("durable checkpoint {} failed: {error:#}", epoch.0);
+                                metrics_recorder.record_count("checkpoint_epochs_failed", 1);
+                                recovery.fail(format!("checkpoint {}: {error:#}", epoch.0));
+                                break;
+                            }
                         }
                         // Terminal can cover an earlier timer epoch. Keep decisions monotone.
                         let mut guard = epochs.lock();
@@ -1223,11 +1225,6 @@ impl CheckpointCoordinator {
         });
         self.handles.push(producer_handle);
 
-        // Recovery inputs await a bounded decision and fail the pipeline on expiry.
-        // Removing their epoch would allow a second overlapping cut.
-        if self.recovery.is_some() {
-            return;
-        }
         // Timeout checker task — periodically REMOVES stalled epochs so the
         // timer producer (which waits for the newest epoch to finalize before
         // minting the next one) can never wedge permanently on an epoch whose
@@ -1432,6 +1429,34 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RECOVERY_TEST_DATABASE_URL"]
+    async fn recovery_checkpoints_the_tail_on_clean_eof_without_a_source_marker() {
+        let url = std::env::var("RECOVERY_TEST_DATABASE_URL").unwrap();
+        let schema = format!("eof_{}", uuid::Uuid::new_v4().simple());
+        let recovery = PipelineRecovery::open(&url, &schema, "eof", "test")
+            .await
+            .unwrap();
+        let mut coordinator = CheckpointCoordinator::new();
+        coordinator.enable_recovery(recovery).unwrap();
+        let control = coordinator.control();
+        control
+            .expected_sinks
+            .lock()
+            .extend(["table".into(), "out".into()]);
+        control.sink_completed("table");
+        assert!(control.terminal_epoch.lock().is_none());
+        control.sink_completed("out");
+        let terminal = control.terminal_epoch.lock().clone();
+        drop((control, coordinator));
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(terminal, Some(CheckpointEpoch(1)));
     }
 
     #[test]
@@ -1970,8 +1995,6 @@ mod tests {
         }
 
         let control = coordinator.control();
-        assert_eq!(control.pending_marker(None).unwrap().0, timer_epoch);
-        assert!(control.pending_marker(Some(&timer_epoch)).is_none());
         let terminal = control.begin_terminal_checkpoint();
 
         {

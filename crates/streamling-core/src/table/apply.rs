@@ -424,8 +424,8 @@ impl TableStore {
     /// replaces its key's row, and a delete removes it. `epochs` are the
     /// checkpoint markers the batch carried. Returns the marks the batch's
     /// readers see the table and its aggregates' outputs at: the end of this
-    /// apply. Returns once those versions are durable when `epochs` isn't
-    /// empty.
+    /// apply. The side output aligns partitions before staging recovery state.
+    /// The coordinator commits it once all participants have acknowledged.
     pub async fn apply(&self, batch: &RecordBatch, epochs: &[CheckpointEpoch]) -> Result<Marks> {
         let mut state = self.state.lock().await;
         self.start_locked(&mut state).await?;
@@ -476,8 +476,7 @@ impl TableStore {
             .collect())
     }
 
-    /// A bounded partition can end between markers. Make its tail durable
-    /// before EOF reaches the checkpoint acknowledgement gate.
+    /// Notify the backend of the last mark before this partition reports EOF.
     pub(super) async fn checkpoint_latest(&self) -> Result<()> {
         let state = self.state.lock().await;
         retry(&self.name, "checkpoint", || {

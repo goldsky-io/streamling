@@ -57,7 +57,6 @@ pub(super) async fn continuous_provider(
         path,
         FileSourceFormat::Csv,
         FileSourceReadMode::Continuous {
-            checkpoint_control: None,
             poll_interval: Duration::from_millis(100),
             parallelism,
             state_backend: InMemoryStateOperatorBackendFactory::new()

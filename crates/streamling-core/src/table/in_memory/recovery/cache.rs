@@ -377,11 +377,11 @@ impl Namespace {
         Ok(())
     }
 
-    pub(super) fn after_checkpoint(&mut self) {
+    pub(super) fn after_checkpoint(&mut self, dirty: Option<&Changes>) {
         if let Some(cache) = &mut self.cache {
             cache.ready = true;
         }
-        self.account(None);
+        self.account(dirty);
         self.shrink_cache();
     }
 

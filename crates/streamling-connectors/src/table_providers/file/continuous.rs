@@ -14,7 +14,7 @@ use serde_derive::{Deserialize, Serialize};
 use tokio::sync::mpsc::Sender;
 use tokio::time::Instant;
 
-use streamling_core::checkpoints::checkpoint_management::{CheckpointControl, CheckpointEpoch};
+use streamling_core::checkpoints::checkpoint_management::CheckpointEpoch;
 use streamling_state::StateKey;
 
 use super::checkpoint::CheckpointInbox;
@@ -159,7 +159,6 @@ impl Progress for WatermarkProgress {
 /// The newly discovered files a continuous scan's partitions share, and when the
 /// path is next listed.
 pub(super) struct ContinuousWork {
-    control: Option<CheckpointControl>,
     discovery: FileDiscovery,
     object_store: Arc<dyn ObjectStore>,
     poll_interval: Duration,
@@ -180,7 +179,6 @@ impl ContinuousWork {
         poll_interval: Duration,
     ) -> Self {
         Self {
-            control: None,
             discovery,
             object_store,
             poll_interval,
@@ -189,11 +187,6 @@ impl ContinuousWork {
                 next_listing_at: Instant::now(),
             }),
         }
-    }
-
-    pub(super) fn with_control(mut self, control: Option<CheckpointControl>) -> Self {
-        self.control = control.filter(|c| c.recovery().is_some());
-        self
     }
 
     /// Lists the path for files not discovered before, in read order.
@@ -215,27 +208,7 @@ impl ContinuousWork {
                     )
             })
             .await?;
-        let first = tracker.with_progress(|p| !p.listed);
-        let mut new = tracker.with_progress(|progress| progress.discover(files));
-        if first && let Some(recovery) = self.control.as_ref().and_then(CheckpointControl::recovery)
-        {
-            // Covered files still advance the process-local discovery watermark.
-            // The durable decision belongs exclusively to the coordinator.
-            let keys = new.iter().map(FileKey::from).collect::<Vec<_>>();
-            new = super::recovery::remaining_files(recovery, new).await?;
-            let pending = new
-                .iter()
-                .map(|f| f.object_meta.location.as_ref())
-                .collect::<HashSet<_>>();
-            tracker.with_progress(|p| {
-                p.commit(
-                    keys.into_iter()
-                        .filter(|k| !pending.contains(k.path.as_str()))
-                        .collect(),
-                )
-            });
-        }
-        Ok(new)
+        Ok(tracker.with_progress(|progress| progress.discover(files)))
     }
 }
 
@@ -277,11 +250,6 @@ impl ReadPlan for ContinuousPlan {
         ))
     }
 
-    fn recovery_advance(&mut self, round: &[PartitionedFile]) {
-        self.tracker
-            .with_progress(|p| p.commit(round.iter().map(FileKey::from).collect()));
-    }
-
     fn advance(&mut self, round: &[PartitionedFile]) {
         for file in round {
             self.tracker.advance(self.partition, FileKey::from(file));
@@ -306,15 +274,6 @@ pub(super) async fn read_continuous_partition(
     mut inbox: CheckpointInbox,
     tx: Sender<DataFusionResult<RecordBatch>>,
 ) -> DataFusionResult<()> {
-    if let Some(control) = plan.work.control.clone() {
-        let partition = plan.partition;
-        let tracker = plan.tracker.clone();
-        plan.round_size = 1;
-        return super::recovery::read_partition(plan, reader, inbox, &control, &tx, move || {
-            tracker.finish(partition)
-        })
-        .await;
-    }
     let end = read_rounds(&mut plan, &mut reader, &mut inbox, &tx).await;
     plan.tracker.finish(plan.partition);
     end.map(|_| ())

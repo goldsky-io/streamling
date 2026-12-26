@@ -47,10 +47,6 @@ impl Budget {
         }
     }
 
-    pub(super) fn under_pressure(&self) -> bool {
-        self.pending.load(Ordering::Acquire)
-    }
-
     pub(super) fn committed(&self) {
         self.pending.store(false, Ordering::Release);
     }

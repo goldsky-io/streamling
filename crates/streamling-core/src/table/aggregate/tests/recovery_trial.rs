@@ -541,7 +541,7 @@ async fn dex_trial(materialized: bool) {
             pos += batch.num_rows();
             if (i + 1) % 8 == 0 || i + 1 == batches.len() {
                 if let Some(recovery) = &recovery {
-                    recovery.file_emitted((pos.to_string(), String::new()));
+                    recovery.prepare(store, pos as u64).await.unwrap();
                     recovery.commit(pos as u64).await.unwrap();
                     continue;
                 }
@@ -573,12 +573,6 @@ async fn dex_trial(materialized: bool) {
         };
         let recovered = if let Some(pg) = &reader {
             assert_eq!(pg.epoch().unwrap(), expected as u64);
-            assert!(
-                pg.covered_files(&[(pos.to_string(), String::new())])
-                    .await
-                    .unwrap()
-                    .contains(&pos.to_string())
-            );
             pg.table(store, MAX_DEAD_RATIO).await.unwrap()
         } else {
             let (position, chain) = db.load(store).await;

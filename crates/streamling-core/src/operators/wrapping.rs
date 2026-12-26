@@ -1,5 +1,5 @@
 use crate::checkpoints::checkpoint_management::{
-    CheckpointMessage, extract_checkpoint_messages, now_ms,
+    CheckpointMessage, extract_checkpoint_messages, last_marker_epoch, now_ms,
 };
 use crate::operators::filter::StreamingFilterExec;
 use crate::operators::inspect::LiveDataInspect;
@@ -856,6 +856,7 @@ impl ExecutionPlan for SideOutputExec {
         let mut input = self.input.execute(partition, context)?;
         let reference_name = self.reference_name.clone();
         let side_outputs = self.side_outputs.clone();
+        let width = self.properties().output_partitioning().partition_count();
         let processed = async_stream::stream! {
             while let Some(batch) = input.next().await {
                 let batch = match batch {
@@ -879,6 +880,14 @@ impl ExecutionPlan for SideOutputExec {
                         }
                     }
                 }
+                if let Some(epoch) = last_marker_epoch(&extract_checkpoint_messages(batch.schema_ref().metadata())) {
+                    for output in &side_outputs {
+                        if let Err(err) = output.checkpoint_partition(partition, width, epoch.0).await {
+                            yield Err(err.context(format!("checkpointing side output for '{reference_name}'")));
+                            return;
+                        }
+                    }
+                }
                 let stamped = if metadata.is_empty() {
                     Ok(batch)
                 } else {
@@ -893,7 +902,7 @@ impl ExecutionPlan for SideOutputExec {
                 }
             }
             for side_output in &side_outputs {
-                if let Err(err) = side_output.finish_partition().await {
+                if let Err(err) = side_output.finish_partition(partition, width).await {
                     yield Err(err.context(format!("finishing side output for '{reference_name}'")));
                     return;
                 }

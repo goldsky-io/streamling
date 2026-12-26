@@ -89,24 +89,17 @@ fn recovery_identity(topology: &PipelineTopology, app: &AppConfig) -> Result<Opt
     if !uses_recovery {
         return Ok(None);
     }
-    let mut sources = topology.sources.iter();
-    let Some((source, topology::Source::file(file))) = sources.next() else {
-        streamling_user_bail!(
-            "table recovery requires a file source with checkpoint-aligned positions"
-        )
-    };
-    if sources.next().is_some() {
-        streamling_user_bail!(
-            "table recovery supports one bounded or continuous file source with any number of reader partitions"
-        )
-    }
+    // Sort maps recursively (including nested plugin options) before hashing.
+    let mut sources =
+        serde_json::to_value(&topology.sources).streamling_context("encode checkpoint sources")?;
+    sources.sort_all_objects();
     let mut definitions = BTreeMap::new();
     for (name, t) in &topology.transforms {
         let parts = match t {
             topology::Transform::table(t) => {
                 if t.on_schema_change == streamling_core::table::OnSchemaChange::Reset {
                     streamling_user_bail!(
-                        "table recovery cannot reset table '{}' while retaining completed input files; use a fresh application ID to replay the input",
+                        "table recovery cannot reset table '{}' while retaining source checkpoints; use a fresh application ID to replay the input",
                         name
                     );
                 }
@@ -161,15 +154,8 @@ fn recovery_identity(topology: &PipelineTopology, app: &AppConfig) -> Result<Opt
         sinks.insert(name, identity);
     }
     Ok(Some(
-        serde_json::to_string(&(
-            source,
-            &file.path,
-            &file.primary_key,
-            format!("{:?}", file.format),
-            definitions,
-            sinks,
-        ))
-        .streamling_context("encode recovery topology")?,
+        serde_json::to_string(&(sources, definitions, sinks))
+            .streamling_context("encode recovery topology")?,
     ))
 }
 
@@ -747,7 +733,6 @@ async fn build_source_providers(
                                 })?;
                             FileSourceReadMode::Continuous {
                                 poll_interval,
-                                checkpoint_control: Some(checkpoint_control),
                                 // Unlike bounded, one stream unless asked: a wider
                                 // source widens every pipeline that reads it.
                                 parallelism: file.parallelism.unwrap_or(1),
@@ -1328,11 +1313,6 @@ impl Streamling {
                     )
                 })
             });
-            if app_config.num_records_before_stop.is_some() {
-                streamling_user_bail!(
-                    "table recovery needs complete input files; remove num_records_before_stop"
-                )
-            }
             if !dry_run {
                 let pg = pg.ok_or_else(|| {
                     streamling_user_err!(
@@ -2057,7 +2037,9 @@ impl Streamling {
                             .streamling_with_context(|| {
                                 format!("{}: unsupported table SQL", ctx.format())
                             })?;
-                    upstream_operator.add_side_output(Arc::new(side_output));
+                    upstream_operator.add_side_output(Arc::new(
+                        side_output.with_recovery(checkpoint_control.recovery()),
+                    ));
 
                     // The side output already applied every row, so the table's
                     // node is the table SQL, like a SQL transform.
@@ -3641,6 +3623,9 @@ impl Streamling {
             };
             while !sink_set.is_empty() {
                 tokio::select! {
+                    error = checkpoint_control.recovery_failure(), if first_error.is_none() => {
+                        fail_drain(streamling_err!("table checkpoint failed: {error}"), &mut first_error);
+                    }
                     Some(sink_res) = sink_set.next() => {
                         if let Err(e) = sink_res {
                             debug!("A sink future completed with error");
@@ -3699,9 +3684,14 @@ impl Streamling {
             // it. No-op in the streaming case where no terminal checkpoint was
             // begun, and skipped on error (none will arrive).
             if app_result.is_ok()
-                && timeout(remaining(), checkpoint_control.await_terminal_finalized())
-                    .await
-                    .is_err()
+                && timeout(remaining(), async {
+                    tokio::select! {
+                        _ = checkpoint_control.await_terminal_finalized() => {}
+                        _ = checkpoint_control.recovery_failure() => {}
+                    }
+                })
+                .await
+                .is_err()
             {
                 warn!(
                     "Terminal checkpoint did not finalize within budget; proceeding with shutdown"
@@ -3862,6 +3852,14 @@ impl Streamling {
         }
 
         app_result?;
+        if let Some(recovery) = checkpoint_control.recovery() {
+            recovery.epoch()?;
+            if !checkpoint_control.is_terminal_finalized() {
+                return Err(streamling_err!(
+                    "table checkpoint did not finalize before shutdown"
+                ));
+            }
+        }
         // Only reached when the run itself succeeded: a plugin that failed
         // during the teardown drain still fails the pipeline (see the note at
         // the teardown drain above), without masking an earlier app error.
@@ -6222,6 +6220,22 @@ mod table_tests {
 
     const TOKENS: &str =
         "  tokens:\n    type: table\n    primary_key: id\n    sql: SELECT id, num FROM src\n";
+
+    #[test]
+    fn recovery_identity_includes_all_sources_and_sorts_plugin_options() {
+        let app = AppConfig::load().unwrap();
+        let identity = |topic: &str, options: &str| {
+            let yaml = format!(
+                "sources:\n  src: {{type: kafka, topic: {topic}}}\n  blocks: {{type: my_plugin, options: {options}}}\ntransforms:\n{TOKENS}sinks: {{}}\n"
+            );
+            let topology = PipelineTopology::load_from_string(&yaml).unwrap();
+            recovery_identity(&topology, &app).unwrap().unwrap()
+        };
+        let first = identity("a", "{x: 1, y: {a: 2, b: 3}}");
+        assert_eq!(first, identity("a", "{y: {b: 3, a: 2}, x: 1}"));
+        assert_ne!(first, identity("b", "{x: 1, y: {a: 2, b: 3}}"));
+        assert_ne!(first, identity("a", "{x: 2, y: {a: 2, b: 3}}"));
+    }
 
     fn csv_source() -> String {
         let dir = std::env::temp_dir().join(format!(

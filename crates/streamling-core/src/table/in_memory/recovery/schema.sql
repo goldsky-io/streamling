@@ -1,13 +1,6 @@
 CREATE TABLE IF NOT EXISTS aggregate_checkpoint_head (
   app text PRIMARY KEY, epoch bigint NOT NULL, topology text NOT NULL
 );
-CREATE TABLE IF NOT EXISTS aggregate_checkpoint_files (
-  app text NOT NULL, path text NOT NULL, fingerprint text NOT NULL, PRIMARY KEY(app,path)
-);
-CREATE TABLE IF NOT EXISTS aggregate_checkpoint_offsets (
-  app text NOT NULL, path text NOT NULL, fingerprint text NOT NULL,
-  consumed bigint NOT NULL CHECK (consumed > 0), PRIMARY KEY(app,path)
-);
 CREATE TABLE IF NOT EXISTS aggregate_checkpoint_catalog (
   app text NOT NULL, tbl text NOT NULL, catalog jsonb NOT NULL, PRIMARY KEY(app,tbl)
 );
