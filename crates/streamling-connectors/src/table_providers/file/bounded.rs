@@ -576,9 +576,9 @@ mod tests {
     async fn bounded_partition_carries_markers_and_persists_while_reading() {
         const CHANNEL: &str = "file_source_marker_during_read_test";
 
-        // More files than the stream's buffer holds, so the partition is still
-        // reading when the marker arrives instead of having raced to the end.
-        let dir = temp_dir_with("marker_during_read", &csv_files(20));
+        // Many more files than the stream's buffer holds, so the partition is still
+        // reading when the marker and then the finalizer arrive.
+        let dir = temp_dir_with("marker_during_read", &csv_files(60));
         let state_backend = bounded_backend("marker_during_read");
         let (session_manager, provider) =
             bounded_provider(&dir, "marker_src", Some(1), state_backend.clone(), None).await;
