@@ -370,6 +370,10 @@ pub trait SourcePlugin: SupportsGracefulShutdown + Send + Sync {
     async fn generate_batch(&self) -> Result<RecordBatch, PluginError>;
     /// Returning a successful result indicates that the checkpoint marker was processed
     /// successfully, and the mark should be propagated downstream.
+    ///
+    /// The epoch holds the batches that `generate_batch` returned so far, and no
+    /// others. The position to save for it must cover exactly their rows, or a restart
+    /// gives tables on a durable backend rows again that they already hold.
     async fn process_checkpoint_marker(&self, epoch: CheckpointEpoch) -> Result<(), PluginError>;
     /// Called when `epoch` finalized end-to-end (every live sink acked it).
     /// Contract: MUST be idempotent, MUST NOT block, and MUST NEVER wait for
