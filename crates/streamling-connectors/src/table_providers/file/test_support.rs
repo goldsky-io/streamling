@@ -16,7 +16,7 @@ use streamling_state::{StateOperatorBackend, StateOperatorBackendFactory};
 
 use super::bounded::BoundedProgress;
 use super::continuous::FileWatermark;
-use super::provider::{FileSourceReadMode, FileSourceTableProvider};
+use super::provider::{FileSourceReadMode, FileSourceTableProvider, TableFeed};
 
 pub(super) fn session_manager() -> SessionManager {
     SessionManager::new(100, 10, DynamicTableRegistry::new(), 1).unwrap()
@@ -64,6 +64,7 @@ pub(super) async fn continuous_provider(
                 .unwrap()
                 .create::<FileWatermark>(name),
         },
+        None,
         &session_manager,
         None,
         10,
@@ -81,6 +82,25 @@ pub(super) async fn bounded_provider(
     state_backend: Arc<dyn StateOperatorBackend<BoundedProgress>>,
     num_records_before_stop: Option<u64>,
 ) -> (SessionManager, Arc<FileSourceTableProvider>) {
+    bounded_provider_feeding(
+        None,
+        dir,
+        name,
+        parallelism,
+        state_backend,
+        num_records_before_stop,
+    )
+    .await
+}
+
+pub(super) async fn bounded_provider_feeding(
+    table: Option<TableFeed>,
+    dir: &std::path::Path,
+    name: &str,
+    parallelism: Option<usize>,
+    state_backend: Arc<dyn StateOperatorBackend<BoundedProgress>>,
+    num_records_before_stop: Option<u64>,
+) -> (SessionManager, Arc<FileSourceTableProvider>) {
     let session_manager = session_manager();
     let provider = FileSourceTableProvider::try_new(
         name,
@@ -92,6 +112,7 @@ pub(super) async fn bounded_provider(
             state_backend,
             checkpoint_control: None,
         },
+        table,
         &session_manager,
         num_records_before_stop,
         10,

@@ -48,8 +48,8 @@ use streamling_core::data::RowKind;
 
 pub use bounded::{BoundedProgress, PathRange};
 pub use continuous::FileWatermark;
-pub use progress::FileKey;
-pub use provider::{FileSourceReadMode, FileSourceTableProvider};
+pub use progress::{FileKey, PartialFile};
+pub use provider::{FileSourceReadMode, FileSourceTableProvider, TableFeed};
 
 /// A scan projection over the published schema, split into the columns the
 /// reader reads and how each output column is filled.

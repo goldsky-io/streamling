@@ -33,13 +33,14 @@ use datafusion::physical_plan::{
     project_schema,
 };
 use tokio::sync::watch;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use streamling_config::FileSourceConfig;
 use streamling_core::checkpoints::checkpoint_management::CheckpointControl;
 use streamling_core::data::COLUMN_NAME_OP;
 use streamling_core::error::Result;
 use streamling_core::session::SessionManager;
+use streamling_core::table::checkpoints::TableCheckpoints;
 use streamling_core::telemetry::task_wait::TaskWaitMeter;
 use streamling_core::topology::FileSourceFormat;
 use streamling_core::{streamling_user_bail, streamling_user_err};
@@ -65,7 +66,7 @@ pub enum FileSourceReadMode {
     /// Read the files present at scan time once, then end.
     Bounded {
         /// Output partitions the files are split across; defaults to the
-        /// session's target partitions.
+        /// session's target partitions, or to one if the source feeds a table.
         parallelism: Option<usize>,
         state_backend: Arc<dyn StateOperatorBackend<BoundedProgress>>,
         /// Mints and awaits the terminal checkpoint that closes the source;
@@ -79,6 +80,15 @@ pub enum FileSourceReadMode {
         parallelism: usize,
         state_backend: Arc<dyn StateOperatorBackend<FileWatermark>>,
     },
+}
+
+/// Makes a source that feeds a table read one file at a time per partition, in
+/// path order if bounded and in `(last_modified, path)` order if continuous. A
+/// table keeps the version of a key that arrives last.
+pub struct TableFeed {
+    /// The checkpoints of the pipeline's table backend, if it has one. Progress
+    /// then covers exactly the rows each of them holds.
+    pub checkpoints: Option<Arc<TableCheckpoints>>,
 }
 
 /// The `file` source in either read mode; see the module docs.
@@ -96,6 +106,7 @@ pub struct FileSourceTableProvider {
     /// Whether `_gs_op` must be synthesized (false when the files already have it).
     append_op: bool,
     mode: FileSourceReadMode,
+    table_feed: Option<TableFeed>,
     num_records_before_stop: Option<u64>,
     internal_buffer_size: u32,
     shutdown_rx: watch::Receiver<bool>,
@@ -110,6 +121,7 @@ impl FileSourceTableProvider {
         path: &str,
         format: FileSourceFormat,
         mode: FileSourceReadMode,
+        table_feed: Option<TableFeed>,
         session_manager: &SessionManager,
         num_records_before_stop: Option<u64>,
         internal_buffer_size: u32,
@@ -215,6 +227,18 @@ impl FileSourceTableProvider {
         let table_schema = TableSchema::new(file_schema.clone(), table_partition_cols);
         let file_source = file_source_for(&file_format, table_schema);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let parallelism = match &mode {
+            FileSourceReadMode::Bounded { parallelism, .. } => parallelism.unwrap_or(1),
+            FileSourceReadMode::Continuous { parallelism, .. } => *parallelism,
+        };
+        if table_feed.is_some() && parallelism > 1 {
+            warn!(
+                "File source '{}' feeds a table with parallelism {}: its partitions read files at \
+                 the same time, so the older of two files can overwrite the newer one's rows. \
+                 Use parallelism 1 unless every key stays in one file",
+                reference_name, parallelism
+            );
+        }
 
         Ok(Arc::new(Self {
             reference_name: reference_name.to_string(),
@@ -228,6 +252,7 @@ impl FileSourceTableProvider {
             full_schema,
             append_op,
             mode,
+            table_feed,
             num_records_before_stop,
             internal_buffer_size,
             shutdown_rx,
@@ -280,9 +305,11 @@ impl FileSourceTableProvider {
             .collect();
         let remaining_count = remaining.len();
 
-        let target_partitions = parallelism
-            .unwrap_or_else(|| state.config().target_partitions())
-            .max(1);
+        let target_partitions = match (parallelism, &self.table_feed) {
+            (Some(parallelism), _) => parallelism.max(1),
+            (None, Some(_)) => 1,
+            (None, None) => state.config().target_partitions().max(1),
+        };
         // Mirrors `ListingTable` feeding `DataSourceExec`: one output partition per
         // group `split_files` returns (possibly fewer than `target_partitions`),
         // with every group's files flattened into one queue that the partitions
@@ -357,6 +384,26 @@ impl FileSourceTableProvider {
         })
     }
 
+    fn table_checkpoints(&self) -> Option<&Arc<TableCheckpoints>> {
+        self.table_feed.as_ref()?.checkpoints.as_ref()
+    }
+
+    /// Whether a checkpoint saved a position of this source.
+    pub async fn has_saved_position(&self) -> DataFusionResult<bool> {
+        let name = &self.reference_name;
+        match &self.mode {
+            FileSourceReadMode::Bounded { state_backend, .. } => state_backend
+                .get(bounded_progress_state_key(name))
+                .await
+                .map(|progress| progress.is_some()),
+            FileSourceReadMode::Continuous { state_backend, .. } => state_backend
+                .get(watermark_state_key(name))
+                .await
+                .map(|watermark| watermark.is_some()),
+        }
+        .map_err(to_df_err)
+    }
+
     /// The reader with the scan's filters pushed in for pruning — row groups, for
     /// parquet; other formats ignore them. A filter that can't become a physical
     /// expression is skipped: DataFusion re-applies every filter above the scan.
@@ -415,7 +462,12 @@ impl TableProvider for FileSourceTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let file_source = self.file_source_with_filters(state, filters)?;
+        // Pruned rows would shift the row counts of the tables' checkpoints.
+        let file_source = if self.table_checkpoints().is_some() {
+            self.file_source.clone()
+        } else {
+            self.file_source_with_filters(state, filters)?
+        };
         let mode = match &self.mode {
             FileSourceReadMode::Bounded {
                 parallelism,
@@ -477,6 +529,8 @@ pub(super) struct FileSourceExec {
     projection: ScanProjection,
     limit: Option<usize>,
     pub(super) mode: ExecMode,
+    feeds_table: bool,
+    tables: Option<Arc<TableCheckpoints>>,
     num_records_before_stop: Option<u64>,
     /// Rows emitted across every partition, checked against
     /// `num_records_before_stop`.
@@ -520,6 +574,8 @@ impl FileSourceExec {
             projection: ScanProjection::new(projection, table_columns, provider.append_op),
             limit,
             mode,
+            feeds_table: provider.table_feed.is_some(),
+            tables: provider.table_checkpoints().cloned(),
             num_records_before_stop: provider.num_records_before_stop,
             records_emitted: Arc::new(AtomicU64::new(0)),
             internal_buffer_size: provider.internal_buffer_size,
@@ -619,6 +675,7 @@ impl FileSourceExec {
             limit: self.limit,
             num_records_before_stop: self.num_records_before_stop,
             records_emitted: self.records_emitted.clone(),
+            tables: self.tables.clone(),
             shutdown_rx: self.shutdown_rx.clone(),
             task_wait: TaskWaitMeter::claim(&context),
             context: context.clone(),
@@ -648,8 +705,12 @@ impl FileSourceExec {
                 let plan = ContinuousPlan {
                     partition,
                     // Roughly `target_partitions` files are read at once, however
-                    // many partitions share them.
-                    round_size: (context.session_config().target_partitions() / partitions).max(1),
+                    // many partitions share them. A table needs them in order.
+                    round_size: if self.feeds_table {
+                        1
+                    } else {
+                        (context.session_config().target_partitions() / partitions).max(1)
+                    },
                     work: work.clone(),
                     tracker: tracker.clone(),
                 };

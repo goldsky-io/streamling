@@ -19,8 +19,10 @@ use streamling_core::telemetry::recorder::get_control_plane_metrics_recorder;
 use streamling_state::StateKey;
 
 use super::checkpoint::{CheckpointInbox, send_checkpoint_messages};
-use super::progress::{FileKey, Progress, ProgressTracker};
-use super::reader::{PartitionReader, ReadEnd, ReadPlan, RoundOutcome, read_rounds};
+use super::progress::{FileKey, PartialFile, Progress, ProgressTracker};
+use super::reader::{
+    PartitionReader, ReadEnd, ReadPlan, RoundOutcome, read_rounds, save_last_epoch,
+};
 
 /// Metrics component the checkpoint counters are grouped under.
 const CHECKPOINT_METRICS_COMPONENT: &str = "checkpoint_coordinator";
@@ -36,6 +38,8 @@ const CHECKPOINT_METRICS_COMPONENT: &str = "checkpoint_coordinator";
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct BoundedProgress {
     pub completed: Vec<PathRange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial: Vec<PartialFile>,
 }
 
 impl BoundedProgress {
@@ -125,6 +129,14 @@ impl ReadPlan for BoundedPlan {
         }
     }
 
+    fn open(&mut self, file: &PartitionedFile) -> u64 {
+        self.tracker.open(self.partition, FileKey::from(file))
+    }
+
+    fn emitted(&mut self, rows: usize) {
+        self.tracker.emitted(self.partition, rows);
+    }
+
     fn snapshot(&mut self, epoch: &CheckpointEpoch) {
         self.tracker.snapshot(self.partition, epoch);
     }
@@ -154,6 +166,10 @@ impl RangeProgress {
 
 impl Progress for RangeProgress {
     type Persisted = BoundedProgress;
+
+    fn partial(&mut self) -> &mut Vec<PartialFile> {
+        &mut self.progress.partial
+    }
 
     fn commit(&mut self, files: Vec<FileKey>) -> BoundedProgress {
         let mut completed = std::mem::take(&mut self.progress.completed);
@@ -196,6 +212,7 @@ pub(super) async fn read_bounded_partition(
         .filter(|_| end == ReadEnd::Stopped || is_last)
         .map(|control| {
             let epoch = control.begin_terminal_checkpoint();
+            plan.snapshot(&epoch);
             inbox.buffer.push(CheckpointMessage::Marker {
                 epoch: epoch.clone(),
                 created_at_ms: now_ms(),
@@ -215,17 +232,20 @@ pub(super) async fn read_bounded_partition(
         return Ok(());
     }
     let Some((control, epoch)) = terminal else {
+        if end == ReadEnd::Stopped {
+            save_last_epoch(&plan.tracker, reader.tables.as_ref()).await?;
+        }
         return Ok(());
     };
 
     // The send above is buffered and the sinks pull concurrently, so awaiting
     // here does not block their consumption of the marker batch. A wait on the
     // sinks is neither input, work, nor a send.
-    if !reader
+    let last = reader
         .task_wait
-        .untimed(control.await_terminal_finalized_on_completion())
-        .await
-    {
+        .untimed(control.final_epoch_on_completion())
+        .await;
+    if last.as_ref() != Some(&epoch) {
         // At least one live sink never confirmed its writes. Persisting would
         // advance progress past unconfirmed files and a restart would skip them,
         // so persist nothing and withhold the Finalizer; the files replay.
@@ -239,6 +259,7 @@ pub(super) async fn read_bounded_partition(
         );
         get_control_plane_metrics_recorder(CHECKPOINT_METRICS_COMPONENT)
             .record_count("checkpoint_terminal_finalizer_skipped", 1);
+        save_last_epoch(&plan.tracker, reader.tables.as_ref()).await?;
         return Ok(());
     }
     plan.tracker.persist(&epoch).await?;
@@ -260,7 +281,7 @@ pub(super) async fn read_bounded_partition(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::table_providers::file::provider::{ExecMode, FileSourceExec};
+    use crate::table_providers::file::provider::{ExecMode, FileSourceExec, TableFeed};
     use crate::table_providers::file::test_support::*;
     use datafusion::datasource::TableProvider;
     use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
@@ -437,6 +458,7 @@ mod tests {
                 key.clone(),
                 BoundedProgress {
                     completed: vec![range(&path_of("0.csv"), &path_of("1.csv"))],
+                    partial: Vec::new(),
                 },
             )
             .await
@@ -459,6 +481,7 @@ mod tests {
                 key,
                 BoundedProgress {
                     completed: vec![range(&path_of("0.csv"), &path_of("3.csv"))],
+                    partial: Vec::new(),
                 },
             )
             .await
@@ -659,5 +682,82 @@ mod tests {
             vec![12, 0],
             "the partition that runs ahead reads every file; the other finds the queue empty"
         );
+    }
+
+    /// A table keeps the version of a key that arrives last, so files read at
+    /// the same time could leave it an older one.
+    #[tokio::test]
+    async fn a_source_that_feeds_a_table_reads_one_file_at_a_time_in_order() {
+        let name = "bounded_feeds_table";
+        let dir = temp_dir_with(name, &csv_files(6));
+        for (parallelism, partitions) in [(None, 1), (Some(3), 3)] {
+            let (session_manager, provider) = bounded_provider_feeding(
+                Some(TableFeed { checkpoints: None }),
+                &dir,
+                name,
+                parallelism,
+                bounded_backend(name),
+                None,
+            )
+            .await;
+            let state = session_manager.session_context().state();
+            let plan = provider.scan(&state, None, &[], None).await.unwrap();
+            assert_eq!(plan.output_partitioning().partition_count(), partitions);
+            if partitions == 1 {
+                let batches = collect_partitions(&plan, &session_manager).await;
+                let expected: Vec<i64> = (0..6)
+                    .flat_map(|file| (0..3).map(move |row| file * 10 + row))
+                    .collect();
+                assert_eq!(int64_values(&batches, "id"), expected);
+            }
+        }
+        // As before for a source without tables.
+        let (session_manager, provider) =
+            bounded_provider(&dir, name, None, bounded_backend(name), None).await;
+        let state = session_manager.session_context().state();
+        let plan = provider.scan(&state, None, &[], None).await.unwrap();
+        assert_eq!(
+            plan.output_partitioning().partition_count(),
+            state.config().target_partitions().min(6)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restart_skips_the_rows_a_checkpoint_took_of_an_unchanged_file() {
+        let name = "partial_file";
+        let backend = bounded_backend(name);
+        let key = || StateKey::from(name);
+        let tracker = |progress| {
+            let progress = RangeProgress::new(vec!["a".to_string(), "b".to_string()], progress);
+            ProgressTracker::new(backend.clone(), key(), progress, 1)
+        };
+        let run = tracker(BoundedProgress::default());
+        assert_eq!(run.open(0, file("a")), 0);
+        run.emitted(0, 7);
+        run.advance(0, file("a"));
+        assert_eq!(run.open(0, file("b")), 0);
+        run.emitted(0, 3);
+        run.snapshot(0, &CheckpointEpoch(1));
+        run.emitted(0, 2);
+        run.persist(&CheckpointEpoch(1)).await.unwrap();
+
+        let saved = || async { backend.get(key()).await.unwrap().unwrap() };
+        assert_eq!(saved().await.completed, vec![range("a", "a")]);
+        let restarted = tracker(saved().await);
+        assert_eq!(restarted.open(0, file("b")), 3);
+        // The file's first rows can be others now.
+        let changed = FileKey {
+            last_modified_ms: 1,
+            ..file("b")
+        };
+        assert_eq!(tracker(saved().await).open(0, changed), 0);
+
+        restarted.emitted(0, 4);
+        restarted.advance(0, file("b"));
+        restarted.snapshot(0, &CheckpointEpoch(2));
+        restarted.persist(&CheckpointEpoch(2)).await.unwrap();
+        assert_eq!(saved().await.completed, vec![range("a", "b")]);
+        assert_eq!(saved().await.partial, Vec::new());
     }
 }

@@ -14,7 +14,9 @@ use std::time::Duration;
 use streamling_config::{AppConfig, TableBackendType};
 use streamling_connectors::table_providers::blackhole::BlackholeTableProvider;
 use streamling_connectors::table_providers::clickhouse::ClickHouseTableProvider;
-use streamling_connectors::table_providers::file::{FileSourceReadMode, FileSourceTableProvider};
+use streamling_connectors::table_providers::file::{
+    FileSourceReadMode, FileSourceTableProvider, TableFeed,
+};
 use streamling_connectors::table_providers::http::HttpTableProvider;
 use streamling_connectors::table_providers::hybrid::HybridTableProvider;
 use streamling_connectors::table_providers::kafka::{KafkaFormat, KafkaSourceTableProvider};
@@ -218,6 +220,35 @@ fn check_replayable(topology: &PipelineTopology) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The sources whose rows reach a table.
+fn sources_of_tables(topology: &PipelineTopology) -> HashSet<String> {
+    let mut upstream: Vec<String> = topology
+        .transforms
+        .iter()
+        .filter(|(_, transform)| matches!(transform, topology::Transform::table(_)))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut seen = HashSet::new();
+    while let Some(node) = upstream.pop() {
+        if !seen.insert(node.clone()) {
+            continue;
+        }
+        match topology.transforms.get(&node) {
+            Some(
+                topology::Transform::sql(topology::SqlTransform { sql, .. })
+                | topology::Transform::table(topology::TableTransform { sql, .. }),
+            ) => upstream.extend(extract_table_references_from_sql(sql).unwrap_or_default()),
+            Some(topology::Transform::handler(handler)) => upstream.push(handler.from.clone()),
+            Some(topology::Transform::script(script)) => upstream.push(script.from.clone()),
+            Some(topology::Transform::plugin(plugin)) => upstream.push(plugin.from.clone()),
+            Some(topology::Transform::dynamic_table(_) | topology::Transform::table_agg(_))
+            | None => {}
+        }
+    }
+    seen.retain(|node| topology.sources.contains_key(node));
+    seen
 }
 
 /// Drive a root physical plan to completion, dropping each emitted batch
@@ -575,7 +606,7 @@ enum PreparedSource {
     Kafka(Box<KafkaSourceTableProvider>),
     Clickhouse(Box<ClickHouseTableProvider>),
     Hybrid(Box<HybridTableProvider>),
-    File(Arc<dyn TableProvider>),
+    File(Arc<FileSourceTableProvider>),
 }
 
 impl PreparedSource {
@@ -600,7 +631,7 @@ impl PreparedSource {
         }
     }
 
-    fn into_file(self) -> Option<Arc<dyn TableProvider>> {
+    fn into_file(self) -> Option<Arc<FileSourceTableProvider>> {
         match self {
             PreparedSource::File(provider) => Some(provider),
             _ => None,
@@ -644,6 +675,7 @@ async fn build_source_providers(
     session_manager: &SessionManager,
     shutdown_controller: &streamling_core::shutdown::ShutdownController,
     checkpoint_control: &CheckpointControl,
+    table_sources: &HashSet<String>,
 ) -> Result<HashMap<String, PreparedSource>> {
     use futures::StreamExt as _;
 
@@ -785,6 +817,9 @@ async fn build_source_providers(
                 let internal_buffer_size = app_config.internal_buffer_size;
                 let file_source_config = app_config.file_source.clone();
                 let checkpoint_control = checkpoint_control.clone();
+                let table_feed = table_sources.contains(reference_name).then(|| TableFeed {
+                    checkpoints: checkpoint_control.tables().cloned(),
+                });
                 Box::pin(async move {
                     let mode = match &file.mode {
                         // A bounded file source is bounded work, so the drain
@@ -818,12 +853,13 @@ async fn build_source_providers(
                             }
                         }
                     };
-                    let provider: Arc<dyn TableProvider> = FileSourceTableProvider::try_new(
+                    let provider = FileSourceTableProvider::try_new(
                         &name,
                         metric_id,
                         &file.path,
                         file.format,
                         mode,
+                        table_feed,
                         &session_manager,
                         num_records_before_stop,
                         internal_buffer_size,
@@ -1515,6 +1551,7 @@ impl Streamling {
         // catalog, primary-key registry, side outputs) and is cheap, so it
         // stays sequential, in name order.
         let build_sources_at = std::time::Instant::now();
+        let table_sources = sources_of_tables(&pipeline_topology);
         let mut prepared_sources = build_source_providers(
             &pipeline_topology_clone,
             &node_contexts,
@@ -1524,6 +1561,7 @@ impl Streamling {
             &session_manager,
             &shutdown_controller,
             &checkpoint_control,
+            &table_sources,
         )
         .await?;
         process_startup.end_phase(startup::BUILD_SOURCES, build_sources_at);
@@ -6369,6 +6407,7 @@ mod source_build_tests {
             &session_manager,
             &shutdown_controller,
             &checkpoint_control,
+            &sources_of_tables(&topology),
         )
         .await
     }
@@ -6599,6 +6638,21 @@ mod table_tests {
             "a reader-less table is consumed by its driver"
         );
         assert_eq!(consumers["tokens"], 3, "driver + SQL reader + sink");
+    }
+
+    #[test]
+    fn the_sources_of_tables_are_those_whose_rows_reach_one() {
+        let source = "{ type: kafka, topic: t, primary_key: id }";
+        let topology = PipelineTopology::load_from_string(&format!(
+            "sources:\n  src: {source}\n  other: {source}\ntransforms:\n{}{}{VOLUMES}  reader:\n    type: sql\n    primary_key: id\n    sql: SELECT id, lookup_eq('tokens', 'id', id, 'num') AS num FROM other\nsinks:\n  out: {{ type: print, from: reader }}\n",
+            "  clean:\n    type: sql\n    primary_key: id\n    sql: SELECT id, num FROM src WHERE num > 0\n",
+            TOKENS.replace("FROM src", "FROM clean"),
+        ))
+        .unwrap();
+        assert_eq!(
+            sources_of_tables(&topology),
+            HashSet::from(["src".to_string()])
+        );
     }
 
     const VOLUMES: &str = "  volumes:\n    type: table_agg\n    sql: SELECT num, count(*) AS n FROM tokens GROUP BY num\n";

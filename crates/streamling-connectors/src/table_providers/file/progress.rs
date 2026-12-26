@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::error::Result as DataFusionResult;
 use serde_derive::{Deserialize, Serialize};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use streamling_core::checkpoints::checkpoint_management::CheckpointEpoch;
 use streamling_state::{StateKey, StateOperatorBackend};
@@ -31,10 +31,22 @@ impl From<&PartitionedFile> for FileKey {
     }
 }
 
+/// A file that a checkpoint took only the first `rows` rows of. Only sources
+/// that feed a table with a backend record these: the tables' checkpoint holds
+/// exactly those rows, so a restart must skip them and no others.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PartialFile {
+    pub file: FileKey,
+    pub rows: u64,
+}
+
 /// A read mode's persisted progress, and how the files committed under a
 /// finalized checkpoint fold into it.
 pub(super) trait Progress: Send + 'static {
     type Persisted: serde::Serialize + serde::de::DeserializeOwned + Debug + Send + Sync + 'static;
+
+    /// The files the persisted progress holds only the first rows of.
+    fn partial(&mut self) -> &mut Vec<PartialFile>;
 
     /// Folds `files` into the progress and returns the value to persist. Must be
     /// idempotent: after a failed `put`, a sibling partition's persist can pass
@@ -68,12 +80,19 @@ struct TrackerState<P> {
     pending: Vec<Vec<FileKey>>,
     /// Files each partition has already persisted.
     persisted: Vec<usize>,
+    /// The file each partition is reading, and how many of its rows it emitted.
+    reading: Vec<Option<PartialFile>>,
     /// Whether each partition's stream has ended.
     ended: Vec<bool>,
-    /// How many files each partition had emitted in total when it drained an
-    /// epoch's `Marker`. A total, not a position in `pending`, so a persist
-    /// draining that list leaves the other epochs' snapshots valid.
-    snapshots: BTreeMap<CheckpointEpoch, HashMap<usize, usize>>,
+    snapshots: BTreeMap<CheckpointEpoch, HashMap<usize, Snapshot>>,
+}
+
+/// What a partition had emitted when it drained an epoch's `Marker`.
+struct Snapshot {
+    /// A total, not a position in `pending`, so a persist draining that list
+    /// leaves the other epochs' snapshots valid.
+    files: usize,
+    reading: Option<PartialFile>,
 }
 
 impl<P> TrackerState<P> {
@@ -83,7 +102,7 @@ impl<P> TrackerState<P> {
         (0..self.pending.len())
             .map(
                 |partition| match recorded.and_then(|counts| counts.get(&partition)) {
-                    Some(emitted) => emitted.saturating_sub(self.persisted[partition]),
+                    Some(emitted) => emitted.files.saturating_sub(self.persisted[partition]),
                     // An ended stream that never carried the epoch's marker
                     // precedes it at every merge point, so all of its files count.
                     None if self.ended[partition] => self.pending[partition].len(),
@@ -111,6 +130,7 @@ impl<P: Progress> ProgressTracker<P> {
                 persisted_epoch: None,
                 pending: vec![Vec::new(); partitions],
                 persisted: vec![0; partitions],
+                reading: vec![None; partitions],
                 ended: vec![false; partitions],
                 snapshots: BTreeMap::new(),
             }),
@@ -119,17 +139,61 @@ impl<P: Progress> ProgressTracker<P> {
     }
 
     pub(super) fn advance(&self, partition: usize, file: FileKey) {
-        self.state().pending[partition].push(file);
+        let mut state = self.state();
+        state.reading[partition] = None;
+        state.pending[partition].push(file);
+    }
+
+    /// Starts tracking the rows of `file`, and returns how many of them the
+    /// persisted progress holds already.
+    pub(super) fn open(&self, partition: usize, file: FileKey) -> u64 {
+        let mut state = self.state();
+        let partial = state.progress.partial();
+        let rows = partial
+            .iter()
+            .find(|partial| partial.file == file)
+            .map_or(0, |partial| partial.rows);
+        partial.retain(|partial| {
+            let changed = partial.file != file && partial.file.path == file.path;
+            if changed {
+                warn!(
+                    "File '{}' changed after a checkpoint took {} of its rows; reading it again \
+                     from the start, so the tables get those rows again",
+                    file.path, partial.rows
+                );
+            }
+            !changed
+        });
+        state.reading[partition] = Some(PartialFile { file, rows });
+        rows
+    }
+
+    /// Counts `rows` emitted of the file last passed to [`Self::open`].
+    pub(super) fn emitted(&self, partition: usize, rows: usize) {
+        if let Some(reading) = &mut self.state().reading[partition] {
+            reading.rows += rows as u64;
+        }
     }
 
     pub(super) fn snapshot(&self, partition: usize, epoch: &CheckpointEpoch) {
         let mut state = self.state();
-        let emitted = state.persisted[partition] + state.pending[partition].len();
+        let snapshot = Snapshot {
+            files: state.persisted[partition] + state.pending[partition].len(),
+            reading: state.reading[partition]
+                .clone()
+                .filter(|reading| reading.rows > 0),
+        };
         state
             .snapshots
             .entry(epoch.clone())
             .or_default()
-            .insert(partition, emitted);
+            .insert(partition, snapshot);
+    }
+
+    /// Whether a partition drained `epoch`'s `Marker` and no finalizer of it, or
+    /// of a later one, came yet.
+    pub(super) fn recorded(&self, epoch: &CheckpointEpoch) -> bool {
+        self.state().snapshots.contains_key(epoch)
     }
 
     /// Marks `partition`'s stream as ended, returning whether it was the last
@@ -160,12 +224,25 @@ impl<P: Progress> ProgressTracker<P> {
                 return Ok(());
             }
             let counted = state.pending_before(epoch);
-            let files = state
+            let files: Vec<FileKey> = state
                 .pending
                 .iter()
                 .zip(&counted)
                 .flat_map(|(files, count)| files[..*count].iter().cloned())
                 .collect();
+            let reading: Vec<PartialFile> = state
+                .snapshots
+                .get(epoch)
+                .into_iter()
+                .flat_map(HashMap::values)
+                .filter_map(|snapshot| snapshot.reading.clone())
+                .collect();
+            let partial = state.progress.partial();
+            partial.retain(|partial| {
+                !files.contains(&partial.file)
+                    && !reading.iter().any(|reading| reading.file == partial.file)
+            });
+            partial.extend(reading);
             (state.progress.commit(files), counted)
         };
 

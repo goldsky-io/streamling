@@ -17,10 +17,12 @@ use tokio::time::Instant;
 use streamling_core::checkpoints::checkpoint_management::CheckpointEpoch;
 use streamling_state::StateKey;
 
-use super::checkpoint::CheckpointInbox;
+use super::checkpoint::{CheckpointInbox, send_checkpoint_messages};
 use super::discovery::FileDiscovery;
-use super::progress::{FileKey, Progress, ProgressTracker};
-use super::reader::{PartitionReader, ReadPlan, RoundOutcome, read_rounds};
+use super::progress::{FileKey, PartialFile, Progress, ProgressTracker};
+use super::reader::{
+    PartitionReader, ReadEnd, ReadPlan, RoundOutcome, read_rounds, save_last_epoch,
+};
 
 /// Persisted discovery position for the continuous file source.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -40,6 +42,8 @@ pub struct FileWatermark {
     /// everything after that file; the list empties as the watermark catches up.
     #[serde(default)]
     pub committed_ahead: Vec<FileKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial: Vec<PartialFile>,
 }
 
 impl FileWatermark {
@@ -128,6 +132,10 @@ impl WatermarkProgress {
 
 impl Progress for WatermarkProgress {
     type Persisted = FileWatermark;
+
+    fn partial(&mut self) -> &mut Vec<PartialFile> {
+        &mut self.committed.partial
+    }
 
     fn commit(&mut self, files: Vec<FileKey>) -> FileWatermark {
         for file in files {
@@ -256,6 +264,14 @@ impl ReadPlan for ContinuousPlan {
         }
     }
 
+    fn open(&mut self, file: &PartitionedFile) -> u64 {
+        self.tracker.open(self.partition, FileKey::from(file))
+    }
+
+    fn emitted(&mut self, rows: usize) {
+        self.tracker.emitted(self.partition, rows);
+    }
+
     fn snapshot(&mut self, epoch: &CheckpointEpoch) {
         self.tracker.snapshot(self.partition, epoch);
     }
@@ -276,7 +292,12 @@ pub(super) async fn read_continuous_partition(
 ) -> DataFusionResult<()> {
     let end = read_rounds(&mut plan, &mut reader, &mut inbox, &tx).await;
     plan.tracker.finish(plan.partition);
-    end.map(|_| ())
+    if end? == ReadEnd::Stopped {
+        let messages = std::mem::take(&mut inbox.buffer);
+        send_checkpoint_messages(&tx, &reader.output_schema, messages).await;
+        save_last_epoch(&plan.tracker, reader.tables.as_ref()).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -378,6 +399,7 @@ mod tests {
             last_modified_ms: 1_700_000_000_123,
             boundary_paths: vec!["a/f1.csv".to_string(), "a/f2.csv".to_string()],
             committed_ahead: vec![key("a/f3.csv", 1_700_000_000_456)],
+            partial: Vec::new(),
         };
         let json = serde_json::to_string(&watermark).unwrap();
         let restored: FileWatermark = serde_json::from_str(&json).unwrap();
@@ -395,6 +417,7 @@ mod tests {
             last_modified_ms: 5,
             boundary_paths: vec!["done.csv".to_string()],
             committed_ahead: Vec::new(),
+            partial: Vec::new(),
         };
         // Strictly newer than the watermark.
         assert!(!watermark.covers(10, "new.csv"));
@@ -466,6 +489,7 @@ mod tests {
                 last_modified_ms: 30,
                 boundary_paths: vec!["c".to_string()],
                 committed_ahead: Vec::new(),
+                partial: Vec::new(),
             },
             "closing the gap folds the file carried past it; a folded file is ignored"
         );
@@ -491,6 +515,7 @@ mod tests {
             last_modified_ms: 10,
             boundary_paths: vec!["a".to_string()],
             committed_ahead: vec![key("c", 30)],
+            partial: Vec::new(),
         };
 
         let mut progress = WatermarkProgress::new(persisted.clone());
@@ -512,6 +537,7 @@ mod tests {
                 last_modified_ms: 30,
                 boundary_paths: vec!["c".to_string()],
                 committed_ahead: Vec::new(),
+                partial: Vec::new(),
             }
         );
 
@@ -560,6 +586,7 @@ mod tests {
             last_modified_ms: first.last_modified_ms,
             boundary_paths: vec![first.path],
             committed_ahead: Vec::new(),
+            partial: Vec::new(),
         };
         assert_eq!(
             persisted().await,
