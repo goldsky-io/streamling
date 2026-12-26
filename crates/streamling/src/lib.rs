@@ -1471,7 +1471,9 @@ impl Streamling {
             }
             // Opening connects, and takes the tables from a running pipeline.
             if !dry_run {
-                checkpoint_coordinator.set_tables(TableCheckpoints::open(tables).await?)?;
+                let timeout = Duration::from_secs(app_config.checkpoint_timeout_sec);
+                let tables = TableCheckpoints::open(tables, timeout).await?;
+                checkpoint_coordinator.set_tables(tables)?;
             }
         }
         // Control handle shared with bounded sources (to begin the terminal

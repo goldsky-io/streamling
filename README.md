@@ -1311,6 +1311,8 @@ A durable backend commits its tables together with the pipeline's checkpoints:
 2. Once every table and sink has acknowledged the checkpoint, the backend commits the changes of all its tables at once.
 3. Only then is the checkpoint finalized, which is when sources save their positions.
 
+A checkpoint that every table prepared doesn't time out, however long a sink takes to acknowledge it, and the next one starts only after it commits. `checkpoint_timeout_sec` applies while a table still waits for the marker.
+
 So a source is never ahead of the tables. After a restart the tables hold their last committed rows, and the sources replay from that checkpoint or an earlier one. A failed commit stops the pipeline without finalizing the checkpoint. A backend can ask for a checkpoint before the next interval, for example to free memory. When every input finishes without a final marker, one last checkpoint commits the remaining rows.
 
 Recovery is at least once: a crash between the commit and a source saving its position replays input onto tables that already hold it. The result converges when every key's changes replay in the same order. Lookups during the replay can return values they did not return the first time, and external side effects can repeat.

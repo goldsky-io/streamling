@@ -72,6 +72,20 @@ pub fn unsubscribe(id: &str, subscriber_id: SubscriberId) {
     }
 }
 
+/// The id the next subscriber of any channel gets.
+pub(crate) fn next_subscriber_id() -> SubscriberId {
+    NEXT_SUBSCRIBER_ID.load(Ordering::SeqCst)
+}
+
+/// Whether the channel has a subscriber with id `since` or later.
+pub(crate) fn subscribed_since(id: &str, since: SubscriberId) -> bool {
+    CHECKPOINT_CHANNELS
+        .read()
+        .senders
+        .get(id)
+        .is_some_and(|senders| senders.keys().any(|subscriber| *subscriber >= since))
+}
+
 /// Send a checkpoint message to all subscribers of the checkpoint channel using the reference name of the operator.
 /// Returns the number of successful sends.
 ///

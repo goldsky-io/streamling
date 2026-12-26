@@ -4,12 +4,11 @@
 
 use super::TableStore;
 use super::checkpoints::TableCheckpoints;
-use crate::checkpoints::checkpoint_management::DEFAULT_CHECKPOINT_TIMEOUT_SEC;
 use crate::error::Result;
 use crate::streamling_bail;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::{Mutex, watch};
+use tracing::warn;
 
 pub(super) struct TableBarrier {
     store: Arc<TableStore>,
@@ -53,23 +52,43 @@ impl TableBarrier {
         if let Some(aligned) = positions.iter().flatten().min().copied()
             && aligned > *prepared.borrow()
         {
-            if let Err(error) = self.store.prepare(aligned).await {
-                self.checkpoints.fail(error.to_string());
-                return Err(error);
-            }
+            let prepare = self.store.prepare(aligned);
+            self.checkpoints
+                .stage(self.store.name(), aligned, prepare)
+                .await?;
             self.prepared.send_replace(aligned);
         }
         drop(positions);
         let Some(epoch) = epoch else {
             return Ok(());
         };
-        tokio::select! {
-            biased;
-            _ = prepared.wait_for(|prepared| *prepared >= epoch) => Ok(()),
-            error = self.checkpoints.failure() => streamling_bail!("{}", error),
-            _ = tokio::time::sleep(Duration::from_secs(DEFAULT_CHECKPOINT_TIMEOUT_SEC)) => {
-                streamling_bail!("timed out aligning its partitions at epoch {}", epoch)
+        loop {
+            tokio::select! {
+                biased;
+                _ = prepared.wait_for(|prepared| *prepared >= epoch) => return Ok(()),
+                error = self.checkpoints.failure() => streamling_bail!("{}", error),
+                () = tokio::time::sleep(self.checkpoints.timeout()) => self.warn(partition, epoch),
             }
+        }
+    }
+
+    /// Not a failure: a sink that stalls holds back the partitions behind it.
+    fn warn(&self, partition: usize, epoch: u64) {
+        let table = self.store.name();
+        match self.positions.try_lock() {
+            Ok(positions) => {
+                let behind: Vec<_> = positions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, reached)| reached.is_some_and(|reached| reached < epoch))
+                    .map(|(partition, _)| partition)
+                    .collect();
+                warn!(
+                    "table '{table}': partition {partition} still waits at checkpoint {epoch} \
+                     for partitions {behind:?}"
+                );
+            }
+            Err(_) => warn!("table '{table}' is still preparing checkpoint {epoch}"),
         }
     }
 }
@@ -81,13 +100,15 @@ mod tests {
     use crate::table::testing::store_on;
     use crate::table::{JournalTrim, OnSchemaChange, VersionRetention};
     use arrow::datatypes::{DataType, Field, Schema};
+    use std::time::Duration;
     use streamling_plugin::table_store::testing::MemoryDatabase;
 
     const TABLE: &str = "tokens";
+    const TIMEOUT: Duration = Duration::from_millis(20);
 
     async fn barrier(application: &str) -> TableBarrier {
         let tables = plugin_tables(application, &[]);
-        let checkpoints = TableCheckpoints::open(tables).await.unwrap();
+        let checkpoints = TableCheckpoints::open(tables, TIMEOUT).await.unwrap();
         let store = store_on(
             TABLE,
             &Arc::new(Schema::new(vec![
@@ -112,7 +133,8 @@ mod tests {
         assert!(futures::poll!(&mut first).is_pending());
         let mut second = Box::pin(barrier.arrive(1, 3, Some(1)));
         assert!(futures::poll!(&mut second).is_pending());
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // A sink that stalls another partition can outlast the timeout.
+        tokio::time::sleep(TIMEOUT * 3).await;
         assert!(futures::poll!(&mut first).is_pending());
         assert_eq!(database.staged(), None);
 

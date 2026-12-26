@@ -249,6 +249,7 @@ if epoch.created_at + timeout_duration < now:
 - A `TimedOut` epoch stays in the map (at most 64; the oldest is dropped first). Its Marker may be queued behind a backlog rather than lost (for example a slow handler transform holds every row ahead of it). When every sink acks it late, it finalizes and its Finalizer commits source positions
 - Any finalization drops older unfinalized epochs: sinks ack in Marker order and source commits are cumulative, so the newer Finalizer covers them, and Finalizers never go out of order
 - **No Finalizer is sent** for an epoch that never gets every ack — sources don't commit (at-least-once holds)
+- With a plugin table backend, an epoch the tables staged doesn't time out, and no further Marker is sent until it commits: the backend has one transaction, so a later epoch in it would rule out committing this one. Two cases still time out, because the Marker may be lost: a table never staged the epoch, or a source subscribed after the Marker was sent. That wait starts at the last stage and is the timeout times the number of epochs since the last commit, so a table whose Markers are only slow catches up
 
 **Implication:** A pipeline whose Markers always take longer than the timeout still checkpoints, one epoch per timeout period, each committing when its late acks arrive. `checkpoint_epochs_failed` counts every timeout, including epochs that later finalize and count in `checkpoint_epochs_succeeded`.
 
