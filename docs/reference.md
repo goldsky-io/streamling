@@ -46,7 +46,7 @@ The [quick start](../README.md#quick-start) shows the expected results. To chang
 
 Each pipeline defines `sources`, `transforms`, and `sinks`. Use `transforms: {}` to send records directly from a source to a sink.
 
-Streamling runs on a single node. To scale out, run independent instances in a Kafka consumer group. Each instance checkpoints separately.
+Streamling runs on a single node. To [scale out a Kafka source](#scaling-a-kafka-source), split the topic partitions across replicas and share their checkpoint storage.
 
 | Flow                                 | Stages                                                                                                       | What the runtime provides                                                                                   |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
@@ -233,29 +233,32 @@ serialization. It's implemented as a custom DataFusion Table Provider (`TablePro
   - Tombstone records (null/empty payloads, e.g. CDC deletes-as-tombstones) are **not supported** in any format
     and fail the source. Represent deletes with a non-empty payload plus a `dbz.op=d` header instead.
 
-Set `parallelism` to run concurrent Kafka consumers within one Streamling instance. The default is 1.
-Each consumer feeds one output partition. Kafka assigns each consumer in the group a distinct set of topic
-partitions. When topic metadata is available, Streamling caps the consumer count at the topic's partition count.
+##### Scaling a Kafka source
 
-To share a topic across Streamling instances, use the same `kafka_source.consumer_group_id` and source name on each instance.
-Each instance checkpoints independently.
+`parallelism` sets the number of consumers per instance (default 1). Each consumer feeds one output partition.
+**Total parallelism across the consumer group must stay within the topic's partition count.**
+Count all running and starting replicas, including overlap during rollouts. Streamling caps consumers per
+process when it can read the partition count. A consumer that gets no partition times out at startup.
 
-**Reliability**:
-
-- Integrates with Streamling's checkpointing system (see `Checkpointing` section below).
-- Maintains offset tracking per checkpoint epoch.
-- Commits offsets after successful processing of all records in a checkpoint epoch.
-- Skips committing offsets if the values haven't changed since the last epoch.
-
-Sample configuration:
+For a four-partition topic, use this source on each of two replicas. Stop one replica before starting its replacement
+so the group stays within four consumers.
 
 ```yaml
 sources:
   raw_events:
     type: kafka
     topic: app.events
-    parallelism: 4
+    parallelism: 2
+    starting_offsets: earliest
 ```
+
+Use the same source name (`raw_events`) and `kafka_source.consumer_group_id` on both replicas. Each replica
+[checkpoints independently](#checkpointing). To resume partitions on a new replica, point both replicas at the
+same durable state backend (for example, the same PostgreSQL state table) and use the same `application_id`.
+At startup, Streamling reads [offsets from that state](#usage-with-kafka-source-checkpoints) and ignores
+broker-committed group offsets. Partition reassignment can replay records, so make sink writes idempotent.
+
+##### Kafka message formats and connection settings
 
 **JSON format.** Set `data_format: json` (the default is `avro`) and declare the input schema as a `column → type` map.
 Each Kafka message payload is treated as a single UTF-8 JSON object (one row); Schema Registry is not used.
@@ -1127,8 +1130,8 @@ In this Kafka → SQL → Print example, the source commits offsets for epoch 1.
 
 Streamling supports multiple state backend implementations for persisting operator state.
 
-**NOTE**: `application_id` (`STREAMLING__APPLICATION_ID`) is used as a namespace for the state backend. It must be unique
-across all applications using the same state backend. By default, it is set to the `app_name` from infra config.
+`application_id` (`STREAMLING__APPLICATION_ID`) selects the state namespace. Use the same ID for replicas of
+one pipeline and distinct IDs for unrelated pipelines sharing a backend. The CLI default is `local_app_v1`.
 
 ### In-Memory State Backend
 
@@ -1175,27 +1178,23 @@ across all applications using the same state backend. By default, it is set to t
 
 You can choose a state backend by setting the `STREAMLING__STATE_BACKEND__BACKEND_TYPE` environment variable to one of the following values:
 
-- `InMemory` (default, a no-op)
+- `InMemory` (used by the quick start)
 - `Postgres`
-- `Sqlite`
+- `Sqlite` (CLI default, local file `./state.db`)
 
 ### Usage with Kafka Source Checkpoints
 
-The state backend plays a crucial role in Kafka source reliability:
+When a checkpoint is finalized, the Kafka source saves the offset and update time under
+`{reference_name}:{topic}:{partition}` in the pipeline's state namespace. It also commits offsets to Kafka.
 
-- **Offset Management**:
-  - Stores Kafka partition offsets using the format `{reference_name}:{topic}:{partition}` as keys
-  - Each offset entry contains the offset position and last update timestamp
-  - Used to resume processing from the last committed position after restarts
-  - **NOTE**: offsets in the state always have preference over the Kafka consumer group ones
+At startup, the source seeks each assigned partition to its saved Streamling offset. If the state is missing,
+even when Kafka has a committed offset, the source uses `starting_offsets` for that partition.
 
-- **Checkpoint Process**:
-  - When a checkpoint epoch is finalized, Kafka source commits offsets to both Kafka and state backend
-  - State backend persists the offsets in a durable way
-  - On startup, Kafka source:
-    - Queries state backend for stored offsets
-    - Seeks to stored positions if found
-    - Starts from configured position (earliest/latest) for new partitions
+- `earliest` (default) starts at the oldest retained record and can replay records already processed.
+- `latest` starts at the end of the partition and can skip unread records.
+
+This also applies when a replacement replica starts with an empty local database. For [multiple replicas](#scaling-a-kafka-source),
+share the durable backend and namespace so the new owner can read the previous owner's checkpoint.
 
 ## Error Handling
 
@@ -1529,7 +1528,17 @@ Pipeline startup only loads a manifest when you set `plugin.manifest` in `config
 STREAMLING__PLUGIN__MANIFEST=./streamling-plugins.yaml streamling pipeline.yaml
 ```
 
-On a new host or in CI, run `streamling plugin install --locked` before starting the pipeline. It verifies versions and checksums and fails if the lockfile is missing or incompatible. Streamling checks the libraries again at startup. To download missing libraries at startup, set `plugin.auto_install` to `true`. You still need the lockfile.
+On a new host or in CI, run `streamling plugin install --locked` before starting the pipeline. It verifies
+versions and checksums and requires a lockfile entry for every plugin on the target platform.
+
+A self-contained npm package without platform metadata gets a lock entry only for the current host.
+If the package includes both macOS and Linux libraries and you added it on an Apple Silicon Mac, run
+`streamling plugin install` once on a matching Linux host with the existing manifest and lockfile.
+This adds the Linux entry at the pinned version and preserves the Mac entry. Commit the updated
+`streamling-plugins.lock` before running `streamling plugin install --locked` in CI.
+
+Streamling checks the libraries again at startup. Setting `plugin.auto_install` to `true` downloads missing
+libraries only for platforms already in the lockfile.
 
 | Task | Command |
 | --- | --- |
