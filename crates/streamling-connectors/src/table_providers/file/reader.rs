@@ -45,6 +45,8 @@ pub(super) trait ReadPlan: Send {
     async fn next_round(&mut self) -> DataFusionResult<RoundOutcome>;
     /// Records a round as fully emitted.
     fn advance(&mut self, round: &[PartitionedFile]);
+    /// Update discovery only. The coordinator owns durable progress.
+    fn recovery_advance(&mut self, _round: &[PartitionedFile]) {}
     /// Captures the current progress for `epoch` on its `Marker`.
     fn snapshot(&mut self, epoch: &CheckpointEpoch);
     /// Durably persists the progress captured for `epoch`, on its `Finalizer`.

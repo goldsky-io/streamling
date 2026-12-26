@@ -73,6 +73,7 @@ pub enum FileSourceReadMode {
     },
     /// Poll for new files every `poll_interval`, forever.
     Continuous {
+        checkpoint_control: Option<CheckpointControl>,
         poll_interval: Duration,
         /// Output partitions the newly discovered files are shared across.
         parallelism: usize,
@@ -277,24 +278,7 @@ impl FileSourceTableProvider {
             .collect();
         listing.sort_unstable();
         let remaining: Vec<PartitionedFile> = if let Some(recovery) = recovery {
-            let mut remaining = Vec::new();
-            let mut files = listed.into_iter().peekable();
-            while files.peek().is_some() {
-                let page: Vec<_> = files.by_ref().take(128).collect();
-                let identities = page
-                    .iter()
-                    .map(super::bounded::recovery_file)
-                    .collect::<Vec<_>>();
-                let covered = recovery
-                    .covered_files(&identities)
-                    .await
-                    .map_err(to_df_err)?;
-                remaining.extend(
-                    page.into_iter()
-                        .filter(|file| !covered.contains(file.object_meta.location.as_ref())),
-                );
-            }
-            remaining
+            super::recovery::remaining_files(recovery, listed).await?
         } else {
             listed
                 .into_iter()
@@ -304,7 +288,12 @@ impl FileSourceTableProvider {
         let remaining_count = remaining.len();
 
         let target_partitions = parallelism
-            .unwrap_or_else(|| state.config().target_partitions())
+            .unwrap_or_else(|| {
+                let target = state.config().target_partitions();
+                recovery.map_or(target, |r| {
+                    target.min(r.memory_target() / (4 * 1024 * 1024))
+                })
+            })
             .max(1);
         // Mirrors `ListingTable` feeding `DataSourceExec`: one output partition per
         // group `split_files` returns (possibly fewer than `target_partitions`),
@@ -348,6 +337,7 @@ impl FileSourceTableProvider {
         poll_interval: Duration,
         parallelism: usize,
         state_backend: &Arc<dyn StateOperatorBackend<FileWatermark>>,
+        control: &Option<CheckpointControl>,
     ) -> DataFusionResult<ExecMode> {
         let state_key = watermark_state_key(&self.reference_name);
         let watermark = state_backend
@@ -358,6 +348,16 @@ impl FileSourceTableProvider {
                 last_modified_ms: i64::MIN,
                 ..Default::default()
             });
+        if control
+            .as_ref()
+            .and_then(CheckpointControl::recovery)
+            .is_some()
+            && watermark.last_modified_ms != i64::MIN
+        {
+            return Err(datafusion::error::DataFusionError::Plan(
+                "standalone file watermark exists; use a fresh recovery application".into(),
+            ));
+        }
         debug!("Current watermark: {:?}", watermark);
 
         let object_store = state
@@ -366,11 +366,10 @@ impl FileSourceTableProvider {
         let partitions = parallelism.max(1);
         Ok(ExecMode::Continuous {
             partitions,
-            work: Arc::new(ContinuousWork::new(
-                self.discovery.clone(),
-                object_store,
-                poll_interval,
-            )),
+            work: Arc::new(
+                ContinuousWork::new(self.discovery.clone(), object_store, poll_interval)
+                    .with_control(control.clone()),
+            ),
             tracker: Arc::new(ProgressTracker::new(
                 state_backend.clone(),
                 state_key,
@@ -438,7 +437,25 @@ impl TableProvider for FileSourceTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let file_source = self.file_source_with_filters(state, filters)?;
+        // Recovery cursors count physical source rows. Predicate pruning
+        // could change that count between restarts.
+        let control = match &self.mode {
+            FileSourceReadMode::Bounded {
+                checkpoint_control, ..
+            }
+            | FileSourceReadMode::Continuous {
+                checkpoint_control, ..
+            } => checkpoint_control,
+        };
+        let file_source = if control
+            .as_ref()
+            .and_then(CheckpointControl::recovery)
+            .is_some()
+        {
+            self.file_source.clone()
+        } else {
+            self.file_source_with_filters(state, filters)?
+        };
         let mode = match &self.mode {
             FileSourceReadMode::Bounded {
                 parallelism,
@@ -455,12 +472,19 @@ impl TableProvider for FileSourceTableProvider {
                 .await?
             }
             FileSourceReadMode::Continuous {
+                checkpoint_control,
                 poll_interval,
                 parallelism,
                 state_backend,
             } => {
-                self.plan_continuous(state, *poll_interval, *parallelism, state_backend)
-                    .await?
+                self.plan_continuous(
+                    state,
+                    *poll_interval,
+                    *parallelism,
+                    state_backend,
+                    checkpoint_control,
+                )
+                .await?
             }
         };
         Ok(Arc::new(FileSourceExec::try_new(
@@ -543,7 +567,17 @@ impl FileSourceExec {
             mode,
             num_records_before_stop: provider.num_records_before_stop,
             records_emitted: Arc::new(AtomicU64::new(0)),
-            internal_buffer_size: provider.internal_buffer_size,
+            internal_buffer_size: match &provider.mode {
+                FileSourceReadMode::Bounded {
+                    checkpoint_control: Some(control),
+                    ..
+                }
+                | FileSourceReadMode::Continuous {
+                    checkpoint_control: Some(control),
+                    ..
+                } if control.recovery().is_some() => 1,
+                _ => provider.internal_buffer_size,
+            },
             shutdown_rx: provider.shutdown_rx.clone(),
             cached_properties,
         })

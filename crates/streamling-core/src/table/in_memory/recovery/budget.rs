@@ -47,6 +47,10 @@ impl Budget {
         }
     }
 
+    pub(super) fn under_pressure(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
     pub(super) fn committed(&self) {
         self.pending.store(false, Ordering::Release);
     }
@@ -61,17 +65,10 @@ impl Budget {
         let mut stores: Vec<_> = tables
             .iter()
             .filter_map(Weak::upgrade)
-            .filter_map(|backend| {
-                backend
-                    .store
-                    .clone()
-                    .try_write_owned()
-                    .ok()
-                    .map(|store| (store, backend.max_dead_ratio))
-            })
+            .filter_map(|backend| backend.store.clone().try_write_owned().ok())
             .collect();
         let mut candidates = Vec::new();
-        for (store, ratio) in &mut stores {
+        for store in &mut stores {
             let Store {
                 namespaces,
                 recovery,
@@ -83,7 +80,6 @@ impl Budget {
                         cache.last_used,
                         ns,
                         recovery.as_ref().and_then(|r| r.keys(name)),
-                        *ratio,
                     ));
                 }
             }
@@ -91,12 +87,12 @@ impl Budget {
         candidates.sort_unstable_by_key(|c| c.0);
         // Leave headroom to avoid a compaction on every subsequent insert.
         let target = self.limit - self.limit / 10;
-        for (_, ns, dirty, ratio) in candidates {
+        for (_, ns, dirty) in candidates {
             let used = self.used.load(Ordering::Relaxed);
             if used <= target {
                 break;
             }
-            ns.trim_cache(used - target, dirty, ratio)?;
+            ns.trim_cache(used - target, dirty)?;
         }
         let used = self.used.load(Ordering::Relaxed);
         if changed && used > self.limit && !self.pending.swap(true, Ordering::AcqRel) {

@@ -5,17 +5,14 @@ use super::*;
 use anyhow::{Context, ensure};
 use datafusion::parquet::bloom_filter::Sbbf;
 use hashlink::LinkedHashSet;
-use sqlx::PgConnection;
 use std::time::Instant;
-use tokio::sync::Mutex;
 
 pub(in crate::table::in_memory) struct ColdStore {
     // Only the coordinator owns the writer session. A retained SQL plan
     // must not keep its advisory lock alive after the pipeline shuts down.
-    pub(super) conn: std::sync::Weak<Mutex<PgConnection>>,
+    pub(super) owner: std::sync::Weak<postgres::PipelineRecovery>,
     pub(super) app: String,
     pub(super) table: String,
-    pub(super) limit: usize,
     pub(in crate::table::in_memory) budget: Arc<Budget>,
 }
 
@@ -23,6 +20,9 @@ pub(in crate::table::in_memory) struct RowCache {
     db: Arc<ColdStore>,
     recent: LinkedHashSet<Box<[u8]>>,
     cold: u64,
+    // A complete expiration pass proves no cold row matches this cutoff.
+    // Moving a potentially older row to cold storage invalidates the proof.
+    checked: Option<(ScalarValue, bool)>,
     ready: bool,
     pub(super) last_used: Instant,
     accounted: usize,
@@ -47,6 +47,7 @@ impl RowCache {
             filter_bytes,
             recent: Default::default(),
             cold: 0,
+            checked: None,
             ready: false,
         }
     }
@@ -96,8 +97,8 @@ impl ColdStore {
         limit: usize,
     ) -> anyhow::Result<(RecordBatch, Vec<u8>)> {
         let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-            "SELECT key_hash, string_agg(payload, ''::bytea ORDER BY part),
-                    min(part)=0 AND count(*)=max(part)::bigint+1
+            "WITH page AS (SELECT key_hash, string_agg(payload, ''::bytea ORDER BY part) AS payload,
+                    min(part)=0 AND count(*)=max(part)::bigint+1 AS complete
              FROM aggregate_checkpoint_rows WHERE app=",
         );
         query
@@ -119,15 +120,36 @@ impl ColdStore {
         query
             .push(" GROUP BY key_hash ORDER BY key_hash LIMIT ")
             .push_bind(i64::try_from(limit)?);
-        let conn = self
-            .conn
+        // The head and page share a statement snapshot. Even an empty page
+        // must fail closed if a replacement writer has advanced the head.
+        let owner = self
+            .owner
             .upgrade()
             .context("checkpoint coordinator stopped")?;
-        let records = query
-            .build_query_as::<(Vec<u8>, Vec<u8>, bool)>()
-            .fetch_all(&mut *conn.lock().await)
+        query
+            .push(
+                ") SELECT h.epoch, p.key_hash, p.payload, p.complete
+            FROM aggregate_checkpoint_head h LEFT JOIN page p ON true
+            WHERE h.app=",
+            )
+            .push_bind(&self.app)
+            .push(" ORDER BY p.key_hash");
+        let rows = query
+            .build_query_as::<(i64, Option<Vec<u8>>, Option<Vec<u8>>, Option<bool>)>()
+            .fetch_all(&owner.readers)
             .await
             .context("read checkpoint cache misses")?;
+        let epoch = owner.read_epoch.load(std::sync::atomic::Ordering::Acquire);
+        ensure!(
+            rows.first().is_some_and(|r| r.0 == epoch),
+            "checkpoint head changed during cold read"
+        );
+        let records = rows
+            .into_iter()
+            .filter_map(|(_, key, payload, ok)| {
+                key.map(|key| (key, payload.unwrap_or_default(), ok.unwrap_or(false)))
+            })
+            .collect::<Vec<_>>();
         if records.is_empty() {
             return Ok((RecordBatch::new_empty(ns.spec.schema.clone()), vec![]));
         }
@@ -163,6 +185,31 @@ impl ColdStore {
 impl Namespace {
     pub(in crate::table::in_memory) fn has_cold_rows(&self) -> bool {
         self.cache.as_ref().is_some_and(|c| c.cold > 0)
+    }
+
+    pub(in crate::table::in_memory) fn needs_cold_scan(
+        &self,
+        column: &str,
+        bound: &ScalarValue,
+        inclusive: bool,
+    ) -> bool {
+        let Some(cache) = &self.cache else {
+            return false;
+        };
+        if cache.cold == 0 {
+            return false;
+        }
+        if self.spec.range_column.as_deref() != Some(column) {
+            return true;
+        }
+        let Some((previous, included)) = &cache.checked else {
+            return true;
+        };
+        match previous.partial_cmp(bound) {
+            Some(Ordering::Greater) => false,
+            Some(Ordering::Equal) => inclusive && !included,
+            _ => true,
+        }
     }
 
     /// Fetch only nonresident keys untouched since the last checkpoint.
@@ -250,6 +297,14 @@ impl Namespace {
         self.release(entry.location);
         self.key_bytes -= key.len();
         let cache = self.cache.as_mut().expect("cache enabled");
+        if let Some((bound, inclusive)) = &cache.checked
+            && self.chunks[entry.location.chunk - self.first_chunk_id]
+                .statistics
+                .as_ref()
+                .is_none_or(|stats| stats.may_hold_below(bound, *inclusive))
+        {
+            cache.checked = None;
+        }
         cache.cold += 1;
         cache.forget(&key);
         if let Some(journal) = &mut self.journal
@@ -282,32 +337,26 @@ impl Namespace {
         cache.accounted = bytes;
     }
 
-    /// Honor both the shared byte target and any legacy row ceiling. Dirty
-    /// rows remain addressable and can only be unloaded after a durable cut.
+    /// Reclaim only committed rows. Dirty rows remain pinned.
     pub(in crate::table::in_memory) fn trim_cache(
         &mut self,
         mut bytes: usize,
         dirty: Option<&Changes>,
-        ratio: f64,
     ) -> Result<()> {
         let Some(cache) = &self.cache else {
             return Ok(());
         };
-        let pressure = bytes > 0;
         let mut remaining = if cache.ready { cache.recent.len() } else { 0 };
         let mut evicted = 0;
         while remaining > 0 {
             let cache = self.cache.as_mut().expect("cache enabled");
-            let over_rows = cache.recent.len() > cache.db.limit;
-            if !over_rows && bytes == 0 {
+            if bytes == 0 {
                 break;
             }
             remaining -= 1;
             let key = cache.recent.pop_front().expect("nonempty LRU");
             if dirty.is_some_and(|d| d.contains(&key)) {
-                if !over_rows {
-                    cache.recent.insert(key);
-                }
+                cache.recent.insert(key);
                 continue;
             }
             let Some(entry) = self.index.get(&key) else {
@@ -321,41 +370,22 @@ impl Namespace {
             evicted += 1;
         }
         if evicted > 0 {
-            if pressure {
-                // A single oversized value can dominate the whole budget even
-                // when the ordinary dead-row threshold would keep its buffers.
-                self.clean_with_budget(0.0, self.total_rows)?;
-            } else {
-                self.clean(ratio, evicted)?;
-            }
+            self.clean_with_budget(0.0, self.total_rows)?;
+            self.shrink_cache();
         }
         self.account(dirty);
         Ok(())
     }
 
-    pub(super) fn after_checkpoint(&mut self, dirty: Option<&Changes>, ratio: f64) -> Result<()> {
-        let Some(cache) = &mut self.cache else {
-            return Ok(());
-        };
-        cache.ready = true;
-        // Older configurations can also cap the LRU by row count.
-        if cache.db.limit != usize::MAX
-            && let Some(keys) = dirty
-        {
-            for key in keys {
-                if !self
-                    .cache
-                    .as_ref()
-                    .expect("cache enabled")
-                    .recent
-                    .contains(key)
-                {
-                    self.unload(key);
-                }
-            }
-            self.clean(ratio, keys.len())?;
+    pub(super) fn after_checkpoint(&mut self) {
+        if let Some(cache) = &mut self.cache {
+            cache.ready = true;
         }
-        self.trim_cache(0, None, ratio)?;
+        self.account(None);
+        self.shrink_cache();
+    }
+
+    fn shrink_cache(&mut self) {
         // Release allocations from an unusually large interval once it is durable.
         if self.index.capacity() > self.index.len().saturating_mul(4) {
             self.index.shrink_to_fit();
@@ -365,7 +395,6 @@ impl Namespace {
         {
             cache.recent.shrink_to_fit();
         }
-        Ok(())
     }
 }
 
@@ -411,6 +440,7 @@ impl InMemoryTransaction {
         let ns = &self.store.namespaces[name];
         let indices = ns.key_indices.clone();
         let schema = ns.spec.schema.clone();
+        let is_range = ns.spec.range_column.as_deref() == Some(column);
         let column = schema.index_of(column)?;
         let scalar = Scalar::new(bound.to_array()?);
         let mut cursor = None;
@@ -437,6 +467,18 @@ impl InMemoryTransaction {
                 removed.push(rows);
             }
             if next.is_none() {
+                // Every matching cold row was promoted by write(). If the
+                // transaction rolls back, unload() checks its bounds again.
+                if is_range {
+                    self.store
+                        .namespaces
+                        .get_mut(name)
+                        .expect("scanned namespace")
+                        .cache
+                        .as_mut()
+                        .expect("cached namespace")
+                        .checked = Some((bound.clone(), inclusive));
+                }
                 break;
             }
             cursor = next;

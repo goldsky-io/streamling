@@ -863,7 +863,6 @@ sources:
 transforms:
   tokens:
     type: table
-    backend_type: in_memory
     primary_key: id
     sql: "SELECT id, address FROM src"
   volumes:
@@ -894,7 +893,6 @@ sources:
 transforms:
   tokens:
     type: table
-    backend_type: in_memory
     primary_key: id
     sql: "SELECT id FROM src"
 sinks: {}

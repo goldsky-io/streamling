@@ -11,7 +11,6 @@ use serde::de;
 use serde::{Deserialize, Deserializer};
 use streamling_config::{
     ClickHouseCompression, DynamicTableBackendType, GzipCompressionLevel, KafkaCompression,
-    TableBackendType,
 };
 use tracing::log::info;
 
@@ -565,13 +564,9 @@ pub struct ListReduction {
 pub struct TableTransform {
     /// Reduce each list of structs independently before storing its parent row.
     pub reduce_list: Option<ListReduction>,
-    /// Compatibility ceiling for pipelines that set a per-namespace row limit.
-    pub cache_rows: Option<std::num::NonZeroUsize>,
-    #[serde(default)]
-    pub backend_type: TableBackendType,
     /// Comma-separated for composite keys.
     pub primary_key: String,
-    /// In-memory storage (including `checkpoint_postgres`), [`DEFAULT_MAX_DEAD_RATIO`] when unset. Storage stays
+    /// In-memory storage, [`DEFAULT_MAX_DEAD_RATIO`] when unset. Storage stays
     /// within about (1 + max_dead_ratio) × the live rows. Lower values use
     /// less memory and spend more time cleaning.
     pub max_dead_ratio: Option<f64>,
@@ -587,7 +582,7 @@ pub struct TableTransform {
     #[serde(default)]
     pub journal_trim: JournalTrim,
     /// What a backend that kept the table across a restart does when its
-    /// columns or primary key changed. `in_memory` never keeps it.
+    /// columns or primary key changed.
     #[serde(default)]
     pub on_schema_change: OnSchemaChange,
     /// Projection and filter over one source or transform.
@@ -3575,7 +3570,6 @@ sinks: {}
         let Transform::table(table) = &topology.transforms["tokens"] else {
             panic!("expected a table transform");
         };
-        assert_eq!(table.backend_type, TableBackendType::CheckpointPostgres);
         assert_eq!(table.primary_key, "chain, address");
         assert_eq!(table.max_dead_ratio, None);
         assert_eq!(table.on_schema_change, OnSchemaChange::Fail);
@@ -3589,7 +3583,7 @@ sinks: {}
     fn table_transform_parses_lookup_versions_and_journal_trim() {
         let parse = |fields: &str| {
             PipelineTopology::load_from_string(&format!(
-                "sources:\n  src: {{ type: kafka, topic: t, primary_key: id }}\ntransforms:\n  tokens:\n    type: table\n    backend_type: in_memory\n    primary_key: id\n{fields}    sql: SELECT id FROM src\nsinks: {{}}\n"
+                "sources:\n  src: {{ type: kafka, topic: t, primary_key: id }}\ntransforms:\n  tokens:\n    type: table\n    primary_key: id\n{fields}    sql: SELECT id FROM src\nsinks: {{}}\n"
             ))
         };
         let topology = parse(
@@ -3619,7 +3613,6 @@ sources:
 transforms:
   tokens:
     type: table
-    backend_type: in_memory
     primary_key: id
     max_dead_ratio: 0.1
     sql: SELECT id FROM src
@@ -3655,8 +3648,7 @@ sinks: {}
     #[test]
     fn table_transform_rejects_unknown_and_missing_fields() {
         const REQUIRED: [&str; 2] = ["primary_key", "sql"];
-        let valid =
-            "    backend_type: in_memory\n    primary_key: id\n    sql: SELECT id FROM src\n";
+        let valid = "    primary_key: id\n    sql: SELECT id FROM src\n";
         let parse = |body: &str| {
             let yaml = format!(
                 "sources:\n  src: {{ type: kafka, topic: t, primary_key: id }}\ntransforms:\n  tokens:\n    type: table\n{body}sinks: {{}}\n"
@@ -3667,6 +3659,18 @@ sinks: {}
         };
 
         assert_eq!(parse(valid), None);
+        for field in [
+            "backend_type: in_memory",
+            "backend_type: checkpoint_postgres",
+            "backend_type: postgres",
+            "cache_rows: 5",
+        ] {
+            assert!(
+                parse(&format!("{valid}    {field}\n"))
+                    .unwrap()
+                    .contains("unknown field")
+            );
+        }
         let unknown = parse(&format!("{valid}    parallelism: 2\n")).expect("must fail");
         assert!(unknown.contains("unknown field `parallelism`"), "{unknown}");
         for field in REQUIRED {

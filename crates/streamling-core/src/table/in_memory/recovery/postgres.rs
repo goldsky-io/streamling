@@ -6,7 +6,7 @@ use super::*;
 use anyhow::{Context, ensure};
 use futures::TryStreamExt;
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, PgConnection};
+use sqlx::{Connection, PgConnection, PgPool, postgres::PgPoolOptions};
 use std::collections::BTreeMap;
 use tokio::sync::{Mutex, watch};
 
@@ -25,7 +25,11 @@ struct Catalog {
 pub struct PipelineRecovery {
     budget: Arc<Budget>,
     app: String,
-    conn: Arc<Mutex<PgConnection>>,
+    conn: Mutex<PgConnection>,
+    pub(in crate::table::in_memory) readers: PgPool,
+    pub(super) read_epoch: std::sync::atomic::AtomicI64,
+    // One entry per partially emitted file. Never store offsets for completed files.
+    offsets: parking_lot::Mutex<BTreeMap<String, (String, i64)>>,
     tables: parking_lot::Mutex<BTreeMap<String, Arc<InMemoryBackend>>>,
     pending_files: parking_lot::Mutex<Vec<(String, String)>>,
     decision: watch::Sender<std::result::Result<u64, String>>,
@@ -99,12 +103,42 @@ impl PipelineRecovery {
             saved == topology,
             "recovery topology changed for {app}; use a new application ID for a new input or table set"
         );
+        let offsets = sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT path,fingerprint,consumed FROM aggregate_checkpoint_offsets WHERE app=$1",
+        )
+        .bind(app)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(|(path, stamp, n)| (path, (stamp, n)))
+        .collect();
         tx.commit().await?;
+        // Keep the fenced session exclusively for decisions. No idle read
+        // connections are needed when the working set fits in memory.
+        let readers = PgPoolOptions::new()
+            .max_connections(4)
+            .after_connect(move |conn, _| {
+                let path = format!("pg_catalog, {quoted}");
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('search_path',$1,false)")
+                        .bind(path)
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("SET default_transaction_read_only=on")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect_lazy(url)?;
         let (decision, _) = watch::channel(Ok(epoch.try_into()?));
         Ok(Arc::new(Self {
+            read_epoch: std::sync::atomic::AtomicI64::new(epoch),
             budget: Budget::new(memory_budget_bytes),
             app: app.into(),
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Mutex::new(conn),
+            readers,
+            offsets: parking_lot::Mutex::new(offsets),
             tables: Default::default(),
             pending_files: Default::default(),
             decision,
@@ -161,30 +195,69 @@ impl PipelineRecovery {
         Ok(covered)
     }
 
+    /// Readers can resume at a row boundary even when the batch size changes.
+    pub fn resume_at(&self, file: &(String, String)) -> anyhow::Result<usize> {
+        let offsets = self.offsets.lock();
+        let Some((stamp, n)) = offsets.get(&file.0) else {
+            return Ok(0);
+        };
+        ensure!(
+            stamp == &file.1,
+            "checkpointed input file changed: {}",
+            file.0
+        );
+        Ok((*n).try_into()?)
+    }
+
+    /// A missing partial file would silently discard the unconsumed suffix.
+    pub fn validate_listing(&self, paths: &HashSet<&str>) -> anyhow::Result<()> {
+        for path in self.offsets.lock().keys() {
+            ensure!(
+                paths.contains(path.as_str()),
+                "partially read input file missing: {path}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Record the emitted prefix immediately before sending a marker.
+    pub fn file_prefix(&self, file: &(String, String), rows: usize) -> anyhow::Result<()> {
+        if rows > 0 {
+            self.offsets
+                .lock()
+                .insert(file.0.clone(), (file.1.clone(), rows.try_into()?));
+        }
+        Ok(())
+    }
+
+    /// Bound default reader fanout under small memory targets.
+    pub fn memory_target(&self) -> usize {
+        self.budget.limit
+    }
+
+    /// Stop admitting data while a pressure marker is being issued.
+    pub fn under_pressure(&self) -> bool {
+        self.budget.under_pressure()
+    }
+
     /// Called only after the complete file has been emitted.
     pub fn file_emitted(&self, file: (String, String)) {
+        self.offsets.lock().remove(&file.0);
         self.pending_files.lock().push(file);
     }
 
     /// Restore the catalog and key filter. Payloads are loaded on demand.
-    pub async fn table(&self, name: &str, ratio: f64) -> anyhow::Result<Arc<InMemoryBackend>> {
-        self.table_with_cache(name, ratio, None).await
-    }
-
-    /// Accept the earlier per-namespace row ceiling in addition to the shared byte target.
-    pub async fn table_with_cache(
-        &self,
+    pub async fn table(
+        self: &Arc<Self>,
         name: &str,
         ratio: f64,
-        cache_rows: Option<std::num::NonZeroUsize>,
     ) -> anyhow::Result<Arc<InMemoryBackend>> {
         let mut backend = InMemoryBackend::with_recovery(name, ratio)?;
         backend.cache = Some(Arc::new(ColdStore {
-            conn: Arc::downgrade(&self.conn),
+            owner: Arc::downgrade(self),
             app: self.app.clone(),
             table: name.to_owned(),
             budget: self.budget.clone(),
-            limit: cache_rows.map_or(usize::MAX, std::num::NonZeroUsize::get),
         }));
         let backend = Arc::new(backend);
         let mut conn = self.conn.lock().await;
@@ -276,6 +349,22 @@ impl PipelineRecovery {
         for (backend, store) in &mut stores {
             persist(&mut tx, &self.app, backend, store).await?;
         }
+        // The coordinator has parked every live reader. Persist partial
+        // positions in the same transaction as the rows they produced.
+        let offsets = self.offsets.lock().clone();
+        sqlx::query("DELETE FROM aggregate_checkpoint_offsets WHERE app=$1")
+            .bind(&self.app)
+            .execute(&mut *tx)
+            .await?;
+        for (path, (stamp, n)) in offsets {
+            sqlx::query("INSERT INTO aggregate_checkpoint_offsets VALUES ($1,$2,$3,$4)")
+                .bind(&self.app)
+                .bind(path)
+                .bind(stamp)
+                .bind(n)
+                .execute(&mut *tx)
+                .await?;
+        }
         let count = self.pending_files.lock().len();
         for start in (0..count).step_by(PAGE_ROWS) {
             let page = self.pending_files.lock()[start..count.min(start + PAGE_ROWS)].to_vec();
@@ -295,19 +384,20 @@ impl PipelineRecovery {
         tx.commit().await?;
         self.pending_files.lock().drain(..count);
         drop(conn);
-        for (backend, mut store) in stores {
-            let mark = store.next_version;
-            let dirty = store
-                .recovery
-                .replace(DirtyKeys {
-                    since: Some(mark),
-                    ..Default::default()
-                })
-                .context("missing dirty-key tracker")?;
-            for (name, namespace) in &mut store.namespaces {
-                namespace.after_checkpoint(dirty.keys(name), backend.max_dead_ratio)?;
+        for (_, store) in &mut stores {
+            store.recovery = Some(DirtyKeys {
+                since: Some(store.next_version),
+                ..Default::default()
+            });
+            for namespace in store.namespaces.values_mut() {
+                namespace.after_checkpoint();
             }
         }
+        // Publish the epoch while still holding the table guards so cold
+        // queries always check the head corresponding to their overlay.
+        self.read_epoch
+            .store(epoch.try_into()?, std::sync::atomic::Ordering::Release);
+        drop(stores);
         self.budget.committed();
         self.budget.reclaim(false)?;
         let _ = self.decision.send_replace(Ok(epoch));

@@ -31,6 +31,7 @@ mod discovery;
 mod progress;
 mod provider;
 mod reader;
+mod recovery;
 #[cfg(test)]
 mod test_support;
 

@@ -162,36 +162,6 @@ fn normalize_backend_type(value: &str) -> String {
         .to_lowercase()
 }
 
-/// Storage backend of a `table` transform. Separate from
-/// [`DynamicTableBackendType`], which defaults to Postgres and would accept
-/// backends a table does not implement.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum TableBackendType {
-    InMemory,
-    /// Adaptive in-memory state with atomic Postgres checkpoints.
-    #[default]
-    CheckpointPostgres,
-    /// The id of a table backend a plugin library provides.
-    Plugin(String),
-}
-
-impl<'de> SerdeDeserialize<'de> for TableBackendType {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let s: String = String::deserialize(deserializer)?;
-        match normalize_backend_type(&s).as_str() {
-            "inmemory" => Ok(TableBackendType::InMemory),
-            "checkpointpostgres" => Ok(TableBackendType::CheckpointPostgres),
-            "" => Err(DeError::custom(
-                "table backend_type must be 'in_memory', 'checkpoint_postgres', or a table backend plugin's id",
-            )),
-            _ => Ok(TableBackendType::Plugin(s)),
-        }
-    }
-}
-
 // TODO: perhaps this can be merged with PostgresStateBackendConfig
 
 /// Freshness-check debounce window (ms) for the postgres dynamic table cache,
@@ -711,6 +681,7 @@ impl Default for FileSourceConfig {
 
 /// Tunables for `table` transforms.
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct TableConfig {
     /// Shared resident-state target for all checkpoint tables. Defaults to one
     /// quarter of the container memory limit or host memory.
@@ -720,10 +691,8 @@ pub struct TableConfig {
     /// the cost of more passes.
     #[serde(deserialize_with = "deserialize_window_gc_interval")]
     pub window_gc_interval: Duration,
-    /// Settings of the table backends plugins provide, by backend id. Every
-    /// table on a backend gets its settings as the backend's options.
-    #[serde(default)]
-    pub backends: HashMap<String, HashMap<String, String>>,
+    /// Explicit recovery database when general operator state uses a different store.
+    pub postgres: Option<PostgresStateBackendConfig>,
 }
 
 /// The config crate doesn't attach the key path to deserialization errors, so
@@ -2134,28 +2103,16 @@ coerce_to: bigint_truncated
     }
 
     #[test]
-    fn table_backend_type_accepts_in_memory_spellings() {
-        for spelling in ["in_memory", "InMemory", "inmemory", "In-Memory"] {
-            let parsed: TableBackendType = serde_yaml::from_str(spelling).unwrap();
-            assert_eq!(parsed, TableBackendType::InMemory, "{spelling}");
-        }
-    }
-
-    #[test]
-    fn table_backend_type_takes_any_other_id_as_a_plugins() {
-        let parsed: TableBackendType = serde_yaml::from_str("postgres").unwrap();
-        assert_eq!(parsed, TableBackendType::Plugin("postgres".to_string()));
-        assert!(serde_yaml::from_str::<TableBackendType>("''").is_err());
-    }
-
-    #[test]
-    fn table_backends_default_to_none_and_are_env_overridable() {
-        assert!(base_app_config().table.backends.is_empty());
-        let config = load_with_env("STREAMLING__TABLE__BACKENDS__POSTGRES__PASSWORD", "secret")
-            .expect("embedded defaults plus env overrides must load");
+    fn shared_table_target_must_be_positive() {
+        assert!(base_app_config().table.memory_budget_bytes.is_none());
+        let key = "STREAMLING__TABLE__MEMORY_BUDGET_BYTES";
+        assert!(load_with_env(key, "0").is_err());
         assert_eq!(
-            config.table.backends["postgres"].get("password"),
-            Some(&"secret".to_string())
+            load_with_env(key, "1024")
+                .unwrap()
+                .table
+                .memory_budget_bytes,
+            NonZeroUsize::new(1024)
         );
     }
 }

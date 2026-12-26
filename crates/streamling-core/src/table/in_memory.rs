@@ -35,8 +35,8 @@
 //!
 //! A transaction holds the store's write lock from `begin` until it commits
 //! or drops, so a lookup never sees a partial apply. It records what it
-//! changes, so dropping it rolls the changes back. Nothing is persisted, so
-//! the store starts empty after a restart.
+//! changes, so dropping it rolls the changes back. Checkpointed stores load
+//! evicted keys on demand from their last committed epoch.
 
 mod journal;
 pub mod recovery;
@@ -703,7 +703,7 @@ impl TableBackend for InMemoryBackend {
             let encoded = ns.encode_keys(&self.table, keys.columns())?;
             ns.load(&encoded, dirty, None).await?;
             let result = ns.lookup_encoded(&encoded, projection, mark);
-            ns.trim_cache(0, dirty, self.max_dead_ratio)?;
+            ns.account(dirty);
             drop(store);
             cache.budget.reclaim(false)?;
             return result;
@@ -1039,7 +1039,7 @@ impl TableTransaction for InMemoryTransaction {
             .store
             .namespaces
             .get(namespace)
-            .is_some_and(Namespace::has_cold_rows)
+            .is_some_and(|ns| ns.needs_cold_scan(column, bound, inclusive))
         {
             return self
                 .evict_cached(namespace, column, bound, inclusive, limit)
@@ -1189,7 +1189,7 @@ impl TableTransaction for InMemoryTransaction {
             namespace.clean(max_dead_ratio, undo.written_rows)?;
             if let Some(recovery) = recovery {
                 recovery.record(name.clone(), undo.index.into_keys());
-                namespace.trim_cache(0, recovery.keys(&name), max_dead_ratio)?;
+                namespace.account(recovery.keys(&name));
             }
         }
         if let Some(cache) = self.cache.take() {
@@ -1339,6 +1339,18 @@ mod tests {
         )
         .await
         .unwrap();
+        // Independent cold queries must not be serialized on the writer.
+        let (a, b) = tokio::join!(pg.readers.acquire(), pg.readers.acquire());
+        for reader in [a.unwrap(), b.unwrap()] {
+            let mut reader = reader;
+            assert_eq!(
+                sqlx::query_scalar::<_, String>("SHOW transaction_read_only")
+                    .fetch_one(&mut *reader)
+                    .await
+                    .unwrap(),
+                "on"
+            );
+        }
         let left = pg.table("left", MAX_DEAD_RATIO).await.unwrap();
         let right = pg.table("right", MAX_DEAD_RATIO).await.unwrap();
         for db in [&left, &right] {
@@ -1371,8 +1383,21 @@ mod tests {
         assert_eq!(names(&left, &[1], None).await, some(&[&large]));
         assert_eq!(resident(&right), 0);
         assert_eq!(names(&right, &[1, 2], None).await, some(&[&large, &large]));
-        drop((left, right, pg));
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        // Simulate a replacement writer that advanced the head. A cold
+        // lookup with the old overlay must fail even when no row is found.
+        sqlx::query(&format!(
+            "UPDATE {schema_name}.aggregate_checkpoint_head SET epoch=3"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            left.lookup(NAMESPACE, &keys(&[1]), &[1], None)
+                .await
+                .is_err()
+        );
+        drop((left, right, pg));
         sqlx::query(&format!("DROP SCHEMA {schema_name} CASCADE"))
             .execute(&pool)
             .await
@@ -1387,11 +1412,8 @@ mod tests {
         let schema_name = format!("cache_{}", uuid::Uuid::new_v4().simple());
         let open = || PipelineRecovery::open(&url, &schema_name, TABLE, "cache test");
         let pg = open().await.unwrap();
-        let limit = std::num::NonZeroUsize::new(2);
-        let db = pg
-            .table_with_cache(TABLE, MAX_DEAD_RATIO, limit)
-            .await
-            .unwrap();
+
+        let db = pg.table(TABLE, MAX_DEAD_RATIO).await.unwrap();
         db.create_namespace(&NamespaceSpec {
             name: NAMESPACE.to_owned(),
             schema: schema(),
@@ -1413,7 +1435,18 @@ mod tests {
         let resident = |db: &InMemoryBackend| inspect(db, |ns| ns.index.len());
         assert_eq!(resident(&db), 4);
         pg.commit(1).await.unwrap();
-        assert_eq!(resident(&db), 2);
+        let evict = |db: &InMemoryBackend| {
+            db.store
+                .try_write()
+                .unwrap()
+                .namespaces
+                .get_mut(NAMESPACE)
+                .unwrap()
+                .trim_cache(usize::MAX, None)
+                .unwrap();
+        };
+        evict(&db);
+        assert_eq!(resident(&db), 0);
         assert_eq!(db.stats().await.unwrap()[0].live_rows, 4);
         assert_eq!(
             names(&db, &[1, 2, 3, 4], Some(Mark(0))).await,
@@ -1423,21 +1456,7 @@ mod tests {
             names(&db, &[2, 2, 5, 1], None).await,
             [Some("B".into()), Some("B".into()), None, Some("A".into())]
         );
-        assert_eq!(resident(&db), 2);
-        // Drive the recency order explicitly, then inspect the resident keys.
-        for key in [1, 2, 1, 3] {
-            names(&db, &[key], None).await;
-        }
-        inspect(&db, |ns| {
-            let encoded = ns.encode_keys(TABLE, keys(&[1, 2, 3]).columns()).unwrap();
-            assert_eq!(
-                ns.locate(&encoded, None)
-                    .iter()
-                    .map(Option::is_some)
-                    .collect::<Vec<_>>(),
-                [true, false, true]
-            );
-        });
+        evict(&db);
         let mut tx = db.begin().await.unwrap();
         let old = tx
             .write(NAMESPACE, &rows(&[(2, "rollback", None)]), &keys(&[4]))
@@ -1447,7 +1466,7 @@ mod tests {
         assert!(!tx.get(NAMESPACE, &keys(&[4])).await.unwrap().found.value(0));
         drop(tx);
         assert_consistent(&db);
-        assert_eq!(resident(&db), 2);
+        evict(&db);
         assert_eq!(names(&db, &[2, 4], None).await, some(&["B", "D"]));
         write(&db, &[(2, "new")], &[4]).await;
         assert_eq!(names(&db, &[2, 4], None).await, [Some("new".into()), None]);
@@ -1455,7 +1474,7 @@ mod tests {
         names(&db, &[1], None).await;
         names(&db, &[3], None).await;
         pg.commit(2).await.unwrap();
-        assert_eq!(resident(&db), 2);
+        evict(&db);
         assert_eq!(names(&db, &[2, 4], Some(Mark(1))).await, some(&["B", "D"]));
         db.finalize(Mark(2), true).await.unwrap();
         assert!(
@@ -1467,10 +1486,7 @@ mod tests {
         drop(pg);
 
         let pg = open().await.unwrap();
-        let db = pg
-            .table_with_cache(TABLE, MAX_DEAD_RATIO, limit)
-            .await
-            .unwrap();
+        let db = pg.table(TABLE, MAX_DEAD_RATIO).await.unwrap();
         assert_eq!(resident(&db), 0);
         assert_eq!(db.stats().await.unwrap()[0].live_rows, 3);
         let mut tx = db.begin().await.unwrap();
@@ -1492,12 +1508,25 @@ mod tests {
         }
         ids.sort_unstable();
         assert_eq!(ids, [1, 2, 3]);
+        let cutoff = ScalarValue::Int64(Some(2));
+        assert_eq!(
+            tx.evict_below(NAMESPACE, "ts", &cutoff, false, 10)
+                .await
+                .unwrap()
+                .num_rows(),
+            2
+        );
+        drop(tx);
+        assert!(inspect(&db, |ns| ns.needs_cold_scan("ts", &cutoff, false)));
+        let mut tx = db.begin().await.unwrap();
         let expired = tx
             .evict_below(NAMESPACE, "ts", &ScalarValue::Int64(Some(2)), false, 10)
             .await
             .unwrap();
         assert_eq!(expired.num_rows(), 2);
         tx.commit().await.unwrap();
+        assert!(!inspect(&db, |ns| ns.needs_cold_scan("ts", &cutoff, false)));
+        assert!(inspect(&db, |ns| ns.needs_cold_scan("ts", &cutoff, true)));
         assert_eq!(
             names(&db, &[1, 2, 3, 4], None).await,
             [None, None, Some("C".into()), None]

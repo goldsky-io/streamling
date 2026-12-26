@@ -1151,9 +1151,8 @@ A `table` transform keeps the latest row per primary key, built from a stateless
 transforms:
   tokens:
     type: table
-    backend_type: in_memory # required: in_memory, or a table backend's id from a plugin library
     primary_key: address # required; comma-separated for composite keys
-    max_dead_ratio: 0.25 # optional, default 0.25; in_memory only
+    max_dead_ratio: 0.25 # optional, default 0.25
     window: block_time >= watermark(block_time) - interval '1 hour' # optional
     lookup_versions: journal # optional: journal (default) or latest
     journal_trim: on_finalize # optional: on_finalize (default) or never
@@ -1164,21 +1163,22 @@ sinks:
     type: postgres
     from: tokens # reads the table's SQL output
     table: tokens
+    on_conflict: update
     schema: public
     primary_key: address
 ```
 
 | Field          | Notes                                                                                                         |
 | -------------- | ------------------------------------------------------------------------------------------------------------- |
-| `backend_type` | Required. `in_memory`, or the id of a table backend a plugin library provides. See [Backends](#backends). |
 | `primary_key`  | Required. Key columns must be in the SQL output. A null key value fails the pipeline.                         |
-| `max_dead_ratio` | `in_memory` only; default `0.25`. Storage stays within about (1 + `max_dead_ratio`) × the live rows. Each batch cleans up to (1 + 1/`max_dead_ratio`) stored rows per written row, at least 1024. Lower values use less memory and more CPU. |
+| `max_dead_ratio` | Default `0.25`. Storage stays within about (1 + `max_dead_ratio`) × the live rows. Each batch cleans up to (1 + 1/`max_dead_ratio`) stored rows per written row, at least 1024. Lower values use less memory and more CPU. |
 | `window`       | Optional. A SQL predicate; the table keeps only the rows it is true for. See [Windows](#windows). |
 | `lookup_versions` | Default `journal`: a lookup reads the table as of its batch (see [Lookups](#lookups)). `latest`: every lookup reads the latest rows. |
-| `journal_trim` | Default `on_finalize`: the earlier versions lookups read are dropped once a checkpoint finalizes. `never` keeps every version; on `in_memory` the table's memory grows without bound, and startup logs a warning. A durable backend keeps them across restarts. |
-| `on_schema_change` | Default `fail`. What a backend that kept the table across a restart does when the table's columns or primary key changed: `fail` stops startup, `reset` drops the stored table and its aggregates, logs a warning and starts empty. Ignored by `in_memory`, which never keeps a table. |
-| `sql`          | Required. Projections and filters over one source or transform. Anything else, including `UNNEST`, `UNION`, joins and aggregations, is rejected. |
-| `telemetry`    | Optional. Standard rules.                                                                                     |
+| `journal_trim` | The default `on_finalize` releases history after checkpoint finalization. `never` keeps history in memory for this process and can exhaust the memory budget. |
+| `on_schema_change` | Use the default `fail`. To change a stored schema, replay the input with a new application ID. |
+| `sql` | Required. Use projections and filters over one source or transform. |
+| `reduce_list` | Optional. Reduce a complete list of structs with a grouped query over `items` before storing the parent row. |
+| `telemetry` | Optional. Standard rules apply. |
 
 The table is applied inside the node its SQL reads, before that node hands the batch to anyone else. On a source with a `filter`, the table gets only the rows the filter keeps.
 
@@ -1204,7 +1204,6 @@ Three functions read the row in `table` whose primary key `key` equals the value
 transforms:
   rates_mapping:
     type: table
-    backend_type: in_memory
     primary_key: address
     sql: SELECT address, amount FROM rates
   enriched:
@@ -1213,7 +1212,6 @@ transforms:
     sql: SELECT *, lookup_eq('rates_mapping', 'address', address, 'amount') AS calc_amount FROM transactions
   balances:
     type: table
-    backend_type: in_memory
     primary_key: address,token
     sql: SELECT address, token, amount, updated_at FROM balance_events
   payments_enriched:
@@ -1236,7 +1234,7 @@ transforms:
 - Lookups from other inputs read the table's latest state, not synchronized with it: a row processed before its key reaches the table gets `NULL`. This includes rows processed right after startup, and a node that reads the same source as the table's input without reading through it. For example, when the table reads transform `clean`, a transform reading `clean`'s source directly isn't synchronized.
 - With `lookup_versions: latest`, every lookup reads the latest rows instead, like a lookup from another input.
 - The table keeps the earlier versions of rows that changed, and the dropped chunks they live in, for a checkpoint interval plus the time to finalize the checkpoint (with `journal_trim: never`, for good). A checkpoint that doesn't finalize, such as one stuck on a slow sink, holds them until the next one does. No checkpoint finalizes after the final one starts, so a pipeline that keeps running past that point (one bounded source done, another still running) keeps every version until it stops. `table_versions` and `table_retired_bytes` show what's held.
-- After a restart, an `in_memory` table starts empty (see below), so a lookup of a key that hasn't been written since the last checkpoint returns `NULL` until the key is written again.
+- On restart a cold lookup retrieves the last committed value from Postgres.
 
 ### Windows
 
@@ -1277,7 +1275,7 @@ With `window: block_time >= watermark(block_time) - interval '1 hour'`, applying
 | B updated to @10:05 | 11:10 | B's old row is replaced, and the new one is outside the window, so B is gone. |
 | C deleted | 11:10 | The watermark stays. |
 | input idle for 3 hours | 11:10 | Nothing is evicted. |
-| restart | `NULL` | The table starts empty and the replay rebuilds the watermark. |
+| restart | 11:10 | The committed watermark is restored. |
 
 - A lookup sees the window as it was at its own batch. Rows evicted by that batch or earlier ones are gone; rows evicted by later batches are still visible.
 - During a replay, the table holds the window that ends at the latest stored time, and a lookup reads the table [as of its own batch](#lookups). So lookups and [aggregates](#aggregates) give the results they gave live, within the limits there: rows later in the same batch, and how other partitions interleave.
@@ -1286,26 +1284,15 @@ With `window: block_time >= watermark(block_time) - interval '1 hour'`, applying
 - One timestamp far in the future moves the watermark there for good and evicts everything else. Cap it with the wall clock: `block_time >= least(watermark(block_time), now()) - interval '1 hour'`.
 - `watermark()` can only be used in a `window`.
 
-### Restarts (`in_memory`)
+### Table recovery
 
-The `in_memory` backend does not persist its contents. After a restart, the table starts empty and its source replays from the last committed offsets, so keys written before the last checkpoint are missing until they are written again.
+Use one bounded or continuous file source and immutable input files. Checkpointed tables support stateless SQL, grouped aggregates, blackhole sinks and keyed Postgres upserts. Use one reader when conflicting updates require deterministic order. Publish complete files atomically. Keep the same file paths and metadata across restarts.
 
-### Backends
+Table state shares a memory target across all tables and aggregates. The default is a quarter of the smaller of host RAM and the container memory limit. Set `table.memory_budget_bytes` to override the estimate. The target covers table state only. Dirty rows, untrimmed history, batches in flight and transient allocations can push usage above it.
 
-`in_memory` is built in. Other backends come from plugin libraries (see [Table Backends](#table-backends) under the plugin system): `backend_type` takes the backend's id, and its settings go in the app config, not the pipeline, so credentials stay out of pipelines:
+By default tables use the application's Postgres state backend. Set `table.postgres` to a Postgres connection configuration to use a separate recovery database, including when general state uses SQLite or memory. The writer holds one session lock. Up to four additional read-only connections load evicted rows on demand.
 
-```yaml
-# config.yaml
-table:
-  backends:
-    postgres:
-      host: localhost
-      port: "5432"
-```
-
-Each key is passed to the backend as a string, and env vars override them: `STREAMLING__TABLE__BACKENDS__POSTGRES__PASSWORD`. Every table on a backend gets that backend's settings. A `backend_type` that no loaded plugin provides fails startup, listing the backends that are loaded.
-
-A backend may persist the table. After a restart it reopens the stored rows, and the source replays from its last committed offsets onto them. An aggregate whose SQL changed, or a new one, is rebuilt from the table's rows; a removed one's state is dropped. See `on_schema_change` for a changed table.
+Under pressure, the engine evicts committed rows and requests an early checkpoint if necessary. File readers pause at batch boundaries. The coordinator commits emitted row positions, completed files, watermarks and changed JSON fragments together after sink acknowledgements. External sink writes may repeat across a crash. A partial file is read from the beginning on restart and the committed row prefix is skipped, even when batch size changes.
 
 ### Aggregates
 
@@ -1315,7 +1302,6 @@ A `table_agg` transform keeps `SELECT <key>, <aggregates> FROM <table> GROUP BY 
 transforms:
   hour_window:
     type: table
-    backend_type: in_memory
     primary_key: tx_hash
     window: block_time >= watermark(block_time) - interval '1 hour'
     sql: SELECT tx_hash, address, amount, block_time FROM transfers
@@ -1351,7 +1337,7 @@ How it's maintained:
 - It's updated inside the table's apply, so a lookup has the same guarantees as a lookup on the table, and reads the aggregate at the same moment as a lookup on the table from the same batch: the aggregate equals its SQL over the table's rows at that moment, whichever partitions they came from. Evictions follow the table's GC passes: an expired row counts until a pass evicts it.
 - Retracting floating-point values accumulates rounding error. Integers and decimals, `decimal_arb` included, are exact.
 - Only lookups read a `table_agg`. Naming it in `FROM` or `from:` is rejected.
-- Like its table, it starts empty after a restart.
+- The aggregate and its table resume from the same committed checkpoint.
 
 ## Side Outputs
 
@@ -2115,7 +2101,7 @@ fn new(
 
 ### Table Backends
 
-A table backend stores a [`table`](#tables) and its aggregates. The host does the rest: it parses the changelog, runs the window and maintains the aggregates, so a backend is a versioned keyed store. Implement `streamling_plugin::api::table::TableBackendPlugin` and register it with `register_plugin_table_backend!("<id>", <TableBackendPlugin>)`; tables with `backend_type: <id>` run on it, one instance per table, created with the app config's `table.backends.<id>` as options.
+The table backend interface describes the internal versioned keyed store. The checkpointed table transform manages storage directly. Registering a plugin does not expose a pipeline storage selector.
 
 A store holds namespaces: keyed sets of rows with a schema. Every apply is one transaction (`begin`, then `write`, `evict_below`, `scan`, `get` and `set_meta`, then `commit`), and gets the next version; the mark of version `v` is `v + 1`. The contract:
 
