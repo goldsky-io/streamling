@@ -529,11 +529,14 @@ fn restarts_with_a_pruned_scan_repeat_the_uninterrupted_run() {
 /// A checkpoint has whole pages, so a stop inside one repeats its rows.
 #[test]
 fn restarts_over_clickhouse_repeat_the_uninterrupted_run() {
-    let mut clickhouse =
-        Scenario::new("  src: { type: clickhouse, table_name: archive, primary_key: seq }\n");
-    let rows = 0..ROWS as u64;
-    clickhouse.servers = Some(Servers::start(&[("archive", rows)], 0..0, 0));
-    restart_after_every_stop(&clickhouse);
+    for start_at in ["", ", start_at: '0'"] {
+        let mut clickhouse = Scenario::new(format!(
+            "  src: {{ type: clickhouse, table_name: archive, primary_key: seq{start_at} }}\n"
+        ));
+        let rows = 0..ROWS as u64;
+        clickhouse.servers = Some(Servers::start(&[("archive", rows)], 0..0, 0));
+        restart_after_every_stop(&clickhouse);
+    }
 }
 
 /// Rows in the ClickHouse tables of [`hybrid`].
@@ -658,6 +661,29 @@ fn a_restart_with_empty_tables_warns_about_the_rows_they_miss() {
         let log = files.run(dir.path(), None).log;
         assert!(log.contains(warning), "{mode}: {log}");
     }
+}
+
+/// From its beginning, it would repeat rows that the tables hold.
+#[test]
+fn a_source_of_a_table_without_a_position_in_its_checkpoint_fails() {
+    let dir = directory();
+    let files = Scenario::files("bounded");
+    files.run(dir.path(), Some((Stop::BeforeFinalizer, SECOND_EPOCH_AT)));
+
+    let tables = dir.path().join("tables");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&tables).unwrap()).unwrap();
+    assert_eq!(
+        saved["positions"].as_array_mut().unwrap().drain(..).count(),
+        1
+    );
+    std::fs::write(&tables, saved.to_string()).unwrap();
+
+    let output = files.start(dir.path(), None);
+    assert!(!output.status.success());
+    let log = log_of(output);
+    let error = "source 'src' has no position in checkpoint 2 of the tables it feeds";
+    assert!(log.contains(error), "{log}");
 }
 
 /// The tables' checkpoint has no position for it, and needs none.
