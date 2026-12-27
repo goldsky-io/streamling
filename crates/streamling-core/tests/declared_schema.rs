@@ -1,0 +1,638 @@
+//! A transform declares the columns that it produces.
+//!
+//! A pipeline registers each SQL transform as a view over its *unanalyzed* plan, whose schema the
+//! extension nodes around it capture. There a `CASE` over `decimal_arb` is a bare `LargeBinary`,
+//! `nvl(v, 0)` a `Utf8` and `CASE .. THEN 0 ELSE v END` an `Int64`, and what is planned against
+//! it, transforms and sinks, would misread the column.
+//!
+//! These tests chain transforms the way the pipeline builder does.
+use arrow::{
+    array::*,
+    datatypes::{DataType, Field, Int32Type, Schema, TimeUnit},
+    record_batch::RecordBatch,
+    util::display::array_value_to_string,
+};
+use datafusion::{
+    datasource::{MemTable, ViewTable, provider_as_source},
+    logical_expr::{Extension, LogicalPlan, LogicalPlanBuilder, dml::InsertOp},
+    prelude::SessionContext,
+};
+use std::sync::Arc;
+use streamling_common::types::decimal_arb::{
+    DecimalArbArrayBuilder, DecimalArbType, DecimalArbValue, NativeIntKind,
+};
+use streamling_core::{
+    dynamic_table::DynamicTableRegistry,
+    operators::{
+        checkpointable::CheckpointableNode,
+        wrapping::{WrappingNode, WrappingSourceTableProvider},
+    },
+    session::SessionManager,
+};
+
+/// Rows: id 1..=4 with a = 1500000, 2000000, 3, NULL (decimal_arb(78, 0), `u256` hinted).
+fn source() -> MemTable {
+    let mut builder = DecimalArbArrayBuilder::with_capacity(4, "a", 78, 0).unwrap();
+    builder.append_str("1500000").unwrap();
+    builder.append_str("2000000").unwrap();
+    builder.append_str("3").unwrap();
+    builder.append_null();
+    let a_field = DecimalArbType::with_native_int_kind(
+        DecimalArbType::field("a", 78, 0, true).unwrap(),
+        NativeIntKind::U256,
+    )
+    .unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        a_field,
+        Field::new("_gs_op", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+            Arc::new(builder.finish().into_inner().0),
+            Arc::new(StringArray::from(vec!["i", "i", "i", "i"])),
+        ],
+    )
+    .unwrap();
+    MemTable::try_new(schema, vec![vec![batch]]).unwrap()
+}
+
+struct Pipeline {
+    sm: SessionManager,
+    ctx: SessionContext,
+}
+
+impl Pipeline {
+    fn new() -> Self {
+        Self::over(source())
+    }
+
+    fn over(source: MemTable) -> Self {
+        let sm = SessionManager::new(100, 10, DynamicTableRegistry::new(), 1).unwrap();
+        let ctx = sm.session_context();
+        let provider = WrappingSourceTableProvider::new(
+            Arc::new(source),
+            format!("case_schema_source_{}", uuid::Uuid::new_v4()),
+            None,
+            None,
+        );
+        ctx.register_table("t", Arc::new(provider)).unwrap();
+        Pipeline { sm, ctx }
+    }
+
+    /// Plan `sql` and register it as the transform `name`, as the pipeline builder does: the
+    /// declared plan goes into the extension nodes and a view over them is what the next
+    /// transform is planned against. Returns the declared output schema.
+    async fn transform(&self, name: &str, sql: &str) -> Result<Arc<Schema>, String> {
+        let (sql_plan, _source) = self
+            .sm
+            .create_supported_logical_plan(sql.into())
+            .await
+            .map_err(|e| e.to_string())?;
+        let declared = sql_plan.schema().inner().clone();
+        let checkpoint = LogicalPlan::Extension(Extension {
+            node: Arc::new(CheckpointableNode::new(sql_plan, 10, name.into())),
+        });
+        let wrapped = LogicalPlan::Extension(Extension {
+            node: Arc::new(WrappingNode::new_with_non_null_cols(
+                checkpoint,
+                format!("case_schema_{name}_{}", uuid::Uuid::new_v4()),
+                vec!["id".into()],
+                None,
+            )),
+        });
+        self.ctx
+            .register_table(name, Arc::new(ViewTable::new(wrapped, None)))
+            .map_err(|e| e.to_string())?;
+        Ok(declared)
+    }
+
+    /// The schema of the physical plan of the transform `name`.
+    async fn produced(&self, name: &str) -> Result<Arc<Schema>, String> {
+        let state = self.ctx.state();
+        let view = self.ctx.table(name).await.map_err(|e| e.to_string())?;
+        let plan = state
+            .query_planner()
+            .create_physical_plan(view.logical_plan(), &state)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(plan.schema())
+    }
+
+    /// Drain the transform `name` into a sink table and return the rows.
+    async fn drain(&self, name: &str) -> Result<Vec<RecordBatch>, String> {
+        let view = self
+            .ctx
+            .table(name)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_unoptimized_plan();
+        let target =
+            Arc::new(MemTable::try_new(view.schema().inner().clone(), vec![vec![]]).unwrap());
+        let sink = format!("sink_{name}");
+        self.ctx.register_table(&sink, target.clone()).unwrap();
+        let insert = LogicalPlanBuilder::insert_into(
+            view,
+            &sink,
+            provider_as_source(target),
+            InsertOp::Append,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let df = self.sm.new_df(insert);
+        let physical = df.create_physical_plan().await.map_err(|e| e.to_string())?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            datafusion::physical_plan::collect(physical, Arc::new(df.task_ctx())),
+        )
+        .await
+        .expect("bounded plan must drain")
+        .map_err(|e| e.to_string())?;
+        self.ctx
+            .table(&sink)
+            .await
+            .map_err(|e| e.to_string())?
+            .collect()
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn texts(batches: &[RecordBatch], column: &str) -> Vec<Option<String>> {
+    let mut out = vec![];
+    for batch in batches {
+        let array = batch.column_by_name(column).unwrap();
+        let array = arrow::compute::cast(array, &DataType::Utf8).unwrap();
+        let array = array.as_any().downcast_ref::<StringArray>().unwrap();
+        out.extend(array.iter().map(|v| v.map(str::to_string)));
+    }
+    out
+}
+
+const CASE_SAME_SCALE: &str = "SELECT id, CASE WHEN id > 1 THEN a ELSE a END AS v FROM t";
+/// Branches at different scales: the division result is `decimal_arb(_, 18)`, the other branch
+/// scale 0. The analyzer brings both to the common scale; the declared schema must say so too.
+const CASE_MIXED_SCALE: &str = "SELECT id, CASE WHEN id <= 2 THEN a / 1000 ELSE a END AS v FROM t";
+
+#[tokio::test]
+async fn case_output_is_declared_as_decimal_arb() {
+    for sql in [CASE_SAME_SCALE, CASE_MIXED_SCALE] {
+        let p = Pipeline::new();
+        let declared = p.transform("up", sql).await.unwrap();
+        let v = declared.field_with_name("v").unwrap();
+        assert!(
+            DecimalArbType::is_decimal_arb_field(v),
+            "declared schema of a CASE over decimal_arb lost its decimal type: {v:?}\nSQL: {sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn case_output_declares_the_scale_the_analyzer_settles_on() {
+    let p = Pipeline::new();
+    let declared = p.transform("up", CASE_MIXED_SCALE).await.unwrap();
+    let v = declared.field_with_name("v").unwrap();
+    let (_, scale) = DecimalArbType::precision_scale_from_field(v).expect("decimal_arb field");
+    assert_eq!(
+        scale, 18,
+        "division yields scale 18 and the CASE merges to it"
+    );
+}
+
+#[tokio::test]
+async fn text_cast_downstream_of_a_case_prints_the_number() {
+    let p = Pipeline::new();
+    p.transform("up", CASE_SAME_SCALE).await.unwrap();
+    p.transform("down", "SELECT id, CAST(v AS VARCHAR) AS txt FROM up")
+        .await
+        .unwrap();
+    let rows = p.drain("down").await.unwrap();
+    assert_eq!(
+        texts(&rows, "txt"),
+        vec![
+            Some("1500000".into()),
+            Some("2000000".into()),
+            Some("3".into()),
+            None
+        ]
+    );
+}
+
+#[tokio::test]
+async fn text_cast_downstream_of_a_mixed_scale_case_prints_the_number() {
+    let p = Pipeline::new();
+    p.transform("up", CASE_MIXED_SCALE).await.unwrap();
+    p.transform("down", "SELECT id, CAST(v AS TEXT) AS txt FROM up")
+        .await
+        .unwrap();
+    let rows = p.drain("down").await.unwrap();
+    assert_eq!(
+        texts(&rows, "txt"),
+        vec![
+            Some("1500.000000000000000000".into()),
+            Some("2000.000000000000000000".into()),
+            Some("3.000000000000000000".into()),
+            None
+        ]
+    );
+}
+
+#[tokio::test]
+async fn arithmetic_downstream_of_a_case_plans_and_computes() {
+    let p = Pipeline::new();
+    p.transform("up", CASE_SAME_SCALE).await.unwrap();
+    p.transform("down", "SELECT id, CAST(v + 1 AS TEXT) AS txt FROM up")
+        .await
+        .expect("v + 1 over a CASE column must plan");
+    let rows = p.drain("down").await.unwrap();
+    assert_eq!(
+        texts(&rows, "txt"),
+        vec![
+            Some("1500001".into()),
+            Some("2000001".into()),
+            Some("4".into()),
+            None
+        ]
+    );
+}
+
+#[tokio::test]
+async fn columns_that_were_already_declared_correctly_are_untouched() {
+    // COALESCE and a plain column carry their metadata at plan time; the fix must not add a
+    // projection (or change the schema) for them.
+    let p = Pipeline::new();
+    let declared = p
+        .transform("up", "SELECT id, a, COALESCE(a, 0) AS c FROM t")
+        .await
+        .unwrap();
+    for name in ["a", "c"] {
+        assert!(DecimalArbType::is_decimal_arb_field(
+            declared.field_with_name(name).unwrap()
+        ));
+    }
+    let (plan, _) =
+        p.sm.create_supported_logical_plan("SELECT id, a, COALESCE(a, 0) AS c FROM t".into())
+            .await
+            .unwrap();
+    // Projection(id, a, c, _gs_op) directly over the scan: no extra relabelling layer.
+    match &plan {
+        LogicalPlan::Projection(projection) => assert!(
+            matches!(projection.input.as_ref(), LogicalPlan::TableScan(_)),
+            "unexpected extra layer:\n{}",
+            plan.display_indent()
+        ),
+        other => panic!("unexpected plan shape: {}", other.display_indent()),
+    }
+}
+
+/// Rows of every kind of column, the second one NULL but for `id`, `b` and `s`.
+fn wide_source() -> MemTable {
+    let arb = |name: &str, precision, scale, values: [Option<&str>; 3]| {
+        let mut builder = DecimalArbArrayBuilder::with_capacity(3, name, precision, scale).unwrap();
+        for value in values {
+            match value {
+                Some(value) => builder.append_str(value).unwrap(),
+                None => builder.append_null(),
+            }
+        }
+        let array: ArrayRef = Arc::new(builder.finish().into_inner().0);
+        (
+            DecimalArbType::field(name, precision, scale, true).unwrap(),
+            array,
+        )
+    };
+    let column =
+        |name: &str, array: ArrayRef| (Field::new(name, array.data_type().clone(), true), array);
+    let decimals = Decimal128Array::from(vec![Some(1500), None, Some(2000)])
+        .with_precision_and_scale(20, 3)
+        .unwrap();
+    let nanos = TimestampNanosecondArray::from(vec![Some(1_000_000_000), None, Some(0)]);
+    let dictionary: DictionaryArray<Int32Type> = [Some("p"), None, Some("q")].into_iter().collect();
+    let (fields, columns): (Vec<Field>, Vec<ArrayRef>) = [
+        (
+            Field::new("id", DataType::Int64, false),
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+        ),
+        column(
+            "k",
+            Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])),
+        ),
+        column("b", Arc::new(BooleanArray::from(vec![true, false, false]))),
+        column("s", Arc::new(StringArray::from(vec!["x", "y", "z"]))),
+        arb("v", 78, 0, [Some("5"), None, Some("7")]),
+        arb("w", 40, 3, [Some("5.125"), None, Some("7.5")]),
+        column("d", Arc::new(decimals)),
+        column(
+            "f",
+            Arc::new(Float64Array::from(vec![Some(1.5), None, Some(2.0)])),
+        ),
+        column(
+            "sv",
+            Arc::new(StringViewArray::from(vec![Some("a"), None, Some("1")])),
+        ),
+        column(
+            "bv",
+            Arc::new(BinaryViewArray::from(vec![
+                Some(b"a".as_ref()),
+                None,
+                Some(b"1"),
+            ])),
+        ),
+        column(
+            "lb",
+            Arc::new(LargeBinaryArray::from(vec![
+                Some(b"a".as_ref()),
+                None,
+                Some(b"1"),
+            ])),
+        ),
+        column("dict", Arc::new(dictionary)),
+        column("ts", Arc::new(nanos.with_timezone("UTC"))),
+        column(
+            "tn",
+            Arc::new(TimestampMillisecondArray::from(vec![
+                Some(1000),
+                None,
+                Some(0),
+            ])),
+        ),
+        (
+            Field::new("_gs_op", DataType::Utf8, false),
+            Arc::new(StringArray::from(vec!["i"; 3])),
+        ),
+    ]
+    .into_iter()
+    .unzip();
+    let schema = Arc::new(Schema::new(fields));
+    let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+    MemTable::try_new(schema, vec![vec![batch]]).unwrap()
+}
+
+fn type_name(field: &Field) -> String {
+    if let Some((precision, scale)) = DecimalArbType::precision_scale_from_field(field) {
+        return format!("arb({precision}, {scale})");
+    }
+    let fields = |fields: &arrow::datatypes::Fields| {
+        let fields: Vec<String> = fields
+            .iter()
+            .map(|field| format!("{} {}", field.name(), type_name(field)))
+            .collect();
+        fields.join(", ")
+    };
+    match field.data_type() {
+        DataType::List(item) => format!("List({})", type_name(item)),
+        DataType::Struct(children) => format!("Struct({})", fields(children)),
+        DataType::Timestamp(TimeUnit::Millisecond, zone) => format!("Timestamp(ms, {zone:?})"),
+        other => other.to_string(),
+    }
+}
+
+fn value(field: &Field, array: &ArrayRef, row: usize) -> String {
+    if array.is_null(row) {
+        return "NULL".into();
+    }
+    if let Some((_, scale)) = DecimalArbType::precision_scale_from_field(field) {
+        let bytes = array.as_binary::<i64>().value(row);
+        return DecimalArbValue::from_canonical_bytes_at_scale(bytes, scale)
+            .unwrap()
+            .to_string();
+    }
+    match field.data_type() {
+        DataType::List(item) => {
+            let items = array.as_list::<i32>().value(row);
+            let items: Vec<String> = (0..items.len()).map(|i| value(item, &items, i)).collect();
+            format!("[{}]", items.join(", "))
+        }
+        DataType::Struct(fields) => {
+            let columns = array.as_struct().columns();
+            let values: Vec<String> = fields
+                .iter()
+                .zip(columns)
+                .map(|(field, column)| value(field, column, row))
+                .collect();
+            format!("{{{}}}", values.join(", "))
+        }
+        _ => array_value_to_string(array, row).unwrap(),
+    }
+}
+
+/// `expression => type => rows` of a column over [`wide_source`], or of the column `x` of a query.
+const COLUMNS: &str = r#"
+nvl(v, 0) => arb(78, 0) => 5 0 7
+nvl(0, v) => arb(78, 0) => 0 0 0
+nvl(v, 1.5) => arb(79, 1) => 5.0 1.5 7.0
+ifnull(v, 0) => arb(78, 0) => 5 0 7
+ifnull(w, v) => arb(81, 3) => 5.125 NULL 7.500
+nvl(w, d) => arb(40, 3) => 5.125 NULL 7.500
+nvl2(v, v, 0) => arb(78, 0) => 5 0 7
+coalesce(v, 0) => arb(78, 0) => 5 0 7
+coalesce(0, v) => arb(78, 0) => 0 0 0
+coalesce(v, w) => arb(81, 3) => 5.000 NULL 7.000
+nullif(v, 5) => arb(78, 0) => NULL NULL 7
+nullif(5, v) => arb(78, 0) => NULL 5 5
+greatest(v, 6) => arb(78, 0) => 6 6 7
+greatest(6, v) => arb(78, 0) => 6 6 7
+least(v, w) => arb(81, 3) => 5.000 NULL 7.000
+CASE WHEN v IS NULL THEN 0 ELSE v END => arb(78, 0) => 5 0 7
+CASE WHEN v IS NOT NULL THEN v ELSE 0 END => arb(78, 0) => 5 0 7
+CASE WHEN b THEN 1.5 ELSE v END => arb(79, 1) => 1.5 NULL 7.0
+CASE WHEN b THEN v ELSE 1.5 END => arb(79, 1) => 5.0 1.5 1.5
+CASE WHEN b THEN d ELSE v END => arb(81, 3) => 1.500 NULL 7.000
+CASE WHEN b THEN NULL ELSE v END => arb(78, 0) => NULL NULL 7
+CASE WHEN b THEN '0' ELSE v END => arb(78, 0) => 0 NULL 7
+CASE WHEN b THEN 0 ELSE v / 3 END => arb(96, 18) => 0 NULL 2.333333333333333333
+CASE s WHEN 'x' THEN 0 ELSE v END => arb(78, 0) => 0 NULL 7
+CASE s WHEN 'x' THEN v ELSE 0 END => arb(78, 0) => 5 0 0
+CASE v WHEN 5 THEN 0 ELSE v END => arb(78, 0) => 0 NULL 7
+CASE WHEN b THEN nvl(v, 0) ELSE w END => arb(81, 3) => 5.000 NULL 7.500
+nvl(CASE WHEN b THEN 0 ELSE v END, w) => arb(81, 3) => 0 NULL 7.000
+v + 1 => arb(79, 0) => 6 NULL 8
+1 + v => arb(79, 0) => 6 NULL 8
+v * w => arb(119, 3) => 25.625 NULL 52.500
+v / 3 => arb(96, 18) => 1.666666666666666667 NULL 2.333333333333333333
+v % 2 => arb(20, 0) => 1 NULL 1
+-v => arb(78, 0) => -5 NULL -7
+abs(v) => arb(78, 0) => 5 NULL 7
+v + d => arb(82, 3) => 6.500 NULL 9.000
+v > 5 => Boolean => false NULL true
+v = w => Boolean => false NULL false
+5 < v => Boolean => false NULL true
+v BETWEEN 1 AND 6 => Boolean => true NULL false
+v IN (5, 6) => Boolean => true NULL false
+v IS NULL => Boolean => false true false
+CAST(v AS BIGINT) => Int64 => 5 NULL 7
+CAST(v AS DOUBLE) => Float64 => 5.0 NULL 7.0
+CAST(v AS VARCHAR) => Utf8 => 5 NULL 7
+CAST(v AS DECIMAL(38, 0)) => Decimal128(38, 0) => 5 NULL 7
+CAST(v AS DECIMAL(90, 2)) => arb(90, 2) => 5.00 NULL 7.00
+CAST(k AS DECIMAL(78, 0)) => arb(78, 0) => 1 NULL 3
+TRY_CAST(s AS DECIMAL(78, 0)) => arb(78, 0) => NULL NULL NULL
+CAST(d AS DECIMAL(78, 3)) => arb(78, 3) => 1.500 NULL 2.000
+CAST(NULL AS DECIMAL(78, 0)) => arb(78, 0) => NULL NULL NULL
+CAST(1 AS DECIMAL(78, 0)) => arb(78, 0) => 1 1 1
+CAST(w AS INT) => Int32 => 5 NULL 7
+CAST(sv AS VARCHAR) => Utf8View => a NULL 1
+CAST(k AS VARCHAR) => Utf8View => 1 NULL 3
+arrow_cast(s, 'LargeUtf8') => LargeUtf8 => x y z
+arrow_cast(k, 'Int32') => Int32 => 1 NULL 3
+unnest(make_array(v)) => arb(78, 0) => 5 NULL 7
+unnest(make_array(v, 0)) => arb(78, 0) => 5 0 NULL 0 7 0
+unnest(make_array(0, v)) => arb(78, 0) => 0 5 0 NULL 0 7
+unnest(make_array(v, w)) => arb(81, 3) => 5.000 5.125 NULL NULL 7.000 7.500
+unnest(make_array(k)) => Int64 => 1 NULL 3
+unnest(make_array(make_array(v))) => List(arb(78, 0)) => [5] [NULL] [7]
+unnest(make_array(named_struct('a', v))) => Struct(a arb(78, 0)) => {5} {NULL} {7}
+make_array(v) => List(arb(78, 0)) => [5] [NULL] [7]
+make_array(0, v) => List(arb(78, 0)) => [0, 5] [0, NULL] [0, 7]
+make_array(v, w) => List(arb(81, 3)) => [5.000, 5.125] [NULL, NULL] [7.000, 7.500]
+make_array(nvl(v, 0)) => List(arb(78, 0)) => [5] [0] [7]
+make_array(CASE WHEN b THEN 0 ELSE v END) => List(arb(78, 0)) => [0] [NULL] [7]
+make_array(make_array(v)) => List(List(arb(78, 0))) => [[5]] [[NULL]] [[7]]
+make_array(v)[1] => arb(78, 0) => 5 NULL 7
+make_array(nvl(v, 0))[1] => arb(78, 0) => 5 0 7
+make_array(k, NULL) => List(Int64) => [1, NULL] [NULL, NULL] [3, NULL]
+make_array(s, sv) => List(Utf8View) => [x, a] [y, NULL] [z, 1]
+array_distinct(make_array(v, v)) => List(arb(78, 0)) => [5] [NULL] [7]
+named_struct('a', v) => Struct(a arb(78, 0)) => {5} {NULL} {7}
+named_struct('a', nvl(v, 0), 'b', k) => Struct(a arb(78, 0), b Int64) => {5, 1} {0, NULL} {7, 3}
+named_struct('a', make_array(v)) => Struct(a List(arb(78, 0))) => {[5]} {[NULL]} {[7]}
+named_struct('a', v)['a'] => arb(78, 0) => 5 NULL 7
+struct(v, nvl(k, 0)) => Struct(c0 arb(78, 0), c1 Int64) => {5, 1} {NULL, 0} {7, 3}
+nvl(k, 0) => Int64 => 1 0 3
+nvl(k, 1.5) => Float64 => 1.0 1.5 3.0
+CASE WHEN b THEN 0 ELSE f END => Float64 => 0.0 NULL 2.0
+CASE WHEN b THEN k ELSE f END => Float64 => 1.0 NULL 2.0
+nvl(d, 0) => Float64 => 1.5 0.0 2.0
+coalesce(d, k) => Decimal128(23, 3) => 1.500 NULL 2.000
+greatest(k, f) => Float64 => 1.5 NULL 3.0
+s => Utf8 => x y z
+sv => Utf8View => a NULL 1
+s || sv => Utf8View => xa NULL z1
+nvl(sv, s) => Utf8View => a y 1
+nvl(s, sv) => Utf8View => x y z
+coalesce(s, sv) => Utf8View => x y z
+concat(s, k) => Utf8 => x1 y z3
+upper(sv) => Utf8View => A NULL 1
+regexp_replace(sv, 'a', 'b') => Utf8 => b NULL 1
+CASE WHEN b THEN s ELSE sv END => Utf8View => x NULL 1
+CASE WHEN b THEN sv ELSE s END => Utf8View => a y z
+string_to_array(s, ',') => List(Utf8) => [x] [y] [z]
+md5(s) => Utf8View => 9dd4e461268c8034f5c8564e155c67a6 415290769594460e2e485922904f345d fbade9e36a3f36d3d676c1b808451dd7
+length(sv) => Int32 => 1 NULL 1
+bv => BinaryView => 61 NULL 31
+lb => LargeBinary => 61 NULL 31
+nvl(bv, lb) => Utf8 => a NULL 1
+dict => Dictionary(Int32, Utf8) => p NULL q
+upper(dict) => Utf8View => P NULL Q
+nvl(dict, 'z') => Utf8View => p z q
+CASE WHEN b THEN dict ELSE s END => Dictionary(Int32, Utf8) => p y z
+dict = 'p' => Boolean => true NULL false
+ts => Timestamp(ns, "UTC") => 1970-01-01T00:00:01Z NULL 1970-01-01T00:00:00Z
+tn => Timestamp(ms, None) => 1970-01-01T00:00:01 NULL 1970-01-01T00:00:00
+nvl(ts, tn) => Utf8 => 1970-01-01T00:00:01Z NULL 1970-01-01T00:00:00Z
+CASE WHEN b THEN tn ELSE ts END => Timestamp(ms, Some("UTC")) => 1970-01-01T00:00:01Z NULL 1970-01-01T00:00:00Z
+CAST(ts AS TIMESTAMP) => Timestamp(ns) => 1970-01-01T00:00:01 NULL 1970-01-01T00:00:00
+date_trunc('second', ts) => Timestamp(ns, "UTC") => 1970-01-01T00:00:01Z NULL 1970-01-01T00:00:00Z
+to_timestamp(k) => Timestamp(ns) => 1970-01-01T00:00:01 NULL 1970-01-01T00:00:03
+ts > tn => Boolean => false NULL false
+ts + INTERVAL '1 second' => Timestamp(ns, "UTC") => 1970-01-01T00:00:02Z NULL 1970-01-01T00:00:01Z
+CAST(ts AS DATE) => Date32 => 1970-01-01 NULL 1970-01-01
+to_timestamp_millis(k) => Timestamp(ms, None) => 1970-01-01T00:00:00.001 NULL 1970-01-01T00:00:00.003
+1 => Int64 => 1 1 1
+'a' => Utf8 => a a a
+b AND k > 1 => Boolean => false false false
+SELECT id, CAST(NULL AS VARCHAR) AS x FROM t UNION ALL SELECT id, v AS x FROM t => arb(78, 0) => NULL NULL NULL 5 NULL 7
+SELECT id, NULL AS x FROM t UNION ALL SELECT id, v AS x FROM t => arb(78, 0) => NULL NULL NULL 5 NULL 7
+SELECT id, v AS x FROM t UNION ALL SELECT id, w AS x FROM t => arb(81, 3) => 5.000 NULL 7.000 5.125 NULL 7.500
+SELECT id, w AS x FROM t UNION ALL SELECT id, v AS x FROM t => arb(81, 3) => 5.125 NULL 7.500 5.000 NULL 7.000
+SELECT id, nvl(v, 0) AS x FROM t UNION ALL SELECT id, w AS x FROM t => arb(81, 3) => 5.000 0 7.000 5.125 NULL 7.500
+SELECT id, w AS x FROM t UNION ALL SELECT id, nvl(v, 0) AS x FROM t => arb(81, 3) => 5.125 NULL 7.500 5.000 0 7.000
+SELECT id, v AS x FROM t UNION ALL SELECT id, CASE WHEN b THEN 0 ELSE v END AS x FROM t => arb(78, 0) => 5 NULL 7 0 NULL 7
+SELECT id, CAST(v AS BIGINT) AS x FROM t UNION ALL SELECT id, k AS x FROM t => Int64 => 5 NULL 7 1 NULL 3
+SELECT id, s AS x FROM t UNION ALL SELECT id, sv AS x FROM t => Utf8View => x y z a NULL 1
+SELECT id, sv AS x FROM t UNION ALL SELECT id, s AS x FROM t => Utf8View => a NULL 1 x y z
+SELECT id, s AS x FROM t UNION ALL SELECT id, dict AS x FROM t => Dictionary(Int32, Utf8) => x y z p NULL q
+SELECT id, dict AS x FROM t UNION ALL SELECT id, s AS x FROM t => Dictionary(Int32, Utf8) => p NULL q x y z
+SELECT id, k AS x FROM t UNION ALL SELECT id, f AS x FROM t => Float64 => 1.0 NULL 3.0 1.5 NULL 2.0
+SELECT id, ts AS x FROM t UNION ALL SELECT id, tn AS x FROM t => Timestamp(ms, Some("UTC")) => 1970-01-01T00:00:01Z NULL 1970-01-01T00:00:00Z 1970-01-01T00:00:01Z NULL 1970-01-01T00:00:00Z
+SELECT id, tn AS x FROM t UNION ALL SELECT id, ts AS x FROM t => Timestamp(ms, Some("UTC")) => 1970-01-01T00:00:01Z NULL 1970-01-01T00:00:00Z 1970-01-01T00:00:01Z NULL 1970-01-01T00:00:00Z
+SELECT id, bv AS x FROM t UNION ALL SELECT id, lb AS x FROM t => BinaryView => 61 NULL 31 61 NULL 31
+WITH c AS (SELECT id, CASE WHEN b THEN 0 ELSE v END AS x FROM t) SELECT id, x FROM c => arb(78, 0) => 0 NULL 7
+WITH c AS (SELECT id, v AS y FROM t) SELECT id, nvl(y, 0) AS x FROM c WHERE y IS NULL => arb(78, 0) => 0
+SELECT id, x FROM (SELECT id, nvl(v, 0) AS x FROM t) q WHERE id > 1 => arb(78, 0) => 0 7
+SELECT id, x FROM (SELECT id, unnest(make_array(v, 0)) AS x FROM t) q => arb(78, 0) => 5 0 NULL 0 7 0
+SELECT id, v AS x FROM t WHERE nvl(v, 0) > 1 => arb(78, 0) => 5 7
+SELECT *, nvl(v, 0) AS x FROM t => arb(78, 0) => 5 0 7
+"#;
+
+fn query(expression: &str) -> String {
+    if expression.starts_with("SELECT") || expression.starts_with("WITH") {
+        return expression.into();
+    }
+    format!("SELECT id, {expression} AS x FROM t")
+}
+
+/// The type and the rows of the column that `transform` writes to a sink.
+async fn written(p: &Pipeline, transform: &str) -> Result<(String, String), String> {
+    let batches = p.drain(transform).await?;
+    let schema = batches
+        .first()
+        .map_or_else(|| Arc::new(Schema::empty()), |b| b.schema());
+    let Ok(column) = schema.index_of("x") else {
+        return Err("no rows".into());
+    };
+    let rows: Vec<String> = batches
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows()).map(|row| value(schema.field(column), batch.column(column), row))
+        })
+        .collect();
+    Ok((type_name(schema.field(column)), rows.join(" ")))
+}
+
+async fn check_column(expression: &str) -> Result<(String, String), String> {
+    let p = Pipeline::over(wide_source());
+    let declared = p.transform("up", &query(expression)).await?;
+    let produced = p.produced("up").await?;
+    for (declared, produced) in declared.fields().iter().zip(produced.fields()) {
+        if type_name(declared) != type_name(produced)
+            || DecimalArbType::native_int_kind_from_field(declared)
+                != DecimalArbType::native_int_kind_from_field(produced)
+        {
+            return Err(format!("declares {declared:?}, but produces {produced:?}"));
+        }
+    }
+    let direct = written(&p, "up").await?;
+    p.transform("down", "SELECT id, x FROM up").await?;
+    let read = written(&p, "down").await?;
+    if read != direct {
+        return Err(format!("{direct:?}, but a transform reads {read:?}"));
+    }
+    if direct.0.starts_with("arb") {
+        p.transform("text", "SELECT id, CAST(x AS VARCHAR) AS x FROM up")
+            .await?;
+        let (_, text) = written(&p, "text").await?;
+        if text != direct.1 {
+            return Err(format!("{direct:?}, but its text is {text}"));
+        }
+    }
+    Ok(direct)
+}
+
+#[tokio::test]
+async fn a_transform_declares_what_it_produces() {
+    let mut wrong = vec![];
+    for line in COLUMNS.trim().lines() {
+        let [expression, data_type, rows] = line.split(" => ").collect::<Vec<_>>()[..] else {
+            panic!("not a case: {line}");
+        };
+        match check_column(expression).await {
+            Ok((t, r)) if t == data_type && r == rows => {}
+            other => wrong.push(format!("{expression}: {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

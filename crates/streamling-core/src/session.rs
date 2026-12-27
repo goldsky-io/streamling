@@ -1,9 +1,10 @@
+use crate::declared_schema::declare_produced_schema;
 use crate::dynamic_table::DynamicTableRegistry;
 use crate::error::ResultExt;
 use crate::functions::StreamlingFunctions;
 use crate::operators::planner::StreamlingQueryPlanner;
 use crate::operators::scan_sharing::SharedSourceRegistry;
-use crate::operators::wrapping::{inputs_through_nodes, optimize_node_input};
+use crate::operators::wrapping::inputs_through_nodes;
 use crate::optimizer::StreamlingPhysicalOptimizerRules;
 use crate::table::TableRegistry;
 use crate::types::bigint_sql_preprocessor::{preprocess_bigint_predicate, preprocess_bigint_sql};
@@ -26,7 +27,7 @@ use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::lit;
 use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
-use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, ScalarUDF, cast, col};
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, col};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_expr::{PhysicalExpr, create_physical_expr};
 use datafusion::physical_plan::ExecutionPlan;
@@ -39,13 +40,9 @@ use streamling_common::functions::decimal_arb_aggregates::{
     DecimalArbArrayAggUdaf, DecimalArbAvgUdaf, DecimalArbExtremeUdaf, DecimalArbSumUdaf,
 };
 use streamling_common::functions::decimal_arb_coercion::DecimalArbExprPlanner;
-use streamling_common::functions::decimal_arb_ops::{
-    DecimalArbStripMetaFunc, DecimalArbWithMetaFunc,
-};
 use streamling_common::functions::decimal_arb_predicate_optimizer::DecimalArbExprRewrite;
 use streamling_common::functions::decimal_arb_scale_unify::DecimalArbScaleUnifyRule;
 use streamling_common::functions::decimal_arb_sort_optimizer::DecimalArbSortRewriteRule;
-use streamling_common::types::decimal_arb::DecimalArbType;
 use streamling_flink_compat::{register_json_functions, register_string_aliases};
 
 pub static DEFAULT_CATALOG_NAME: &str = "default";
@@ -392,109 +389,9 @@ impl SessionManager {
         // Ensure _gs_op transparently propagates through SQL projections
         let logical_plan = Self::append_gs_op_to_projection_if_missing(logical_plan);
 
-        let logical_plan = self.declare_resolved_fields(logical_plan)?;
-
-        Self::validate_plan_and_extract_source_name(&logical_plan, SubqueryHandling::Recurse)
-            .map(|name| (logical_plan, name))
-    }
-
-    /// Make the schema a transform is declared with match the schema it produces.
-    ///
-    /// DataFusion derives the output field of a `CASE` over decimal_arb as a bare `LargeBinary`.
-    /// The analyzer restores the decimal metadata with `decimal_arb_with_meta`, but the plan
-    /// returned here is the unanalyzed one: a pipeline registers each SQL transform as a view over
-    /// it, and the extension nodes around it capture its schema. Everything planned downstream
-    /// then reads the column as raw bytes: `CAST(v AS VARCHAR)` decodes the encoding as UTF-8,
-    /// `v + 1` does not plan, and a sink treats the column as binary.
-    ///
-    /// Resolve the plan the way execution will. For every output column that comes out as a
-    /// decimal_arb different from what was declared, put the same `decimal_arb_with_meta` relabel
-    /// on top of the declared plan. It passes the bytes through untouched, so it only changes the
-    /// declared field. Likewise, a column declared with decimal_arb metadata it does not produce
-    /// (a cast of decimal_arb to `BIGINT`, `DOUBLE`, `DECIMAL(p, s)` or `TEXT`) gets the metadata
-    /// dropped with `decimal_arb_strip_meta`.
-    ///
-    /// Any other column declared with a type it isn't produced with gets a cast to the produced
-    /// type. A UNION is declared with its first input's types, while execution coerces each
-    /// column to a type every input converts to: `Utf8` and `Utf8View` inputs give `Utf8View`.
-    /// The cast matches the column execution already produces, so it changes only the declared
-    /// field. A plan that needs no relabelling is returned as is.
-    fn declare_resolved_fields(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
-        // A plan that cannot be resolved fails later with its usual context, not from here.
-        let Ok(resolved) = optimize_node_input(&self.ctx.state(), &plan) else {
-            return Ok(plan);
-        };
-        let declared = plan.schema();
-        if declared.fields().len() != resolved.schema().fields().len() {
-            return Ok(plan);
-        }
-
-        let with_meta = Arc::new(ScalarUDF::from(DecimalArbWithMetaFunc::new()));
-        let strip_meta = Arc::new(ScalarUDF::from(DecimalArbStripMetaFunc::new()));
-        let mut relabelled = false;
-        let exprs: Vec<Expr> = declared
-            .iter()
-            .zip(resolved.schema().fields())
-            .map(|((qualifier, declared_field), resolved_field)| {
-                let column = Expr::Column(Column::new(qualifier.cloned(), declared_field.name()));
-                let Some((precision, scale)) =
-                    DecimalArbType::precision_scale_from_field(resolved_field)
-                else {
-                    // A cast of decimal_arb to a number or to text is declared with its
-                    // operand's decimal_arb metadata (DataFusion copies a cast operand's
-                    // metadata, and a UNION keeps the keys its non-empty inputs agree on); the
-                    // lowered cast produces none. Drop it from the declared field, or a reader
-                    // of the metadata alone would take an `Int64` or a `Utf8` for a
-                    // decimal_arb. Only the `LargeBinary` storage can carry the metadata.
-                    let strips_meta = declared_field.data_type()
-                        != &arrow::datatypes::DataType::LargeBinary
-                        && DecimalArbType::without_decimal_arb_metadata(declared_field.metadata())
-                            .is_some();
-                    let casts = declared_field.data_type() != resolved_field.data_type();
-                    if !strips_meta && !casts {
-                        return column;
-                    }
-                    relabelled = true;
-                    let mut expr = column;
-                    if strips_meta {
-                        expr = strip_meta.call(vec![expr]);
-                    }
-                    if casts {
-                        expr = cast(expr, resolved_field.data_type().clone());
-                    }
-                    return expr.alias_qualified(qualifier.cloned(), declared_field.name());
-                };
-                let hint = DecimalArbType::native_int_kind_from_field(resolved_field)
-                    .filter(|_| scale == 0);
-                if DecimalArbType::precision_scale_from_field(declared_field)
-                    == Some((precision, scale))
-                    && DecimalArbType::native_int_kind_from_field(declared_field) == hint
-                {
-                    return column;
-                }
-                relabelled = true;
-                let mut args = vec![column, lit(i64::from(precision)), lit(i64::from(scale))];
-                if let Some(kind) = hint {
-                    args.push(lit(kind.as_str()));
-                }
-                with_meta
-                    .call(args)
-                    .alias_qualified(qualifier.cloned(), declared_field.name())
-            })
-            .collect();
-
-        if !relabelled {
-            return Ok(plan);
-        }
-        // Keep the plan as it was if the relabelling projection cannot be built (for instance
-        // duplicate output names): the declared schema is then as wrong as before, not worse.
-        match LogicalPlanBuilder::from(plan.clone())
-            .project(exprs)
-            .and_then(|builder| builder.build())
-        {
-            Ok(relabelled) => Ok(relabelled),
-            Err(_) => Ok(plan),
-        }
+        let name =
+            Self::validate_plan_and_extract_source_name(&logical_plan, SubqueryHandling::Recurse)?;
+        Ok((declare_produced_schema(&state, logical_plan).await?, name))
     }
 
     /// Same as create_supported_logical_plan, but without validation. It doesn't return the source name.

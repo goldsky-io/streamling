@@ -16,6 +16,7 @@ pub mod utils;
 pub mod admin_api;
 pub mod app_config;
 pub mod checkpoints;
+mod declared_schema;
 pub mod dynamic_table;
 pub mod functions;
 pub mod node_context;

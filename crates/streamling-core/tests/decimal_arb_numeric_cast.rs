@@ -252,7 +252,7 @@ async fn declared_cast_fields_match_the_executed_fields() {
             assert_eq!(d.data_type(), e.data_type(), "{sql}: {}", d.name());
             assert_eq!(d.metadata(), e.metadata(), "{sql}: {}", d.name());
             assert!(
-                DecimalArbType::without_decimal_arb_metadata(d.metadata()).is_none(),
+                !DecimalArbType::is_decimal_arb_metadata(d.metadata()),
                 "{sql}: {d:?}"
             );
         }
@@ -595,7 +595,7 @@ async fn text_cast_of_an_expression_is_declared_without_decimal_arb_metadata() {
     let (declared, batches) = run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     let s = declared.field_with_name("s").unwrap();
     assert!(
-        DecimalArbType::without_decimal_arb_metadata(s.metadata()).is_none(),
+        !DecimalArbType::is_decimal_arb_metadata(s.metadata()),
         "{s:?}"
     );
     assert_eq!(

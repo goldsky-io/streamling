@@ -1699,59 +1699,6 @@ impl ScalarUDFImpl for DecimalArbWithMetaFunc {
     }
 }
 
-/// `decimal_arb_strip_meta(value)` — passes `value` through unchanged and
-/// drops the decimal_arb keys (extension name and payload, `native_int_kind`)
-/// from its field metadata.
-///
-/// DataFusion gives a cast the metadata of its operand, so before the analyzer
-/// lowers `CAST(v AS BIGINT)` the cast's field is an `Int64` still labelled
-/// `streamling.decimal_arb`, with `v`'s precision, scale and hint; the field
-/// the lowered cast produces carries none. The session's declared-schema
-/// relabel puts this on such a column, so the schema a transform is declared
-/// with matches the batches it produces. Not a registered SQL function.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct DecimalArbStripMetaFunc {
-    signature: Signature,
-}
-
-impl Default for DecimalArbStripMetaFunc {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DecimalArbStripMetaFunc {
-    pub fn new() -> Self {
-        Self {
-            signature: Signature::any(1, Volatility::Immutable),
-        }
-    }
-}
-
-impl ScalarUDFImpl for DecimalArbStripMetaFunc {
-    fn name(&self) -> &str {
-        "decimal_arb_strip_meta"
-    }
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        Ok(arg_types[0].clone())
-    }
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let field = args.arg_fields[0].as_ref();
-        Ok(Arc::new(
-            match DecimalArbType::without_decimal_arb_metadata(field.metadata()) {
-                Some(metadata) => field.clone().with_metadata(metadata),
-                None => field.clone(),
-            },
-        ))
-    }
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        Ok(args.args[0].clone())
-    }
-}
-
 // ---------- Value-preserving rescale: decimal_arb_rescale ----------
 
 /// `decimal_arb_rescale(value, precision_lit, scale_lit)` — re-encode a

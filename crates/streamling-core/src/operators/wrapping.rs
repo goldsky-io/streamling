@@ -1713,7 +1713,7 @@ pub(crate) fn optimize_node_input(
 }
 
 /// The readers of `node` are planned with the schema it declares, so its plan
-/// has to produce that. Optimizing it can only show that a column has no nulls.
+/// has to produce that. Only nullability may differ.
 fn check_schema(node: &WrappingNode, produced: &SchemaRef) -> Result<()> {
     let same = |(declared, produced): (&FieldRef, &FieldRef)| {
         declared.name() == produced.name()
