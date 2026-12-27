@@ -10,6 +10,7 @@ mod servers;
 
 use crate::table_tests::pipeline_of;
 use datafusion::arrow::json::LineDelimitedWriter;
+use rdkafka::types::RDKafkaRespErr;
 use servers::{PAGE, Servers, TOPIC};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -578,11 +579,47 @@ fn restarts_over_continuous_files_repeat_the_uninterrupted_run() {
 
 #[test]
 fn restarts_over_kafka_repeat_the_uninterrupted_run() {
+    assert_eq!(restart_after_every_stop(&kafka()), [0, 0]);
+}
+
+fn kafka() -> Scenario {
     let mut kafka = Scenario::new(format!(
         "  src: {{ type: kafka, topic: {TOPIC}, starting_offsets: earliest, primary_key: seq }}\n"
     ));
     kafka.servers = Some(Servers::start(&[], 0..ROWS as u64, 0));
-    assert_eq!(restart_after_every_stop(&kafka), [0, 0]);
+    kafka
+}
+
+/// The tables would miss them, and every total from then on be wrong.
+#[test]
+fn rows_that_kafka_deleted_before_they_were_read_fail_the_restart() {
+    let kafka = kafka();
+    let dir = directory();
+    kafka.run(dir.path(), Some((Stop::AfterFinalizer, SECOND_EPOCH_AT)));
+    let read = rows_in_tables(dir.path()).into_values().max().unwrap() + 1;
+    kafka.servers.as_ref().unwrap().drop_rows();
+    let output = kafka.start(dir.path(), None);
+    assert!(!output.status.success());
+    let log = log_of(output);
+    let error = format!(
+        "partition 0 of topic '{TOPIC}' starts at offset {}, but source 'src' has read it only up to offset {read}",
+        ROWS + 2
+    );
+    assert!(log.contains(&error), "{log}");
+}
+
+#[test]
+fn rows_that_kafka_deleted_while_the_source_was_behind_fail_the_run() {
+    let kafka = kafka();
+    let servers = kafka.servers.as_ref().unwrap();
+    servers.fail_the_next_fetch(RDKafkaRespErr::RD_KAFKA_RESP_ERR_OFFSET_OUT_OF_RANGE);
+    let output = kafka.start(directory().path(), None);
+    assert!(!output.status.success());
+    let log = log_of(output);
+    assert!(
+        log.contains(&format!("can't read on in topic '{TOPIC}'")),
+        "{log}"
+    );
 }
 
 /// The plugin reports its position with every marker, and the tables hold it. The

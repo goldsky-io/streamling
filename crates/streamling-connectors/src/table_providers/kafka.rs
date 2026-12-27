@@ -461,6 +461,28 @@ struct PartitionStart {
     saved: bool,
 }
 
+/// Fails unless a partition with the watermarks `low` and `high` still has every
+/// row from `offset` on, which is where `source` reads next.
+fn check_retained(
+    source: &str,
+    topic: &str,
+    partition: i32,
+    offset: i64,
+    (low, high): (i64, i64),
+) -> streamling_core::error::Result<()> {
+    if offset < low {
+        streamling_user_bail!(
+            "partition {partition} of topic '{topic}' starts at offset {low}, but source '{source}' has read it only up to offset {offset}. The rows in between were deleted before the tables got them. Use a new application ID to replay the input, and have the topic keep its rows for longer than the pipeline can be down or behind"
+        );
+    }
+    if offset > high {
+        streamling_user_bail!(
+            "partition {partition} of topic '{topic}' ends at offset {high}, but source '{source}' has read it up to offset {offset}. The topic lost rows or was created again. Use a new application ID to replay the input"
+        );
+    }
+    Ok(())
+}
+
 /// The partitions that consumer `instance` of `parallelism` reads.
 fn partition_share(partitions: &[i32], instance: usize, parallelism: usize) -> BTreeSet<i32> {
     let parallelism = parallelism.max(1);
@@ -1269,7 +1291,7 @@ impl KafkaSourceExec {
 
     fn create_consumer<C: ConsumerContext + 'static>(
         config: &KafkaConfig,
-        starting_offsets: &Option<String>,
+        offset_reset: Option<&str>,
         reference_name: &str,
         group_id: &str,
         is_lag_consumer: bool,
@@ -1286,10 +1308,7 @@ impl KafkaSourceExec {
             .set("group.id", group_id)
             .set("enable.auto.commit", "false")
             // .set("debug", "all") // enable for debugging
-            .set(
-                "auto.offset.reset",
-                starting_offsets.as_deref().unwrap_or("earliest"),
-            );
+            .set("auto.offset.reset", offset_reset.unwrap_or("earliest"));
 
         let kafka_config_optimizer = KafkaConfigOptimizer::new(config);
         kafka_config_optimizer
@@ -1421,11 +1440,7 @@ impl KafkaSourceExec {
         let mut first_starts = Vec::new();
         for (partition, start_key) in unknown {
             let (low, high) = Self::retry_request(topic, deadline, &mut shutdown, || {
-                let timeout = Duration::from_secs(PARTITION_COUNT_FETCH_TIMEOUT_SEC);
-                block_in_place_if_multi_thread(|| {
-                    consumer.fetch_watermarks(topic, partition, timeout)
-                })
-                .map_err(|e| format!("the offsets of partition {partition}: {e}"))
+                Self::fetch_watermarks(consumer, topic, partition)
             })
             .await?;
             let offset = if latest { high } else { low };
@@ -1444,6 +1459,84 @@ impl KafkaSourceExec {
                 .streamling_with_context(|| format!("saving the start of '{topic}'"))?;
         }
         Ok(starts)
+    }
+
+    /// For a durable backend, whose tables must miss no row: fails if the topic
+    /// deleted rows after the last commit of the tables that `source` had not
+    /// read. The offsets that come from elsewhere are moved into the topic,
+    /// since the consumer doesn't reset them.
+    async fn check_starts<C: ConsumerContext + 'static>(
+        consumer: &StreamConsumer<C>,
+        source: &str,
+        topic: &str,
+        starts: &mut TopicStarts,
+        restored: Option<&HashSet<String>>,
+        seeded: &BTreeSet<i32>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> streamling_core::error::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(CONSUMER_ASSIGNMENT_TIMEOUT_SEC);
+        let committed = |partition: &i32| {
+            let key = partition_state_key(source, topic, *partition);
+            !seeded.contains(partition) && restored.is_some_and(|keys| keys.contains(&key))
+        };
+        let reads_topic = starts.keys().any(committed);
+        for (partition, start) in starts.iter_mut() {
+            let watermarks = Self::retry_request(topic, deadline, &mut shutdown, || {
+                Self::fetch_watermarks(consumer, topic, *partition)
+            })
+            .await?;
+            if committed(partition) {
+                check_retained(source, topic, *partition, start.offset, watermarks)?;
+            } else if reads_topic && !start.saved {
+                // Added since the last commit, so none of its rows were read.
+                check_retained(source, topic, *partition, 0, watermarks)?;
+            } else {
+                let (low, high) = watermarks;
+                let offset = start.offset.clamp(low, high);
+                if offset != start.offset {
+                    warn!(
+                        "Partition {partition} of topic '{topic}' has the offsets {low} to {high}; source '{source}' starts at {offset} instead of {}",
+                        start.offset
+                    );
+                    start.offset = offset;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Why the broker has no row where `consumer` reads next.
+    fn out_of_range<C: ConsumerContext + 'static>(
+        consumer: &StreamConsumer<C>,
+        source: &str,
+        topic: &str,
+        share: Option<&KafkaTopicPartitionList>,
+    ) -> StreamlingError {
+        let position = Self::position(consumer, share).unwrap_or_default();
+        for TopicPartition {
+            partition, offset, ..
+        } in TopicPartitionList::from(position).topic_partitions
+        {
+            if let Ok(watermarks) = Self::fetch_watermarks(consumer, topic, partition)
+                && let Err(error) =
+                    check_retained(source, topic, partition, offset.offset, watermarks)
+            {
+                return error;
+            }
+        }
+        streamling_retriable_err!(
+            "source '{source}' can't read on in topic '{topic}': the broker has no row at its offset in a partition"
+        )
+    }
+
+    fn fetch_watermarks<C: ConsumerContext + 'static>(
+        consumer: &StreamConsumer<C>,
+        topic: &str,
+        partition: i32,
+    ) -> std::result::Result<(i64, i64), String> {
+        let timeout = Duration::from_secs(PARTITION_COUNT_FETCH_TIMEOUT_SEC);
+        block_in_place_if_multi_thread(|| consumer.fetch_watermarks(topic, partition, timeout))
+            .map_err(|e| format!("the offsets of partition {partition}: {e}"))
     }
 
     /// Repeats `request`, which asks the broker about `topic`, until it
@@ -1826,8 +1919,8 @@ impl<C: ConsumerContext + 'static> Startup<'_, C> {
     ) -> streamling_core::error::Result<Option<(KafkaTopicPartitionList, KafkaTopicPartitionList)>>
     {
         let restored = tables.restored_keys();
-        let resolve = || {
-            KafkaSourceExec::topic_starts(
+        let resolve = || async {
+            let mut starts = KafkaSourceExec::topic_starts(
                 self.consumer,
                 self.state_backend,
                 self.reference_name,
@@ -1837,6 +1930,20 @@ impl<C: ConsumerContext + 'static> Startup<'_, C> {
                 seeded,
                 streamling_core::shutdown::subscribe(),
             )
+            .await?;
+            if tables.checkpoints().durable() {
+                KafkaSourceExec::check_starts(
+                    self.consumer,
+                    self.reference_name,
+                    self.topic,
+                    &mut starts,
+                    restored.as_ref(),
+                    seeded,
+                    streamling_core::shutdown::subscribe(),
+                )
+                .await?;
+            }
+            Ok(starts)
         };
         let starts = self
             .task_wait
@@ -2334,9 +2441,16 @@ impl ExecutionPlan for KafkaSourceExec {
         // Stamped in the rebalance callback, not when the startup wait notices
         // it: the gap between them is `kafka_assignment_wait`.
         let first_assigned_at = Arc::new(OnceLock::new());
+        let tables = self.tables.clone();
+        let durable = tables.as_ref().is_some_and(|t| t.checkpoints().durable());
         let consumer = SafeKafkaConsumer::new(Self::create_consumer(
             &self.kafka_config,
-            &self.start_at,
+            // A reset would skip or repeat rows that the tables count.
+            if durable {
+                Some("error")
+            } else {
+                self.start_at.as_deref()
+            },
             &self.reference_name,
             &self.group_id,
             false,
@@ -2348,7 +2462,6 @@ impl ExecutionPlan for KafkaSourceExec {
             },
         ));
         let subscribed_at = StdInstant::now();
-        let tables = self.tables.clone();
         // With tables, `assign_share` takes the partitions.
         if tables.is_none() {
             consumer
@@ -2486,7 +2599,7 @@ impl ExecutionPlan for KafkaSourceExec {
         let lag_consumer = (partition == 0).then(|| {
             SafeKafkaConsumer::new(Self::create_consumer(
                 &self.kafka_config,
-                &self.start_at,
+                self.start_at.as_deref(),
                 &self.reference_name,
                 &self.lag_group_id,
                 true,
@@ -2678,6 +2791,9 @@ impl ExecutionPlan for KafkaSourceExec {
                                     if batch_row_count >= batch_size_limit {
                                         break;
                                     }
+                                }
+                                Err(err) if durable && err.rdkafka_error_code() == Some(rdkafka::types::RDKafkaErrorCode::AutoOffsetReset) => {
+                                    return Err(Self::out_of_range(&consumer, &reference_name, &topic, share.as_ref()).into());
                                 }
                                 Err(err) => {
                                     error!("Error reading from Kafka {:?}", err);
@@ -4390,12 +4506,23 @@ mod tests {
         }
 
         async fn produce(&self, partition: i32) {
+            self.produce_row(partition, "row").await;
+        }
+
+        /// Has the partition drop the rows it held: the mock keeps 5 MB.
+        async fn drop_rows(&self, partition: i32) {
+            for _ in 0..7 {
+                self.produce_row(partition, &"x".repeat(900_000)).await;
+            }
+        }
+
+        async fn produce_row(&self, partition: i32, payload: &str) {
             use rdkafka::producer::{FutureProducer, FutureRecord};
             let producer: FutureProducer =
                 KafkaCommon::build_client(&self.config).create().unwrap();
             let record = FutureRecord::<str, str>::to(self.topic)
                 .partition(partition)
-                .payload("row");
+                .payload(payload);
             producer
                 .send(record, StdDuration::from_secs(10))
                 .await
@@ -4439,6 +4566,115 @@ mod tests {
             .await
             .unwrap()
         }
+    }
+
+    /// `starts` for a durable backend whose last commit holds `restored`.
+    async fn checked(
+        topic: &StartsFixture,
+        mut starts: TopicStarts,
+        restored: &[String],
+        seeded: &[i32],
+    ) -> streamling_core::error::Result<Vec<i64>> {
+        let restored: HashSet<String> = restored.iter().cloned().collect();
+        let (_shutdown, stopping) = tokio::sync::watch::channel(false);
+        KafkaSourceExec::check_starts(
+            &topic.consumer(),
+            "source",
+            topic.topic,
+            &mut starts,
+            (!restored.is_empty()).then_some(&restored),
+            &seeded.iter().copied().collect(),
+            stopping,
+        )
+        .await?;
+        Ok(start_offsets(&starts))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_topic_that_kept_every_unread_row_passes_the_start_check() {
+        let topic = StartsFixture::new("kept-topic", 2).await;
+        // All rows read, and none yet.
+        let restored = [
+            topic.save("source", 0, 1).await,
+            topic.save("source", 1, 0).await,
+        ];
+        let keys = restored.iter().cloned().collect();
+        let starts = topic.starts("source", None, Some(&keys), &[]).await;
+        assert_eq!(
+            checked(&topic, starts, &restored, &[]).await.unwrap(),
+            [1, 0]
+        );
+
+        topic.cluster.create_topic("empty-topic", 1, 1).unwrap();
+        let empty = StartsFixture {
+            topic: "empty-topic",
+            ..topic
+        };
+        let restored = [empty.save("source", 0, 0).await];
+        let keys = restored.iter().cloned().collect();
+        let starts = empty.starts("source", None, Some(&keys), &[]).await;
+        assert_eq!(checked(&empty, starts, &restored, &[]).await.unwrap(), [0]);
+    }
+
+    #[test]
+    fn only_deleted_rows_that_were_not_read_fail_the_start_check() {
+        let check = |offset, low, high| {
+            let checked = check_retained("source", "topic", 3, offset, (low, high));
+            checked.map_err(|error| error.to_string())
+        };
+        // Retention emptied the partition after the source had read it all.
+        assert_eq!(check(7, 7, 7), Ok(()));
+        // Compaction removes rows between the watermarks.
+        assert_eq!(check(5, 0, 9), Ok(()));
+        let error = check(5, 6, 9).unwrap_err();
+        assert!(error.contains("partition 3 of topic 'topic' starts at offset 6, but source 'source' has read it only up to offset 5"), "{error}");
+        assert!(error.contains("Use a new application ID"), "{error}");
+        let error = check(10, 0, 9).unwrap_err();
+        assert!(
+            error.contains("ends at offset 9, but source 'source' has read it up to offset 10"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_offsets_of_the_tables_commit_fail_when_the_topic_deleted_rows() {
+        let topic = StartsFixture::new("deleted-topic", 2).await;
+        let start = |offset, saved| PartitionStart { offset, saved };
+        let starts = |first, second| TopicStarts::from([(0, first), (1, second)]);
+        let low = {
+            topic.drop_rows(1).await;
+            let starts = topic.starts("other", None, None, &[]).await;
+            start_offsets(&starts)[1]
+        };
+        assert!(low > 0);
+        let keys = [0, 1].map(|partition| partition_state_key("source", topic.topic, partition));
+
+        let committed = starts(start(1, true), start(0, true));
+        let error = checked(&topic, committed.clone(), &keys, &[])
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "partition 1 of topic 'deleted-topic' starts at offset {low}"
+            )),
+            "{error}"
+        );
+        // The topic got partition 1 after the commit.
+        let added = starts(start(1, true), start(low, false));
+        let error = checked(&topic, added, &keys[..1], &[]).await.unwrap_err();
+        assert!(error.to_string().contains("only up to offset 0"), "{error}");
+
+        // A run that ended before its first commit, and a hybrid handoff.
+        assert_eq!(
+            checked(&topic, starts(start(0, false), start(0, false)), &[], &[])
+                .await
+                .unwrap(),
+            [0, low]
+        );
+        assert_eq!(
+            checked(&topic, committed, &keys, &[0, 1]).await.unwrap(),
+            [1, low]
+        );
     }
 
     fn start_offsets(starts: &TopicStarts) -> Vec<i64> {

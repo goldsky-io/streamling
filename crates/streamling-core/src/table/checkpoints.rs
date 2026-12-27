@@ -64,6 +64,11 @@ impl TableCheckpoints {
         Ok(backend)
     }
 
+    /// Whether the tables survive a restart.
+    pub fn durable(&self) -> bool {
+        self.backend.durable()
+    }
+
     /// The epoch the tables start at, and the source positions of its commit.
     pub fn restored(&self) -> &Committed {
         &self.restored

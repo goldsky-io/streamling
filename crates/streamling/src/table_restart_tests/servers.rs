@@ -15,6 +15,7 @@ use datafusion::prelude::SessionContext;
 use rdkafka::ClientConfig;
 use rdkafka::mocking::MockCluster;
 use rdkafka::producer::{BaseProducer, BaseRecord, DefaultProducerContext, Producer as _};
+use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -37,7 +38,7 @@ fn values(seq: u64) -> [i64; COLUMNS.len()] {
 pub(super) struct Servers {
     pub(super) http: String,
     pub(super) brokers: String,
-    _kafka: MockCluster<'static, DefaultProducerContext>,
+    kafka: MockCluster<'static, DefaultProducerContext>,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -47,16 +48,7 @@ impl Servers {
     pub(super) fn start(tables: &[(&str, Range<u64>)], live: Range<u64>, offset: u32) -> Self {
         let kafka = MockCluster::new(1).unwrap();
         kafka.create_topic(TOPIC, 1, 1).unwrap();
-        let producer: BaseProducer = ClientConfig::new()
-            .set("bootstrap.servers", kafka.bootstrap_servers())
-            .create()
-            .unwrap();
-        for seq in live {
-            let payload = confluent_avro(&values(seq));
-            let record = BaseRecord::<(), [u8]>::to(TOPIC).payload(&payload);
-            producer.send(record).map_err(|(error, _)| error).unwrap();
-        }
-        producer.flush(Duration::from_secs(10)).unwrap();
+        produce(&kafka, live.map(|seq| confluent_avro(&values(seq))));
         // The live rows come well after the consumer starts.
         kafka
             .broker_round_trip_time(1, Duration::from_millis(100))
@@ -73,10 +65,36 @@ impl Servers {
         Self {
             http,
             brokers: kafka.bootstrap_servers(),
-            _kafka: kafka,
+            kafka,
             _runtime: runtime,
         }
     }
+
+    /// Has the topic drop its rows, as retention does. The mock keeps 5 MB of a
+    /// partition.
+    pub(super) fn drop_rows(&self) {
+        produce(&self.kafka, (0..7).map(|_| vec![0; 900_000]));
+    }
+
+    /// The broker answers the next fetch of a consumer with `error`.
+    pub(super) fn fail_the_next_fetch(&self, error: RDKafkaRespErr) {
+        self.kafka.request_errors(RDKafkaApiKey::Fetch, &[error]);
+    }
+}
+
+fn produce(
+    kafka: &MockCluster<'static, DefaultProducerContext>,
+    payloads: impl Iterator<Item = Vec<u8>>,
+) {
+    let producer: BaseProducer = ClientConfig::new()
+        .set("bootstrap.servers", kafka.bootstrap_servers())
+        .create()
+        .unwrap();
+    for payload in payloads {
+        let record = BaseRecord::<(), [u8]>::to(TOPIC).payload(&payload);
+        producer.send(record).map_err(|(error, _)| error).unwrap();
+    }
+    producer.flush(Duration::from_secs(10)).unwrap();
 }
 
 /// DataFusion with the tables that the source reads, its own ones and those of

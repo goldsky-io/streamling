@@ -1273,6 +1273,8 @@ At startup:
 
 With a table on a durable backend, Kafka sources assign themselves their partitions instead of joining the consumer group, so run one process per application ID. A partition added to a topic is read from its first row after the next restart.
 
+A topic must keep its rows until the tables have them. If it deletes rows that a Kafka source hasn't read, the pipeline fails, at startup or while it runs, and names the topic, the partition and both offsets: the tables would miss these rows for good. Set the topic's retention well above the longest time the pipeline can be down or behind. To go on, use a new application ID, which replays what the topic still has. Without a table on a durable backend, the source goes on where `starting_offsets` says.
+
 A pipeline with a table on a durable backend is also checked at startup:
 
 - Transforms must be `sql`, `table`, `table_agg`, or a plugin that declares that it [keeps no state](#source-positions).
