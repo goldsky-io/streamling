@@ -498,14 +498,22 @@ sinks:
         topic = ctx.kafka_topic,
     );
 
+    // Signal on the first rows, not after a fixed delay: a fast runner scans
+    // the whole table within seconds.
+    let first_rows = async {
+        let count = "SELECT COUNT(*) FROM public.bounded_sigterm_results";
+        while ctx.postgres.count(count).await.unwrap_or(0) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
     let status = ctx
-        .run_pipeline_with_sigterm(
+        .run_pipeline_with_sigterm_when(
             &pipeline,
             PipelineOpts::new()
                 .env("STREAMLING__APPLICATION_ID", &application_id)
                 .env("STREAMLING__RECORD_BATCH_SIZE", "100")
                 .env("STREAMLING__CHECKPOINT_INTERVAL_SEC", "1"),
-            std::time::Duration::from_secs(6),
+            first_rows,
             std::time::Duration::from_secs(30),
         )
         .await
@@ -517,8 +525,7 @@ sinks:
         status.code()
     );
 
-    // The scan ran for several seconds before the signal — some prefix of the
-    // table must have been drained into the sink. Completeness is NOT
+    // Some prefix of the table must have been drained into the sink. Completeness is NOT
     // expected: ending the scan early is the point of the test.
     let count = ctx
         .postgres
