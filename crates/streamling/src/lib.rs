@@ -43,9 +43,7 @@ use streamling_core::table::aggregate as table_aggregate;
 use streamling_core::table::checkpoints::{CloseOnShutdown, TableCheckpoints};
 use streamling_core::table::plugin::create_plugin_tables;
 use streamling_core::table::side_output::TableSideOutput;
-use streamling_core::table::{
-    JournalTrim, OnSchemaChange, TableStore, VersionRetention, WindowConfig,
-};
+use streamling_core::table::{JournalTrim, OnSchemaChange, TableStore, WindowConfig};
 use streamling_core::topology::PipelineTopology;
 use streamling_core::utils::pg::PgTypeOptions;
 use streamling_core::{streamling_bail, streamling_err, streamling_user_bail, streamling_user_err};
@@ -77,6 +75,7 @@ use streamling_core::telemetry::provider::{
 
 pub mod error_format;
 pub mod plugin_manager;
+mod table_definition;
 mod topology_sort;
 pub mod validate;
 use streamling_core::plugin::operator::PluginNode;
@@ -94,6 +93,7 @@ use streamling_core::sql_parse::extract_table_references_from_sql;
 use streamling_core::telemetry::recorder::{get_metrics_recorder, initialize_metrics_recorder};
 use streamling_core::telemetry::startup::{self, ProcessStartup};
 use streamling_state::{StateBackendFactories, StateOperatorBackendFactory};
+use table_definition::{sources_of_tables, table_definition};
 
 /// The table backend plugin the pipeline's tables use, if any. In-memory tables
 /// can stand beside it.
@@ -116,74 +116,6 @@ fn plugin_table_backend(topology: &PipelineTopology) -> Result<Option<&str>> {
         );
     }
     Ok(ids.into_iter().next())
-}
-
-/// Identifies the input and the queries that produce a table backend's rows,
-/// and the sinks that were sent them.
-fn table_definition(topology: &PipelineTopology, app: &AppConfig) -> Result<String> {
-    // Sort maps recursively, including nested plugin options.
-    let mut sources =
-        serde_json::to_value(&topology.sources).streamling_context("failed to encode sources")?;
-    sources.sort_all_objects();
-    let mut transforms = BTreeMap::new();
-    for (name, transform) in &topology.transforms {
-        let parts = match transform {
-            topology::Transform::table(table) => {
-                let mut parts = vec![
-                    "table",
-                    match &table.backend_type {
-                        TableBackendType::InMemory => "in_memory",
-                        TableBackendType::Plugin(id) => id,
-                    },
-                    &table.sql,
-                    &table.primary_key,
-                    table.window.as_deref().unwrap_or(""),
-                    match table.lookup_versions {
-                        VersionRetention::Journal => "journal",
-                        VersionRetention::Latest => "latest",
-                    },
-                ];
-                if let Some(reduction) = &table.reduce_list {
-                    parts.extend(["reduce_list", &reduction.column, &reduction.sql]);
-                }
-                parts
-            }
-            topology::Transform::table_agg(aggregate) => vec!["table_agg", &aggregate.sql],
-            topology::Transform::sql(sql) => vec!["sql", &sql.sql, &sql.primary_key],
-            // Never beside a durable backend: see `check_replayable`.
-            _ => Vec::new(),
-        };
-        transforms.insert(name, parts);
-    }
-    let mut sinks = BTreeMap::new();
-    for (name, sink) in &topology.sinks {
-        let identity = match sink {
-            topology::Sink::blackhole(blackhole) => {
-                serde_json::json!(["blackhole", blackhole.from])
-            }
-            topology::Sink::postgres(postgres) => {
-                let database = app.postgres_sink_for(name);
-                serde_json::json!([
-                    "postgres",
-                    database.host,
-                    database.port,
-                    database.db,
-                    postgres.schema,
-                    postgres.table,
-                    postgres.from,
-                    postgres.primary_key,
-                    postgres.update_where,
-                    postgres.conditional_upsert_column,
-                    postgres.deduplicate
-                ])
-            }
-            // Never beside a durable backend: see `check_replayable`.
-            _ => serde_json::Value::Null,
-        };
-        sinks.insert(name, identity);
-    }
-    serde_json::to_string(&(sources, transforms, sinks))
-        .streamling_context("failed to encode the table definition")
 }
 
 /// After a crash, the sources replay the input since the last checkpoint onto
@@ -224,35 +156,6 @@ fn check_replayable(topology: &PipelineTopology) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// The sources whose rows reach a table.
-fn sources_of_tables(topology: &PipelineTopology) -> HashSet<String> {
-    let mut upstream: Vec<String> = topology
-        .transforms
-        .iter()
-        .filter(|(_, transform)| matches!(transform, topology::Transform::table(_)))
-        .map(|(name, _)| name.clone())
-        .collect();
-    let mut seen = HashSet::new();
-    while let Some(node) = upstream.pop() {
-        if !seen.insert(node.clone()) {
-            continue;
-        }
-        match topology.transforms.get(&node) {
-            Some(
-                topology::Transform::sql(topology::SqlTransform { sql, .. })
-                | topology::Transform::table(topology::TableTransform { sql, .. }),
-            ) => upstream.extend(extract_table_references_from_sql(sql).unwrap_or_default()),
-            Some(topology::Transform::handler(handler)) => upstream.push(handler.from.clone()),
-            Some(topology::Transform::script(script)) => upstream.push(script.from.clone()),
-            Some(topology::Transform::plugin(plugin)) => upstream.push(plugin.from.clone()),
-            Some(topology::Transform::dynamic_table(_) | topology::Transform::table_agg(_))
-            | None => {}
-        }
-    }
-    seen.retain(|node| topology.sources.contains_key(node));
-    seen
 }
 
 /// Drive a root physical plan to completion, dropping each emitted batch
@@ -1523,7 +1426,7 @@ impl Streamling {
                 id,
                 TableBackendContext {
                     application_id: application_id.clone(),
-                    definition: table_definition(&pipeline_topology, &app_config)?,
+                    definition: table_definition(&pipeline_topology)?,
                 },
                 app_config
                     .table
@@ -6973,28 +6876,6 @@ mod table_tests {
         }
     }
 
-    #[test]
-    fn a_table_definition_covers_the_input_and_ignores_the_order_of_options() {
-        let app = AppConfig::load().unwrap();
-        let definition = |topic: &str, options: &str, backend: &str| {
-            let table = table("tokens", backend, "");
-            let yaml = format!(
-                "sources:\n  src: {{type: kafka, topic: {topic}}}\n  blocks: {{type: my_plugin, options: {options}}}\ntransforms:\n{table}sinks: {{}}\n"
-            );
-            let topology = PipelineTopology::load_from_string(&yaml).unwrap();
-            table_definition(&topology, &app).unwrap()
-        };
-        let first = definition("a", "{x: 1, y: {a: 2, b: 3}}", "memory");
-        assert_eq!(first, definition("a", "{y: {b: 3, a: 2}, x: 1}", "memory"));
-        for other in [
-            definition("b", "{x: 1, y: {a: 2, b: 3}}", "memory"),
-            definition("a", "{x: 2, y: {a: 2, b: 3}}", "memory"),
-            definition("a", "{x: 1, y: {a: 2, b: 3}}", "in_memory"),
-        ] {
-            assert_ne!(first, other);
-        }
-    }
-
     /// The end of a run shuts its process down, so it gets one of its own: runs
     /// `test` in a child process and returns whether this is the child.
     fn in_a_child_process(test: &str) -> bool {
@@ -7076,10 +6957,10 @@ sinks:
         .concat();
         let transforms_and_sinks = format!("transforms:\n{tables}{VOLUMES}{BLACKHOLE}");
         let options = [(LOCKED_OPENS, "1")];
-        let pipeline = pipeline("durable_run", &transforms_and_sinks, &options).unwrap();
+        let run = pipeline("durable_run", &transforms_and_sinks, &options).unwrap();
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(pipeline.start())
+            .block_on(run.start())
             .unwrap();
         let database = MemoryDatabase::of("durable_run");
         assert!(database.epoch() > 0);
@@ -7092,6 +6973,16 @@ sinks:
         assert!(database.rows("extra").is_empty());
         let commits = database.commits.lock();
         assert!(commits.last().unwrap().2, "{commits:?}");
+        drop(commits);
+
+        let changed = transforms_and_sinks.replacen("num FROM src", "num + 1 AS num FROM src", 1);
+        let changed = pipeline("durable_run", &changed, &[]).unwrap();
+        let err = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(changed.start())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("transforms.tokens.sql was"), "{err}");
     }
 }
 

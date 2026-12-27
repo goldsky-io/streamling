@@ -2,6 +2,7 @@ use datafusion::logical_expr::sqlparser::ast::{SetExpr, Statement, TableFactor};
 use datafusion::logical_expr::sqlparser::parser::ParserError;
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::Parser;
+use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use std::collections::HashMap;
 use std::collections::HashSet;
 
@@ -93,6 +94,37 @@ fn extract_from_setexpr_with_ctes(
             "Only SELECT query supported".into(),
         )),
     }
+}
+
+/// `sql` as rendered from its AST, so two texts that differ only in layout,
+/// comments, or the case of keywords and unquoted identifiers are equal. The
+/// case of identifiers is kept with `preserve_identifier_case`.
+pub fn canonical_sql(sql: &str, preserve_identifier_case: bool) -> Result<String, ParserError> {
+    let statements = Parser::parse_sql(&GenericDialect {}, sql)?;
+    let statements: Vec<String> = statements.iter().map(ToString::to_string).collect();
+    canonical_case(statements.join("; "), preserve_identifier_case)
+}
+
+/// [`canonical_sql`] for an expression.
+pub fn canonical_expr(expr: &str, preserve_identifier_case: bool) -> Result<String, ParserError> {
+    let mut parser = Parser::new(&GenericDialect {}).try_with_sql(expr)?;
+    let parsed = parser.parse_expr()?;
+    parser.expect_token(&Token::EOF)?;
+    canonical_case(parsed.to_string(), preserve_identifier_case)
+}
+
+fn canonical_case(sql: String, preserve_identifier_case: bool) -> Result<String, ParserError> {
+    if preserve_identifier_case {
+        return Ok(sql);
+    }
+    let tokens = Tokenizer::new(&GenericDialect {}, &sql)
+        .with_unescape(false)
+        .tokenize()?;
+    let render = |token: Token| match token {
+        Token::Word(word) if word.quote_style.is_none() => word.value.to_lowercase(),
+        token => token.to_string(),
+    };
+    Ok(tokens.into_iter().map(render).collect())
 }
 
 pub fn extract_table_references_from_sql(sql: &str) -> Result<Vec<String>, ParserError> {
@@ -466,5 +498,34 @@ mod tests {
         let result = extract_table_references_from_sql(sql);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), vec!["raw_blocks"]);
+    }
+
+    #[test]
+    fn canonical_sql_ignores_layout_and_the_case_of_names() {
+        let sql = |sql: &str| canonical_sql(sql, false).unwrap();
+        let first = sql("SELECT id, CAST(num AS BIGINT) AS n FROM src WHERE kind = 'It''s A'");
+        assert_eq!(
+            first,
+            sql(
+                "select ID,cast(Num as bigint) as N -- a comment\nfrom   SRC\n where kind='It''s A'"
+            )
+        );
+        assert_ne!(first, sql(&first.replace("It''s A", "it''s a")));
+        assert_ne!(sql("SELECT a FROM src"), sql("SELECT \"A\" FROM src"));
+        assert_ne!(sql("SELECT a, b FROM src"), sql("SELECT b, a FROM src"));
+
+        let exact = |sql: &str| canonical_sql(sql, true).unwrap();
+        assert_eq!(exact("select Id  from src"), exact("SELECT Id FROM src"));
+        assert_ne!(exact("SELECT Id FROM src"), exact("SELECT id FROM src"));
+    }
+
+    #[test]
+    fn canonical_expr_reads_one_whole_expression() {
+        let window = |expr| canonical_expr(expr, false);
+        assert_eq!(
+            window("ts >= watermark(ts) - INTERVAL '1 Hour'").unwrap(),
+            window("TS>=Watermark( ts )-interval '1 Hour'").unwrap()
+        );
+        window("ts > 1 ts").unwrap_err();
     }
 }

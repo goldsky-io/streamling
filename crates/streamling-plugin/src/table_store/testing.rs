@@ -59,6 +59,7 @@ impl Epochs {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Snapshot {
     epoch: u64,
+    definition: String,
     tables: BTreeMap<String, SavedTable>,
 }
 
@@ -145,6 +146,16 @@ impl MemoryDatabase {
                 serde_json::from_slice(&saved).streamling_context("failed to decode the tables")?;
         }
         state.file = Some(file.to_owned());
+        Ok(())
+    }
+
+    /// Refuses `definition` if rows were committed under another one.
+    fn claim(&self, definition: &str) -> Result<()> {
+        let committed = &mut self.state.lock().committed;
+        if committed.epoch > 0 {
+            return check_definition(&committed.definition, definition);
+        }
+        committed.definition = definition.to_owned();
         Ok(())
     }
 
@@ -395,6 +406,7 @@ pub const CRASH: &str = "crash";
 /// committed. Its options are the constants above.
 pub struct MemoryTables {
     database: Arc<MemoryDatabase>,
+    definition: String,
     budget: Arc<Budget>,
     tables: Mutex<Vec<Arc<MemoryTable>>>,
     options: HashMap<String, String>,
@@ -440,6 +452,7 @@ impl TableBackendPlugin for MemoryTables {
         Ok(Self {
             crash,
             database: MemoryDatabase::of(&context.application_id),
+            definition: context.definition,
             budget: Budget::new(Some(NonZeroUsize::MIN)),
             tables: Mutex::default(),
             options,
@@ -470,6 +483,7 @@ impl TableBackendPlugin for MemoryTables {
         if let Some(file) = self.options.get(FILE) {
             self.database.keep_in(Path::new(file))?;
         }
+        self.database.claim(&self.definition)?;
         Ok(self.database.epoch())
     }
 

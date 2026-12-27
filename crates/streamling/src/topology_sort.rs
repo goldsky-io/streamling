@@ -264,6 +264,11 @@ fn extract_sql_tokens(sql: &str) -> SqlTokens {
     }
 }
 
+/// The lowercased names of the tables that lookup calls in `sql` read.
+pub(crate) fn lookup_tables(sql: &str) -> Vec<String> {
+    extract_sql_tokens(sql).lookup_tables
+}
+
 /// Extract dependencies from SQL queries by checking for transform references.
 ///
 /// - Simple transform names (no dot) are matched against standalone word tokens.

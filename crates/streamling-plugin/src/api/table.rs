@@ -95,8 +95,11 @@ pub struct NamespaceStats {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableBackendContext {
     pub application_id: String,
-    /// Identifies the sources, table queries and sinks that produced the
-    /// stored rows. A durable backend must refuse rows of another definition.
+    /// What decides the content of the stored rows: the sources that feed the
+    /// tables, the SQL up to them, and their own SQL, keys, windows and
+    /// aggregates. Versioned JSON, without tuning and credentials. A durable
+    /// backend saves it, and must refuse rows of another definition: see
+    /// [`check_definition`](crate::table_store::check_definition).
     pub definition: String,
 }
 

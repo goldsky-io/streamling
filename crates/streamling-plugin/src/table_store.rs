@@ -12,7 +12,8 @@
 //! The backend decides where rows go and when they are durable. It drives each
 //! table through a [`LockedTable`]:
 //!
-//! 1. At startup, [`LockedTable::restore`] takes the saved [`Catalog`], and
+//! 1. At startup, [`check_definition`] compares the pipeline's definition with
+//!    the saved one. [`LockedTable::restore`] takes the saved [`Catalog`], and
 //!    [`LockedTable::restore_key`] the hash of every saved key. Rows stay cold.
 //! 2. In [`TableBackend::prepare`], the backend deletes the rows of
 //!    [`LockedTable::dropped_namespaces`], writes [`LockedTable::changes`] and
@@ -69,6 +70,7 @@
 mod budget;
 mod cache;
 mod checkpoint;
+mod definition;
 mod journal;
 mod page;
 #[cfg(any(test, feature = "table-testing"))]
@@ -77,6 +79,7 @@ pub mod testing;
 pub use budget::Budget;
 pub use cache::{ColdRows, ColdStorage, KeyHash};
 pub use checkpoint::{Catalog, Changes, EvictingTable, LockedTable};
+pub use definition::check_definition;
 
 use crate::api::table::{
     LookupRows, Mark, NamespaceSpec, NamespaceStats, Result, ScanCursor, StoredState,

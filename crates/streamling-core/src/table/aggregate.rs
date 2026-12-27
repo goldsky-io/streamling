@@ -7,6 +7,7 @@ mod ordered_sum;
 use super::{Table, TableRegistry, TableStore, fingerprint};
 use crate::data::COLUMN_NAME_OP;
 use crate::error::{Result, ResultExt, StreamlingError};
+use crate::sql_parse::canonical_sql;
 use crate::{streamling_bail, streamling_err, streamling_user_bail, streamling_user_err};
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, RecordBatch, UInt32Array, UInt64Array, new_empty_array,
@@ -398,7 +399,7 @@ impl TableAggregate {
     pub(super) fn fingerprint(&self) -> String {
         format!(
             "{}\n{}\n{}",
-            self.sql,
+            canonical_sql(&self.sql, false).unwrap_or_else(|_| self.sql.clone()),
             fingerprint(&self.output_schema, &[self.output_key_name().clone()]),
             fingerprint(&self.state_schema, &[STATE_KEY.to_string()])
         )
@@ -1754,6 +1755,13 @@ mod tests {
             .apply(&[(1, Some("a"), Some(10), "i"), (2, Some("a"), Some(5), "i")])
             .await;
         drop(before);
+        let kept_fingerprint = async || {
+            let meta = backend.open().await.unwrap().meta;
+            let fingerprints: HashMap<String, String> =
+                serde_json::from_slice(&meta["aggregates"]).unwrap();
+            fingerprints[KEPT].clone()
+        };
+        let fingerprint = kept_fingerprint().await;
 
         let after = Fixture::on_backend(
             amount(),
@@ -1762,9 +1770,11 @@ mod tests {
             Arc::clone(&backend),
         )
         .await;
-        after.register_as(KEPT, SUM_AND_COUNT).await.unwrap();
+        let reformatted = SUM_AND_COUNT.replace("SELECT", "select ");
+        after.register_as(KEPT, &reformatted).await.unwrap();
         after.register_as(ADDED, COUNTS).await.unwrap();
         after.base.start().await.unwrap();
+        assert_eq!(kept_fingerprint().await, fingerprint);
 
         let read = |name: &str, column: &str| {
             let keys: ArrayRef = Arc::new(StringArray::from(vec!["a"]));

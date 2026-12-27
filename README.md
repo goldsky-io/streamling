@@ -1338,7 +1338,24 @@ To keep that true, a pipeline with a table on a durable backend is checked at st
 - Transforms must be `sql`, `table` or `table_agg`.
 - Sinks must be `blackhole`, or `postgres` with `on_conflict: update` and a primary key, so replayed rows overwrite themselves.
 - `on_schema_change: reset` is rejected.
-- A durable backend refuses rows written under other sources, table queries or sinks. To change those, use a new application ID and replay the input.
+- What decides the content of the stored rows must be the same as when they were stored. The error names what changed; undo it, or use a new application ID and replay the input. See below.
+
+The backend saves the pipeline's definition with the rows, and compares it on a restart. The definition holds, for the tables on the backend and every node their rows come from, by a `FROM` or a lookup:
+
+| Node | Compared |
+| --- | --- |
+| `table` | `backend_type`, `primary_key`, `sql`, `window`, `reduce_list` |
+| `table_agg` on such a table | `sql` |
+| `sql` | `primary_key`, `sql`, `preserve_identifier_case` |
+| `kafka` source | `topic`, `starting_offsets`, `include_metadata`, `filter`, `primary_key`, `data_format`, `schema` |
+| `clickhouse` source | `table_name`, `filter`, `start_at`, `columns`, `primary_key` |
+| `hybrid` source | The same of both phases, `offset_table`, `primary_key` |
+| `file` source | `path`, `format`, `primary_key`, and whether `mode` is `bounded` |
+| Plugin source | `type`, `primary_key`, and every option except those below |
+
+- Names of nodes count, since positions and tables are saved under them. The layout of SQL, comments, and the case of keywords and unquoted names don't.
+- Everything else can change between runs: sinks, other branches of the pipeline, parallelism, batching, telemetry, the `kafka` options that get past an unreadable schema, and a table's `max_dead_ratio`, `lookup_versions` and `journal_trim`.
+- A plugin source's option is left out if its name, before a unit such as `_ms` or `_secs`, ends in `batch_size`, `page_size`, `buffer_size`, `buffered_items`, `blocks_per_batch`, `concurrency`, `parallelism`, `timeout`, `retries`, `backoff`, or `poll_`, `polling_`, `flush_` or `batch_interval`; or if it ends in `password`, `passwd`, `secret`, `secrets`, `credentials`, `api_key`, `access_key`, `access_key_id`, `secret_key`, `private_key`, `api_token`, `auth_token` or `access_token`. Any other option counts, a URL too, because another endpoint can be another chain. Its value is saved as a hash unless it is a number or a boolean, since it could hold a credential.
 
 `in_memory` tables take no part in this, and pipelines without a durable backend have none of these restrictions.
 
@@ -2218,7 +2235,7 @@ Implement `streamling_plugin::api::table::TableBackendPlugin` and register it wi
 | `commit(epoch, live)` | Makes every prepared change durable at once. The finalizer is sent only after it returns `true`; `false` means a later prepared epoch covers this one. An error fails the pipeline. |
 | `checkpoint_wanted()` | Resolves when the backend wants a checkpoint early. |
 
-`context.definition` identifies the sources, table queries and sinks that produce the rows. A durable backend must store it and refuse rows of another definition.
+`context.definition` is what decides the content of the rows, as JSON (see [Table recovery](#table-recovery)). A durable backend must save it and refuse rows of another definition, which `table_store::check_definition` does with an error that says what changed.
 
 A store holds namespaces: keyed sets of rows with a schema. Every apply is one transaction (`begin`, then `write`, `evict_below`, `scan`, `get` and `set_meta`, then `commit`), and gets the next version; the mark of version `v` is `v + 1`. The contract:
 
