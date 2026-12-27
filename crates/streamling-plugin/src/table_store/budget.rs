@@ -16,12 +16,17 @@ pub struct Budget {
     /// eviction had to leave, so uncommitted rows aren't gone through on every
     /// access.
     evict_above: AtomicUsize,
-    tables: parking_lot::Mutex<Vec<(Weak<RwLock<Store>>, Weak<Cold>)>>,
+    tables: parking_lot::Mutex<Vec<Table>>,
     /// How many namespaces share the budget.
     pub(super) namespaces: AtomicUsize,
     /// A checkpoint was requested and hasn't committed.
     pending: AtomicBool,
     pressure: Notify,
+}
+
+struct Table {
+    store: Weak<RwLock<Store>>,
+    cold: Weak<Cold>,
 }
 
 impl Budget {
@@ -51,8 +56,10 @@ impl Budget {
     }
 
     pub(super) fn register(&self, store: &Arc<RwLock<Store>>, cold: &Arc<Cold>) {
-        let table = (Arc::downgrade(store), Arc::downgrade(cold));
-        self.tables.lock().push(table);
+        self.tables.lock().push(Table {
+            store: Arc::downgrade(store),
+            cold: Arc::downgrade(cold),
+        });
     }
 
     pub(super) fn account(&self, previous: usize, current: usize) {
@@ -108,8 +115,8 @@ impl Budget {
     fn evict(&self) -> Result<()> {
         let tables = self.tables.lock();
         let mut stores = Vec::new();
-        for (store, cold) in tables.iter() {
-            let (Some(store), Some(cold)) = (store.upgrade(), cold.upgrade()) else {
+        for table in tables.iter() {
+            let (Some(store), Some(cold)) = (table.store.upgrade(), table.cold.upgrade()) else {
                 continue;
             };
             match store.try_write_owned() {

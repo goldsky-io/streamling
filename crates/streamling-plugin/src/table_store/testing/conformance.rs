@@ -588,12 +588,11 @@ async fn floats_keep_their_bits(factory: &dyn BackendFactory) {
         .lookup(NAMESPACE, &keys, &[], None)
         .await
         .expect("lookup");
-    for row in 0..values.len() {
+    for (row, key) in values.iter().enumerate() {
         assert_eq!(
             found.found.value(row),
             row != nan,
-            "after deleting the key NaN, key {:?}",
-            values[row]
+            "after deleting the key NaN, key {key:?}"
         );
     }
 }
