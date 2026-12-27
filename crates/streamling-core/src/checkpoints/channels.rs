@@ -4,7 +4,7 @@
 use crate::checkpoints::checkpoint_management::CheckpointMessage;
 use crossbeam::channel;
 use once_cell::sync::Lazy;
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockWriteGuard};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +18,8 @@ static NEXT_SUBSCRIBER_ID: AtomicU64 = AtomicU64::new(0);
 pub struct BroadcastChannels<T> {
     senders: HashMap<String, HashMap<SubscriberId, channel::Sender<T>>>,
     completed_sources: HashSet<String>,
+    /// The marker in flight per channel, which later subscribers get too.
+    in_flight: HashMap<String, T>,
 }
 
 impl<T: 'static + Clone + Send + Sync> Default for BroadcastChannels<T> {
@@ -31,6 +33,7 @@ impl<T: 'static + Clone + Send + Sync> BroadcastChannels<T> {
         Self {
             senders: HashMap::new(),
             completed_sources: HashSet::new(),
+            in_flight: HashMap::new(),
         }
     }
 }
@@ -53,6 +56,9 @@ pub fn subscribe_with_id(id: &str) -> (channel::Receiver<CheckpointMessage>, Sub
     let mut channels = CHECKPOINT_CHANNELS.write();
 
     let (tx, rx) = channel::unbounded();
+    if let Some(marker) = channels.in_flight.get(id) {
+        let _ = tx.send(marker.clone());
+    }
     let subscriber_id = NEXT_SUBSCRIBER_ID.fetch_add(1, Ordering::SeqCst);
 
     if let Some(senders) = channels.senders.get_mut(id) {
@@ -92,18 +98,21 @@ pub fn unsubscribe(id: &str, subscriber_id: SubscriberId) {
     CHANGED.notify_waiters();
 }
 
-/// The id the next subscriber of any channel gets.
-pub(crate) fn next_subscriber_id() -> SubscriberId {
-    NEXT_SUBSCRIBER_ID.load(Ordering::SeqCst)
+/// [`send`] for a marker that whoever subscribes before the epoch finalizes gets
+/// too. Without it, a source that starts later never sends the marker, and the
+/// epoch blocks the next ones until it times out.
+pub(crate) fn send_marker_in_flight(
+    id: &str,
+    marker: CheckpointMessage,
+) -> Result<usize, channel::SendError<CheckpointMessage>> {
+    let mut channels = CHECKPOINT_CHANNELS.write();
+    channels.in_flight.insert(id.to_string(), marker.clone());
+    broadcast(channels, id, marker)
 }
 
-/// Whether the channel has a subscriber with id `since` or later.
-pub(crate) fn subscribed_since(id: &str, since: SubscriberId) -> bool {
-    CHECKPOINT_CHANNELS
-        .read()
-        .senders
-        .get(id)
-        .is_some_and(|senders| senders.keys().any(|subscriber| *subscriber >= since))
+/// Later subscribers of the channel get no marker that was sent before.
+pub(crate) fn forget_marker_in_flight(id: &str) {
+    CHECKPOINT_CHANNELS.write().in_flight.remove(id);
 }
 
 /// Send a checkpoint message to all subscribers of the checkpoint channel using the reference name of the operator.
@@ -121,8 +130,22 @@ pub fn send(
     id: &str,
     message: CheckpointMessage,
 ) -> Result<usize, channel::SendError<CheckpointMessage>> {
-    let mut channels = CHECKPOINT_CHANNELS.write();
+    broadcast(CHECKPOINT_CHANNELS.write(), id, message)
+}
+
+fn broadcast(
+    mut channels: RwLockWriteGuard<'_, BroadcastChannels<CheckpointMessage>>,
+    id: &str,
+    message: CheckpointMessage,
+) -> Result<usize, channel::SendError<CheckpointMessage>> {
     let mut successful_sends = 0;
+
+    if let CheckpointMessage::Finalizer(finalized) = &message
+        && let Some(CheckpointMessage::Marker { epoch, .. }) = channels.in_flight.get(id)
+        && epoch <= finalized
+    {
+        channels.in_flight.remove(id);
+    }
 
     // Handle SourceComplete message - mark source as completed and allow cleanup
     if let CheckpointMessage::SourceComplete(source_name) = &message {

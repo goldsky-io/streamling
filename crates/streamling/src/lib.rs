@@ -3744,29 +3744,30 @@ impl Streamling {
             }
         }
         for (table_name, table_plan) in table_drivers {
+            // Planned here for the same reasons as the sinks. Besides, the
+            // coordinator must know of every source before the first one ends.
+            let df = session_manager.new_df(table_plan);
+            let task_ctx = Arc::new(df.task_ctx());
+            let physical_plan = df
+                .create_physical_plan()
+                .await
+                .streamling_with_context(|| {
+                    format!(
+                        "failed to plan table [{table_name}]: the query plan would fail at runtime"
+                    )
+                })?;
             if dry_run {
-                // Catches type coercion and other SQL errors that only
-                // manifest at physical planning time.
-                session_manager
-                    .new_df(table_plan)
-                    .create_physical_plan()
-                    .await
-                    .streamling_with_context(|| {
-                        format!(
-                            "failed to plan table [{table_name}]: the query plan would fail at runtime"
-                        )
-                    })?;
-            } else {
-                let metric_metadata_id = metric_key(&application_id, &table_name);
-                sink_futures.push(Box::pin(streamling_core::table::driver::run(
-                    session_manager.clone(),
-                    table_plan,
-                    table_name,
-                    metric_metadata_id,
-                    checkpoint_control.clone(),
-                    Arc::clone(&table_scope),
-                )));
+                continue;
             }
+            let metric_metadata_id = metric_key(&application_id, &table_name);
+            sink_futures.push(Box::pin(streamling_core::table::driver::run(
+                physical_plan,
+                task_ctx,
+                table_name,
+                metric_metadata_id,
+                checkpoint_control.clone(),
+                Arc::clone(&table_scope),
+            )));
         }
         process_startup.end_phase(startup::PLAN, plan_at);
 

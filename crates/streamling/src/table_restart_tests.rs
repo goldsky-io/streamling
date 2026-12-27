@@ -43,6 +43,9 @@ const SECOND_EPOCH_AT: usize = 130;
 /// Where a run stops. Every stop but the graceful ones is a crash.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stop {
+    /// The tables' first epoch, which they ask for before any source reads, is
+    /// committed.
+    AfterFirstCommit,
     Gracefully,
     /// Shutdown comes while the source has the marker of the second epoch, but
     /// may have to wait to send it.
@@ -57,7 +60,8 @@ enum Stop {
     BeforeFinalizer,
 }
 
-const STOPS: [Stop; 6] = [
+const STOPS: [Stop; 7] = [
+    Stop::AfterFirstCommit,
     Stop::Gracefully,
     Stop::GracefullyInAnEpoch,
     Stop::AfterFinalizer,
@@ -268,6 +272,11 @@ async fn advance_until<'a>(
 
 async fn stop_at(stop: Stop, second_epoch_at: usize, database: &MemoryDatabase, dir: &Path) {
     let mut held = Some(database.write_gate.lock().await);
+    if stop == Stop::AfterFirstCommit {
+        advance_until(database, &mut held, || database.epoch() == 1).await;
+        save_output(dir);
+        std::process::abort();
+    }
     let rows = |count: usize| move || sink_rows().len() >= count;
     advance_until(database, &mut held, rows(FIRST_EPOCH_AT)).await;
     let few = rows_of_few(&std::fs::read_to_string(dir.join("pipeline.yaml")).unwrap());
@@ -289,7 +298,7 @@ async fn stop_at(stop: Stop, second_epoch_at: usize, database: &MemoryDatabase, 
             streamling_core::shutdown::request_shutdown();
             return advance_until(database, &mut held, || false).await;
         }
-        Stop::AfterFinalizer | Stop::BeforeMarker => {}
+        Stop::AfterFirstCommit | Stop::AfterFinalizer | Stop::BeforeMarker => {}
         Stop::AfterPrepare => {
             gates.push(database.commit_gate.lock().await);
             database.checkpoint_wanted.notify_one();
@@ -361,6 +370,9 @@ fn child() {
     let endless = ["continuous", "kafka"]
         .iter()
         .any(|word| yaml.contains(word));
+    if matches!(stop, Some((Stop::AfterFirstCommit, _))) {
+        database.checkpoint_wanted.notify_one();
+    }
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
         let run = pipeline.start();
@@ -472,20 +484,18 @@ impl Scenario {
     /// checkpoint has.
     fn restart(&self, stop: (Stop, usize), uninterrupted: &[(u64, u64)]) -> (usize, usize) {
         let dir = directory();
-        let Run {
-            rows: before,
-            added,
-            ..
-        } = self.run(dir.path(), Some(stop));
-        assert_eq!(added, rows_of_few(&self.sources), "{stop:?}");
+        let first = self.run(dir.path(), Some(stop));
+        let before = first.rows;
         assert!(before.len() < uninterrupted.len(), "{stop:?}: at the end");
         assert_eq!(before, uninterrupted[..before.len()], "{stop:?}");
         let in_tables = rows_in_tables(dir.path());
 
-        let Run {
-            rows: after, added, ..
-        } = self.run(dir.path(), None);
-        assert_eq!(added, 0, "{stop:?} reads a finished source again");
+        let second = self.run(dir.path(), None);
+        let after = second.rows;
+        if stop.0 != Stop::AfterFirstCommit {
+            assert_eq!(first.added, rows_of_few(&self.sources), "{stop:?}");
+            assert_eq!(second.added, 0, "{stop:?} reads a finished source again");
+        }
         assert!(after.len() <= uninterrupted.len(), "{stop:?}");
         let resumed_at = uninterrupted.len() - after.len();
         assert_eq!(after, uninterrupted[resumed_at..], "{stop:?}");
@@ -532,6 +542,7 @@ fn restart_after_every_stop(scenario: &Scenario) -> Vec<usize> {
         let (sent, resumed_at) = scenario.restart((stop, SECOND_EPOCH_AT), &uninterrupted);
         match stop {
             Stop::Gracefully | Stop::GracefullyInAnEpoch => repeated.push(sent - resumed_at),
+            Stop::AfterFirstCommit => assert!(resumed_at < SECOND_EPOCH_AT, "{resumed_at}"),
             Stop::BeforeFinalizer => assert!(resumed_at >= SECOND_EPOCH_AT, "{resumed_at}"),
             _ => assert!((FIRST_EPOCH_AT..SECOND_EPOCH_AT).contains(&resumed_at)),
         }

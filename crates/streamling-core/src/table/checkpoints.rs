@@ -4,8 +4,6 @@
 use super::apply::retry;
 use super::plugin::PluginTables;
 use super::source::PositionAt;
-use crate::checkpoints::channels::{SubscriberId, next_subscriber_id, subscribed_since};
-use crate::checkpoints::checkpoint_management::CHECKPOINT_COORDINATOR_CHANNEL;
 use crate::error::{Result, ResultExt};
 use crate::{streamling_bail, streamling_err};
 use futures::future::BoxFuture;
@@ -14,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use streamling_plugin::api::table::{Committed, SourcePosition, TableBackend};
 use tokio::sync::watch;
@@ -29,8 +27,6 @@ pub struct TableCheckpoints {
     restored: Committed,
     /// The position of each source partition that runs, at a given epoch.
     pub(super) sources: Mutex<BTreeMap<(String, usize), PositionAt>>,
-    /// Subscribers from this one on may have missed the last marker.
-    late_subscribers: AtomicU64,
     /// The last committed epoch, or why checkpoints failed.
     state: watch::Sender<std::result::Result<u64, String>>,
     /// Held during a commit.
@@ -54,7 +50,6 @@ impl TableCheckpoints {
             timeout,
             tables: Mutex::default(),
             sources: Mutex::default(),
-            late_subscribers: AtomicU64::new(SubscriberId::MAX),
             state: watch::channel(Ok(restored.epoch)).0,
             restored,
             committing: tokio::sync::Mutex::default(),
@@ -99,20 +94,13 @@ impl TableCheckpoints {
         Ok(())
     }
 
-    /// Call it before sending a marker.
-    pub(crate) fn sending_marker(&self) {
-        self.late_subscribers
-            .store(next_subscriber_id(), Ordering::SeqCst);
-    }
-
     /// The last epoch the `live` tables staged, if its commit is still to
     /// come. The backend has one transaction, so a later stage would rule that
     /// commit out: this epoch must not expire, nor the next marker be sent.
     ///
-    /// Unless its marker may be lost: a table didn't stage it, or a source
-    /// subscribed only after the marker was sent. Then it is `None` after a
-    /// while, which grows with each epoch that went uncommitted so that a
-    /// source whose markers are slow, not lost, catches up.
+    /// Unless its marker may be lost: a table didn't stage it. Then it is `None`
+    /// after a while, which grows with each epoch that went uncommitted so that
+    /// a source whose markers are slow, not lost, catches up.
     pub(crate) fn awaiting_commit(&self, live: &HashSet<String>) -> Option<u64> {
         let committed = self.epoch().ok()?;
         let tables = self.tables.lock();
@@ -126,8 +114,7 @@ impl TableCheckpoints {
         let by_all = stages
             .iter()
             .all(|stage| stage.is_some_and(|stage| stage.epoch == epoch));
-        let late_subscribers = self.late_subscribers.load(Ordering::SeqCst);
-        if by_all && !subscribed_since(CHECKPOINT_COORDINATOR_CHANNEL, late_subscribers) {
+        if by_all {
             return Some(epoch);
         }
         let done: Option<Vec<_>> = stages.iter().flatten().map(|stage| stage.done).collect();

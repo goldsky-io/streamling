@@ -1,4 +1,7 @@
-use crate::checkpoints::channels::{SubscriberId, send, subscribe_with_id, unsubscribe};
+use crate::checkpoints::channels::{
+    SubscriberId, forget_marker_in_flight, send, send_marker_in_flight, subscribe_with_id,
+    unsubscribe,
+};
 use crate::checkpoints::sources::Reading;
 use crate::error::Result;
 use crate::table::checkpoints::TableCheckpoints;
@@ -1312,16 +1315,15 @@ impl CheckpointCoordinator {
                 record_in_flight_gauge(&epochs, &metrics_recorder);
 
                 info!("Sending checkpoint with epoch: {}", new_epoch.0);
-                if let Some(tables) = &tables {
-                    tables.sending_marker();
-                }
-                let sent = send(
-                    CHECKPOINT_COORDINATOR_CHANNEL,
-                    CheckpointMessage::Marker {
-                        epoch: new_epoch.clone(),
-                        created_at_ms,
-                    },
-                );
+                let marker = CheckpointMessage::Marker {
+                    epoch: new_epoch.clone(),
+                    created_at_ms,
+                };
+                let sent = if tables.is_some() {
+                    send_marker_in_flight(CHECKPOINT_COORDINATOR_CHANNEL, marker)
+                } else {
+                    send(CHECKPOINT_COORDINATOR_CHANNEL, marker)
+                };
                 changed_prod.notify_waiters();
                 match sent {
                     Ok(successful_sends) => {
@@ -1503,6 +1505,7 @@ impl CheckpointCoordinator {
         if let Some(subscriber_id) = self.subscriber_id.take() {
             unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, subscriber_id);
         }
+        forget_marker_in_flight(CHECKPOINT_COORDINATOR_CHANNEL);
 
         info!("Checkpoint coordinator stopped");
     }
@@ -2778,20 +2781,27 @@ mod tests {
         pipeline.stop().await;
     }
 
-    /// Its sinks can never ack the epoch, although every table staged it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
-    async fn a_source_that_subscribed_after_the_marker_does_not_block_later_checkpoints() {
-        let pipeline = TablePipeline::start_with("late_source", &[TABLE], 1, TIMEOUT).await;
-        assert_eq!(pipeline.next_within(EXPIRY).await, Some(Sent::Marker(1)));
+    async fn a_source_that_subscribes_after_the_marker_gets_it() {
+        let pipeline = TablePipeline::start("late_source").await;
+        pipeline.database.checkpoint_wanted.notify_one();
+        assert_eq!(pipeline.next().await, Some(Sent::Marker(1)));
+        let marker_of = || {
+            let (source, id) = subscribe_with_id(CHECKPOINT_COORDINATOR_CHANNEL);
+            unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, id);
+            source.try_recv().ok().map(|message| epochs_of(&[message]))
+        };
+        assert_eq!(marker_of(), Some(vec![1]));
         pipeline.stage(TABLE, 1).await;
-        let (_source, subscriber) = subscribe_with_id(CHECKPOINT_COORDINATOR_CHANNEL);
-        assert_eq!(pipeline.next_within(EXPIRY).await, Some(Sent::Marker(2)));
-        pipeline.stage(TABLE, 2).await;
-        pipeline.ack(2);
-        assert_eq!(pipeline.next().await, Some(Sent::Finalizer(2)));
-        unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, subscriber);
+        pipeline.ack(1);
+        assert_eq!(pipeline.next().await, Some(Sent::Finalizer(1)));
+        assert_eq!(marker_of(), None, "not in flight");
+
+        pipeline.database.checkpoint_wanted.notify_one();
+        assert_eq!(pipeline.next().await, Some(Sent::Marker(2)));
         pipeline.stop().await;
+        assert_eq!(marker_of(), None, "of another pipeline");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

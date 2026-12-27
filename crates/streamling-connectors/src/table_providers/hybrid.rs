@@ -18,10 +18,10 @@ use serde::{Deserialize, Serialize};
 use streamling_config::AppConfig;
 use streamling_core::checkpoints::channels::{next_message, subscribe_with_id, unsubscribe};
 use streamling_core::checkpoints::checkpoint_management::{
-    CHECKPOINT_COORDINATOR_CHANNEL, CheckpointControl, CheckpointEpoch, CheckpointMessage,
+    CHECKPOINT_COORDINATOR_CHANNEL, CheckpointControl, CheckpointMessage,
     enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages, last_marker_epoch,
 };
-use streamling_core::checkpoints::positions::SourcePositions;
+use streamling_core::checkpoints::positions::{SourcePositions, checkpoint_batch};
 use streamling_core::checkpoints::sources::LivePartition;
 use streamling_core::data::COLUMN_NAME_OP;
 use streamling_core::error::{ResultExt, StreamlingError};
@@ -1598,18 +1598,17 @@ impl ExecutionPlan for HybridSourceExec {
                                     break 'outer;
                                 }
                             };
-                            let merged = if provider.tables.is_some() {
+                            let mut merged = if provider.tables.is_some() {
                                 hold_markers_for_the_phase(&normalized, &pending_for_main);
                                 normalized
                             } else {
                                 merge_pending_markers(normalized, &pending_for_main)
                             };
-                            let messages = extract_checkpoint_messages(merged.schema().metadata());
-                            positions.record(&messages);
-                            commits
+                            let messages = commits
                                 .lock()
                                 .expect("phase commits mutex poisoned")
-                                .sent(last_marker_epoch(&messages));
+                                .sending(&mut merged);
+                            positions.record(&messages);
                             if reserved_meter.send(tx.send(Ok(merged))).await.is_err() {
                                 break 'outer;
                             }
@@ -1628,8 +1627,9 @@ impl ExecutionPlan for HybridSourceExec {
                 // into the next iteration of the loop and the next inner
                 // source's `execute()` runs, any marker that arrived in this
                 // window is invisible to the data stream forever.
-                let flushed = flush_pending_to_synth_batch(
+                flush_pending_to_synth_batch(
                     &pending_for_main,
+                    &commits,
                     &schema_for_synth,
                     &tx,
                     &reserved_meter,
@@ -1637,7 +1637,6 @@ impl ExecutionPlan for HybridSourceExec {
                     &positions,
                 )
                 .await;
-                commits.lock().expect("phase commits mutex poisoned").sent(flushed);
 
                 let shutdown_requested =
                     shutdown_rx.as_ref().map(|rx| *rx.borrow()).unwrap_or(false);
@@ -1726,6 +1725,7 @@ impl ExecutionPlan for HybridSourceExec {
                 // if `tx` is already closed the send is silently dropped.
                 flush_pending_to_synth_batch(
                     &pending_for_main,
+                    &commits,
                     &schema_for_synth,
                     &tx,
                     &reserved_meter,
@@ -1760,10 +1760,25 @@ struct PhaseCommits {
 }
 
 impl PhaseCommits {
-    fn sent(&mut self, marker: Option<CheckpointEpoch>) {
-        if let Some(CheckpointEpoch(epoch)) = marker {
-            self.last_sent_marker = self.last_sent_marker.max(Some(epoch));
+    /// Drops the markers of `batch` that were sent before, and returns its other
+    /// messages. A phase also gets the marker in flight when it starts, which
+    /// the phase before it may have sent, and an aligner would take the second
+    /// one for that of another input.
+    fn sending(&mut self, batch: &mut RecordBatch) -> Vec<CheckpointMessage> {
+        let mut messages = extract_checkpoint_messages(batch.schema_ref().metadata());
+        let all = messages.len();
+        messages.retain(|message| match message {
+            CheckpointMessage::Marker { epoch, .. } => {
+                let is_new = Some(epoch.0) > self.last_sent_marker;
+                self.last_sent_marker = self.last_sent_marker.max(Some(epoch.0));
+                is_new
+            }
+            _ => true,
+        });
+        if messages.len() < all {
+            enrich_batch_metadata_with_checkpoints(batch.schema_metadata_mut(), &messages);
         }
+        messages
     }
 
     fn phase_ended(&mut self, reached: usize) {
@@ -1954,60 +1969,41 @@ fn merge_pending_markers(
 /// downstream may already be gone on teardown paths, in which case the
 /// pipeline is shutting down anyway.
 async fn flush_pending_to_synth_batch(
-    pending: &Arc<Mutex<Vec<CheckpointMessage>>>,
+    pending: &Mutex<Vec<CheckpointMessage>>,
+    commits: &Mutex<PhaseCommits>,
     schema_for_synth: &SchemaRef,
     tx: &tokio::sync::mpsc::Sender<DataFusionResult<RecordBatch>>,
     meter: &ReservedMeter,
     reference_name: &str,
     positions: &PhasePositions,
-) -> Option<CheckpointEpoch> {
-    let drained: Vec<CheckpointMessage> = {
-        let mut g = pending.lock().expect("pending markers mutex poisoned");
-        std::mem::take(&mut *g)
+) {
+    let mut pending = std::mem::take(&mut *pending.lock().expect("pending markers mutex poisoned"));
+    let Some(mut batch) = checkpoint_batch(&mut pending, schema_for_synth) else {
+        return;
     };
-    if drained.is_empty() {
-        return None;
+    let messages = commits
+        .lock()
+        .expect("phase commits mutex poisoned")
+        .sending(&mut batch);
+    if messages.is_empty() {
+        return;
     }
-    // Dedup by epoch within the flush: a batch that failed to merge puts its
-    // messages back behind newer ones. Consumers are idempotent for duplicate
-    // Finalizers, but there is no reason to make them exercise that property.
-    // Note the dedup is PER-CALL only — a marker flushed here and again by a
-    // later call is not caught, so consumer idempotency stays the contract; this
-    // filter is a courtesy, not a delivery guarantee.
-    let mut seen_marker = HashSet::new();
-    let mut seen_finalizer = HashSet::new();
-    let to_flush: Vec<CheckpointMessage> = drained
-        .into_iter()
-        .filter(|msg| match msg {
-            CheckpointMessage::Marker { epoch, .. } => seen_marker.insert(epoch.0),
-            CheckpointMessage::Finalizer(epoch) => seen_finalizer.insert(epoch.0),
-            _ => true,
-        })
-        .collect();
     debug!(
-        "Hybrid source '{}': flushing {} unattached marker(s) on a synthetic empty batch",
+        "Hybrid source '{}': flushing {} unattached message(s) on a synthetic empty batch",
         reference_name,
-        to_flush.len()
+        messages.len()
     );
-    positions.record(&to_flush);
-    let mut md = HashMap::new();
-    enrich_batch_metadata_with_checkpoints(&mut md, &to_flush);
-    let synth_schema = Arc::new(Schema::new_with_metadata(
-        schema_for_synth.fields().clone(),
-        md,
-    ));
-    let synth = RecordBatch::new_empty(synth_schema);
-    if meter.send(tx.send(Ok(synth))).await.is_err() {
+    positions.record(&messages);
+    if meter.send(tx.send(Ok(batch))).await.is_err() {
         // Downstream already gone. On teardown paths this is expected, but make
         // it visible instead of silent.
         warn!(
             "Hybrid source '{}': downstream closed; dropped a synthetic batch \
              carrying {} checkpoint message(s)",
             reference_name,
-            to_flush.len()
+            messages.len()
         );
     }
-    last_marker_epoch(&to_flush)
 }
 
 struct ClickHouseSchemaAdapter {
@@ -2293,6 +2289,7 @@ mod tests {
     use std::sync::LazyLock;
     use std::time::Duration;
     use streamling_config::StateBackendConfig;
+    use streamling_core::checkpoints::checkpoint_management::CheckpointEpoch;
     use streamling_core::dynamic_table::DynamicTableRegistry;
     use streamling_core::session::SessionManager;
 
@@ -2303,64 +2300,49 @@ mod tests {
         ]))
     }
 
-    /// The buffer can hold a message twice. The synthetic flush must collapse
-    /// duplicates so inline consumers never see the same epoch's
-    /// Marker/Finalizer twice on one batch — making the "duplicate Finalizers
-    /// are idempotent" contract a defence-in-depth property instead of a
-    /// load-bearing one.
+    /// An aligner downstream counts one marker per input.
     #[tokio::test]
-    async fn test_flush_pending_dedups_duplicate_markers_and_finalizers() {
-        use streamling_core::checkpoints::checkpoint_management::now_ms;
-
-        let pending: Arc<Mutex<Vec<CheckpointMessage>>> = Arc::new(Mutex::new(vec![
-            CheckpointMessage::Marker {
-                epoch: streamling_core::checkpoints::checkpoint_management::CheckpointEpoch(7),
-                created_at_ms: now_ms(),
-            },
-            CheckpointMessage::Marker {
-                epoch: streamling_core::checkpoints::checkpoint_management::CheckpointEpoch(7),
-                created_at_ms: now_ms(),
-            },
-            CheckpointMessage::Finalizer(
-                streamling_core::checkpoints::checkpoint_management::CheckpointEpoch(7),
-            ),
-            CheckpointMessage::Finalizer(
-                streamling_core::checkpoints::checkpoint_management::CheckpointEpoch(7),
-            ),
-        ]));
+    async fn a_marker_that_a_phase_sent_is_not_sent_again() {
+        let marker = |epoch| CheckpointMessage::Marker {
+            epoch: CheckpointEpoch(epoch),
+            created_at_ms: 0,
+        };
+        let epochs = |batch: &RecordBatch| -> Vec<u64> {
+            extract_checkpoint_messages(batch.schema().metadata())
+                .iter()
+                .map(|message| match message {
+                    CheckpointMessage::Marker { epoch, .. } => epoch.0,
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
         let schema = create_test_schema();
+        let commits = Mutex::new(PhaseCommits::default());
+        let mut sent = checkpoint_batch(&mut vec![marker(1), marker(2)], &schema).unwrap();
+        commits.lock().unwrap().sending(&mut sent);
+        assert_eq!(epochs(&sent), [1, 2]);
+
+        // The next phase subscribed while epoch 2 was in flight.
+        let mut again = checkpoint_batch(&mut vec![marker(2)], &schema).unwrap();
+        assert!(commits.lock().unwrap().sending(&mut again).is_empty());
+        assert!(epochs(&again).is_empty());
+
+        // The hybrid source got it after the phase that sent it.
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-
-        flush_pending_to_synth_batch(
-            &pending,
-            &schema,
-            &tx,
-            &ReservedMeter::default(),
-            "dedup_test",
-            &PhasePositions::default(),
-        )
-        .await;
-
-        let batch = rx
-            .recv()
-            .await
-            .expect("a synthetic batch should be flushed")
-            .expect("synthetic batch should not be an error");
-        let messages = extract_checkpoint_messages(batch.schema().metadata());
-        let markers = messages
-            .iter()
-            .filter(|m| matches!(m, CheckpointMessage::Marker { .. }))
-            .count();
-        let finalizers = messages
-            .iter()
-            .filter(|m| matches!(m, CheckpointMessage::Finalizer(_)))
-            .count();
-        assert_eq!(markers, 1, "duplicate Markers for one epoch must collapse");
-        assert_eq!(
-            finalizers, 1,
-            "duplicate Finalizers for one epoch must collapse"
-        );
-        assert!(pending.lock().unwrap().is_empty(), "pending fully drained");
+        for pending in [vec![marker(2)], vec![marker(2), marker(3)]] {
+            flush_pending_to_synth_batch(
+                &Mutex::new(pending),
+                &commits,
+                &schema,
+                &tx,
+                &ReservedMeter::default(),
+                "sent_again",
+                &PhasePositions::default(),
+            )
+            .await;
+        }
+        assert_eq!(epochs(&rx.try_recv().unwrap().unwrap()), [3]);
+        assert!(rx.try_recv().is_err());
     }
 
     /// A synthetic checkpoint batch is a send along the edge: time waiting on a
@@ -2368,7 +2350,6 @@ mod tests {
     #[tokio::test]
     async fn test_flush_pending_send_wait_is_blocked() {
         use datafusion::prelude::SessionContext;
-        use streamling_core::checkpoints::checkpoint_management::CheckpointEpoch;
         use streamling_core::telemetry::node_time::NodeTime;
         use streamling_core::telemetry::recorder::get_metrics_recorder;
 
@@ -2396,9 +2377,11 @@ mod tests {
             rx.recv().await
         };
         let positions = PhasePositions::default();
+        let commits = Mutex::default();
         let (_, _) = tokio::join!(
             flush_pending_to_synth_batch(
                 &pending,
+                &commits,
                 &schema,
                 &tx,
                 &meter,
@@ -4592,7 +4575,6 @@ mod tests {
     async fn test_phase_advance_persists_only_after_post_tail_finalizer() {
         use datafusion::arrow::array::{Int32Array, StringArray};
         use streamling_core::checkpoints::channels::send;
-        use streamling_core::checkpoints::checkpoint_management::CheckpointEpoch;
 
         // Far above the epochs other tests broadcast on the shared channel.
         let pre_tail = CheckpointEpoch(7_000_001);

@@ -5,60 +5,48 @@ use crate::checkpoints::checkpoint_management::{
     CheckpointControl, extract_checkpoint_messages, last_marker_epoch, now_ms,
     process_checkpoint_acks, register_sink_streams, send_checkpoint_ack, sink_stream_done,
 };
-use crate::session::SessionManager;
 use crate::shutdown::ComponentScope;
 use crate::telemetry::recorder::get_metrics_recorder;
 use datafusion::common::internal_datafusion_err;
 use datafusion::error::Result;
-use datafusion::execution::SendableRecordBatchStream;
-use datafusion::logical_expr::LogicalPlan;
-use datafusion::physical_plan::{ExecutionPlanProperties, displayable};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, displayable};
 use futures::StreamExt;
 use futures::future::try_join_all;
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::{error, info};
 
-/// Plans the table's `plan` and polls each of its partitions in a task of
-/// `scope`, acking its markers as `table_name`. This mirrors a sink future
-/// but streams instead of collecting, because the output is unbounded and
-/// discarded.
+/// Polls each partition of the table's `plan` in a task of `scope`, acking its
+/// markers as `table_name`. This mirrors a sink future but streams instead of
+/// collecting, because the output is unbounded and discarded.
 pub async fn run(
-    session_manager: SessionManager,
-    plan: LogicalPlan,
+    plan: Arc<dyn ExecutionPlan>,
+    task_ctx: Arc<TaskContext>,
     table_name: String,
     metric_metadata_id: String,
     checkpoint_control: CheckpointControl,
     scope: Arc<ComponentScope>,
 ) -> Result<()> {
-    let df = session_manager.new_df(plan);
-    let task_ctx = Arc::new(df.task_ctx());
-    let streams = df.create_physical_plan().await.and_then(|physical_plan| {
-        info!(
-            "Table [{}] physical plan:\n{}",
-            table_name,
-            displayable(physical_plan.as_ref()).indent(true)
-        );
-        (0..physical_plan.output_partitioning().partition_count())
-            .map(|partition| physical_plan.execute(partition, Arc::clone(&task_ctx)))
-            .collect::<Result<Vec<_>>>()
-    });
-    match streams {
-        Ok(streams) => {
-            drive(
-                streams,
-                &table_name,
-                &metric_metadata_id,
-                &checkpoint_control,
-                &scope,
-            )
-            .await
-        }
-        Err(err) => {
-            error!("Table driver [{}] failed to start: {}", table_name, err);
-            Err(err)
-        }
-    }
+    info!(
+        "Table [{}] physical plan:\n{}",
+        table_name,
+        displayable(plan.as_ref()).indent(true)
+    );
+    let streams = (0..plan.output_partitioning().partition_count())
+        .map(|partition| plan.execute(partition, Arc::clone(&task_ctx)))
+        .collect::<Result<Vec<_>>>()
+        .inspect_err(|err| error!("Table driver [{}] failed to start: {}", table_name, err))?;
+    // Scans that none of the streams reads must not count as still to read.
+    drop(plan);
+    drive(
+        streams,
+        &table_name,
+        &metric_metadata_id,
+        &checkpoint_control,
+        &scope,
+    )
+    .await
 }
 
 /// Polls each stream in its own task, so an upstream that runs inline in the
@@ -142,6 +130,7 @@ mod tests {
         enrich_batch_metadata_with_checkpoints,
     };
     use crate::dynamic_table::DynamicTableRegistry;
+    use crate::session::SessionManager;
     use crate::shutdown::ComponentScope;
     use arrow::array::RecordBatch;
     use arrow::datatypes::Schema;
@@ -268,12 +257,12 @@ mod tests {
         let session_manager = SessionManager::new(100, 10, DynamicTableRegistry::new(), 2).unwrap();
         let ctx = session_manager.session_context();
         ctx.register_table("src", Arc::new(source)).unwrap();
-        let plan = ctx.table("src").await.unwrap().into_unoptimized_plan();
+        let table = ctx.table("src").await.unwrap();
         let (acks, subscriber_id) = subscribe_with_id(CHECKPOINT_COORDINATOR_CHANNEL);
 
         run(
-            session_manager,
-            plan,
+            table.create_physical_plan().await.unwrap(),
+            ctx.task_ctx(),
             TABLE.to_string(),
             "app::driver_partitions_table".to_string(),
             CheckpointCoordinator::new().control(),
