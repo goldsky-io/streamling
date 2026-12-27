@@ -1,19 +1,30 @@
 /// Simple State Backend backed by in-memory HashMap. Suite for testing and local development.
-/// Note: configured namespace is not used in this implementation.
-use crate::{StateBackendError, StateKey, StateOperatorBackend, StateOperatorBackendFactory};
+use crate::{
+    StateBackendError, StateBackendErrorKind, StateKey, StateOperatorBackend,
+    StateOperatorBackendFactory,
+};
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 use tracing::info;
 
-pub struct InMemoryStateOperatorBackendFactory {}
+/// The state by namespace and key.
+type States = Arc<RwLock<HashMap<(String, String), Value>>>;
+
+/// Its backends share one state, as those of a database do.
+pub struct InMemoryStateOperatorBackendFactory {
+    states: States,
+}
 
 impl InMemoryStateOperatorBackendFactory {
     pub fn new() -> Result<Self, StateBackendError> {
-        Ok(InMemoryStateOperatorBackendFactory {})
+        Ok(InMemoryStateOperatorBackendFactory {
+            states: States::default(),
+        })
     }
 }
 
@@ -28,58 +39,65 @@ impl StateOperatorBackendFactory for InMemoryStateOperatorBackendFactory {
     where
         V: Serialize + for<'de> Deserialize<'de> + Send + Sync + Clone + Debug + 'static,
     {
-        Arc::new(InMemoryStateOperatorBackend::new(namespace))
-    }
-}
-
-#[allow(dead_code)]
-#[derive(Debug)]
-struct InMemoryStateOperatorBackend<V>
-where
-    V: Serialize + for<'de> Deserialize<'de> + Send + Sync,
-{
-    namespace: String,
-    data: RwLock<HashMap<String, V>>,
-}
-
-impl<V> InMemoryStateOperatorBackend<V>
-where
-    V: Serialize + for<'de> Deserialize<'de> + Send + Sync,
-{
-    fn new(namespace: &str) -> Self {
         info!(
             "Creating a new in-memory state backend for namespace: {}",
             namespace
         );
-
-        Self {
+        Arc::new(InMemoryStateOperatorBackend {
             namespace: namespace.to_string(),
-            data: RwLock::new(HashMap::new()),
-        }
+            states: Arc::clone(&self.states),
+        })
     }
 }
 
+#[derive(Debug)]
+struct InMemoryStateOperatorBackend {
+    namespace: String,
+    states: States,
+}
+
+impl InMemoryStateOperatorBackend {
+    fn entry(&self, key: StateKey) -> (String, String) {
+        (self.namespace.clone(), key.0)
+    }
+}
+
+fn json_error(error: serde_json::Error) -> StateBackendError {
+    StateBackendError::with_source(
+        StateBackendErrorKind::Serialization,
+        "failed to convert state",
+        error,
+    )
+}
+
 #[async_trait]
-impl<V> StateOperatorBackend<V> for InMemoryStateOperatorBackend<V>
+impl<V> StateOperatorBackend<V> for InMemoryStateOperatorBackend
 where
-    V: Serialize + for<'de> Deserialize<'de> + Send + Sync + Clone + Debug,
+    V: Serialize + for<'de> Deserialize<'de> + Send + Sync + Clone + Debug + 'static,
 {
     async fn get(&self, key: StateKey) -> Result<Option<V>, StateBackendError> {
-        Ok(self.data.read().get(&key.0).cloned())
+        let value = self.states.read().get(&self.entry(key)).cloned();
+        value
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(json_error)
     }
 
     async fn put(&self, key: StateKey, value: V) -> Result<(), StateBackendError> {
-        self.data.write().insert(key.0, value);
+        let value = serde_json::to_value(value).map_err(json_error)?;
+        self.states.write().insert(self.entry(key), value);
         Ok(())
     }
 
     async fn remove(&self, key: StateKey) -> Result<(), StateBackendError> {
-        self.data.write().remove(&key.0);
+        self.states.write().remove(&self.entry(key));
         Ok(())
     }
 
     async fn clear(&self) -> Result<(), StateBackendError> {
-        self.data.write().clear();
+        self.states
+            .write()
+            .retain(|(namespace, _), _| *namespace != self.namespace);
         Ok(())
     }
 }
