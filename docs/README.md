@@ -1,6 +1,7 @@
 # Docs
 
-This directory contains design docs, formal specs, and related notes.
+See the [Streamling reference](reference.md) for pipeline examples, connectors, and runtime configuration.
+Learn how to [install plugins from npm](reference.md#install-plugins-from-npm) or [publish a Rust plugin](reference.md#building-plugins).
 
 For behavior we want to preserve precisely, we track it in two forms:
 
