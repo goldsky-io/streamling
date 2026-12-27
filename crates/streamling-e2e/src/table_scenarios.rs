@@ -55,7 +55,10 @@ impl TableBackend {
 
     /// A test context whose pipelines load the backend's plugin.
     pub async fn context(&self) -> TestContext {
-        let mut options = TestContextOptions::new();
+        self.context_with(TestContextOptions::new()).await
+    }
+
+    async fn context_with(&self, mut options: TestContextOptions) -> TestContext {
         if self.plugin_env.is_some() {
             options = options.with_plugin();
         }
@@ -1677,47 +1680,19 @@ fn amount(seq: i64) -> Amount {
     }
 }
 
-/// Stops a pipeline in the middle of its input, restarts it, and returns the
-/// `seq` of every row whose running total isn't that of an uninterrupted run.
-/// Needs a durable backend. Fails if a row is missing.
-///
-/// `crash` is a setting that makes the backend kill the first run's process;
-/// without one the run gets a SIGTERM.
-///
-/// Each partition of the topic has a consumer of its own, and the one that gets
-/// a checkpoint's marker first waits for the other at the table. In a consumer
-/// group the other would get its partition only while the first one polls.
-pub async fn wrong_totals_after_a_restart(
-    backend: &TableBackend,
-    crash: Option<(&str, &str)>,
-) -> Vec<i64> {
-    const PARTITIONS: i32 = 2;
-    const ROWS_AT_ONCE: i64 = 10;
-    /// Some checkpoints fit in between, at one per second.
-    const ROWS_BEFORE_SIGTERM: i64 = 500;
-    const ROWS_AFTER_THE_STOP: i64 = 100;
-    const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
-    const EXIT_DEADLINE: Duration = Duration::from_secs(30);
+/// How long the restart scenarios wait for rows, or for a crash.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
+const EXIT_DEADLINE: Duration = Duration::from_secs(30);
 
-    init_tracing();
-    let ctx = backend.context().await;
-    let topic = ctx
-        .create_kafka_topic_with_partitions("amounts", PARTITIONS)
-        .await
-        .expect("Failed to create the topic");
-    topic
-        .register_schema(AMOUNT_SCHEMA)
-        .await
-        .expect("Failed to register the schema");
-    let pipeline = format!(
+/// A pipeline that sends each row of `amounts`, a source in YAML, with the total
+/// of its group.
+fn running_totals(backend: &TableBackend, amounts: &str) -> String {
+    format!(
         r#"
 sources:
   amounts:
-    type: kafka
-    topic: {topic}
-    starting_offsets: earliest
     primary_key: seq
-    parallelism: {PARTITIONS}
+{amounts}
 transforms:
   latest:
     type: table
@@ -1741,12 +1716,15 @@ sinks:
     on_conflict: update
     batch_flush_interval: 100ms
 "#,
-        topic = topic.topic,
         table_backend = backend.yaml_fields(),
-    );
+    )
+}
+
+/// Options that let a second run continue the first one of `ctx`.
+fn restart_opts(backend: &TableBackend, ctx: &TestContext) -> PipelineOpts {
     let state = ctx.temp_dir.path().join("state.db");
-    let opts = backend
-        .pipeline_opts(&ctx)
+    backend
+        .pipeline_opts(ctx)
         .timeout(LOAD_TIMEOUT)
         .env("STREAMLING__APPLICATION_ID", &ctx.test_id)
         .env("STREAMLING__STATE_BACKEND__BACKEND_TYPE", "Sqlite")
@@ -1756,65 +1734,37 @@ sinks:
         )
         .env("STREAMLING__CHECKPOINT_INTERVAL_SEC", "1")
         // Rows of one batch see each other's totals.
-        .env("STREAMLING__RECORD_BATCH_SIZE", "1");
+        .env("STREAMLING__RECORD_BATCH_SIZE", "1")
+}
 
-    let stopped = AtomicBool::new(false);
-    let produce = async |from: i64| {
-        let rows: Vec<Amount> = (from..from + ROWS_AT_ONCE).map(amount).collect();
-        // Rows of one group stay in order in one partition.
-        topic
-            .produce_avro_records_keyed(&rows, |row| row.k.to_string())
-            .await
-            .expect("Failed to produce records");
-        from + ROWS_AT_ONCE
-    };
-    let produce_until_stopped = async {
-        let mut rows = 0;
-        while !stopped.load(Ordering::SeqCst) {
-            rows = produce(rows).await;
-        }
-        rows
-    };
-    let sink_has = |rows: i64| {
-        let query = format!("SELECT least(count(*), {rows}) FROM public.running_totals");
-        let ctx = &ctx;
-        async move { wait_for_count(ctx, &query, rows, LOAD_TIMEOUT).await }
-    };
-    let first_run = async {
-        if let Some((key, value)) = crash {
-            let run = ctx.run_pipeline_with_opts(&pipeline, opts.clone().env(key, value));
-            let run = run.await.map_err(|e| e.to_string());
-            // A signal ended the process, so it has no exit code.
-            assert!(
-                run.as_ref().is_err_and(|e| e.ends_with("status: None")),
-                "the first run must crash: {run:?}"
-            );
-        } else {
-            let enough = async {
-                assert!(sink_has(ROWS_BEFORE_SIGTERM).await, "no rows");
-            };
-            let (status, _) = ctx
-                .run_pipeline_with_sigterm_when(&pipeline, opts.clone(), enough, EXIT_DEADLINE)
-                .await
-                .expect("The first run failed");
-            assert!(status.success());
-        }
-        stopped.store(true, Ordering::SeqCst);
-    };
-    let (mut rows, ()) = tokio::join!(produce_until_stopped, first_run);
-    let end = rows + ROWS_AFTER_THE_STOP;
-    while rows < end {
-        rows = produce(rows).await;
-    }
-    let all = async {
-        assert!(sink_has(rows).await, "not every row reached the sink");
-    };
-    let (status, _) = ctx
-        .run_pipeline_with_sigterm_when(&pipeline, opts, all, EXIT_DEADLINE)
-        .await
-        .expect("The second run failed");
-    assert!(status.success());
+/// Runs `pipeline` until `crash`, a setting that makes the table backend kill
+/// the process.
+async fn run_until_crash(
+    ctx: &TestContext,
+    pipeline: &str,
+    opts: PipelineOpts,
+    (key, value): (&str, &str),
+) {
+    let run = ctx.run_pipeline_with_opts(pipeline, opts.env(key, value));
+    let run = run.await.map_err(|e| e.to_string());
+    // A signal ended the process, so it has no exit code.
+    assert!(
+        run.as_ref().is_err_and(|e| e.ends_with("status: None")),
+        "the first run must crash: {run:?}"
+    );
+}
 
+async fn wait_for_totals(ctx: &TestContext, rows: i64) {
+    let query = format!("SELECT least(count(*), {rows}) FROM public.running_totals");
+    assert!(
+        wait_for_count(ctx, &query, rows, LOAD_TIMEOUT).await,
+        "{rows} rows didn't reach the sink"
+    );
+}
+
+/// Asserts that the sink has every total that an uninterrupted run over the
+/// first `rows` rows sends.
+async fn assert_uninterrupted_totals(ctx: &TestContext, rows: i64) {
     let mut nums = HashMap::new();
     let expected = (0..rows).map(amount).map(|Amount { seq, id, k, num }| {
         nums.insert(id, (k, num));
@@ -1832,5 +1782,159 @@ sinks:
     let wrong = expected
         .zip(totals)
         .filter(|(expected, total)| expected != total);
-    wrong.map(|((seq, _), _)| seq).collect()
+    let wrong: Vec<_> = wrong.collect();
+    assert!(wrong.is_empty(), "(expected, got): {wrong:?}");
+}
+
+/// Stops a pipeline in the middle of its input and restarts it. Every row must
+/// get the total that it has in an uninterrupted run. Needs a durable backend.
+///
+/// `crash` is a setting that makes the backend kill the first run's process;
+/// without one the run gets a SIGTERM.
+///
+/// Each partition of the topic has a consumer of its own, and the one that gets
+/// a checkpoint's marker first waits for the other at the table. In a consumer
+/// group the other would get its partition only while the first one polls.
+pub async fn a_restart_repeats_the_uninterrupted_run(
+    backend: &TableBackend,
+    crash: Option<(&str, &str)>,
+) {
+    const PARTITIONS: i32 = 2;
+    const ROWS_AT_ONCE: i64 = 10;
+    /// Some checkpoints fit in between, at one per second.
+    const ROWS_BEFORE_SIGTERM: i64 = 500;
+    const ROWS_AFTER_THE_STOP: i64 = 100;
+
+    init_tracing();
+    let ctx = backend.context().await;
+    let topic = ctx
+        .create_kafka_topic_with_partitions("amounts", PARTITIONS)
+        .await
+        .expect("Failed to create the topic");
+    topic
+        .register_schema(AMOUNT_SCHEMA)
+        .await
+        .expect("Failed to register the schema");
+    let source = format!(
+        "    type: kafka
+    topic: {}
+    starting_offsets: earliest
+    parallelism: {PARTITIONS}",
+        topic.topic
+    );
+    let pipeline = running_totals(backend, &source);
+    let opts = restart_opts(backend, &ctx);
+
+    let stopped = AtomicBool::new(false);
+    let produce = async |from: i64| {
+        let rows = from..from + ROWS_AT_ONCE;
+        produce_amounts(&topic, rows.clone()).await;
+        rows.end
+    };
+    let produce_until_stopped = async {
+        let mut rows = 0;
+        while !stopped.load(Ordering::SeqCst) {
+            rows = produce(rows).await;
+        }
+        rows
+    };
+    let first_run = async {
+        if let Some(crash) = crash {
+            run_until_crash(&ctx, &pipeline, opts.clone(), crash).await;
+        } else {
+            let enough = wait_for_totals(&ctx, ROWS_BEFORE_SIGTERM);
+            let (status, _) = ctx
+                .run_pipeline_with_sigterm_when(&pipeline, opts.clone(), enough, EXIT_DEADLINE)
+                .await
+                .expect("The first run failed");
+            assert!(status.success());
+        }
+        stopped.store(true, Ordering::SeqCst);
+    };
+    let (mut rows, ()) = tokio::join!(produce_until_stopped, first_run);
+    let end = rows + ROWS_AFTER_THE_STOP;
+    while rows < end {
+        rows = produce(rows).await;
+    }
+    let all = wait_for_totals(&ctx, rows);
+    let (status, _) = ctx
+        .run_pipeline_with_sigterm_when(&pipeline, opts, all, EXIT_DEADLINE)
+        .await
+        .expect("The second run failed");
+    assert!(status.success());
+    assert_uninterrupted_totals(&ctx, rows).await;
+}
+
+/// The rows of one group stay in order, in one partition.
+async fn produce_amounts(topic: &KafkaResource, rows: std::ops::Range<i64>) {
+    let rows: Vec<Amount> = rows.map(amount).collect();
+    topic
+        .produce_avro_records_keyed(&rows, |row| row.k.to_string())
+        .await
+        .expect("Failed to produce records");
+}
+
+/// Like [`a_restart_repeats_the_uninterrupted_run`], with the first `archived`
+/// rows in ClickHouse. The next `live` ones, if any, are in Kafka, and a hybrid
+/// source reads both. The crash must come in the longer of its phases.
+pub async fn a_restart_over_clickhouse_repeats_the_uninterrupted_run(
+    backend: &TableBackend,
+    crash: (&str, &str),
+    archived: i64,
+    live: i64,
+) {
+    init_tracing();
+    let options = TestContextOptions::new().with_clickhouse();
+    let ctx = backend.context_with(options).await;
+    let clickhouse = ctx.clickhouse.as_ref().expect("no ClickHouse");
+    let archive = format!(
+        "CREATE TABLE amounts ENGINE = MergeTree ORDER BY seq AS
+         SELECT toInt64(number) AS seq, seq * 7 % 80 AS id, id % 5 AS k, seq * seq % 101 AS num
+         FROM numbers({archived})"
+    );
+    let offsets = "CREATE TABLE kafka_offsets (topic String, partition Int32, offset UInt32)
+                   ENGINE = MergeTree ORDER BY (topic, partition)";
+    for table in [archive.as_str(), offsets] {
+        clickhouse
+            .execute(table)
+            .await
+            .expect("no ClickHouse table");
+    }
+    ctx.kafka
+        .register_schema(AMOUNT_SCHEMA)
+        .await
+        .expect("Failed to register the schema");
+    produce_amounts(&ctx.kafka, archived..archived + live).await;
+
+    let source = if live == 0 {
+        "    type: clickhouse\n    table_name: amounts".to_string()
+    } else {
+        format!(
+            "    type: hybrid
+    bounded_sources: [{{ source_type: clickhouse, table_name: amounts }}]
+    unbounded_source: {{ source_type: kafka, topic: {topic}, start_at: earliest }}
+    offset_table: {{ topic_name: {topic}, table_name: kafka_offsets }}",
+            topic = ctx.kafka_topic
+        )
+    };
+    let pipeline = running_totals(backend, &source);
+    let opts = restart_opts(backend, &ctx).env("STREAMLING__CLICKHOUSE_SOURCE__PAGE_SIZE", "50");
+
+    run_until_crash(&ctx, &pipeline, opts.clone(), crash).await;
+    let sent = "SELECT count(*) FROM public.running_totals";
+    let sent = ctx.postgres.count(sent).await.expect("no rows");
+    assert_eq!(
+        sent > archived,
+        live > archived,
+        "the crash came after {sent} rows"
+    );
+    let status = if live == 0 {
+        ctx.run_pipeline_with_opts(&pipeline, opts).await
+    } else {
+        let all = wait_for_totals(&ctx, archived + live);
+        let run = ctx.run_pipeline_with_sigterm_when(&pipeline, opts, all, EXIT_DEADLINE);
+        run.await.map(|(status, _)| status)
+    };
+    assert!(status.expect("The second run failed").success());
+    assert_uninterrupted_totals(&ctx, archived + live).await;
 }

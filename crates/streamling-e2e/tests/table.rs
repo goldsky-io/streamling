@@ -90,24 +90,46 @@ const CRASH: &str = "STREAMLING__TABLE__BACKENDS__FILE_TABLES__CRASH";
 
 #[tokio::test]
 async fn test_a_graceful_restart_repeats_the_uninterrupted_run() {
-    let wrong = table_scenarios::wrong_totals_after_a_restart(&file_tables().await, None).await;
-    assert!(wrong.is_empty(), "{wrong:?}");
+    table_scenarios::a_restart_repeats_the_uninterrupted_run(&file_tables().await, None).await;
 }
 
 /// Every table is staged and every sink acked, but the epoch isn't committed.
 #[tokio::test]
 async fn test_a_crash_before_a_commit_repeats_the_uninterrupted_run() {
     let crash = Some((CRASH, "prepared:3"));
-    let wrong = table_scenarios::wrong_totals_after_a_restart(&file_tables().await, crash).await;
-    assert!(wrong.is_empty(), "{wrong:?}");
+    table_scenarios::a_restart_repeats_the_uninterrupted_run(&file_tables().await, crash).await;
 }
 
-/// The window that is left: Kafka's offsets are saved after the commit, so the
-/// epoch's rows replay into tables that hold them, and see later ones. Storing
-/// the offsets in the commit of the tables closes it.
+/// The epoch is committed, but no source has saved its position elsewhere.
 #[tokio::test]
-async fn test_a_crash_after_a_commit_repeats_the_epoch_with_later_totals() {
+async fn test_a_crash_after_a_commit_repeats_the_uninterrupted_run() {
     let crash = Some((CRASH, "committed:3"));
-    let wrong = table_scenarios::wrong_totals_after_a_restart(&file_tables().await, crash).await;
-    assert!(!wrong.is_empty(), "the window is closed");
+    table_scenarios::a_restart_repeats_the_uninterrupted_run(&file_tables().await, crash).await;
+}
+
+async fn crash_over_clickhouse(crash: &str, archived: i64, live: i64) {
+    table_scenarios::a_restart_over_clickhouse_repeats_the_uninterrupted_run(
+        &file_tables().await,
+        (CRASH, crash),
+        archived,
+        live,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_a_crash_over_clickhouse_repeats_the_uninterrupted_run() {
+    for crash in ["prepared:3", "committed:3"] {
+        crash_over_clickhouse(crash, 5000, 0).await;
+    }
+}
+
+#[tokio::test]
+async fn test_a_crash_in_the_backfill_of_a_hybrid_repeats_the_uninterrupted_run() {
+    crash_over_clickhouse("committed:3", 5000, 100).await;
+}
+
+#[tokio::test]
+async fn test_a_crash_after_the_backfill_of_a_hybrid_repeats_the_uninterrupted_run() {
+    crash_over_clickhouse("committed:3", 100, 5000).await;
 }
