@@ -382,12 +382,22 @@ fn retain_identity(options: &mut Value) {
     }
 }
 
-/// Leaves scheme and host of the web URLs in `option`, one or a list with commas.
-/// The rest can have a key, and a new key doesn't make another source.
+/// A path segment of this length can be an API key.
+const URL_KEY_LENGTH: usize = 16;
+
+/// Leaves scheme, host and short path segments of the web URLs in `option`, one
+/// or a list with commas. The rest can have a key, and a new key doesn't make
+/// another source.
 fn without_url_keys(option: &str) -> String {
     let keyless = |part: &str| match Url::parse(part.trim()) {
         Ok(url) if matches!(url.scheme(), "http" | "https" | "ws" | "wss") => {
-            url.origin().ascii_serialization()
+            let mut keyless = url.origin().ascii_serialization();
+            for segment in url.path().split('/') {
+                if !segment.is_empty() && segment.len() < URL_KEY_LENGTH {
+                    keyless = keyless + "/" + segment;
+                }
+            }
+            keyless
         }
         _ => part.to_owned(),
     };
@@ -660,18 +670,18 @@ mod tests {
     #[test]
     fn plugin_options_count_unless_they_are_tuning_or_secret() {
         let saved = pipeline(
-            "{ type: chain, options: { chain_id: 1, rpc_url: 'https://rpc/key-123', nested: { a: 1, b: 2 } } }",
+            "{ type: chain, options: { chain_id: 1, rpc_url: 'https://rpc/v2/0123456789abcdef', nested: { a: 1, b: 2 } } }",
             TABLES,
         );
         assert!(saved.contains(r#""chain_id":"1""#), "{saved}");
-        assert!(!saved.contains("key-123"), "{saved}");
-        let same = "{ type: chain, options: { nested: { b: 2, a: 1, api_key: x }, rpc_url: 'https://rpc/key-123', chain_id: '1', fetch_batch_size: 9, FETCH_CONCURRENCY: 2, polling_interval_ms: 5, request_timeout_secs: 3, client_secret: x, db_password: x }, parallelism: 2 }";
+        assert!(!saved.contains("0123456789abcdef"), "{saved}");
+        let same = "{ type: chain, options: { nested: { b: 2, a: 1, api_key: x }, rpc_url: 'https://rpc/v2/0123456789abcdef', chain_id: '1', fetch_batch_size: 9, FETCH_CONCURRENCY: 2, polling_interval_ms: 5, request_timeout_secs: 3, client_secret: x, db_password: x }, parallelism: 2 }";
         assert_eq!(saved, pipeline(same, TABLES));
         for (from, to) in [
             ("chain_id: '1'", "chain_id: '2'"),
-            ("https://rpc/key-123", "https://other/key-123"),
-            ("https://rpc/key-123", "wss://rpc/key-123"),
-            ("https://rpc/key-123", "https://rpc:8545/key-123"),
+            ("https://rpc/", "https://other/"),
+            ("https://rpc/", "wss://rpc/"),
+            ("https://rpc/", "https://rpc:8545/"),
             ("a: 1", "a: 2"),
             ("fetch_batch_size: 9", "bucket_seconds: 60"),
             ("type: chain", "type: other"),
@@ -718,9 +728,10 @@ mod tests {
         }
     }
 
-    /// Its key can be anywhere after the scheme, and can be rotated.
+    /// A key can be anywhere after the scheme, and can be rotated. A short path
+    /// segment can be the chain.
     #[test]
-    fn a_web_url_of_a_plugin_counts_by_scheme_and_host() {
+    fn a_web_url_of_a_plugin_counts_without_what_can_be_its_key() {
         let with = |options: &str| {
             let source = format!("{{ type: chain, options: {{ {options} }} }}");
             pipeline(&source, TABLES)
@@ -730,16 +741,29 @@ mod tests {
                 "rpc: '{url}', all: 'https://first/v2/key, {url}', more: {{ urls: ['{url}'] }}"
             ))
         };
+        let rotated = |url: &str, length| {
+            let with_key = |digit: &str| url.replace("KEY", &digit.repeat(length));
+            (with_key("a"), with_key("7"))
+        };
         for (before, after) in [
-            ("https://rpc.io/v2/key-1", "https://rpc.io/v2/key-2"),
-            ("https://rpc.io/?key=1&a=b", "https://rpc.io/?key=2"),
-            ("https://user:key-1@rpc.io/", "https://user:key-2@rpc.io"),
-            ("ws://rpc.io:8546/key-1", "ws://rpc.io:8546/#key-2"),
-            ("wss://rpc.io/key-1", "WSS://RPC.io:443/key-2"),
+            rotated("https://eth.rpc.io/v2/KEY", 32),
+            rotated("https://eth.rpc.io/KEY/", 40),
+            rotated("https://rpc.io/KEY/eth", 16),
+            rotated("https://rpc.io/v1/eth?apikey=KEY", 8),
+            rotated("https://rpc.io/#KEY", 8),
+            rotated("https://user:KEY@rpc.io/eth", 8),
+            rotated("https://KEY@rpc.io/eth", 8),
+            rotated("wss://rpc.io/ws/v3/KEY", 32),
+            ("https://rpc.io".into(), "https://rpc.io/".into()),
+            ("https://rpc.io/eth".into(), "https://rpc.io/eth/".into()),
+            ("wss://rpc.io/a".into(), "WSS://RPC.io:443/a".into()),
         ] {
-            assert_eq!(of(before), of(after), "{after}");
+            assert_eq!(of(&before), of(&after), "{after}");
         }
         for (before, after) in [
+            ("http://erpc/main/evm/1", "http://erpc/main/evm/8453"),
+            ("https://rpc.io/eth/v2", "https://rpc.io/base/v2"),
+            ("wss://rpc.io/eth", "wss://rpc.io/base"),
             ("s3://bucket/a", "s3://bucket/b"),
             ("https://rpc.io/a", "https://rpc.com/a"),
             ("/https://rpc.io/a", "/https://rpc.io/b"),
