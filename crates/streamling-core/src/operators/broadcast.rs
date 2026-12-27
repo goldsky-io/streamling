@@ -416,17 +416,16 @@ pub struct MultiSinkExtensionPlanner {}
 impl ExtensionPlanner for MultiSinkExtensionPlanner {
     async fn plan_extension(
         &self,
-        planner: &dyn PhysicalPlanner,
+        _planner: &dyn PhysicalPlanner,
         node: &dyn UserDefinedLogicalNode,
         _logical_inputs: &[&LogicalPlan],
-        _physical_inputs: &[Arc<dyn ExecutionPlan>],
+        physical_inputs: &[Arc<dyn ExecutionPlan>],
         session_state: &SessionState,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         Ok(
             if let Some(multi_sink_node) = node.as_any().downcast_ref::<MultiSinkLogicalNode>() {
-                let input_physical = planner
-                    .create_physical_plan(&multi_sink_node.input, session_state)
-                    .await?;
+                let input_physical =
+                    crate::operators::planner::planned_input(physical_inputs, session_state)?;
 
                 let catalog = session_state
                     .catalog_list()
