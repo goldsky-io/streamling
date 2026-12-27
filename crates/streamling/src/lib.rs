@@ -89,7 +89,7 @@ use streamling_core::plugin::{
     create_sink_plugin, create_source_plugin, create_transform_plugin, terminate_all_plugins,
 };
 use streamling_core::side_output::SupportsSideOutputs;
-use streamling_core::sql_parse::extract_table_references_from_sql;
+use streamling_core::sql_parse::{extract_table_references_from_sql, strip_sql_quotes};
 use streamling_core::telemetry::recorder::{get_metrics_recorder, initialize_metrics_recorder};
 use streamling_core::telemetry::startup::{self, ProcessStartup};
 use streamling_state::{StateBackendFactories, StateOperatorBackendFactory};
@@ -4430,7 +4430,9 @@ impl Streamling {
                     // Extract table references from SQL
                     if let Ok(table_names) = extract_table_references_from_sql(sql) {
                         for table_name in table_names {
-                            if let Some(count) = node_consumers.get_mut(&table_name) {
+                            if let Some(count) =
+                                node_consumers.get_mut(strip_sql_quotes(&table_name))
+                            {
                                 *count += 1;
                             }
                         }
@@ -6606,6 +6608,20 @@ mod table_tests {
             "a reader-less table is consumed by its driver"
         );
         assert_eq!(consumers["tokens"], 3, "driver + SQL reader + sink");
+    }
+
+    /// Too low a count and the shared scan drops the rows sent before its last
+    /// reader joined, or a source is read twice.
+    #[test]
+    fn find_source_consumers_counts_every_scan_of_a_source() {
+        let source = "{ type: kafka, topic: t, primary_key: id }";
+        let topology = PipelineTopology::load_from_string(&format!(
+            "sources:\n  a: {source}\n  b-1: {source}\ntransforms:\n  both:\n    type: sql\n    primary_key: id\n    sql: WITH x AS (SELECT id FROM a UNION ALL SELECT id FROM \"b-1\" UNION ALL SELECT id FROM a) SELECT id FROM x\n  quoted:\n    type: sql\n    primary_key: id\n    sql: SELECT id FROM \"b-1\"\nsinks:\n  out: {{ type: print, from: both }}\n",
+        ))
+        .unwrap();
+        let consumers = Streamling::find_source_consumers(&topology);
+        assert_eq!(consumers["a"], 2);
+        assert_eq!(consumers["b-1"], 2);
     }
 
     #[test]

@@ -1,55 +1,38 @@
-use datafusion::logical_expr::sqlparser::ast::{SetExpr, Statement, TableFactor};
+use datafusion::logical_expr::sqlparser::ast::{Query, SetExpr, Statement, TableFactor};
 use datafusion::logical_expr::sqlparser::parser::ParserError;
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use std::collections::HashMap;
-use std::collections::HashSet;
 
-fn extract_from_setexpr(expr: &SetExpr, tables: &mut Vec<String>) -> Result<(), ParserError> {
-    match expr {
-        SetExpr::Select(select) if select.from.len() == 1 => {
-            let table_with_joins = select
-                .from
-                .first()
-                .expect("expected at least one FROM <table>");
-            if !table_with_joins.joins.is_empty() {
-                return Err(ParserError::ParserError(
-                    "JOINs are not supported for table reference extraction".into(),
-                ));
-            }
-            match &table_with_joins.relation {
-                TableFactor::Table { name, .. } => {
-                    let table_name = name.to_string();
-                    tables.push(table_name);
-                    Ok(())
-                }
-                TableFactor::Derived { subquery, .. } => {
-                    // Resolve the base table of the subquery
-                    extract_from_setexpr(&subquery.body, tables)
-                }
-                _ => Err(ParserError::ParserError(
-                    "Only tables with from <table_name> is supported".into(),
-                )),
-            }
-        }
-        SetExpr::Select(_) => Err(ParserError::ParserError(
-            "Expected single query with FROM".into(),
-        )),
-        SetExpr::SetOperation { left, right, .. } => {
-            extract_from_setexpr(left, tables)?;
-            extract_from_setexpr(right, tables)?;
-            Ok(())
-        }
-        _ => Err(ParserError::ParserError(
-            "Only SELECT query supported".into(),
-        )),
+/// Adds every table that `query` reads to `tables`, once per scan of it.
+/// `ctes` holds the tables of each CTE in scope, listed the same way.
+fn extract_from_query(
+    query: &Query,
+    ctes: &HashMap<String, Vec<String>>,
+    tables: &mut Vec<String>,
+) -> Result<(), ParserError> {
+    let Some(with) = &query.with else {
+        return extract_from_setexpr(&query.body, ctes, tables);
+    };
+    if with.recursive {
+        return Err(ParserError::ParserError(
+            "Recursive CTEs are not supported".into(),
+        ));
     }
+    let mut ctes = ctes.clone();
+    for cte in &with.cte_tables {
+        // A CTE can read the ones before it.
+        let mut scans = Vec::new();
+        extract_from_query(&cte.query, &ctes, &mut scans)?;
+        ctes.insert(cte.alias.name.to_string(), scans);
+    }
+    extract_from_setexpr(&query.body, &ctes, tables)
 }
 
-fn extract_from_setexpr_with_ctes(
+fn extract_from_setexpr(
     expr: &SetExpr,
-    cte_base_table_by_name: &HashMap<String, String>,
+    ctes: &HashMap<String, Vec<String>>,
     tables: &mut Vec<String>,
 ) -> Result<(), ParserError> {
     match expr {
@@ -66,17 +49,13 @@ fn extract_from_setexpr_with_ctes(
             match &table_with_joins.relation {
                 TableFactor::Table { name, .. } => {
                     let name_str = name.to_string();
-                    if let Some(base) = cte_base_table_by_name.get(&name_str) {
-                        tables.push(base.clone());
-                    } else {
-                        tables.push(name_str);
+                    match ctes.get(&name_str) {
+                        Some(scans) => tables.extend_from_slice(scans),
+                        None => tables.push(name_str),
                     }
                     Ok(())
                 }
-                TableFactor::Derived { subquery, .. } => {
-                    // Resolve the base table of the subquery
-                    extract_from_setexpr_with_ctes(&subquery.body, cte_base_table_by_name, tables)
-                }
+                TableFactor::Derived { subquery, .. } => extract_from_query(subquery, ctes, tables),
                 _ => Err(ParserError::ParserError(
                     "Only tables with from <table_name> is supported".into(),
                 )),
@@ -86,10 +65,11 @@ fn extract_from_setexpr_with_ctes(
             "Expected single query with FROM".into(),
         )),
         SetExpr::SetOperation { left, right, .. } => {
-            extract_from_setexpr_with_ctes(left, cte_base_table_by_name, tables)?;
-            extract_from_setexpr_with_ctes(right, cte_base_table_by_name, tables)?;
+            extract_from_setexpr(left, ctes, tables)?;
+            extract_from_setexpr(right, ctes, tables)?;
             Ok(())
         }
+        SetExpr::Query(query) => extract_from_query(query, ctes, tables),
         _ => Err(ParserError::ParserError(
             "Only SELECT query supported".into(),
         )),
@@ -127,6 +107,15 @@ fn canonical_case(sql: String, preserve_identifier_case: bool) -> Result<String,
     Ok(tokens.into_iter().map(render).collect())
 }
 
+/// A name from [`extract_table_references_from_sql`] without its quotes.
+pub fn strip_sql_quotes(name: &str) -> &str {
+    name.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(name)
+}
+
+/// The tables that `sql` reads, one entry per scan in its plan, which inlines
+/// each use of a CTE. A quoted name keeps its quotes.
 pub fn extract_table_references_from_sql(sql: &str) -> Result<Vec<String>, ParserError> {
     let dialect = GenericDialect {};
     let statements = Parser::parse_sql(&dialect, sql)?;
@@ -137,45 +126,10 @@ pub fn extract_table_references_from_sql(sql: &str) -> Result<Vec<String>, Parse
         ));
     }
 
-    let statement = &statements[0];
-    let mut tables = Vec::new();
-
-    match statement {
+    match &statements[0] {
         Statement::Query(query) => {
-            // Resolve CTEs (non-recursive) to their underlying base tables
-            let mut cte_base_table_by_name: HashMap<String, String> = HashMap::new();
-            if let Some(with) = &query.with {
-                if with.recursive {
-                    return Err(ParserError::ParserError(
-                        "Recursive CTEs are not supported".into(),
-                    ));
-                }
-                for cte in &with.cte_tables {
-                    // Each CTE can reference previously defined CTEs, so resolve in order
-                    let mut cte_tables = Vec::new();
-                    extract_from_setexpr_with_ctes(
-                        &cte.query.body,
-                        &cte_base_table_by_name,
-                        &mut cte_tables,
-                    )?;
-                    // Deduplicate to find unique base tables (CTEs can have UNION ALL with same table)
-                    let unique_cte_tables: HashSet<String> = cte_tables.into_iter().collect();
-                    if unique_cte_tables.len() == 1 {
-                        let base = unique_cte_tables.into_iter().next().unwrap();
-                        let cte_name = cte.alias.name.to_string();
-                        cte_base_table_by_name.insert(cte_name, base);
-                    } else {
-                        return Err(ParserError::ParserError(
-                            "CTEs must reference exactly one base table".into(),
-                        ));
-                    }
-                }
-            }
-            if cte_base_table_by_name.is_empty() {
-                extract_from_setexpr(&query.body, &mut tables)?;
-            } else {
-                extract_from_setexpr_with_ctes(&query.body, &cte_base_table_by_name, &mut tables)?;
-            }
+            let mut tables = Vec::new();
+            extract_from_query(query, &HashMap::new(), &mut tables)?;
             Ok(tables)
         }
         _ => Err(ParserError::ParserError(
@@ -373,8 +327,10 @@ mod tests {
             owner_address
         "#;
         let result = extract_table_references_from_sql(sql);
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), vec!["ethereum.decoded_logs"]);
+        assert_eq!(
+            result.unwrap(),
+            vec!["ethereum.decoded_logs", "ethereum.decoded_logs"]
+        );
     }
 
     #[test]
@@ -496,8 +452,21 @@ mod tests {
         SELECT id, value FROM third_cte
         "#;
         let result = extract_table_references_from_sql(sql);
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), vec!["raw_blocks"]);
+        assert_eq!(result.unwrap(), vec!["raw_blocks", "raw_blocks"]);
+    }
+
+    #[test]
+    fn a_cte_counts_each_table_once_per_use() {
+        let sql = "WITH both AS (SELECT id FROM a UNION ALL SELECT id FROM \"b-1\"), \
+                   unused AS (SELECT id FROM c) \
+                   SELECT id FROM both UNION ALL SELECT id FROM both";
+        let result = extract_table_references_from_sql(sql).unwrap();
+        assert_eq!(result, ["a", "\"b-1\"", "a", "\"b-1\""]);
+
+        let sql = "(SELECT id FROM a) UNION ALL \
+                   SELECT id FROM (WITH a AS (SELECT id FROM b) SELECT id FROM a) x";
+        let result = extract_table_references_from_sql(sql).unwrap();
+        assert_eq!(result, ["a", "b"]);
     }
 
     #[test]
