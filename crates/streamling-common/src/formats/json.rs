@@ -226,7 +226,7 @@ impl JsonToArrowConverter {
                     format!(" (offending fields: {})", offending.join(", "))
                 };
                 DataFusionError::from(streamling_user_err!(
-                    "unsupported type in script transform schema{fields_named}: {}",
+                    "unsupported type in output schema{fields_named}: {}",
                     e
                 ))
             })

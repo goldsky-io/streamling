@@ -344,7 +344,11 @@ impl TableProvider for HttpTableProvider {
 mod tests {
     use super::*;
     use arrow_schema::{DataType, Field, Schema};
-    use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray};
+    use datafusion::arrow::array::{
+        Array, ArrayRef, DictionaryArray, Int64Array, IntervalMonthDayNanoArray, RecordBatch,
+        StringArray, StructArray,
+    };
+    use datafusion::arrow::datatypes::{Int32Type, IntervalMonthDayNanoType};
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::prelude::SessionContext;
     use std::collections::HashMap;
@@ -396,6 +400,18 @@ mod tests {
             .unwrap(),
             &Tokens::from([("app::blocks".to_string(), 1_000)]),
         );
+        write_through_webhook(name, server.url(), skip_on_error, batch).await;
+        requests.assert_async().await;
+        sealed_tokens(&CheckpointEpoch(epoch), name)
+    }
+
+    async fn write_through_webhook(
+        name: &str,
+        url: String,
+        skip_on_error: Option<bool>,
+        batch: RecordBatch,
+    ) {
+        let schema = batch.schema();
         let input = MemorySourceConfig::try_new_exec(&[vec![batch]], schema.clone(), None).unwrap();
 
         let provider = HttpTableProvider::new(
@@ -406,7 +422,7 @@ mod tests {
                 block_private_destinations: false,
                 allowed_private_hosts: Vec::new(),
             },
-            server.url(),
+            url,
             None,
             None,
             None,
@@ -426,8 +442,39 @@ mod tests {
         datafusion::physical_plan::collect(plan, ctx.task_ctx())
             .await
             .unwrap();
-        requests.assert_async().await;
-        sealed_tokens(&CheckpointEpoch(epoch), name)
+    }
+
+    /// arrow-json writes these types but cannot read them, and a webhook only writes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn webhook_delivers_columns_that_json_cannot_be_decoded_into() {
+        let intervals: ArrayRef = Arc::new(IntervalMonthDayNanoArray::from(vec![
+            IntervalMonthDayNanoType::make_value(0, 0, 2_000_000_000),
+        ]));
+        let names: DictionaryArray<Int32Type> = vec!["alpha"].into_iter().collect();
+        let name = Arc::new(Field::new("name", names.data_type().clone(), true));
+        let nested: ArrayRef = Arc::new(StructArray::from(vec![(name, Arc::new(names) as _)]));
+
+        for (column, json) in [
+            (intervals, serde_json::json!("2.000000000 secs")),
+            (nested, serde_json::json!({"name": "alpha"})),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let request = server
+                .mock("POST", "/")
+                .match_body(mockito::Matcher::PartialJson(
+                    serde_json::json!([{"x": json}]),
+                ))
+                .create_async()
+                .await;
+            let batch = RecordBatch::try_from_iter([
+                ("x", column),
+                ("_gs_op", Arc::new(StringArray::from(vec!["i"])) as _),
+            ])
+            .unwrap();
+            // Skipping errors, so that a wrong body fails the test instead of being retried.
+            write_through_webhook("undecodable", server.url(), Some(true), batch).await;
+            request.assert_async().await;
+        }
     }
 
     /// A webhook skipping errors acks an epoch whose request the destination

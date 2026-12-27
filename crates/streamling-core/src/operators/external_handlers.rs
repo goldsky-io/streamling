@@ -364,8 +364,8 @@ pub struct ExternalHandlerClient {
     operator_timeout_sec: u32,
     skip_on_error: bool,
     from_json_converter: FromArrowToJsonConverter,
-    to_json_converter: Arc<Mutex<JsonToArrowConverter>>,
-    is_output_expected: bool,
+    /// Decodes the responses, for a handler whose output is expected.
+    to_json_converter: Option<Mutex<JsonToArrowConverter>>,
     metric_metadata_id: Option<String>,
 }
 
@@ -488,11 +488,18 @@ impl ExternalHandlerClient {
         debug!("Schema after overrides: {:?}", schema);
 
         let from_json_converter = FromArrowToJsonConverter::new();
-        let to_json_converter = Arc::new(Mutex::new(JsonToArrowConverter::new(
-            schema.clone(),
-            one_row_per_request,
-            Self::unapply_envelope_field_to_extract(payload_version),
-        )));
+        // Only the rows of a response have to be of a type JSON decodes into.
+        let to_json_converter = is_output_expected
+            .then(|| {
+                JsonToArrowConverter::try_new(
+                    schema.clone(),
+                    one_row_per_request,
+                    Self::unapply_envelope_field_to_extract(payload_version),
+                    false,
+                )
+            })
+            .transpose()?
+            .map(Mutex::new);
 
         debug_assert!(
             !(skip_on_error && is_output_expected),
@@ -511,7 +518,6 @@ impl ExternalHandlerClient {
             skip_on_error,
             from_json_converter,
             to_json_converter,
-            is_output_expected,
             metric_metadata_id,
         })
     }
@@ -837,24 +843,16 @@ impl ExternalHandlerClient {
             }
         }
 
-        let batch = if self.is_output_expected {
-            let mut to_json_converter_guard = self
-                .to_json_converter
-                .lock()
-                .expect("JSON converter lock poisoned");
-
-            for response in responses {
-                (*to_json_converter_guard).buffer(response);
-            }
-            match (*to_json_converter_guard).convert_to_batch() {
-                Ok(output_batch) => {
-                    let enriched_batch = enrich_batch_with_metadata(output_batch, input_metadata)?;
-                    Some(enriched_batch)
+        let batch = match &self.to_json_converter {
+            Some(converter) => {
+                let mut converter = converter.lock().expect("JSON converter lock poisoned");
+                for response in responses {
+                    converter.buffer(response);
                 }
-                Err(e) => return Err(e),
+                let output_batch = converter.convert_to_batch()?;
+                Some(enrich_batch_with_metadata(output_batch, input_metadata)?)
             }
-        } else {
-            None
+            None => None,
         };
 
         Ok(ExternalHandlerExecutionOutcome {
@@ -874,7 +872,7 @@ impl ExternalHandlerClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_schema::{DataType, Field, Schema};
+    use arrow_schema::{DataType, Field, IntervalUnit, Schema};
     use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray, UInt64Array};
     use std::collections::BTreeMap;
     use std::net::TcpListener;
@@ -1632,6 +1630,33 @@ mod tests {
 
         // Only 1 request — no retries for 400
         assert_eq!(http_server_state.total_requests(), 1);
+    }
+
+    /// A sink ignores the responses, so its rows may have types JSON cannot be decoded into.
+    #[test]
+    fn only_an_expected_output_has_to_be_decodable() {
+        let interval = Field::new("x", DataType::Interval(IntervalUnit::MonthDayNano), true);
+        let client = |is_output_expected| {
+            ExternalHandlerClient::new(
+                Arc::new(Schema::new(vec![interval.clone()])),
+                "http://localhost/".to_string(),
+                None,
+                None,
+                None,
+                DEFAULT_TRIGGER_MAX_COUNT,
+                DEFAULT_OPERATOR_TIMEOUT_SEC,
+                None,
+                false,
+                is_output_expected,
+                None,
+                None,
+            )
+        };
+
+        assert!(client(false).is_ok());
+        let error = client(true).err().expect("the output cannot be decoded");
+        assert!(!error.is_internal(), "{error}");
+        assert!(error.to_string().contains("offending fields: x"), "{error}");
     }
 
     #[tokio::test]

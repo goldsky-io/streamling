@@ -816,7 +816,7 @@ mod tests {
         let err = df.collect().await.unwrap_err();
         let message = err.to_string();
         assert!(
-            message.contains("unsupported type in script transform schema")
+            message.contains("unsupported type in output schema")
                 && message.contains("offending fields: window"),
             "expected a user error naming the offending field, got: {message}"
         );
