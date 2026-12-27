@@ -3,7 +3,10 @@
 use super::budget::Budget;
 use super::checkpoint::Uncommitted;
 use super::page::{PAGE_ROWS, decode, hash_keys};
+use super::range::{encode_range, position_of};
 use super::*;
+use arrow::array::BooleanArray;
+use arrow::compute::filter_record_batch;
 use datafusion::parquet::bloom_filter::Sbbf;
 use hashlink::LinkedHashSet;
 use std::collections::HashSet;
@@ -19,7 +22,7 @@ pub struct ColdRows {
     /// The epoch the snapshot was committed at, also when `rows` is empty. A
     /// read of another epoch than the table's fails.
     pub epoch: u64,
-    /// Each row's key hash, and the row as [`Changes`] encoded it.
+    /// Each row's key hash, and its [`SavedRow::json`].
     pub rows: Vec<(KeyHash, Vec<u8>)>,
 }
 
@@ -38,6 +41,22 @@ pub trait ColdStorage: Send + Sync {
         after: Option<&KeyHash>,
         limit: usize,
     ) -> Result<ColdRows>;
+
+    /// The first `limit` rows between `after` and `end`, both excluded, in the
+    /// order of their [`SavedRow::range`], then key hash. Fewer only at `end`.
+    /// Rows without a range value don't count.
+    ///
+    /// This is how the rows that left a window are found, on every pass, so it
+    /// needs an index. `None` without one: every pass then scans all rows.
+    async fn scan_range(
+        &self,
+        _namespace: &str,
+        _after: &RangePosition,
+        _end: &RangePosition,
+        _limit: usize,
+    ) -> Result<Option<ColdRows>> {
+        Ok(None)
+    }
 }
 
 pub(super) struct Cold {
@@ -51,9 +70,10 @@ pub(super) struct RowCache {
     recent: LinkedHashSet<Box<[u8]>>,
     /// Rows only cold storage has.
     cold_rows: u64,
-    /// A complete expiration pass proves no cold row matches this cutoff.
-    /// Moving a potentially older row to cold storage invalidates the proof.
-    checked: Option<(ScalarValue, bool)>,
+    /// No cold row is null or below this value of the range column, or at it
+    /// if true, apart from rows that changed since the last checkpoint. Expiry
+    /// raises it, and an older row that becomes cold lowers it.
+    expired: Option<(ScalarValue, bool)>,
     pub(super) last_used: Instant,
     accounted: usize,
     /// The keys cold storage may have.
@@ -76,7 +96,7 @@ impl RowCache {
             filter_bytes,
             recent: Default::default(),
             cold_rows: 0,
-            checked: None,
+            expired: None,
         }
     }
 
@@ -161,14 +181,52 @@ impl Namespace {
         if self.spec.range_column.as_deref() != Some(column) {
             return true;
         }
-        let Some((previous, included)) = &cache.checked else {
+        let Some((expired, included)) = &cache.expired else {
             return true;
         };
-        match previous.partial_cmp(bound) {
+        match expired.partial_cmp(bound) {
             Some(Ordering::Greater) => false,
             Some(Ordering::Equal) => inclusive && !included,
             _ => true,
         }
+    }
+
+    /// Adds `rows`, just read from cold storage, whose encoded keys are `keys`.
+    fn admit(
+        &mut self,
+        rows: RecordBatch,
+        keys: &Rows,
+        mut undo: Option<&mut NamespaceUndo>,
+    ) -> Result<()> {
+        let chunk = self.next_chunk_id();
+        let count = rows.num_rows();
+        let cache = self.cache.as_mut().expect("cache enabled");
+        cache.cold_rows = cache.cold_rows.checked_sub(count as u64).ok_or_else(|| {
+            streamling_err!(
+                "cold storage has more rows of namespace '{}' than were saved",
+                self.spec.name
+            )
+        })?;
+        self.push_chunk(rows, count)?;
+        let cache = self.cache.as_mut().expect("cache enabled");
+        for (row, key) in keys.iter().enumerate() {
+            let key = key.data();
+            let newest_change = self.journal.as_mut().and_then(|j| j.take_removed(key));
+            self.index.insert(
+                key.into(),
+                IndexEntry {
+                    location: RowLocation { chunk, row },
+                    newest_change,
+                },
+            );
+            self.key_bytes += key.len();
+            // Keep this page evictable if the next read is cancelled.
+            cache.touch(key);
+            if let Some(undo) = &mut undo {
+                undo.loaded.push(key.into());
+            }
+        }
+        Ok(())
     }
 
     /// Fetches the keys that are neither resident nor changed since the last
@@ -220,27 +278,7 @@ impl Namespace {
                     self.spec.name
                 );
             }
-            let chunk = self.next_chunk_id();
-            self.push_chunk(batch, count)?;
-            let cache = self.cache.as_mut().expect("cache enabled");
-            cache.cold_rows -= count as u64;
-            for (row, key) in encoded.iter().enumerate() {
-                let key = key.data();
-                let newest_change = self.journal.as_mut().and_then(|j| j.take_removed(key));
-                self.index.insert(
-                    key.into(),
-                    IndexEntry {
-                        location: RowLocation { chunk, row },
-                        newest_change,
-                    },
-                );
-                self.key_bytes += key.len();
-                // Keep this page evictable if the next read is cancelled.
-                cache.touch(key);
-                if let Some(undo) = &mut undo {
-                    undo.loaded.push(key.into());
-                }
-            }
+            self.admit(batch, &encoded, undo.as_deref_mut())?;
         }
         // A page arrives in the storage's order. Recency follows the caller.
         let cache = self.cache.as_mut().expect("cache enabled");
@@ -261,13 +299,22 @@ impl Namespace {
         self.release(entry.location);
         self.key_bytes -= key.len();
         let cache = self.cache.as_mut().expect("cache enabled");
-        if let Some((bound, inclusive)) = &cache.checked
-            && self.chunks[entry.location.chunk - self.first_chunk_id]
+        let chunk = &self.chunks[entry.location.chunk - self.first_chunk_id];
+        if let Some((bound, inclusive)) = &cache.expired
+            && let Some(column) = self.range_index
+            && chunk
                 .statistics
                 .as_ref()
                 .is_none_or(|stats| stats.may_hold_below(bound, *inclusive))
         {
-            cache.checked = None;
+            match ScalarValue::try_from_array(chunk.batch.column(column), entry.location.row) {
+                Ok(value) if value.is_null() => cache.expired = None,
+                Ok(value) if may_be_below(&value, bound, *inclusive) => {
+                    cache.expired = Some((value, false));
+                }
+                Ok(_) => {}
+                Err(_) => cache.expired = None,
+            }
         }
         cache.cold_rows += 1;
         cache.forget(&key);
@@ -378,61 +425,113 @@ impl InMemoryTransaction {
             .await
     }
 
-    /// Cold storage is ordered by key, so a range pass must visit all of it.
-    /// Only the rows leaving the window are promoted into the transaction.
-    pub(super) async fn evict_cached(
+    /// Deletes and returns up to `limit` of the rows only cold storage has whose
+    /// `column` is null or below `bound`, or at it when `inclusive`. Each is
+    /// read once, and stays in the transaction until it ends.
+    pub(super) async fn evict_cold(
         &mut self,
         name: &str,
         column: &str,
         bound: &ScalarValue,
         inclusive: bool,
         limit: usize,
-    ) -> Result<RecordBatch> {
+    ) -> Result<Vec<RowLocation>> {
         let ns = &self.store.namespaces[name];
-        let indices = ns.key_indices.clone();
-        let schema = ns.spec.schema.clone();
+        let schema = Arc::clone(&ns.spec.schema);
         let is_range = ns.spec.range_column.as_deref() == Some(column);
         let column = schema.index_of(column)?;
-        let scalar = Scalar::new(bound.to_array()?);
-        let mut cursor = None;
-        let mut removed = Vec::new();
-        let mut remaining = limit;
-        while remaining > 0 {
-            let (page, next) = self.scan(name, cursor, remaining.min(PAGE_ROWS)).await?;
-            let values = page.column(column);
-            let below = if inclusive {
-                lt_eq(values, &scalar)?
-            } else {
-                lt(values, &scalar)?
-            };
-            let outside = or_kleene(&below, &is_null(values)?)?;
-            if outside.has_true() {
-                let deletes =
-                    arrow::compute::filter_record_batch(&page.project(&indices)?, &outside)?;
-                let rows = self
-                    .write(name, &RecordBatch::new_empty(schema.clone()), &deletes)
-                    .await?;
-                remaining -= rows.num_rows();
-                removed.push(rows);
+        let mut evicted = Vec::new();
+        while evicted.len() < limit {
+            let size = (limit - evicted.len()).min(PAGE_ROWS);
+            let ns = &self.store.namespaces[name];
+            let cache = ns.cache.as_ref().expect("cache enabled");
+            let resumed = self.undo.get(name).and_then(|undo| undo.expiry.as_ref());
+            let storage = &cache.cold.storage;
+
+            let mut by_range = None;
+            if is_range && let Some(end) = position_of(bound, inclusive)? {
+                let after = match (resumed, &cache.expired) {
+                    (Some(ColdPosition::Range(after)), _) => after.clone(),
+                    (_, Some((expired, included))) => {
+                        position_of(expired, *included)?.unwrap_or_default()
+                    }
+                    _ => RangePosition::default(),
+                };
+                by_range = storage.scan_range(name, &after, &end, size).await?;
             }
-            if next.is_none() {
-                // Every matching cold row was promoted by write(). If the
-                // transaction rolls back, unload() checks its bounds again.
+            let is_indexed = by_range.is_some();
+            let cutoff = (column, bound.clone(), inclusive);
+            let rows = match (by_range, resumed) {
+                (Some(rows), _) => rows,
+                (None, Some(ColdPosition::Key(after, of))) if *of == cutoff => {
+                    storage.scan(name, Some(after), size).await?
+                }
+                (None, _) => storage.scan(name, None, size).await?,
+            };
+
+            let (batch, keys) = ns.decode_cold(&self.table, self.uncommitted().epoch, &rows)?;
+            let values = batch.column(column);
+            let scalar = Scalar::new(bound.to_array()?);
+            let outside = is_outside(values, &scalar, inclusive)?;
+            let expired = arrow::compute::and(&outside, &self.only_cold(name, &keys))?;
+            let position = match rows.rows.last() {
+                Some((hash, _)) if is_indexed => {
+                    let last = values.slice(values.len() - 1, 1);
+                    let range = encode_range(&last)?.and_then(|mut range| range.pop());
+                    Some(ColdPosition::Range(RangePosition {
+                        range: range.unwrap_or_default(),
+                        key: hash.to_vec(),
+                    }))
+                }
+                Some((hash, _)) => Some(ColdPosition::Key(*hash, cutoff)),
+                None => None,
+            };
+            let finished = rows.rows.len() < size;
+            let expired = filter_record_batch(&batch, &expired)?;
+
+            let version = self.version;
+            let (ns, undo) = self.namespace(name)?;
+            if expired.num_rows() > 0 {
+                let keys = ns
+                    .converter
+                    .convert_columns(&ns.stored_keys(&expired))
+                    .streamling_context("failed to encode the stored keys")?;
+                ns.admit(expired, &keys, Some(&mut *undo))?;
+                for key in keys.iter() {
+                    evicted.extend(Self::remove(version, ns, undo, key.as_ref()));
+                }
+            }
+            if finished {
+                undo.expiry = None;
                 if is_range {
-                    self.store
-                        .namespaces
-                        .get_mut(name)
-                        .expect("scanned namespace")
-                        .cache
-                        .as_mut()
-                        .expect("cached namespace")
-                        .checked = Some((bound.clone(), inclusive));
+                    let cache = ns.cache.as_mut().expect("cache enabled");
+                    cache.expired = Some((bound.clone(), inclusive));
                 }
                 break;
             }
-            cursor = next;
+            if position.is_some() {
+                undo.expiry = position;
+            }
         }
-        Ok(arrow::compute::concat_batches(&schema, &removed)?)
+        Ok(evicted)
+    }
+
+    fn uncommitted(&self) -> &Uncommitted {
+        self.store.uncommitted.as_ref().expect("cache enabled")
+    }
+
+    /// Which of `keys` have a row in cold storage that nothing in memory
+    /// shadows.
+    fn only_cold(&self, name: &str, keys: &Rows) -> BooleanArray {
+        let ns = &self.store.namespaces[name];
+        let dirty = self.uncommitted().keys(name);
+        let undo = self.undo.get(name);
+        let only_cold = |key: &[u8]| {
+            !ns.index.contains_key(key)
+                && !dirty.is_some_and(|d| d.contains(key))
+                && !undo.is_some_and(|u| u.index.contains_key(key))
+        };
+        keys.iter().map(|key| Some(only_cold(key.data()))).collect()
     }
 
     /// A page of the rows only cold storage has, after the key hash `after`.
@@ -446,25 +545,15 @@ impl InMemoryTransaction {
     ) -> Result<(RecordBatch, Option<ScanCursor>)> {
         let ns = &self.store.namespaces[name];
         let cache = ns.cache.as_ref().expect("cache enabled");
-        let uncommitted = self.store.uncommitted.as_ref().expect("cache enabled");
-        let dirty = uncommitted.keys(name);
-        let undo = self.undo.get(name);
         let size = limit.min(PAGE_ROWS);
         loop {
             let rows = cache.cold.storage.scan(name, after.as_ref(), size).await?;
-            let (batch, keys) = ns.decode_cold(&self.table, uncommitted.epoch, &rows)?;
-            let keep = arrow::array::BooleanArray::from_iter(keys.iter().map(|k| {
-                let key = k.data();
-                Some(
-                    !ns.index.contains_key(key)
-                        && !dirty.is_some_and(|d| d.contains(key))
-                        && !undo.is_some_and(|u| u.index.contains_key(key)),
-                )
-            }));
+            let (batch, keys) = ns.decode_cold(&self.table, self.uncommitted().epoch, &rows)?;
+            let keep = self.only_cold(name, &keys);
             let last = rows.rows.last().map(|(hash, _)| *hash);
             let next = last.filter(|_| rows.rows.len() == size);
             if keep.has_true() || next.is_none() {
-                let page = arrow::compute::filter_record_batch(&batch, &keep)?;
+                let page = filter_record_batch(&batch, &keep)?;
                 return Ok((page, next.map(|hash| ScanCursor(hash.to_vec()))));
             }
             after = next;

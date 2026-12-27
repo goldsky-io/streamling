@@ -3,6 +3,7 @@
 //! differ between processes. Floats and durations are saved as the integers
 //! their bits spell, because JSON has no NaN or infinity and Arrow can't read
 //! the durations it writes.
+use super::range::encode_range;
 use super::*;
 use arrow::array::{ArrayData, make_array};
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
@@ -22,7 +23,7 @@ pub(super) fn encode_page<'a>(
     table: &str,
     ns: &Namespace,
     keys: &mut impl Iterator<Item = &'a Box<[u8]>>,
-) -> Result<Vec<(KeyHash, Option<Vec<u8>>)>> {
+) -> Result<Vec<(KeyHash, Option<SavedRow>)>> {
     let mut page_keys = Vec::new();
     let mut locations = Vec::new();
     let mut rows: Vec<Option<Vec<u8>>> = Vec::new();
@@ -58,7 +59,19 @@ pub(super) fn encode_page<'a>(
             ns.spec.name
         )
     })?;
-    check_same(table, ns, &decoded, &ns.rows_at(&locations)?)?;
+    let stored = ns.rows_at(&locations)?;
+    check_same(table, ns, &decoded, &stored)?;
+    let ranges = match ns.range_index {
+        Some(column) => encode_range(stored.column(column))?,
+        None => None,
+    };
+    let mut ranges = ranges.map(Vec::into_iter);
+    let rows = rows.into_iter().map(|row| {
+        row.map(|json| SavedRow {
+            json,
+            range: ranges.as_mut().and_then(Iterator::next),
+        })
+    });
     let hashes = hash_keys(table, ns, page_keys.iter().map(|key| key.as_ref()))?;
     Ok(hashes.into_iter().zip(rows).collect())
 }

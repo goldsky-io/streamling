@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Deref;
 
-const CATALOG_FORMAT: u8 = 2;
+const CATALOG_FORMAT: u8 = 3;
 
 /// The keys changed over an interval, and the namespaces dropped or created
 /// in it.
@@ -104,8 +104,17 @@ impl Catalog {
 #[derive(Debug)]
 pub struct Changes<'a> {
     pub namespace: &'a str,
-    /// Each changed key's hash and its row as JSON, `None` for a deleted key.
-    pub rows: Vec<(KeyHash, Option<Vec<u8>>)>,
+    /// Each changed key's hash and its row, `None` for a deleted key.
+    pub rows: Vec<(KeyHash, Option<SavedRow>)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedRow {
+    pub json: Vec<u8>,
+    /// The row's value of the namespace's range column, for
+    /// [`ColdStorage::scan_range`]: bytes that sort like the values, at most 32.
+    /// `None` without such a column, or if its type has no order here.
+    pub range: Option<Vec<u8>>,
 }
 
 /// An [`InMemoryBackend`] that evicts committed rows to a [`ColdStorage`]. See

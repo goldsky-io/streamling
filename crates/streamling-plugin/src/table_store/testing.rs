@@ -25,6 +25,8 @@ pub struct MemoryDatabase {
     /// [`MemoryTables::commit`](TableBackendPlugin::commit).
     pub commits: Mutex<Vec<(u64, Vec<String>, bool)>>,
     pub fail_commits: AtomicBool,
+    /// Leaves out [`ColdStorage::scan_range`].
+    pub no_range_index: AtomicBool,
     /// Transactions wait while a test holds it.
     pub write_gate: tokio::sync::Mutex<()>,
     /// Commits wait while a test holds it.
@@ -70,8 +72,8 @@ struct SavedTable {
     rows: Rows,
 }
 
-/// Encoded rows by namespace and key hash.
-type Rows = BTreeMap<(String, KeyHash), Vec<u8>>;
+/// Saved rows by namespace and key hash.
+type Rows = BTreeMap<(String, KeyHash), SavedRow>;
 
 /// JSON has only string keys.
 mod rows_as_list {
@@ -125,7 +127,7 @@ impl MemoryDatabase {
             .get(table)
             .into_iter()
             .flat_map(|table| table.rows.values())
-            .map(|row| String::from_utf8_lossy(row).into_owned())
+            .map(|row| String::from_utf8_lossy(&row.json).into_owned())
             .collect();
         rows.sort();
         rows
@@ -240,11 +242,7 @@ impl MemoryDatabase {
         Ok(true)
     }
 
-    fn read(
-        &self,
-        table: &str,
-        read: impl FnOnce(&BTreeMap<(String, KeyHash), Vec<u8>>) -> Vec<(KeyHash, Vec<u8>)>,
-    ) -> ColdRows {
+    fn read(&self, table: &str, read: impl FnOnce(&Rows) -> Vec<(KeyHash, Vec<u8>)>) -> ColdRows {
         let state = self.state.lock();
         let rows = state
             .committed
@@ -269,7 +267,10 @@ impl ColdStorage for MemoryStorage {
     async fn fetch(&self, namespace: &str, keys: &[KeyHash]) -> Result<ColdRows> {
         Ok(self.database.read(&self.table, |rows| {
             keys.iter()
-                .filter_map(|key| Some((*key, rows.get(&(namespace.to_owned(), *key))?.clone())))
+                .filter_map(|key| {
+                    let row = rows.get(&(namespace.to_owned(), *key))?;
+                    Some((*key, row.json.clone()))
+                })
                 .collect()
         }))
     }
@@ -284,9 +285,37 @@ impl ColdStorage for MemoryStorage {
             rows.iter()
                 .filter(|((ns, key), _)| ns == namespace && after.is_none_or(|after| key > after))
                 .take(limit)
-                .map(|((_, key), row)| (*key, row.clone()))
+                .map(|((_, key), row)| (*key, row.json.clone()))
                 .collect()
         }))
+    }
+
+    async fn scan_range(
+        &self,
+        namespace: &str,
+        after: &RangePosition,
+        end: &RangePosition,
+        limit: usize,
+    ) -> Result<Option<ColdRows>> {
+        if self.database.no_range_index.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        Ok(Some(self.database.read(&self.table, |rows| {
+            let mut found: Vec<_> = rows
+                .iter()
+                .filter(|((ns, _), _)| ns == namespace)
+                .filter_map(|((_, key), row)| {
+                    let position = RangePosition {
+                        range: row.range.clone()?,
+                        key: key.to_vec(),
+                    };
+                    (position > *after && position < *end).then_some((position, key, row))
+                })
+                .collect();
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            let page = found.into_iter().take(limit);
+            page.map(|(_, key, row)| (*key, row.json.clone())).collect()
+        })))
     }
 }
 

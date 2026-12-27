@@ -73,19 +73,23 @@ mod checkpoint;
 mod definition;
 mod journal;
 mod page;
+mod range;
 #[cfg(any(test, feature = "table-testing"))]
 pub mod testing;
 
 pub use budget::Budget;
 pub use cache::{ColdRows, ColdStorage, KeyHash};
-pub use checkpoint::{Catalog, Changes, EvictingTable, LockedTable};
+pub use checkpoint::{Catalog, Changes, EvictingTable, LockedTable, SavedRow};
 pub use definition::check_definition;
+pub use range::RangePosition;
 
 use crate::api::table::{
     LookupRows, Mark, NamespaceSpec, NamespaceStats, Result, ScanCursor, StoredState,
     StreamlingError, TableBackend, TableTransaction, Version,
 };
-use arrow::array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, Scalar, new_null_array};
+use arrow::array::{
+    Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, Scalar, new_null_array,
+};
 use arrow::compute::kernels::boolean::or_kleene;
 use arrow::compute::kernels::cmp::{lt, lt_eq};
 use arrow::compute::{filter, interleave, interleave_record_batch, is_null};
@@ -165,14 +169,32 @@ impl ColumnStatistics {
     /// Whether a row may be null, or below `bound` (or equal when
     /// `inclusive`). Unknown when the bound doesn't compare.
     fn may_hold_below(&self, bound: &ScalarValue, inclusive: bool) -> bool {
-        self.null_count > 0
-            || match self.min.partial_cmp(bound) {
-                Some(Ordering::Less) => true,
-                Some(Ordering::Equal) => inclusive,
-                Some(Ordering::Greater) => false,
-                None => true,
-            }
+        self.null_count > 0 || may_be_below(&self.min, bound, inclusive)
     }
+}
+
+/// Whether `value` is below `bound`, or equal when `inclusive`, or doesn't
+/// compare to it.
+fn may_be_below(value: &ScalarValue, bound: &ScalarValue, inclusive: bool) -> bool {
+    match value.partial_cmp(bound) {
+        Some(Ordering::Less) | None => true,
+        Some(Ordering::Equal) => inclusive,
+        Some(Ordering::Greater) => false,
+    }
+}
+
+/// Which of `values` are null or below `bound`, or equal when `inclusive`.
+fn is_outside(
+    values: &ArrayRef,
+    bound: &Scalar<ArrayRef>,
+    inclusive: bool,
+) -> Result<BooleanArray> {
+    let below = if inclusive {
+        lt_eq(values, bound)?
+    } else {
+        lt(values, bound)?
+    };
+    Ok(or_kleene(&below, &is_null(values)?)?)
 }
 
 /// The rows of one namespace.
@@ -858,6 +880,15 @@ struct NamespaceUndo {
     removed: HashMap<Box<[u8]>, Option<ChangeRef>>,
     /// The cleaning budget at commit follows them.
     written_rows: usize,
+    /// Where the expiry of cold rows goes on: the ones before it are gone.
+    expiry: Option<ColdPosition>,
+}
+
+enum ColdPosition {
+    Range(RangePosition),
+    /// In a storage that can't scan by range, for a column index, bound and
+    /// whether it is included.
+    Key(KeyHash, (usize, ScalarValue, bool)),
 }
 
 impl NamespaceUndo {
@@ -869,6 +900,7 @@ impl NamespaceUndo {
             index: HashMap::new(),
             removed: HashMap::new(),
             written_rows: 0,
+            expiry: None,
         }
     }
 
@@ -1103,18 +1135,8 @@ impl TableTransaction for InMemoryTransaction {
         inclusive: bool,
         limit: usize,
     ) -> Result<RecordBatch> {
-        if self
-            .store
-            .namespaces
-            .get(namespace)
-            .is_some_and(|ns| ns.needs_cold_scan(column, bound, inclusive))
-        {
-            return self
-                .evict_cached(namespace, column, bound, inclusive, limit)
-                .await;
-        }
-        let version = self.version;
-        let (namespace, undo) = self.namespace(namespace)?;
+        let (version, name) = (self.version, namespace);
+        let (namespace, undo) = self.namespace(name)?;
         let column_index = namespace.spec.schema.index_of(column)?;
         let candidates: Vec<(usize, RecordBatch)> = namespace
             .chunks_below(column_index, bound, inclusive)
@@ -1124,13 +1146,7 @@ impl TableTransaction for InMemoryTransaction {
         let bound_array = Scalar::new(bound.to_array()?);
         let mut evicted = Vec::new();
         'chunks: for (chunk, batch) in candidates {
-            let values = batch.column(column_index);
-            let below = if inclusive {
-                lt_eq(values, &bound_array)?
-            } else {
-                lt(values, &bound_array)?
-            };
-            let outside = or_kleene(&below, &is_null(values)?)?;
+            let outside = is_outside(batch.column(column_index), &bound_array, inclusive)?;
             if !outside.has_true() {
                 continue;
             }
@@ -1158,6 +1174,14 @@ impl TableTransaction for InMemoryTransaction {
                 }
             }
         }
+        if evicted.len() < limit && namespace.needs_cold_scan(column, bound, inclusive) {
+            let limit = limit - evicted.len();
+            let cold = self
+                .evict_cold(name, column, bound, inclusive, limit)
+                .await?;
+            evicted.extend(cold);
+        }
+        let (namespace, undo) = self.namespace(name)?;
         undo.written_rows += evicted.len();
         namespace.rows_at(&evicted)
     }
@@ -1300,7 +1324,7 @@ mod tests {
     use super::testing::{MemoryDatabase, MemoryTable};
     use super::*;
     use arrow::array::{AsArray, Int64Array, StringArray};
-    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 
     const TABLE: &str = "tokens";
     const NAMESPACE: &str = "rows";
@@ -1642,6 +1666,123 @@ mod tests {
         let table = memory_table(TABLE, &database, &budget).await;
         assert_eq!(table.stats().await.unwrap()[0].live_rows, 1);
         assert_eq!(names(&table.store, &[3], None).await, some(&["C"]));
+    }
+
+    /// A table of `rows`, each with its id as its time, that are only in
+    /// `database`.
+    async fn cold_table(
+        rows_in_table: i64,
+        database: &Arc<MemoryDatabase>,
+        budget: &Arc<Budget>,
+    ) -> MemoryTable {
+        let table = memory_table(TABLE, database, budget).await;
+        table.create_namespace(&spec(true)).await.unwrap();
+        let stored: Vec<_> = (0..rows_in_table).map(|id| (id, "a", Some(id))).collect();
+        let mut tx = table.store.begin().await.unwrap();
+        tx.write(NAMESPACE, &rows(&stored), &keys(&[]))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert!(database.commit(1, &[&table], budget).await.unwrap());
+        evict(&table.store);
+        assert_eq!(resident(&table.store), 0);
+        table
+    }
+
+    /// The ids of the rows below `bound`, evicted `limit` at a time.
+    async fn expire(tx: &mut dyn TableTransaction, bound: i64, limit: usize) -> Vec<i64> {
+        let mut ids = Vec::new();
+        loop {
+            let bound = ScalarValue::Int64(Some(bound));
+            let evicted = tx.evict_below(NAMESPACE, "ts", &bound, false, limit);
+            let evicted = evicted.await.unwrap();
+            let evicted_ids = evicted.column(0).as_primitive::<Int64Type>();
+            ids.extend_from_slice(evicted_ids.values());
+            if evicted.num_rows() < limit {
+                ids.sort_unstable();
+                return ids;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rising_bound_reads_only_the_cold_rows_it_expires() {
+        const ROWS: i64 = 1000;
+        const PASSES: i64 = 50;
+        let (database, budget) = (Arc::default(), budget(1 << 20));
+        let table = cold_table(ROWS, &database, &budget).await;
+        for bound in 1..=PASSES {
+            let mut tx = table.store.begin().await.unwrap();
+            assert_eq!(expire(&mut *tx, bound, 100).await, [bound - 1]);
+            tx.commit().await.unwrap();
+        }
+        assert_eq!(database.cold_reads(), PASSES as usize);
+        assert_consistent(&table.store);
+
+        // The deleted rows leave the storage, and restored rows are found again.
+        assert!(database.commit(2, &[&table], &budget).await.unwrap());
+        let restored = memory_table(TABLE, &database, &budget).await;
+        let mut tx = restored.store.begin().await.unwrap();
+        let expired = expire(&mut *tx, PASSES + 2, 100).await;
+        assert_eq!(expired, [PASSES, PASSES + 1]);
+        assert_eq!(database.cold_reads(), PASSES as usize + 2);
+    }
+
+    #[tokio::test]
+    async fn a_large_expiry_reads_every_cold_row_once() {
+        const ROWS: i64 = 2000;
+        for index in [true, false] {
+            let (database, budget) = (Arc::<MemoryDatabase>::default(), budget(1 << 20));
+            database
+                .no_range_index
+                .store(!index, std::sync::atomic::Ordering::Relaxed);
+            let table = cold_table(ROWS, &database, &budget).await;
+            let all: Vec<i64> = (0..ROWS).collect();
+            let mut tx = table.store.begin().await.unwrap();
+            assert_eq!(expire(&mut *tx, ROWS, 100).await, all);
+            assert_eq!(database.cold_reads(), ROWS as usize, "index: {index}");
+
+            // A rollback puts them back.
+            drop(tx);
+            assert_consistent(&table.store);
+            let mut tx = table.store.begin().await.unwrap();
+            assert_eq!(expire(&mut *tx, ROWS / 2, 100).await, all[..all.len() / 2]);
+            assert_eq!(expire(&mut *tx, ROWS, 100).await, all[all.len() / 2..]);
+            tx.commit().await.unwrap();
+            assert_consistent(&table.store);
+            assert_eq!(table.stats().await.unwrap()[0].live_rows, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_old_row_that_becomes_cold_is_still_expired() {
+        for index in [true, false] {
+            let (database, budget) = (Arc::<MemoryDatabase>::default(), budget(1 << 20));
+            database
+                .no_range_index
+                .store(!index, std::sync::atomic::Ordering::Relaxed);
+            let table = cold_table(20, &database, &budget).await;
+            let store = &table.store;
+            let mut tx = store.begin().await.unwrap();
+            assert_eq!(expire(&mut *tx, 10, 100).await.len(), 10);
+            tx.commit().await.unwrap();
+
+            // Late rows, committed before a pass sees them.
+            let mut tx = store.begin().await.unwrap();
+            let late = rows(&[
+                (30, "late", Some(3)),
+                (31, "null", None),
+                (32, "new", Some(40)),
+            ]);
+            tx.write(NAMESPACE, &late, &keys(&[])).await.unwrap();
+            tx.commit().await.unwrap();
+            assert!(database.commit(2, &[&table], &budget).await.unwrap());
+            evict(store);
+            let mut tx = store.begin().await.unwrap();
+            assert_eq!(expire(&mut *tx, 10, 100).await, [30, 31]);
+            assert_eq!(expire(&mut *tx, 12, 100).await, [10, 11]);
+            tx.commit().await.unwrap();
+        }
     }
 
     #[tokio::test]
