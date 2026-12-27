@@ -74,6 +74,17 @@ impl StreamingProjectionExec {
         })
     }
 
+    /// The columns of `input` at `indices`.
+    pub fn of_columns(input: Arc<dyn ExecutionPlan>, indices: &[usize]) -> Result<Self> {
+        let schema = input.schema();
+        let columns = indices.iter().map(|&index| {
+            let name = schema.field(index).name();
+            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(name, index));
+            (column, name.clone())
+        });
+        Self::from_original(ProjectionExec::try_new(columns.collect::<Vec<_>>(), input)?)
+    }
+
     /// Whether this projection is owned by an upstream source node
     /// (re-applied above the source's `WrappingExec`); see the
     /// `source_owned` field.

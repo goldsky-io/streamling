@@ -992,3 +992,86 @@ sinks:
         "tied live+delete rows must both be dropped (delete wins the tie)"
     );
 }
+
+/// Readers of fewer columns than the source has, with and without sharing its scan. None
+/// selects the sorting key, or the columns that the source deduplicates by.
+#[tokio::test]
+async fn test_clickhouse_source_with_narrow_readers() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    let clickhouse = ctx.clickhouse.as_ref().expect("ClickHouse not initialized");
+    for sql in [
+        "CREATE TABLE narrow_test (num Int64, id Int64, s String, v UInt64, is_deleted UInt8)
+         ENGINE = ReplacingMergeTree(v, is_deleted) ORDER BY (num, id)",
+        "INSERT INTO narrow_test SELECT number * 10, number, concat('s', toString(number)), 1, 0
+         FROM numbers(5)",
+        "INSERT INTO narrow_test VALUES (10, 1, 'new', 2, 0), (20, 2, 's2', 2, 1)",
+    ] {
+        clickhouse.execute(sql).await.expect("Failed to fill table");
+    }
+    const NAMES: &str = "SELECT id, s, _gs_op FROM a";
+    let names = ["0 s0", "1 new", "3 s3", "4 s4"];
+
+    // The transforms and the columns of each sink, by the node that it reads.
+    let cases = [
+        ("one", vec![("t", NAMES)], vec![("t", "s", names.to_vec())]),
+        (
+            "two",
+            vec![("t", NAMES), ("u", "SELECT id, num, _gs_op FROM a")],
+            vec![
+                ("t", "s", names.to_vec()),
+                ("u", "num", vec!["0 0", "1 10", "3 30", "4 40"]),
+            ],
+        ),
+        (
+            "raw",
+            vec![("t", NAMES)],
+            vec![("t", "s", names.to_vec()), ("a", "s", names.to_vec())],
+        ),
+        (
+            "itself",
+            vec![(
+                "t",
+                "SELECT id, s, _gs_op FROM a WHERE num > 10 \
+                 UNION ALL SELECT id + 100 AS id, s, _gs_op FROM a",
+            )],
+            vec![(
+                "t",
+                "s",
+                vec!["3 s3", "4 s4", "100 s0", "101 new", "103 s3", "104 s4"],
+            )],
+        ),
+    ];
+    for (case, transforms, sinks) in cases {
+        let mut pipeline =
+            "sources:\n  a: {type: clickhouse, table_name: narrow_test, primary_key: id}\n"
+                .to_string();
+        pipeline.push_str("transforms:\n");
+        for (name, sql) in transforms {
+            pipeline.push_str(&format!(
+                "  {name}: {{type: sql, primary_key: id, sql: \"{sql}\"}}\n"
+            ));
+        }
+        pipeline.push_str("sinks:\n");
+        for (from, ..) in &sinks {
+            pipeline.push_str(&format!(
+                "  sink_{from}: {{type: postgres, from: {from}, schema: public, \
+                 table: {case}_{from}, primary_key: id}}\n"
+            ));
+        }
+        let opts = PipelineOpts::new().timeout(std::time::Duration::from_secs(60));
+        ctx.run_pipeline_with_opts(&pipeline, opts)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+
+        for (from, column, expected) in sinks {
+            let sql =
+                format!("SELECT concat(id, ' ', {column}) FROM public.{case}_{from} ORDER BY id");
+            let rows = ctx.postgres.query_rows_as_text(&sql).await.unwrap();
+            assert_eq!(rows.concat(), expected, "{case}: {from}");
+        }
+    }
+}

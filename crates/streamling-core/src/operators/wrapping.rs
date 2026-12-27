@@ -37,11 +37,9 @@ use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{
     Expr, LogicalPlan, UserDefinedLogicalNode, UserDefinedLogicalNodeCore,
 };
-use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{Distribution, OrderingRequirements};
 use datafusion::physical_plan::execution_plan::{CardinalityEffect, InvariantLevel};
 use datafusion::physical_plan::metrics::MetricsSet;
-use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, Statistics, execute_input_stream,
@@ -343,27 +341,6 @@ impl WrappingSourceTableProvider {
         )
     }
 
-    /// The `columns` of `plan` by name, keeping batch metadata. By name, since
-    /// a provider may ignore the pushed projection and return every column.
-    fn project_columns(
-        plan: Arc<dyn ExecutionPlan>,
-        columns: &[String],
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let schema = plan.schema();
-        let exprs = columns
-            .iter()
-            .map(|name| {
-                let column: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
-                    Arc::new(Column::new(name, schema.index_of(name)?));
-                Ok((column, name.clone()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let projection = ProjectionExec::try_new(exprs, plan)?;
-        Ok(Arc::new(
-            StreamingProjectionExec::from_original(projection)?.with_source_owned(),
-        ))
-    }
-
     /// `inner_exec` with its `SourceInput` wrapper and side outputs. That wrapper
     /// measures the source's `node_wait` states, so it carries the fan-out stamp.
     fn wrap_input_and_side_outputs(
@@ -593,11 +570,13 @@ impl TableProvider for WrappingSourceTableProvider {
             });
             match requested {
                 Some(requested) => {
-                    let columns: Vec<String> = requested
+                    let scanned = wrapped.schema();
+                    let indices = requested
                         .iter()
-                        .map(|&i| schema.field(i).name().clone())
-                        .collect();
-                    Self::project_columns(wrapped, &columns)
+                        .map(|&i| scanned.index_of(schema.field(i).name()))
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    let projection = StreamingProjectionExec::of_columns(wrapped, &indices)?;
+                    Ok(Arc::new(projection.with_source_owned()))
                 }
                 None => Ok(wrapped),
             }

@@ -64,6 +64,7 @@ pub use streamling_config::{
 use streamling_core::data::{COLUMN_NAME_OP, RowKind};
 use streamling_core::node_context::get_node_context;
 use streamling_core::operators::parallel_sink::ParallelSinkExec;
+use streamling_core::operators::projection::StreamingProjectionExec;
 use streamling_core::operators::wrapping::WrappingDataSink;
 use streamling_core::retry::{RetryOutcome, retry_forever_with_backoff_until_cancelled};
 use streamling_core::telemetry::arrow_bytes::batch_data_bytes;
@@ -954,7 +955,7 @@ impl TableProvider for ClickHouseTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        _projection: Option<&Vec<usize>>,
+        projection: Option<&Vec<usize>>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -976,7 +977,14 @@ impl TableProvider for ClickHouseTableProvider {
                 args: source_params.initial_split_args.clone(),
             },
         });
-        Ok(clickhouse_source_exec)
+        // On top: the scan itself needs its sorting key and version columns.
+        Ok(match projection {
+            Some(indices) => Arc::new(StreamingProjectionExec::of_columns(
+                clickhouse_source_exec,
+                indices,
+            )?),
+            None => clickhouse_source_exec,
+        })
     }
 
     async fn insert_into(
@@ -5785,19 +5793,16 @@ mod tests {
     }
 
     fn create_test_arrow_ipc_bytes(rows: &[i64]) -> Vec<u8> {
-        use arrow::array::Int64Array;
+        let ids: ArrayRef = Arc::new(arrow::array::Int64Array::from(rows.to_vec()));
+        arrow_ipc_bytes(&RecordBatch::try_from_iter([("id", ids)]).unwrap())
+    }
+
+    fn arrow_ipc_bytes(batch: &RecordBatch) -> Vec<u8> {
         use arrow::ipc::writer::FileWriter;
 
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(Int64Array::from(rows.to_vec()))],
-        )
-        .unwrap();
-
         let mut buf = Vec::new();
-        let mut writer = FileWriter::try_new(&mut buf, &schema).unwrap();
-        writer.write(&batch).unwrap();
+        let mut writer = FileWriter::try_new(&mut buf, &batch.schema()).unwrap();
+        writer.write(batch).unwrap();
         writer.finish().unwrap();
         buf
     }
@@ -6022,45 +6027,28 @@ mod tests {
         );
     }
 
-    /// A standalone source over a mock ClickHouse whose every query returns the
-    /// single key `5`: the max-key probe, the count probe and the one page.
-    async fn terminal_checkpoint_source(
+    /// A standalone source over a mock ClickHouse whose every query returns `row`,
+    /// its key first: the max-key probe, the count probe and the one page.
+    async fn source_of_one_row(
         server: &mut mockito::Server,
-        control: CheckpointControl,
-    ) -> (
-        Arc<dyn ExecutionPlan>,
-        Arc<ClickHouseSourceStateStore>,
-        Arc<streamling_state::testing::FailableStateBackend<ClickHouseSourceSplit>>,
-    ) {
-        use datafusion::execution::context::SessionContext;
-        use streamling_state::StateOperatorBackendFactory;
-        use streamling_state::in_memory::InMemoryStateOperatorBackendFactory;
-        use streamling_state::testing::FailableStateBackend;
-
+        row: &RecordBatch,
+        state_store: Arc<ClickHouseSourceStateStore>,
+    ) -> ClickHouseTableProvider {
         server
             .mock("GET", "/")
             .match_query(mockito::Matcher::Any)
             .with_status(200)
-            .with_body(create_test_arrow_ipc_bytes(&[5]))
+            .with_body(arrow_ipc_bytes(row))
             .create_async()
             .await;
-        let state_backend = Arc::new(FailableStateBackend::new(
-            InMemoryStateOperatorBackendFactory::new()
-                .expect("in-memory state backend factory")
-                .create::<ClickHouseSourceSplit>("terminal_ns"),
-        ));
-        let state_store = Arc::new(ClickHouseSourceStateStore {
+        ClickHouseTableProvider {
             reference_name: "terminal_source".to_string(),
-            state_backend: state_backend.clone(),
-        });
-        let provider = ClickHouseTableProvider {
-            reference_name: "terminal_source".to_string(),
-            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            schema: row.schema(),
             client: create_test_client(&server.url()),
             source_params: Some(SourceParams {
                 query_builder: ClickHouseQueryBuilder::of(
                     "test_table".to_string(),
-                    vec!["id".to_string()],
+                    vec!["*".to_string()],
                     None,
                     Some(ClickHousePaginationConfig {
                         sorting_keys: vec!["id".to_string()],
@@ -6069,7 +6057,7 @@ mod tests {
                 ),
                 sorting_keys: vec!["id".to_string()],
                 initial_split_args: vec![],
-                state_store: state_store.clone(),
+                state_store,
                 datafusion_buffer_size: 16,
                 record_batch_size: 1000,
                 sort_key_range: Some(1_000_000),
@@ -6084,7 +6072,76 @@ mod tests {
             checkpoint_control: None,
             tables: None,
         }
-        .with_checkpoint_control(control);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_scan_has_the_requested_columns() {
+        use arrow::array::{Int64Array, StringArray};
+        use datafusion::prelude::SessionContext;
+        use streamling_state::StateOperatorBackendFactory;
+        use streamling_state::in_memory::InMemoryStateOperatorBackendFactory;
+
+        let row = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![5])) as ArrayRef),
+            ("name", Arc::new(StringArray::from(vec!["a"]))),
+            ("num", Arc::new(Int64Array::from(vec![7]))),
+        ])
+        .unwrap();
+        let state_store = Arc::new(ClickHouseSourceStateStore {
+            reference_name: "terminal_source".to_string(),
+            state_backend: InMemoryStateOperatorBackendFactory::new()
+                .expect("in-memory state backend factory")
+                .create::<ClickHouseSourceSplit>("projection_ns"),
+        });
+        let mut server = mockito::Server::new_async().await;
+        let source = source_of_one_row(&mut server, &row, state_store).await;
+        let ctx = SessionContext::new();
+
+        for columns in [vec![1], vec![2, 0], vec![0, 1, 2], vec![]] {
+            let plan = source
+                .scan(&ctx.state(), Some(&columns), &[], None)
+                .await
+                .unwrap();
+            let expected = row.project(&columns).unwrap();
+            assert_eq!(plan.schema().fields(), expected.schema().fields());
+            let batches = datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx())
+                .await
+                .unwrap();
+            let rows = arrow::compute::concat_batches(&plan.schema(), &batches).unwrap();
+            assert_eq!(rows.num_rows(), 1, "{columns:?}");
+            assert_eq!(rows.columns(), expected.columns());
+        }
+    }
+
+    /// A source that has only the key `5`.
+    async fn terminal_checkpoint_source(
+        server: &mut mockito::Server,
+        control: CheckpointControl,
+    ) -> (
+        Arc<dyn ExecutionPlan>,
+        Arc<ClickHouseSourceStateStore>,
+        Arc<streamling_state::testing::FailableStateBackend<ClickHouseSourceSplit>>,
+    ) {
+        use datafusion::execution::context::SessionContext;
+        use streamling_state::StateOperatorBackendFactory;
+        use streamling_state::in_memory::InMemoryStateOperatorBackendFactory;
+        use streamling_state::testing::FailableStateBackend;
+
+        let state_backend = Arc::new(FailableStateBackend::new(
+            InMemoryStateOperatorBackendFactory::new()
+                .expect("in-memory state backend factory")
+                .create::<ClickHouseSourceSplit>("terminal_ns"),
+        ));
+        let state_store = Arc::new(ClickHouseSourceStateStore {
+            reference_name: "terminal_source".to_string(),
+            state_backend: state_backend.clone(),
+        });
+        let ids: ArrayRef = Arc::new(arrow::array::Int64Array::from(vec![5]));
+        let row = RecordBatch::try_from_iter([("id", ids)]).unwrap();
+        let provider = source_of_one_row(server, &row, state_store.clone())
+            .await
+            .with_checkpoint_control(control);
         let plan = provider
             .scan(&SessionContext::new().state(), None, &[], None)
             .await

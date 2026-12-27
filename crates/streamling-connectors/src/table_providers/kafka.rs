@@ -34,7 +34,6 @@ use datafusion::error::Result;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Expr;
 use datafusion::physical_expr::EquivalenceProperties;
-use datafusion::physical_expr::expressions::col as physical_col;
 use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
@@ -42,7 +41,6 @@ use datafusion::physical_plan::{
     execution_plan::{Boundedness, EmissionType},
     filter::FilterExec,
     project_schema,
-    projection::ProjectionExec,
 };
 use streamling_core::formats::avro::arrow_avro::ConfluentAvroDecoder;
 use streamling_core::formats::avro::{
@@ -3447,19 +3445,8 @@ impl KafkaSourceTableProvider {
                     // Re-apply the pushed-down projection above the filter so the
                     // scan still returns the projected schema. StreamingProjectionExec
                     // preserves batch metadata (checkpoint markers), like the filter.
-                    let exprs = indices
-                        .iter()
-                        .map(|&i| {
-                            let field = unprojected_schema.field(i);
-                            Ok((
-                                physical_col(field.name(), &unprojected_schema)?,
-                                field.name().clone(),
-                            ))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let projection = ProjectionExec::try_new(exprs, filtered)?;
-                    Ok(Arc::new(StreamingProjectionExec::from_original(
-                        projection,
+                    Ok(Arc::new(StreamingProjectionExec::of_columns(
+                        filtered, indices,
                     )?))
                 }
                 None => Ok(filtered),

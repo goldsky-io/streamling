@@ -1235,12 +1235,9 @@ fn project_onto_source(
 
 /// Align a batch to `target` by selecting the target's columns by NAME.
 ///
-/// Inner phase plans do not reliably honor the projection pushed into the
-/// hybrid scan (the bounded ClickHouse provider ignores it entirely and emits
-/// every column, in ClickHouse DESCRIBE order rather than the hybrid/Kafka
-/// schema order), so the hybrid exec — which declares `target` as its output
-/// schema — must reshape each batch itself. Name-based selection is
-/// deliberately insensitive to both column order and extra columns.
+/// An unprojected phase emits every column, in its own order (ClickHouse
+/// DESCRIBE order rather than the hybrid/Kafka schema order), so the hybrid
+/// exec, which declares `target` as its output schema, reshapes each batch.
 ///
 /// A nullable target column that `source` (the phase's declared schema) does
 /// not have at all — e.g. a Kafka field the ClickHouse dataset dropped — is
@@ -1570,11 +1567,9 @@ impl ExecutionPlan for HybridSourceExec {
                             let schema_clone = schema_for_main.clone();
                             let source_schema_clone = current_source_schema.clone();
                             let normalized = match reserved_meter.work(run_blocking(move || {
-                                // Inner phases do not reliably honor the pushed-down
-                                // projection (the bounded ClickHouse scan ignores it
-                                // and emits every column, in ClickHouse order), so
-                                // align each batch to the declared (projected)
-                                // schema by name before anything downstream sees it.
+                                // The columns of a phase may come in another order,
+                                // and some may be missing: align each batch to the
+                                // declared (projected) schema by name.
                                 let batch = align_batch_to_schema(
                                     &batch,
                                     &schema_clone,
@@ -4279,10 +4274,9 @@ mod tests {
         );
     }
 
-    /// The bounded ClickHouse provider ignores the pushed-down projection and
-    /// emits full-width batches in ITS OWN column order. The hybrid exec must
-    /// still deliver batches shaped exactly like its declared (projected)
-    /// schema, aligning columns by name.
+    /// A phase may emit full-width batches in ITS OWN column order. The hybrid
+    /// exec must still deliver batches shaped exactly like its declared
+    /// (projected) schema, aligning columns by name.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_execute_with_projection_aligns_reordered_phase_batches() {
         let config = HybridSourceConfig {
