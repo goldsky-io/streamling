@@ -464,22 +464,18 @@ impl SourcePluginDispatcher {
                                     *control_failure.lock() = Some(e);
                                     return false;
                                 }
-                                // Check if plugin is still running. The last batch of one
-                                // that reports its position has to arrive too.
+                                // A source that finished with this batch isn't running, but
+                                // the host still reads.
                                 source_plugin.is_running()
-                                    || cut.reports_position
-                                        && !host_terminated.load(Ordering::SeqCst)
+                                    || !host_terminated.load(Ordering::SeqCst)
                             })
                         };
 
                         // The host puts a marker on the batch behind it; an empty one keeps
-                        // rows the source's position does not cover out of the epoch. Not
-                        // for a finished source: it must send its last batch at once, a
-                        // blocked send gives up on it.
+                        // rows the source's position does not cover out of the epoch.
                         let marked = cut_clone.marked.swap(false, Ordering::SeqCst);
-                        let empty =
-                            (marked && batch.num_rows() > 0 && source_plugin_clone.is_running())
-                                .then(|| RecordBatch::new_empty(batch.schema()));
+                        let empty = (marked && batch.num_rows() > 0)
+                            .then(|| RecordBatch::new_empty(batch.schema()));
                         for batch in empty.into_iter().chain([batch]) {
                             let sent = channels_clone.output.send_with_retry_callback(
                                 &runtime_clone,
@@ -1390,6 +1386,37 @@ mod tests {
             matches!(last, Some(Ok(PluginMsg::Terminate))),
             "bounded source must signal completion with output Terminate, got {last:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_last_batch_of_a_finished_source_waits_for_a_full_output() {
+        let channels = make_channels();
+        let source = Arc::new(SelfCompletingSource {
+            running: AtomicBool::new(true),
+        });
+        fill_output(&channels);
+        let init = NonExhaustive::new(PluginMsg::Init);
+        channels.input.sender.send(init).unwrap();
+        let dispatcher = SourcePluginDispatcher::new(channels.clone(), source.clone());
+        let runtime = DirectTokioProxy::new().into_async_runtime_obj();
+        let running = tokio::spawn(async move { dispatcher.start(runtime).await });
+        while source.is_running() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Long enough for a few retries of the send.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let mut batches = 0;
+        loop {
+            match channels.output.receiver.try_recv().map(|m| m.into_enum()) {
+                Ok(Ok(PluginMsg::NextBatch { .. })) => batches += 1,
+                Ok(Ok(PluginMsg::Terminate)) => break,
+                Ok(_) => {}
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+        assert_eq!(batches, 1, "the source completed without its last batch");
+        running.await.unwrap().unwrap();
     }
 
     /// Endless source of one-row batches; its position is the last row it returned.
