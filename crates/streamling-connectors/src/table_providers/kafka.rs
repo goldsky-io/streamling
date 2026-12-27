@@ -4457,6 +4457,43 @@ mod tests {
         assert_eq!(assign(1), (at(&[(1, 0), (3, 7)]), at(&[(3, 7)])));
     }
 
+    /// Checkpoints go on while a topic is idle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offsets_that_did_not_move_are_saved_once() {
+        let topic = StartsFixture::new("idle-topic", 2).await;
+        let consumer = topic.consumer();
+        let mut position = KafkaTopicPartitionList::new();
+        for partition in 0..2 {
+            position
+                .add_partition_offset(topic.topic, partition, Offset::Offset(1))
+                .unwrap();
+        }
+        consumer.assign(&position).unwrap();
+        let state = streamling_state::testing::FailableStateBackend::new(topic.state.clone());
+        let state = Arc::new(state);
+        let saved: Arc<dyn StateOperatorBackend<TopicPartitionOffset>> = state.clone();
+        let positions = SourcePositions::default();
+        let mut committed = None;
+        for epoch in (1..4).map(CheckpointEpoch) {
+            let marker = CheckpointMessage::Marker {
+                epoch: epoch.clone(),
+                created_at_ms: 0,
+            };
+            positions.record(&[marker], &position);
+            let covered = KafkaSourceExec::commit_offsets_for_finalized_epoch(
+                &consumer,
+                &saved,
+                "source",
+                &positions,
+                &mut committed,
+                &epoch,
+                Duration::from_secs(10),
+            );
+            assert!(covered.await.unwrap());
+        }
+        assert_eq!(state.puts(), 2, "one for each partition");
+    }
+
     /// A restart before the first checkpoint reads the same rows again: what
     /// `latest` meant is saved before the first of them is read.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4508,9 +4545,10 @@ mod tests {
         use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
         let topic = StartsFixture::new("failing-topic", 1).await;
         let error = RDKafkaRespErr::RD_KAFKA_RESP_ERR_UNKNOWN;
+        // More than librdkafka repeats the request for by itself.
         topic
             .cluster
-            .request_errors(RDKafkaApiKey::ListOffsets, &[error]);
+            .request_errors(RDKafkaApiKey::ListOffsets, &[error; 4]);
         let starts = topic.starts("source", Some("latest"), None, &[]).await;
         assert_eq!(start_offsets(&starts), [1]);
     }

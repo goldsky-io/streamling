@@ -312,6 +312,7 @@ mod tests {
     use object_store::path::Path;
     use streamling_core::checkpoints::checkpoint_management::CheckpointMessage;
     use streamling_state::in_memory::InMemoryStateOperatorBackendFactory;
+    use streamling_state::testing::FailableStateBackend;
     use streamling_state::{StateOperatorBackend, StateOperatorBackendFactory};
     use tokio::time::timeout;
 
@@ -542,6 +543,25 @@ mod tests {
         let mut progress = WatermarkProgress::new(persisted);
         assert!(progress.discover(vec![file("c", 30)]).is_empty());
         assert_eq!(progress.commit(Vec::new()).last_modified_ms, 30);
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_is_persisted_once_for_all_partitions() {
+        let store = Arc::new(InMemory::new());
+        let state_backend = Arc::new(FailableStateBackend::new(watermark_backend("idle")));
+        let mut plans = shared_plans(store, 2, 1, state_backend.clone());
+        for epoch in (1..4).map(CheckpointEpoch) {
+            let marker = CheckpointMessage::Marker {
+                epoch: epoch.clone(),
+                created_at_ms: 0,
+            };
+            for message in [marker, CheckpointMessage::Finalizer(epoch.clone())] {
+                for plan in &mut plans {
+                    handle_checkpoint_message(&message, plan).await.unwrap();
+                }
+            }
+            assert_eq!(state_backend.puts() as u64, epoch.0);
+        }
     }
 
     /// The watermark is persisted only on a checkpoint finalize, and covers only

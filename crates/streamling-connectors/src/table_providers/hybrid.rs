@@ -4680,6 +4680,7 @@ mod tests {
         .unwrap();
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let state_backend = create_state_backend("test_advance_after_finalizer").await;
+        let state_backend = Arc::new(FailableStateBackend::new(state_backend));
         let provider = HybridTableProvider::new(
             "test_advance_after_finalizer".to_string(),
             HybridSourceConfig {
@@ -4751,6 +4752,14 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+
+        let puts = state_backend.puts();
+        for epoch in 7_000_003..7_000_006 {
+            let finalizer = CheckpointMessage::Finalizer(CheckpointEpoch(epoch));
+            send(CHECKPOINT_COORDINATOR_CHANNEL, finalizer).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        assert_eq!(state_backend.puts(), puts, "an advance is persisted once");
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -6080,10 +6080,15 @@ mod tests {
     async fn terminal_checkpoint_source(
         server: &mut mockito::Server,
         control: CheckpointControl,
-    ) -> (Arc<dyn ExecutionPlan>, Arc<ClickHouseSourceStateStore>) {
+    ) -> (
+        Arc<dyn ExecutionPlan>,
+        Arc<ClickHouseSourceStateStore>,
+        Arc<streamling_state::testing::FailableStateBackend<ClickHouseSourceSplit>>,
+    ) {
         use datafusion::execution::context::SessionContext;
         use streamling_state::StateOperatorBackendFactory;
         use streamling_state::in_memory::InMemoryStateOperatorBackendFactory;
+        use streamling_state::testing::FailableStateBackend;
 
         server
             .mock("GET", "/")
@@ -6092,11 +6097,14 @@ mod tests {
             .with_body(create_test_arrow_ipc_bytes(&[5]))
             .create_async()
             .await;
-        let state_store = Arc::new(ClickHouseSourceStateStore {
-            reference_name: "terminal_source".to_string(),
-            state_backend: InMemoryStateOperatorBackendFactory::new()
+        let state_backend = Arc::new(FailableStateBackend::new(
+            InMemoryStateOperatorBackendFactory::new()
                 .expect("in-memory state backend factory")
                 .create::<ClickHouseSourceSplit>("terminal_ns"),
+        ));
+        let state_store = Arc::new(ClickHouseSourceStateStore {
+            reference_name: "terminal_source".to_string(),
+            state_backend: state_backend.clone(),
         });
         let provider = ClickHouseTableProvider {
             reference_name: "terminal_source".to_string(),
@@ -6134,7 +6142,7 @@ mod tests {
             .scan(&SessionContext::new().state(), None, &[], None)
             .await
             .expect("scan should succeed");
-        (plan, state_store)
+        (plan, state_store, state_backend)
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -6148,7 +6156,8 @@ mod tests {
         coordinator.start(3600, vec![SINK.to_string()]);
         let control = coordinator.control();
         let mut server = mockito::Server::new_async().await;
-        let (plan, state_store) = terminal_checkpoint_source(&mut server, control.clone()).await;
+        let (plan, state_store, state_backend) =
+            terminal_checkpoint_source(&mut server, control.clone()).await;
         let mut stream = plan
             .execute(0, Arc::new(TaskContext::default()))
             .expect("execute should succeed");
@@ -6194,6 +6203,7 @@ mod tests {
             "the persisted cursor must be past max_key 5, got {:?}",
             persisted.range_start()
         );
+        assert_eq!(state_backend.puts(), 1);
         coordinator.stop().await;
     }
 
