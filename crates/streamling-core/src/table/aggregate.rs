@@ -14,6 +14,7 @@ use arrow::array::{
 };
 use arrow::compute::{filter, take};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, UInt64Type};
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{Column, DFSchema, ScalarValue, TableReference};
 use datafusion::execution::SessionState;
@@ -51,11 +52,13 @@ pub fn register(
     session_state: &SessionState,
     metric_metadata_id: String,
 ) -> Result<()> {
-    let plan = session_state.analyzer().execute_and_check(
-        plan.clone(),
-        session_state.config_options(),
-        |_, _| {},
-    )?;
+    // The casts of view types are for the root of an executed plan, and would
+    // hide the key.
+    let mut options = ConfigOptions::clone(session_state.config_options());
+    options.optimizer.expand_views_at_output = false;
+    let plan = session_state
+        .analyzer()
+        .execute_and_check(plan.clone(), &options, |_, _| {})?;
     let (aggregate, store) =
         TableAggregate::try_new(name, sql, &plan, tables, session_state, metric_metadata_id)?;
     tables.register(Arc::new(aggregate.output_table(&store)?));

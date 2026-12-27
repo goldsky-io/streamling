@@ -791,6 +791,14 @@ fn restarts_with_a_pruned_scan_repeat_the_uninterrupted_run() {
     assert_eq!(restart_after_every_stop(&pruned), [0, 0]);
 }
 
+/// DataFusion computes such a key as `Utf8View`.
+#[test]
+fn restarts_with_groups_by_a_cast_to_varchar_repeat_the_uninterrupted_run() {
+    let mut cast = Scenario::files("bounded");
+    cast.input = sql("SELECT seq, id, num, CAST(k AS VARCHAR) AS k FROM src");
+    assert_eq!(restart_after_every_stop(&cast), [0, 0]);
+}
+
 /// A checkpoint has whole pages, so a stop inside one repeats its rows.
 #[test]
 fn restarts_over_clickhouse_repeat_the_uninterrupted_run() {
