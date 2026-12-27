@@ -79,7 +79,7 @@ pub struct TaskWaitTotals {
 }
 
 /// `context` with `extension` for the plan below.
-pub(super) fn with_extension<T: Send + Sync + 'static>(
+pub(crate) fn with_extension<T: Send + Sync + 'static>(
     context: &TaskContext,
     extension: Arc<T>,
 ) -> Arc<TaskContext> {

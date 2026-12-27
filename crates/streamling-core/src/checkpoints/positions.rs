@@ -18,6 +18,7 @@ pub struct SourcePositions<V>(Arc<Mutex<Recorded<V>>>);
 #[derive(Debug)]
 struct Recorded<V> {
     markers: BTreeMap<u64, V>,
+    finalized: u64,
     end: Option<V>,
 }
 
@@ -31,8 +32,15 @@ impl<V> Default for SourcePositions<V> {
     fn default() -> Self {
         Self(Arc::new(Mutex::new(Recorded {
             markers: BTreeMap::new(),
+            finalized: 0,
             end: None,
         })))
+    }
+}
+
+impl<V: Clone> Recorded<V> {
+    fn at(&self, epoch: u64) -> Option<V> {
+        self.markers.get(&epoch).or(self.end.as_ref()).cloned()
     }
 }
 
@@ -60,19 +68,20 @@ impl<V: Clone> SourcePositions<V> {
     /// The position at `epoch`. `None` if the source neither sent its marker nor
     /// finished.
     pub fn at(&self, epoch: u64) -> Option<V> {
-        let recorded = self.0.lock();
-        recorded
-            .markers
-            .get(&epoch)
-            .or(recorded.end.as_ref())
-            .cloned()
+        self.0.lock().at(epoch)
     }
 
     /// [`Self::at`] for a finalized epoch. Commits are cumulative, so this
-    /// forgets the markers up to it.
+    /// forgets the markers up to it, and is `None` for them from then on: the
+    /// source may finish between two calls for one epoch.
     pub fn finalized(&self, epoch: u64) -> Option<V> {
-        let position = self.at(epoch);
-        self.0.lock().markers.retain(|marker, _| *marker > epoch);
+        let mut recorded = self.0.lock();
+        if epoch <= recorded.finalized {
+            return None;
+        }
+        recorded.finalized = epoch;
+        let position = recorded.at(epoch);
+        recorded.markers.retain(|marker, _| *marker > epoch);
         position
     }
 }
@@ -133,6 +142,18 @@ mod tests {
         assert_eq!(positions.at(1), Some(100));
         assert_eq!(positions.finalized(2), Some(150));
         assert_eq!(positions.at(7), Some(150));
+    }
+
+    /// The finalizer of an epoch that was saved must not save the end, which
+    /// that epoch does not cover.
+    #[test]
+    fn a_repeated_finalizer_does_not_get_the_last_position() {
+        let positions = SourcePositions::default();
+        positions.record(&[marker(1)], &100);
+        assert_eq!(positions.finalized(1), Some(100));
+        positions.finish(150);
+        assert_eq!(positions.finalized(1), None);
+        assert_eq!(positions.finalized(2), Some(150));
     }
 
     #[test]

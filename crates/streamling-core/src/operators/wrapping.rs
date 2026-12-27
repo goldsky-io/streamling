@@ -1,6 +1,8 @@
 use crate::checkpoints::checkpoint_management::{
-    CheckpointEpoch, CheckpointMessage, extract_checkpoint_messages, last_marker_epoch, now_ms,
+    CheckpointControl, CheckpointEpoch, CheckpointMessage, extract_checkpoint_messages,
+    last_marker_epoch, now_ms,
 };
+use crate::checkpoints::sources::SourceScan;
 use crate::operators::filter::StreamingFilterExec;
 use crate::operators::inspect::LiveDataInspect;
 use crate::operators::projection::StreamingProjectionExec;
@@ -208,6 +210,8 @@ pub struct WrappingSourceTableProvider {
     /// The node the rows entering this source count as input for: the source itself, a
     /// hybrid source for its phases, or `None` for a hybrid source, whose phases count them.
     input_rows_id: Option<String>,
+    /// Counts this source among those that read. `None` for a hybrid phase.
+    checkpoint_control: Option<CheckpointControl>,
 }
 
 impl WrappingSourceTableProvider {
@@ -224,7 +228,14 @@ impl WrappingSourceTableProvider {
             event_time_instrumentation: EventTimeInstrumentation::from_telemetry(telemetry),
             input_rows_id: Some(reference_name.clone()),
             reference_name,
+            checkpoint_control: None,
         }
+    }
+
+    /// Let the coordinator know when this source ends, see [`SourceScan`].
+    pub fn with_checkpoint_control(mut self, control: CheckpointControl) -> Self {
+        self.checkpoint_control = Some(control);
+        self
     }
 
     /// Count the rows entering this source as input of `id` instead of this source: a
@@ -267,6 +278,7 @@ impl WrappingSourceTableProvider {
         event_time_instrumentation: Option<EventTimeInstrumentation>,
         input_rows_id: Option<String>,
         suppress_backpressure: bool,
+        checkpoint_control: Option<&CheckpointControl>,
     ) -> Arc<dyn ExecutionPlan> {
         // A bounded scan (hybrid backfill phase, table scan) is not live delivery.
         let delivery_stamp = event_time_instrumentation
@@ -283,12 +295,15 @@ impl WrappingSourceTableProvider {
             input_rows_id,
             suppress_backpressure,
         );
+        let scan = checkpoint_control.map(|control| {
+            control.source_scan(source.properties().output_partitioning().partition_count())
+        });
         // The rows the source node outputs, after its filter: what downstream nodes receive.
-        Arc::new(
-            WrappingExec::new(source, reference_name.to_string(), Vec::new(), None)
-                .with_role(WrappingRole::SourceOutput)
-                .with_delivery_stamp(delivery_stamp),
-        )
+        let mut output = WrappingExec::new(source, reference_name.to_string(), Vec::new(), None)
+            .with_role(WrappingRole::SourceOutput)
+            .with_delivery_stamp(delivery_stamp);
+        output.source_scan = scan;
+        Arc::new(output)
     }
 
     /// `projection` with the event-time column added when it would leave it
@@ -552,6 +567,7 @@ impl TableProvider for WrappingSourceTableProvider {
                 self.event_time_instrumentation.clone(),
                 self.input_rows_id.clone(),
                 true,
+                self.checkpoint_control.as_ref(),
             );
 
             // This sub-plan is stashed in the SharedSourceHandle below and is
@@ -617,6 +633,7 @@ impl TableProvider for WrappingSourceTableProvider {
                 self.event_time_instrumentation.clone(),
                 self.input_rows_id.clone(),
                 false,
+                self.checkpoint_control.as_ref(),
             );
             match requested_columns {
                 Some(columns) => Self::project_columns(wrapped, &columns),
@@ -694,6 +711,8 @@ pub struct WrappingExec {
     /// A live source's `SourceOutput` wrapper stamps its batches with their
     /// delivery token.
     delivery_stamp: Option<DeliveryStamp>,
+    /// A source's `SourceOutput` wrapper marks when each partition ends.
+    source_scan: Option<Arc<SourceScan>>,
     role: WrappingRole,
     /// Downstream-attribution role for `node_wait{state="blocked"}`. Defaults to
     /// `Unattributed`; the optimizer rule stamps `Edge`/`FanOutProducer`.
@@ -746,6 +765,7 @@ impl WrappingExec {
             adjusted_schema,
             event_time_instrumentation,
             delivery_stamp: None,
+            source_scan: None,
             role: WrappingRole::Node,
             backpressure_role: BackpressureRole::Unattributed,
         }
@@ -871,6 +891,7 @@ impl ExecutionPlan for WrappingExec {
         // optimizer rewrite after the attribution pass cannot drop the stamp.
         rebuilt.backpressure_role = self.backpressure_role.clone();
         rebuilt.delivery_stamp = self.delivery_stamp.clone();
+        rebuilt.source_scan = self.source_scan.clone();
         Ok(Arc::new(rebuilt))
     }
 
@@ -936,6 +957,13 @@ impl ExecutionPlan for WrappingExec {
                 );
                 (inner_context, meter, blocked_time)
             }
+        };
+        let (inner_context, live_partition) = match &self.source_scan {
+            Some(scan) => {
+                let (context, live) = scan.start(&inner_context);
+                (context, Some(live))
+            }
+            None => (inner_context, None),
         };
         let data = execute_input_stream(
             Arc::clone(&self.inner),
@@ -1035,6 +1063,7 @@ impl ExecutionPlan for WrappingExec {
         let measured_stream = async_stream::stream! {
             // Lives as long as the stream: it accrues without spans.
             let _busy_time = busy_time;
+            let _live_partition = live_partition;
             loop {
                 // Resume point: the downstream asked for the next batch. Kept even
                 // when that poll turns out to be EOF: the downstream spent the gap
@@ -2037,6 +2066,7 @@ mod tests {
             None,
             Some("test_source".to_string()),
             false,
+            None,
         );
 
         // The source's output counter sits on top, above its filter.
@@ -2110,6 +2140,7 @@ mod tests {
             None,
             Some("test_source".to_string()),
             false,
+            None,
         );
 
         // The source's output counter sits on top, above its filter.
@@ -2163,6 +2194,7 @@ mod tests {
             None,
             Some("test_source".to_string()),
             false,
+            None,
         );
 
         // The source's output counter sits on top, above its filter.
@@ -2210,6 +2242,7 @@ mod tests {
             None,
             Some("test_source".to_string()),
             false,
+            None,
         );
 
         let task_ctx = Arc::new(TaskContext::default());
@@ -2666,6 +2699,7 @@ mod tests {
                 instrumentation,
                 None,
                 false,
+                None,
             ))
             .await
         }
@@ -2810,6 +2844,7 @@ mod tests {
             Some(inst),
             Some("test_source".to_string()),
             false,
+            None,
         );
 
         // result is StreamingFilterExec → child is WrappingExec with our instrumentation.
@@ -3318,6 +3353,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         );
 
         let started = Instant::now();
@@ -3762,6 +3798,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         );
 
         let mut stream = source.execute(0, ctx.task_ctx()).unwrap();

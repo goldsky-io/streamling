@@ -1606,12 +1606,15 @@ impl Streamling {
                     );
                     let extracted_pk = kafka_source_provider.get_extracted_primary_key();
 
-                    let provider_with_telemetry = Arc::new(WrappingSourceTableProvider::new(
-                        kafka_source_provider,
-                        metric_key(&application_id, reference_name.as_str()),
-                        scan_sharing.clone(),
-                        kafka.telemetry.as_ref(),
-                    ));
+                    let provider_with_telemetry = Arc::new(
+                        WrappingSourceTableProvider::new(
+                            kafka_source_provider,
+                            metric_key(&application_id, reference_name.as_str()),
+                            scan_sharing.clone(),
+                            kafka.telemetry.as_ref(),
+                        )
+                        .with_checkpoint_control(checkpoint_control.clone()),
+                    );
 
                     self.register_operator_for_side_outputs(
                         reference_name.as_str(),
@@ -1687,7 +1690,8 @@ impl Streamling {
                             scan_sharing.clone(),
                             clickhouse.telemetry.as_ref(),
                         )
-                        .with_input_rows_id(None),
+                        .with_input_rows_id(None)
+                        .with_checkpoint_control(checkpoint_control.clone()),
                     );
 
                     self.register_operator_for_side_outputs(
@@ -1765,7 +1769,8 @@ impl Streamling {
                             None,
                         )
                         // The phases count the rows they pull in as this node's input.
-                        .with_input_rows_id(None),
+                        .with_input_rows_id(None)
+                        .with_checkpoint_control(checkpoint_control.clone()),
                     );
                     hybrid_providers
                         .push((hybrid_source_provider, provider_with_telemetry.clone()));
@@ -1810,12 +1815,15 @@ impl Streamling {
                             streamling_err!("{}: file source was not prepared", ctx.format())
                         })?;
 
-                    let provider_with_telemetry = Arc::new(WrappingSourceTableProvider::new(
-                        provider,
-                        metric_key(&application_id, reference_name.as_str()),
-                        scan_sharing.clone(),
-                        file.telemetry.as_ref(),
-                    ));
+                    let provider_with_telemetry = Arc::new(
+                        WrappingSourceTableProvider::new(
+                            provider,
+                            metric_key(&application_id, reference_name.as_str()),
+                            scan_sharing.clone(),
+                            file.telemetry.as_ref(),
+                        )
+                        .with_checkpoint_control(checkpoint_control.clone()),
+                    );
 
                     self.register_operator_for_side_outputs(
                         reference_name.as_str(),
@@ -1931,12 +1939,15 @@ impl Streamling {
                         plugin_source_provider
                     });
 
-                    let provider_with_telemetry = Arc::new(WrappingSourceTableProvider::new(
-                        plugin_source_provider,
-                        metric_key(&application_id, reference_name.as_str()),
-                        scan_sharing.clone(),
-                        plugin.telemetry.as_ref(),
-                    ));
+                    let provider_with_telemetry = Arc::new(
+                        WrappingSourceTableProvider::new(
+                            plugin_source_provider,
+                            metric_key(&application_id, reference_name.as_str()),
+                            scan_sharing.clone(),
+                            plugin.telemetry.as_ref(),
+                        )
+                        .with_checkpoint_control(checkpoint_control.clone()),
+                    );
 
                     self.register_operator_for_side_outputs(
                         reference_name.as_str(),

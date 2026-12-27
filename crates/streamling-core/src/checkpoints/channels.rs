@@ -8,6 +8,7 @@ use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::Notify;
 
 /// Unique identifier for a subscriber
 pub type SubscriberId = u64;
@@ -37,6 +38,9 @@ impl<T: 'static + Clone + Send + Sync> BroadcastChannels<T> {
 static CHECKPOINT_CHANNELS: Lazy<Arc<RwLock<BroadcastChannels<CheckpointMessage>>>> =
     Lazy::new(|| Arc::new(RwLock::new(BroadcastChannels::new())));
 
+/// Notified after every change of `CHECKPOINT_CHANNELS`.
+static CHANGED: Notify = Notify::const_new();
+
 /// Subscribe to a checkpoint channel using the reference name of the operator.
 pub fn subscribe(id: &str) -> channel::Receiver<CheckpointMessage> {
     let (rx, _) = subscribe_with_id(id);
@@ -62,6 +66,21 @@ pub fn subscribe_with_id(id: &str) -> (channel::Receiver<CheckpointMessage>, Sub
     (rx, subscriber_id)
 }
 
+/// Waits for the next message, `None` once the channel is gone. Unlike a
+/// blocking receive on another thread, it can be cancelled without losing one.
+pub async fn next_message(
+    receiver: &channel::Receiver<CheckpointMessage>,
+) -> Option<CheckpointMessage> {
+    loop {
+        let changed = CHANGED.notified();
+        match receiver.try_recv() {
+            Ok(message) => return Some(message),
+            Err(channel::TryRecvError::Disconnected) => return None,
+            Err(channel::TryRecvError::Empty) => changed.await,
+        }
+    }
+}
+
 /// Unsubscribe from a checkpoint channel. This should be called before dropping the receiver
 /// to avoid SendError when other senders try to broadcast to this channel.
 pub fn unsubscribe(id: &str, subscriber_id: SubscriberId) {
@@ -70,6 +89,7 @@ pub fn unsubscribe(id: &str, subscriber_id: SubscriberId) {
     if let Some(senders) = channels.senders.get_mut(id) {
         senders.remove(&subscriber_id);
     }
+    CHANGED.notify_waiters();
 }
 
 /// The id the next subscriber of any channel gets.
@@ -143,6 +163,8 @@ pub fn send(
         }
     }
 
+    drop(channels);
+    CHANGED.notify_waiters();
     Ok(successful_sends)
 }
 
@@ -150,6 +172,26 @@ pub fn send(
 mod tests {
     use super::*;
     use crate::checkpoints::checkpoint_management::{CheckpointEpoch, CheckpointMessage};
+
+    #[tokio::test]
+    async fn a_cancelled_wait_for_a_message_loses_none() {
+        const CHANNEL: &str = "channels_test_next_message";
+        let (receiver, id) = subscribe_with_id(CHANNEL);
+        let next = || Box::pin(next_message(&receiver));
+        let mut cancelled = next();
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        let mut waiting = next();
+        assert!(futures::poll!(&mut waiting).is_pending());
+        let finalizer = CheckpointMessage::Finalizer(CheckpointEpoch(1));
+        send(CHANNEL, finalizer).unwrap();
+        drop(cancelled);
+        assert!(waiting.await.is_some(), "woken by the send");
+
+        let mut waiting = next();
+        assert!(futures::poll!(&mut waiting).is_pending());
+        unsubscribe(CHANNEL, id);
+        assert!(waiting.await.is_none());
+    }
 
     #[test]
     fn send_delivers_to_all_live_subscribers_despite_a_dead_one() {

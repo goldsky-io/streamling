@@ -30,13 +30,14 @@ use futures::Stream;
 use futures::StreamExt;
 use futures::executor::block_on;
 use reqwest;
-use streamling_core::checkpoints::channels::{subscribe_with_id, unsubscribe};
+use streamling_core::checkpoints::channels::{next_message, subscribe_with_id, unsubscribe};
 use streamling_core::checkpoints::checkpoint_management::{
     CHECKPOINT_COORDINATOR_CHANNEL, CheckpointControl, CheckpointMessage,
     enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages, now_ms,
     process_checkpoint_acks,
 };
 use streamling_core::checkpoints::positions::{SourcePositions, checkpoint_batch};
+use streamling_core::checkpoints::sources::LivePartition;
 use streamling_core::table::source::{TableSource, entry};
 use streamling_core::utils::batch::enrich_batch_with_metadata;
 
@@ -1695,58 +1696,39 @@ impl ExecutionPlan for ClickHouseSourceExec {
 
         let scope_for_checkpointing = self.provider.scope.clone();
         let checkpoint_control = self.provider.checkpoint_control.clone();
+        let live = LivePartition::of(&context);
         let tables = self.provider.tables.clone();
         builder.spawn(async move {
             let checkpointing_task = scope_for_checkpointing.spawn({
                 let reference_name = reference_name.clone();
                 let positions = positions.clone();
                 let state_store_for_checkpointing = state_store.clone();
+                let checkpoint_receiver = checkpoint_receiver.clone();
                 debug!("Starting checkpointing task for {}", reference_name);
                 async move {
                     loop {
-                        // Clone receiver for each blocking operation as spawn_blocking requires 'static lifetime
-                        // or for the closure to own its data. Receiver is Clone.
-                        let receiver_for_blocking_call = checkpoint_receiver.clone();
-                        let recv_future = tokio::task::spawn_blocking(move || {
-                            // Use a timeout on the blocking recv operation to check for shutdown periodically
-                            match receiver_for_blocking_call.recv_timeout(std::time::Duration::from_millis(500)) {
-                                Ok(msg) => Ok(msg),
-                                Err(crossbeam::channel::RecvTimeoutError::Timeout) => Err(None), // Timeout, just check shutdown
-                                Err(crossbeam::channel::RecvTimeoutError::Disconnected) => Err(Some(crossbeam::channel::RecvError)), // Actual error
-                            }
-                        });
-
-                        tokio::select! {
+                        let message = tokio::select! {
                             biased;
                             _ = shutdown_rx.changed() => {
                                 trace!("Checkpointing task for {} received shutdown signal", reference_name);
                                 break;
                             }
-                            msg_result_from_blocking = recv_future => {
-                                match msg_result_from_blocking {
-                                    Ok(Ok(CheckpointMessage::Marker { epoch, created_at_ms })) => {
-                                        debug!("Buffering checkpoint marker with epoch {}", epoch.0);
-                                        checkpoint_buffer_for_checkpointing.lock().unwrap().push(CheckpointMessage::Marker { epoch, created_at_ms });
-                                    }
-                                    Ok(Ok(CheckpointMessage::Finalizer(epoch))) => {
-                                        debug!("Buffering checkpoint finalizer with epoch {}", epoch.0);
-                                        checkpoint_buffer_for_checkpointing.lock().expect("checkpoint buffer mutex poisoned").push(CheckpointMessage::Finalizer(epoch.clone()));
+                            message = next_message(&checkpoint_receiver) => message,
+                        };
+                        match message {
+                            Some(marker @ CheckpointMessage::Marker { .. }) => {
+                                checkpoint_buffer_for_checkpointing.lock().expect("checkpoint buffer mutex poisoned").push(marker);
+                            }
+                            Some(CheckpointMessage::Finalizer(epoch)) => {
+                                checkpoint_buffer_for_checkpointing.lock().expect("checkpoint buffer mutex poisoned").push(CheckpointMessage::Finalizer(epoch.clone()));
 
-                                        if let Some(split) = positions.finalized(epoch.0) {
-                                            let result = state_store_for_checkpointing.save_split(split).await;
-                                            trace!("ClickHouseSourceExec: saved split result: {:?} during checkpointing cycle", result);
-                                        }
-                                    }
-                                    Ok(Ok(_)) => {
-                                    }
-                                    Ok(Err(_recv_error)) => { // This is crossbeam::channel::RecvError, signifies disconnection
-                                    }
-                                    Err(join_error) => { // This is tokio::task::JoinError, signifies a panic in spawn_blocking
-                                        error!("ClickHouseSourceExec: spawn_blocking for recv panicked: {:?}", join_error);
-                                        break;
-                                    }
+                                if let Some(split) = positions.finalized(epoch.0) {
+                                    let result = state_store_for_checkpointing.save_split(split).await;
+                                    trace!("ClickHouseSourceExec: saved split result: {:?} during checkpointing cycle", result);
                                 }
                             }
+                            Some(_) => {}
+                            None => break,
                         }
                     }
                 trace!("Checkpointing task completed for {}", reference_name);
@@ -2286,79 +2268,44 @@ impl ExecutionPlan for ClickHouseSourceExec {
             }
             debug!("Checkpointing task completed for {}", reference_name);
 
-            // Unsubscribe from checkpoint channel before dropping the receiver
-            // to avoid SendError when the coordinator tries to send to this channel
-            unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, checkpoint_subscriber_id);
-            debug!("ClickHouseSourceExec: unsubscribed from checkpoint channel for {}", reference_name);
-
-            // With the checkpointing task gone, Finalizers for epochs still
-            // draining downstream never reach `save_split`. A terminal epoch whose
-            // Marker rides the flush below, after all data, covers them. As in the
-            // file source, a shutdown-stopped scan closes with one too (its cursor
-            // covers only fully emitted pages); a failed scan does not.
-            // Rows past the cursor may not enter a table's checkpoint either:
-            // without a final position none commits.
-            let final_split = split.lock().expect("split mutex poisoned").clone();
+            // A shutdown-stopped scan has a last position too: its cursor covers
+            // only fully emitted pages. A failed scan has none, and rows past the
+            // cursor may not enter a table's checkpoint either: without a last
+            // position none commits.
             let covered = !(scan_failed || stopped_mid_page && tables.is_some());
             if covered {
-                positions.finish(final_split.clone());
+                positions.finish(split.lock().expect("split mutex poisoned").clone());
             }
-            let terminal = checkpoint_control.filter(|_| covered).map(|control| {
-                let epoch = control.begin_terminal_checkpoint();
-                checkpoint_buffer_for_data
+            let mut messages = std::mem::take(
+                &mut *checkpoint_buffer_for_data
                     .lock()
-                    .expect("checkpoint buffer mutex poisoned")
-                    .push(CheckpointMessage::Marker { epoch: epoch.clone(), created_at_ms: now_ms() });
-                (control, epoch)
-            });
-
-            // Flush any checkpoint messages buffered after the last data batch.
-            // attach_checkpoints only drains onto an outgoing data batch; a Marker
-            // that arrived during the final pages (or after the scan loop exited)
-            // has no batch to ride. Without this flush it is dropped when `tx`
-            // drops, the sink never ACKs the epoch, and the coordinator stalls on
-            // "missing sinks" — the production job-mode termination hang.
-            {
-                let flush_batch = checkpoint_batch(
-                    &mut checkpoint_buffer_for_data.lock().expect("checkpoint buffer mutex poisoned"),
-                    &empty_batch_schema,
-                );
-                if let Some(batch) = flush_batch
-                    && task_wait.send(tx.send(Ok(batch))).await.is_err()
-                {
-                    warn!(
-                        "ClickHouseSourceExec: receiver dropped before final checkpoint flush for {}",
-                        reference_name
-                    );
-                    return Ok(());
-                }
-            }
-
-            if let Some((control, epoch)) = terminal {
+                    .expect("checkpoint buffer mutex poisoned"),
+            );
+            if let Some(control) = checkpoint_control.filter(|_| covered) {
+                let mut last = control.last_checkpoint(&reference_name, live, checkpoint_receiver, messages);
                 // A wait on the sinks is neither input, work, nor a send.
-                if !task_wait
-                    .untimed(control.await_terminal_finalized_on_completion())
+                while let Some(epoch) = task_wait
+                    .untimed(last.finalized(&tx, &empty_batch_schema))
                     .await
                 {
-                    // Persisting would move the cursor past rows no sink confirmed.
-                    warn!(
-                        "[{}] terminal epoch {} did not finalize (sinks that never acked: {:?}); \
-                         SKIPPING the final split persist so the tail is re-read on restart",
-                        reference_name, epoch.0, control.pending_terminal_ack_sinks()
-                    );
-                    return Ok(());
+                    if let Some(split) = positions.finalized(epoch.0)
+                        && let Err(e) = state_store.save_split(split).await
+                    {
+                        error!("[{}] failed to persist the split of epoch {}: {} (the tail is re-read on restart)", reference_name, epoch.0, e);
+                    }
                 }
-                if let Err(e) = state_store.save_split(final_split).await {
-                    error!("[{}] failed to persist the final split: {} (the tail is re-read on restart)", reference_name, e);
-                }
-                let finalizer = checkpoint_batch(
-                    &mut vec![CheckpointMessage::Finalizer(epoch)],
-                    &empty_batch_schema,
+            } else if let Some(batch) = checkpoint_batch(&mut messages, &empty_batch_schema)
+                // A marker that came during the final pages has no batch to ride.
+                // Dropped, no sink would ack its epoch.
+                && task_wait.send(tx.send(Ok(batch))).await.is_err()
+            {
+                warn!(
+                    "ClickHouseSourceExec: receiver dropped before final checkpoint flush for {}",
+                    reference_name
                 );
-                if let Some(batch) = finalizer {
-                    let _ = task_wait.send(tx.send(Ok(batch))).await;
-                }
             }
+            // Before the receiver is dropped, or the coordinator's next send fails.
+            unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, checkpoint_subscriber_id);
 
             Ok(())
         });
@@ -6204,6 +6151,43 @@ mod tests {
             persisted.range_start()
         );
         assert_eq!(state_backend.puts(), 1);
+        coordinator.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_scan_that_ends_beside_a_live_source_saves_its_split_with_a_periodic_checkpoint() {
+        use streamling_core::checkpoints::checkpoint_management::{
+            CheckpointCoordinator, send_checkpoint_ack,
+        };
+        const SINK: &str = "ch_periodic_sink";
+        let messages =
+            streamling_core::checkpoints::channels::subscribe(CHECKPOINT_COORDINATOR_CHANNEL);
+        let mut coordinator = CheckpointCoordinator::with_timeout(300);
+        coordinator.start(1, vec![SINK.to_string()]);
+        let control = coordinator.control();
+        let _live = control.source_scan(1);
+        let mut server = mockito::Server::new_async().await;
+        let (plan, state_store, _) = terminal_checkpoint_source(&mut server, control).await;
+        let mut stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+        while let Some(batch) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("the stream must end with a periodic checkpoint")
+        {
+            for message in extract_checkpoint_messages(batch.unwrap().schema().metadata()) {
+                if let CheckpointMessage::Marker { epoch, .. } = message {
+                    send_checkpoint_ack(epoch, SINK);
+                }
+            }
+        }
+        let saved = state_store.load_split().await.expect("a saved split");
+        assert!(saved.range_start().unwrap() > 5, "{saved:?}");
+
+        // No marker comes after a terminal one.
+        while messages.try_recv().is_ok() {}
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let next = messages.try_recv();
+        assert!(matches!(next, Ok(CheckpointMessage::Marker { .. })));
         coordinator.stop().await;
     }
 

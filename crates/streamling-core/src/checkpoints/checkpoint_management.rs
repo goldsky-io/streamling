@@ -1,4 +1,5 @@
 use crate::checkpoints::channels::{SubscriberId, send, subscribe_with_id, unsubscribe};
+use crate::checkpoints::sources::Reading;
 use crate::error::Result;
 use crate::table::checkpoints::TableCheckpoints;
 use crate::telemetry::delivery;
@@ -37,7 +38,7 @@ pub struct CheckpointEpoch(pub u64);
 /// - Finalizers can be delivered more than once for the same epoch.
 /// - Finalizers can be SKIPPED entirely: a timer epoch still in flight when a
 ///   terminal checkpoint begins is retained but may never collect its
-///   remaining acks (a completed source can no longer carry its marker), a
+///   remaining acks (a source that stopped can no longer carry its marker), a
 ///   timed-out epoch is dropped when a newer epoch finalizes (or by the
 ///   retained-epoch cap) and never gets one, and a terminal epoch that never
 ///   finalizes has its Finalizer withheld deliberately.
@@ -347,7 +348,7 @@ pub const DEFAULT_CHECKPOINT_TIMEOUT_SEC: u64 = 300;
 const CHECKPOINT_COORDINATOR_COMPONENT_ID: &str = "checkpoint_coordinator";
 
 /// Get the control-plane metrics recorder for the checkpoint coordinator.
-fn get_checkpoint_metrics_recorder() -> Arc<ControlPlaneMetricsRecorder> {
+pub(super) fn get_checkpoint_metrics_recorder() -> Arc<ControlPlaneMetricsRecorder> {
     get_control_plane_metrics_recorder(CHECKPOINT_COORDINATOR_COMPONENT_ID)
 }
 
@@ -364,17 +365,18 @@ pub struct CheckpointCoordinator {
     /// finalization. Populated in [`CheckpointCoordinator::start`]; shared with
     /// the subscriber/producer tasks and any [`CheckpointControl`] handle.
     expected_sinks: Arc<Mutex<HashSet<String>>>,
-    /// Set once a terminal checkpoint has begun (a bounded source is completing
-    /// or a shutdown was requested). Gates the timer producer so it stops
-    /// issuing new epochs and never clears the terminal epoch out of the map.
+    /// Set once a terminal checkpoint has begun (no source reads any more or a
+    /// shutdown was requested). Gates the timer producer so it stops issuing new
+    /// epochs and never clears the terminal epoch out of the map.
     terminal_started: Arc<AtomicBool>,
     /// The terminal epoch, once begun. [`CheckpointControl::await_terminal_finalized`]
     /// resolves when this epoch reaches `Finalized`.
     terminal_epoch: Arc<Mutex<Option<CheckpointEpoch>>>,
-    /// Woken whenever any epoch transitions to `Finalized`, so
-    /// [`CheckpointControl::await_terminal_finalized`] wakes immediately
-    /// instead of polling.
-    finalized_notify: Arc<tokio::sync::Notify>,
+    /// The source partitions that still read.
+    reading: Arc<Reading>,
+    /// Woken when an epoch finalizes, a marker is sent or a source partition
+    /// ends, so that waiters need not poll.
+    changed: Arc<tokio::sync::Notify>,
     running: Arc<AtomicBool>,
     handles: Vec<tokio::task::JoinHandle<()>>,
     /// Subscriber id for the coordinator's own channel subscription, so
@@ -398,8 +400,9 @@ pub struct CheckpointControl {
     expected_sinks: Arc<Mutex<HashSet<String>>>,
     next_epoch: Arc<AtomicU64>,
     terminal_started: Arc<AtomicBool>,
-    terminal_epoch: Arc<Mutex<Option<CheckpointEpoch>>>,
-    finalized_notify: Arc<tokio::sync::Notify>,
+    pub(super) terminal_epoch: Arc<Mutex<Option<CheckpointEpoch>>>,
+    pub(super) reading: Arc<Reading>,
+    pub(super) changed: Arc<tokio::sync::Notify>,
 }
 
 impl std::fmt::Debug for CheckpointControl {
@@ -489,14 +492,15 @@ impl CheckpointControl {
             metrics_recorder.record_count("checkpoint_finalizers_sent", 1);
             info!("Epoch {} finalized after sink completion", epoch.0);
         }
-        self.finalized_notify.notify_waiters();
+        self.changed.notify_waiters();
         record_in_flight_gauge(&self.epochs, &metrics_recorder);
     }
 
-    /// Begin the terminal checkpoint: the single final epoch a completing
-    /// bounded source (or the shutdown path) emits inline after the last data,
-    /// so the sinks flush and ack a checkpoint covering all of it before the
-    /// pipeline tears down. The caller must emit the returned epoch as a
+    /// Begin the terminal checkpoint: the single final epoch, which covers all
+    /// data before the pipeline tears down. It begins once no source reads any
+    /// more, or on shutdown. A source that ends earlier takes part in the next
+    /// periodic checkpoint instead, see [`Self::last_checkpoint`], so that those
+    /// go on for the others. The caller must emit the returned epoch as a
     /// `Marker` on a final (synthetic) batch so it flows to the sinks after the
     /// last data.
     ///
@@ -506,17 +510,6 @@ impl CheckpointControl {
     /// clears/inserts, so it can never race a fresh timer epoch over the
     /// terminal one. Idempotent: a second call returns the existing terminal
     /// epoch.
-    ///
-    /// Known trade-off (multi-source completion): the FIRST completing source
-    /// stops the timer producer for the whole pipeline, so branches that are
-    /// still producing get no further NEW periodic checkpoints — their tail's
-    /// durability rides on the last in-flight timer epoch (retained below so
-    /// it can still finalize off late acks) and then the shared terminal
-    /// epoch. A crash in that window replays those branches from their last
-    /// finalized epoch (at-least-once preserved; the window is bounded by job
-    /// length). Keeping per-branch timer checkpoints alive would require
-    /// per-branch epoch tracking in the coordinator — a larger redesign
-    /// deliberately out of scope here.
     pub fn begin_terminal_checkpoint(&self) -> CheckpointEpoch {
         self.terminal_started.store(true, Ordering::SeqCst);
 
@@ -540,12 +533,11 @@ impl CheckpointControl {
         // the §5.4 replay window by up to one checkpoint interval per branch
         // for no benefit.
         //
-        // An epoch whose remaining markers can no longer reach a sink (the
-        // sink is fed only by the completed source) never finalizes: nothing
-        // waits on timer epochs — the run loop awaits only the terminal
-        // epoch — so the sweep marks it `TimedOut` (a
-        // `checkpoint_epochs_failed` metric), and the terminal epoch's
-        // finalization prunes it, as does the retained-epoch cap.
+        // An epoch whose remaining markers can no longer reach a sink (its
+        // source stopped without them) never finalizes: the run loop and the
+        // sources await the terminal epoch from here on, so the sweep marks it
+        // `TimedOut` (a `checkpoint_epochs_failed` metric), and the terminal
+        // epoch's finalization prunes it, as does the retained-epoch cap.
         //
         // Skipped Finalizers remain safe for every audited consumer (all
         // fire-and-forget; none matches an exact epoch in a way that can
@@ -555,9 +547,7 @@ impl CheckpointControl {
         //   any skipped one (bounded replay, never a wait).
         // - ClickHouse source: persists the split recorded at the finalized
         //   epoch's Marker (`SourcePositions`), dropping older ones;
-        //   a skipped epoch delays persistence to the next one. The
-        //   standalone source also persists its final split once its own
-        //   terminal epoch finalizes.
+        //   a skipped epoch delays persistence to the next one.
         // - Postgres sink: range truncation (`DELETE <= N-1`).
         // - Plugin operators/sinks: Finalizers are forwarded to the plugin,
         //   whose contract requires idempotent, non-blocking handling.
@@ -585,10 +575,9 @@ impl CheckpointControl {
     /// [`Self::begin_terminal_checkpoint`] falls through the `None` arm and
     /// skips the wait entirely. Callers must therefore hold the same
     /// `CheckpointControl` that minted the terminal epoch and only await
-    /// AFTER `begin_terminal_checkpoint` returned (as the completion paths in
-    /// the hybrid provider do), or gate on a signal that implies it (as the
-    /// run loop does: it awaits only after every sink future drained, which a
-    /// bounded source's stream-end — and thus its `begin` call — precedes).
+    /// AFTER `begin_terminal_checkpoint` returned, or gate on a signal that
+    /// implies it (as the run loop does: it awaits only after every sink future
+    /// drained, which the `begin` call of the last source precedes).
     pub async fn await_terminal_finalized(&self) {
         loop {
             let terminal = self.terminal_epoch.lock().clone();
@@ -614,40 +603,10 @@ impl CheckpointControl {
             // the lost-edge race — the notify path is the fast path. Don't
             // tighten it into a busy-poll or widen it into drain latency.
             tokio::select! {
-                _ = self.finalized_notify.notified() => {}
+                _ = self.changed.notified() => {}
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {}
             }
         }
-    }
-
-    /// Wait for the terminal checkpoint on a source's completion path, returning
-    /// whether it finalized. Same ordering requirement as
-    /// [`Self::await_terminal_finalized`].
-    ///
-    /// How long to wait depends on WHY the source is completing:
-    /// - Shutdown requested (SIGTERM): the watchdog is armed, so the wait must
-    ///   be bounded under the shutdown budget.
-    /// - Natural job-mode completion: no deadline is running, and in a
-    ///   multi-source job the shared terminal epoch cannot finalize until the
-    ///   SLOWEST branch completes and its sinks ack — sibling skew can
-    ///   legitimately exceed any SIGTERM-sized budget. Wait until finalized or
-    ///   until a shutdown request arrives (then fall back to the bounded wait).
-    ///   A sink wedged forever with no shutdown request keeps the pipeline
-    ///   alive-but-stalled, exactly as an unacked epoch does on main; the
-    ///   operator-initiated SIGTERM then drains it under the budget.
-    pub async fn await_terminal_finalized_on_completion(&self) -> bool {
-        let mut shutdown = crate::shutdown::subscribe();
-        let finalize_timeout = crate::shutdown::terminal_checkpoint_finalize_timeout();
-        let deadline = async {
-            let _ = shutdown.wait_for(|requested| *requested).await;
-            tokio::time::sleep(finalize_timeout).await;
-        };
-        tokio::select! {
-            _ = self.table_failure() => {}
-            _ = self.await_terminal_finalized() => {}
-            _ = deadline => {}
-        }
-        self.is_terminal_finalized()
     }
 
     /// Sink ids still expected to ack the terminal epoch, sorted. Empty when
@@ -903,7 +862,8 @@ impl CheckpointCoordinator {
             expected_sinks: Arc::new(Mutex::new(HashSet::new())),
             terminal_started: Arc::new(AtomicBool::new(false)),
             terminal_epoch: Arc::new(Mutex::new(None)),
-            finalized_notify: Arc::new(tokio::sync::Notify::new()),
+            reading: Arc::default(),
+            changed: Arc::default(),
             running: Arc::new(AtomicBool::new(false)),
             handles: Vec::new(),
             subscriber_id: None,
@@ -931,7 +891,8 @@ impl CheckpointCoordinator {
             next_epoch: Arc::clone(&self.next_epoch),
             terminal_started: Arc::clone(&self.terminal_started),
             terminal_epoch: Arc::clone(&self.terminal_epoch),
-            finalized_notify: Arc::clone(&self.finalized_notify),
+            reading: Arc::clone(&self.reading),
+            changed: Arc::clone(&self.changed),
         }
     }
 
@@ -955,7 +916,7 @@ impl CheckpointCoordinator {
         let running = Arc::clone(&self.running);
         let expected_sinks_sub = Arc::clone(&expected_sinks);
         let terminal_epoch = Arc::clone(&self.terminal_epoch);
-        let finalized_notify_sub = Arc::clone(&self.finalized_notify);
+        let changed_sub = Arc::clone(&self.changed);
 
         // Sanctioned: structured concurrency — the handle is stored on self
         // and joined by `stop()`, which the run loop awaits under the budget.
@@ -1106,7 +1067,7 @@ impl CheckpointCoordinator {
                             metrics_recorder.record_count("checkpoint_epochs_succeeded", 1);
                             metrics_recorder.record_count("checkpoint_finalizers_sent", 1);
 
-                            finalized_notify_sub.notify_waiters();
+                            changed_sub.notify_waiters();
 
                             record_in_flight_gauge(&epochs, &metrics_recorder);
                         }
@@ -1183,7 +1144,7 @@ impl CheckpointCoordinator {
                             CHECKPOINT_COORDINATOR_CHANNEL,
                             CheckpointMessage::Finalizer(epoch),
                         );
-                        finalized_notify_sub.notify_waiters();
+                        changed_sub.notify_waiters();
                         metrics_recorder.record_count("checkpoint_epochs_succeeded", 1);
                     }
                 }
@@ -1196,6 +1157,7 @@ impl CheckpointCoordinator {
         let next_epoch_counter = Arc::clone(&self.next_epoch);
         let expected_sinks_prod = Arc::clone(&expected_sinks);
         let terminal_started_prod = Arc::clone(&self.terminal_started);
+        let changed_prod = Arc::clone(&self.changed);
         let tables = self.tables.clone();
 
         // Sanctioned: structured concurrency — the handle is stored on self
@@ -1253,7 +1215,7 @@ impl CheckpointCoordinator {
                     break;
                 }
 
-                // A terminal checkpoint has begun (a bounded source completed or
+                // A terminal checkpoint has begun (no source reads any more or
                 // shutdown was requested). Stop the timer producer: the terminal
                 // epoch is the only one that should exist now, and the source
                 // will not produce more data for a fresh timer marker to ride.
@@ -1353,13 +1315,15 @@ impl CheckpointCoordinator {
                 if let Some(tables) = &tables {
                     tables.sending_marker();
                 }
-                match send(
+                let sent = send(
                     CHECKPOINT_COORDINATOR_CHANNEL,
                     CheckpointMessage::Marker {
                         epoch: new_epoch.clone(),
                         created_at_ms,
                     },
-                ) {
+                );
+                changed_prod.notify_waiters();
+                match sent {
                     Ok(successful_sends) => {
                         // Record markers sent metric
                         metrics_recorder.record_count("checkpoint_markers_sent", 1);
@@ -1600,6 +1564,7 @@ pub fn strip_checkpoint_messages(batch: &RecordBatch) -> RecordBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checkpoints::sources::testing::Ended;
     use crate::plugin::test_plugins::plugin_tables;
 
     fn marker(epoch: u64) -> CheckpointMessage {
@@ -2713,9 +2678,13 @@ mod tests {
         assert!(failure.contains("the disk is full"), "{failure}");
         assert_eq!(pipeline.next().await, None);
         // A source that ends now doesn't wait for a finalizer.
-        pipeline.control.begin_terminal_checkpoint();
-        let done = pipeline.control.await_terminal_finalized_on_completion();
-        assert!(!tokio::time::timeout(SETTLE, done).await.unwrap());
+        let (_, messages) = crossbeam::channel::unbounded();
+        let last = pipeline
+            .control
+            .last_checkpoint("source", None, messages, Vec::new());
+        let ended = Ended::new(last);
+        let finalized = tokio::time::timeout(SETTLE, ended.finalized).await;
+        assert_eq!(finalized.unwrap().unwrap(), None);
         pipeline.stop().await;
     }
 
@@ -2832,12 +2801,8 @@ mod tests {
         pipeline.control.sink_completed(TABLE);
         assert_eq!(pipeline.commits(), [], "a sink is still running");
         pipeline.control.sink_completed(SINK);
-        assert!(
-            pipeline
-                .control
-                .await_terminal_finalized_on_completion()
-                .await
-        );
+        pipeline.control.await_terminal_finalized().await;
+        assert!(pipeline.control.is_terminal_finalized());
         assert_eq!(pipeline.commits(), [(1, Vec::new(), true)]);
         pipeline.stop().await;
     }

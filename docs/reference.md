@@ -1263,7 +1263,7 @@ A checkpoint that every table prepared doesn't time out, however long a sink tak
 
 After a restart the tables hold their last committed rows and every source reads on from the position committed with them, whatever the state backend or the broker says. So the tables take every row once, and the rows sent after a restart have values that a run without one could have sent. Rows sent after the last commit are sent again: sinks see them at least once, and so do external side effects. A failed commit stops the pipeline without finalizing the checkpoint. A backend can ask for a checkpoint before the next interval, for example to free memory.
 
-When every input ends, one last checkpoint commits the remaining rows. So does a shutdown if `drain_policy` has the pipeline drain, and every source stops where it can read on. A ClickHouse source inside a page can't: the tables then stay at the last committed checkpoint, a warning names the source, and a restart replays the rows after it. The process exits cleanly either way.
+When a source ends, the next checkpoint commits its last rows, and the checkpoints go on while another source reads. When all have ended, one last checkpoint commits the remaining rows. So does a shutdown if `drain_policy` has the pipeline drain, and every source stops where it can read on. A ClickHouse source inside a page can't: the tables then stay at the last committed checkpoint, a warning names the source, and a restart replays the rows after it. The process exits cleanly either way.
 
 At startup:
 
@@ -1378,6 +1378,8 @@ The [checkpoint protocol](rfcs/0001-checkpointing.md) assigns each checkpoint a 
 2. Transforms forward the marker even if they filter out every row.
 3. Each sink flushes pending writes through the marker, then acknowledges the epoch.
 4. After all acknowledgements arrive, the coordinator sends a finalizer. Sources commit the recorded positions and forward the finalizer downstream.
+
+A source that ends, such as a `bounded` file source, waits for the next checkpoint, which covers its last rows. Later checkpoints leave it out and go on for the other sources, and a restart doesn't read it again. When the last source ends, a final checkpoint follows at once.
 
 In this Kafka → SQL → Print example, the source commits offsets for epoch 1. It skips the commit for epoch 2 because the offsets haven't changed.
 

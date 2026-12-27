@@ -37,6 +37,7 @@ use tracing::{debug, info, warn};
 
 use streamling_config::FileSourceConfig;
 use streamling_core::checkpoints::checkpoint_management::CheckpointControl;
+use streamling_core::checkpoints::sources::LivePartition;
 use streamling_core::data::COLUMN_NAME_OP;
 use streamling_core::error::Result;
 use streamling_core::session::SessionManager;
@@ -707,6 +708,7 @@ impl FileSourceExec {
                     reader,
                     inbox,
                     checkpoint_control.clone(),
+                    LivePartition::of(&context),
                     tx,
                 ));
             }

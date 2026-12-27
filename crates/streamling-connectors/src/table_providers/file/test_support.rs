@@ -8,6 +8,7 @@ use datafusion::arrow::array::{Array, Int64Array, RecordBatch};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use futures::StreamExt;
 use streamling_config::FileSourceConfig;
+use streamling_core::checkpoints::checkpoint_management::CheckpointControl;
 use streamling_core::dynamic_table::DynamicTableRegistry;
 use streamling_core::session::SessionManager;
 use streamling_core::topology::FileSourceFormat;
@@ -98,6 +99,7 @@ pub(super) async fn bounded_provider(
         name,
         parallelism,
         state_backend,
+        None,
         num_records_before_stop,
     )
     .await
@@ -109,6 +111,7 @@ pub(super) async fn bounded_provider_feeding(
     name: &str,
     parallelism: Option<usize>,
     state_backend: Arc<dyn StateOperatorBackend<BoundedProgress>>,
+    checkpoint_control: Option<CheckpointControl>,
     num_records_before_stop: Option<u64>,
 ) -> (SessionManager, Arc<FileSourceTableProvider>) {
     let session_manager = session_manager();
@@ -120,7 +123,7 @@ pub(super) async fn bounded_provider_feeding(
         FileSourceReadMode::Bounded {
             parallelism,
             state_backend,
-            checkpoint_control: None,
+            checkpoint_control,
         },
         feeds_table,
         None,

@@ -9,6 +9,7 @@ use streamling_core::checkpoints::checkpoint_management::{
     extract_checkpoint_messages, now_ms, report_marker_at_sink, send_checkpoint_ack,
 };
 use streamling_core::checkpoints::positions::{SourcePositions, checkpoint_batch};
+use streamling_core::checkpoints::sources::LivePartition;
 use streamling_core::data::{COLUMN_NAME_OP, RowKind};
 use streamling_core::error::{ResultExt, StreamlingError};
 use streamling_core::{
@@ -2313,6 +2314,7 @@ impl ExecutionPlan for KafkaSourceExec {
         let start_at = self.start_at.clone();
         let mut shutdown_rx = self.shutdown_rx.clone();
         let checkpoint_control = self.checkpoint_control.clone();
+        let live = LivePartition::of(&context);
         let scope = self.scope.clone();
         let metric_metadata_id = self.metric_metadata_id.clone();
         let kafka_lag_reporter_interval = self.kafka_config.lag_report_interval_ms;
@@ -2748,14 +2750,9 @@ impl ExecutionPlan for KafkaSourceExec {
 
             // Terminal checkpoint on graceful exit (§8.1 Decision 1B). The
             // loop above drained and sent the in-flight batch, but its offsets
-            // commit only on a checkpoint Finalizer — and outside job mode no
-            // terminal epoch used to be minted, so the drained tail was
-            // written by the sinks yet never committed: every streaming
-            // restart replayed it (duplicate publishes on non-idempotent
-            // sinks). Mint the terminal epoch (idempotent across the sources
-            // of a multi-source pipeline — first caller mints, the rest
-            // reuse), record the position it covers, and ride its Marker on
-            // the final flush batch below so the sinks flush and ack it.
+            // commit only on a checkpoint Finalizer. Without one every streaming
+            // restart replayed the drained tail (duplicate publishes on
+            // non-idempotent sinks).
             if graceful_exit {
                 match Self::position(&consumer, share.as_ref()) {
                     Ok(position) => positions.finish(position),
@@ -2770,36 +2767,9 @@ impl ExecutionPlan for KafkaSourceExec {
                     }
                 }
             }
-            let terminal_epoch = match (&checkpoint_control, graceful_exit) {
-                (Some(control), true) => {
-                    let terminal = control.begin_terminal_checkpoint();
-                    checkpoint_messages_buffer.push(CheckpointMessage::Marker {
-                        epoch: terminal.clone(),
-                        created_at_ms: now_ms(),
-                    });
-                    Some(terminal)
-                }
-                _ => None,
-            };
-
-            // The terminal Marker minted above (if any) follows all real data.
-            {
-                if let Some(batch) = checkpoint_batch(&mut checkpoint_messages_buffer, &full_schema)
-                    && task_wait.send(tx.send(Ok(batch))).await.is_err()
-                {
-                    warn!(
-                        "Kafka source '{}': receiver dropped before final checkpoint flush",
-                        reference_name
-                    );
-                }
-            }
-
-            // Wait (bounded, always under the watchdog budget) for the sinks
-            // to ack the terminal epoch, then commit the drained tail's
-            // offsets — closing the streaming-restart duplicate window. On
-            // timeout the offsets stay uncommitted and the tail replays on
-            // restart: exactly the pre-1B behaviour, never worse.
-            if let (Some(control), Some(terminal)) = (&checkpoint_control, terminal_epoch) {
+            if let Some(control) = checkpoint_control.filter(|_| graceful_exit) {
+                let mut last =
+                    control.last_checkpoint(&reference_name, live, receiver, Vec::new());
                 let finalize_timeout =
                     streamling_core::shutdown::terminal_checkpoint_finalize_timeout();
                 // The wait and the commit are timed separately so a slow
@@ -2809,8 +2779,8 @@ impl ExecutionPlan for KafkaSourceExec {
                 // persistence that follows.
                 let wait_started = std::time::Instant::now();
                 // A wait on the sinks is neither input, work, nor a send.
-                if task_wait
-                    .untimed(control.await_terminal_finalized_on_completion())
+                while let Some(epoch) = task_wait
+                    .untimed(last.finalized(&tx, &full_schema))
                     .await
                 {
                     let waited = wait_started.elapsed();
@@ -2824,26 +2794,28 @@ impl ExecutionPlan for KafkaSourceExec {
                     let commit_timeout = finalize_timeout
                         .saturating_sub(waited)
                         .max(Duration::from_secs(2));
+                    let kind = if last.covers_end() { "terminal epoch" } else { "epoch" };
                     match Self::commit_offsets_for_finalized_epoch(
                         &consumer,
                         &state_backend,
                         &reference_name,
                         &positions,
                         &mut committed_offsets,
-                        &terminal,
+                        &epoch,
                         commit_timeout,
                     )
                     .await
                     {
-                        Ok(true) => {
+                        Ok(true) if last.covers_end() => {
                             info!(
                                 "Kafka source '{}': terminal epoch {} finalized; drained tail committed (waited {:?} for finalization, committed in {:?})",
                                 reference_name,
-                                terminal.0,
+                                epoch.0,
                                 waited,
                                 commit_started.elapsed()
                             );
                         }
+                        Ok(true) => {}
                         // The broker commit failed: the offsets were NOT
                         // committed, so the success line above must not
                         // print — its presence is the primary pass criterion
@@ -2851,22 +2823,17 @@ impl ExecutionPlan for KafkaSourceExec {
                         // hide a replaying tail behind a "committed" claim.
                         Ok(false) => {
                             error!(
-                                "Kafka source '{}': broker offset commit FAILED for terminal epoch {}; offsets stay uncommitted (tail replays on restart)",
-                                reference_name, terminal.0
+                                "Kafka source '{}': broker offset commit FAILED for {} {}; offsets stay uncommitted (tail replays on restart)",
+                                reference_name, kind, epoch.0
                             );
                         }
                         Err(e) => {
                             error!(
-                                "Kafka source '{}': failed to commit offsets for terminal epoch {}: {} (tail replays on restart)",
-                                reference_name, terminal.0, e
+                                "Kafka source '{}': failed to commit offsets for {} {}: {} (tail replays on restart)",
+                                reference_name, kind, epoch.0, e
                             );
                         }
                     }
-                } else {
-                    warn!(
-                        "Kafka source '{}': terminal epoch {} did not finalize within {:?}; offsets stay uncommitted (tail replays on restart)",
-                        reference_name, terminal.0, finalize_timeout
-                    );
                 }
             }
 
