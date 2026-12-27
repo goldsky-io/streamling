@@ -290,32 +290,41 @@ impl WrappingSourceTableProvider {
         )
     }
 
-    /// `projection` with the event-time column added when it would leave it
-    /// out, so the source's freshness and delivery stamps can read it, and the
-    /// names of the requested columns to restore on top.
-    fn with_event_time_column(
+    /// The projection to push into the scan so that this source's wrapper sees
+    /// the columns it reads, and the names of the requested columns to restore
+    /// on top. Side outputs bind column indices against the full schema, so
+    /// they need an unprojected scan; the freshness and delivery stamps need
+    /// only the event-time column.
+    fn with_observed_columns(
         &self,
         projection: Option<&Vec<usize>>,
+        side_outputs: &[Arc<dyn SourceSideOutput>],
     ) -> (Option<Vec<usize>>, Option<Vec<String>>) {
-        let (Some(instrumentation), Some(requested)) =
-            (&self.event_time_instrumentation, projection)
-        else {
-            return (projection.cloned(), None);
+        let Some(requested) = projection else {
+            return (None, None);
         };
         let schema = self.inner.schema();
-        let Ok(event_time) = schema.index_of(instrumentation.reader.column_name()) else {
-            return (Some(requested.clone()), None);
-        };
-        match projection_with(requested, event_time) {
-            Some(extended) => {
-                let names = requested
-                    .iter()
-                    .map(|&i| schema.field(i).name().clone())
-                    .collect();
-                (Some(extended), Some(names))
+        let pushed = if !side_outputs.is_empty() {
+            if requested.iter().copied().eq(0..schema.fields().len()) {
+                return (None, None);
             }
-            None => (Some(requested.clone()), None),
-        }
+            None
+        } else {
+            let widened = self
+                .event_time_instrumentation
+                .as_ref()
+                .and_then(|inst| schema.index_of(inst.reader.column_name()).ok())
+                .and_then(|event_time| projection_with(requested, event_time));
+            if widened.is_none() {
+                return (Some(requested.clone()), None);
+            }
+            widened
+        };
+        let names = requested
+            .iter()
+            .map(|&i| schema.field(i).name().clone())
+            .collect();
+        (pushed, Some(names))
     }
 
     /// The `columns` of `plan` by name, keeping batch metadata. By name, since
@@ -529,11 +538,7 @@ impl TableProvider for WrappingSourceTableProvider {
             );
             let inner_exec = self.inner.scan(state, None, filters, None).await?;
 
-            let side_outputs: Vec<Arc<dyn SourceSideOutput>> = self
-                .side_outputs
-                .read()
-                .map(|g| g.iter().cloned().collect())
-                .unwrap_or_default();
+            let side_outputs = self.get_side_outputs();
 
             // Scan-shared source: stashed as the SharedSourceHandle's base_exec
             // before the optimizer runs, so unreachable by the attribution rule.
@@ -589,18 +594,13 @@ impl TableProvider for WrappingSourceTableProvider {
                 projection.cloned(),
             )?))
         } else {
-            // No scan sharing - use the old behavior
-            let (projection, requested_columns) = self.with_event_time_column(projection);
+            let side_outputs = self.get_side_outputs();
+            let (projection, requested_columns) =
+                self.with_observed_columns(projection, &side_outputs);
             let inner_exec = self
                 .inner
                 .scan(state, projection.as_ref(), filters, limit)
                 .await?;
-
-            let side_outputs: Vec<Arc<dyn SourceSideOutput>> = self
-                .side_outputs
-                .read()
-                .map(|g| g.iter().cloned().collect())
-                .unwrap_or_default();
 
             // No scan sharing: single linear downstream — the optimizer rule
             // stamps Edge(downstream_id), so don't suppress here.
@@ -1783,6 +1783,121 @@ mod tests {
         .unwrap()
     }
 
+    /// Records the projection the wrapper pushes down.
+    #[derive(Debug)]
+    struct RecordsProjection(Arc<dyn TableProvider>, Mutex<Option<Vec<usize>>>);
+
+    #[async_trait]
+    impl TableProvider for RecordsProjection {
+        fn schema(&self) -> SchemaRef {
+            self.0.schema()
+        }
+        fn table_type(&self) -> TableType {
+            self.0.table_type()
+        }
+        async fn scan(
+            &self,
+            state: &dyn Session,
+            projection: Option<&Vec<usize>>,
+            filters: &[Expr],
+            limit: Option<usize>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            *self.1.lock().unwrap() = projection.cloned();
+            self.0.scan(state, projection, filters, limit).await
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_projection_keeps_dynamic_table_indices_on_the_full_source() {
+        use crate::dynamic_table::{
+            DynamicTableBackend, DynamicTableSideOutput, InMemoryDynamicTableBackend,
+        };
+        use arrow::array::StringArray;
+        use datafusion::common::DFSchema;
+        use datafusion::logical_expr::col;
+
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(StringArray::from(vec!["1"])) as arrow::array::ArrayRef,
+            ),
+            ("owner", Arc::new(StringArray::from(vec!["alice"]))),
+            ("payload", Arc::new(StringArray::from(vec!["data"]))),
+        ])
+        .unwrap();
+        let schema = batch.schema();
+        let table = MemTable::try_new(schema.clone(), vec![vec![batch.clone()]]).unwrap();
+        let table = Arc::new(RecordsProjection(Arc::new(table), Mutex::new(None)));
+        let source = WrappingSourceTableProvider::new(table.clone(), "src".into(), None, None);
+        let ctx = SessionContext::new();
+        let backend = Arc::new(InMemoryDynamicTableBackend::new(
+            "members".into(),
+            None,
+            None,
+            None,
+            10,
+        ));
+        // The dynamic table binds owner to index 1 before the SQL scan is planned.
+        let side = DynamicTableSideOutput::new(
+            backend.clone(),
+            vec![col("owner")],
+            None,
+            &ctx.state(),
+            &DFSchema::try_from(schema).unwrap(),
+        )
+        .unwrap();
+        source.add_side_output(Arc::new(side));
+        for indices in [vec![0, 2], vec![0], vec![0, 1, 2]] {
+            *table.1.lock().unwrap() = Some(indices.clone());
+            let plan = source
+                .scan(&ctx.state(), Some(&indices), &[], None)
+                .await
+                .unwrap();
+            assert_eq!(
+                *table.1.lock().unwrap(),
+                None,
+                "side outputs need no projection"
+            );
+            let expected = batch.project(&indices).unwrap();
+            assert_eq!(plan.schema(), expected.schema());
+            let output = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+                .await
+                .unwrap();
+            assert_eq!(output, [expected]);
+            let members = backend
+                .contains(Arc::new(StringArray::from(vec!["alice", "data"])))
+                .await
+                .unwrap();
+            assert_eq!(
+                members.as_ref(),
+                &BooleanArray::from(vec![true, false]) as &dyn arrow::array::Array
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_projection_keeps_event_time_for_source_watermark() {
+        let table = MemTable::try_new(test_schema(), vec![vec![test_batch()]]).unwrap();
+        let source = WrappingSourceTableProvider::new(
+            Arc::new(table),
+            "src".into(),
+            None,
+            Some(&telemetry_event_time_seconds("block_timestamp")),
+        );
+        let ctx = SessionContext::new();
+        let plan = source
+            .scan(&ctx.state(), Some(&vec![]), &[], None)
+            .await
+            .unwrap();
+        let output = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .unwrap();
+        assert_eq!(output[0].num_columns(), 0);
+        assert_eq!(output[0].num_rows(), 5);
+        let inst = source.event_time_instrumentation.as_ref().unwrap();
+        assert_eq!(*inst.watermark_state.lock().unwrap(), Some(5_000_000));
+    }
+
     #[test]
     fn test_wrap_with_side_outputs_sees_through_scan_projection() {
         use crate::operators::projection::StreamingProjectionExec;
@@ -2313,30 +2428,6 @@ mod tests {
                 delivered(&batches),
                 vec![Some(Tokens::from([("app::blocks".to_string(), 9_000)]))]
             );
-        }
-
-        /// Records the projection the wrapper pushes down.
-        #[derive(Debug)]
-        struct RecordsProjection(Arc<dyn TableProvider>, Mutex<Option<Vec<usize>>>);
-
-        #[async_trait]
-        impl TableProvider for RecordsProjection {
-            fn schema(&self) -> SchemaRef {
-                self.0.schema()
-            }
-            fn table_type(&self) -> TableType {
-                self.0.table_type()
-            }
-            async fn scan(
-                &self,
-                state: &dyn Session,
-                projection: Option<&Vec<usize>>,
-                filters: &[Expr],
-                limit: Option<usize>,
-            ) -> Result<Arc<dyn ExecutionPlan>> {
-                *self.1.lock().unwrap() = projection.cloned();
-                self.0.scan(state, projection, filters, limit).await
-            }
         }
 
         #[tokio::test]

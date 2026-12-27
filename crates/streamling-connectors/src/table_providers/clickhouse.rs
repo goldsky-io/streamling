@@ -231,6 +231,32 @@ impl MarkerSplits {
     }
 }
 
+/// Shape a deduplicated page before chunking and attaching checkpoints.
+/// Projection indices refer to the schema without the internal version column.
+fn shape_for_emit(
+    batches: Vec<RecordBatch>,
+    project_out_version_index: Option<usize>,
+    external_schema: &SchemaRef,
+    projection: Option<&[usize]>,
+) -> Result<Vec<RecordBatch>, DataFusionError> {
+    if project_out_version_index.is_none() && projection.is_none() {
+        return Ok(batches);
+    }
+    batches
+        .into_iter()
+        .map(|batch| {
+            let batch = match project_out_version_index {
+                Some(drop_idx) => project_out_column(batch, drop_idx, external_schema.clone())?,
+                None => batch,
+            };
+            match projection {
+                Some(indices) => batch.project(indices).map_err(Into::into),
+                None => Ok(batch),
+            }
+        })
+        .collect()
+}
+
 /// Drop the column at `drop_idx` and re-tag the batch with `target_schema`.
 /// Strips a dedup-only version column (force-included because the configured
 /// columns omit it) before emission, so the external schema is unchanged.
@@ -1004,7 +1030,7 @@ impl TableProvider for ClickHouseTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        _projection: Option<&Vec<usize>>,
+        projection: Option<&Vec<usize>>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -1013,9 +1039,13 @@ impl TableProvider for ClickHouseTableProvider {
             .as_ref()
             .ok_or_else(|| streamling_err!("ClickHouseTableProvider is not a source"))?;
 
+        // The query still reads sorting keys, version and _gs_op for dedup.
+        // Only the batches emitted to DataFusion use the projected schema.
+        let output_schema = datafusion::physical_plan::project_schema(&self.schema, projection)?;
         let clickhouse_source_exec = Arc::new(ClickHouseSourceExec {
+            projection: projection.cloned(),
             cached_properties: Arc::new(PlanProperties::new(
-                EquivalenceProperties::new(self.schema.clone()),
+                EquivalenceProperties::new(output_schema),
                 Partitioning::UnknownPartitioning(1),
                 EmissionType::Incremental,
                 Boundedness::Bounded,
@@ -1633,6 +1663,8 @@ impl DisplayAs for ClickHouseSinkExec {
 #[derive(Debug)]
 pub struct ClickHouseSourceExec {
     cached_properties: Arc<PlanProperties>,
+    /// Indices into the external schema, after removal of any dedup-only version.
+    projection: Option<Vec<usize>>,
     provider: ClickHouseTableProvider,
     split: ClickHouseSourceSplit,
 }
@@ -1672,6 +1704,8 @@ impl ExecutionPlan for ClickHouseSourceExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         let schema = self.provider.schema.clone();
+        let projection = self.projection.clone();
+        let empty_batch_schema = self.schema();
         let metric_metadata_id = self.provider.metric_metadata_id.clone();
         let metrics_recorder = get_metrics_recorder().clone();
 
@@ -1685,7 +1719,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
         let task_wait = TaskWaitMeter::claim(&context);
 
         let mut builder = RecordBatchReceiverStreamBuilder::new(
-            schema.clone(),
+            empty_batch_schema.clone(),
             source_params.datafusion_buffer_size,
         );
         let tx = builder.tx();
@@ -1726,7 +1760,6 @@ impl ExecutionPlan for ClickHouseSourceExec {
         let dedup_version_column = source_params.dedup_version_column.clone();
         let dedup_key = source_params.sorting_keys.join(",");
         let project_out_version_index = source_params.project_out_version_index;
-        let empty_batch_schema = schema.clone();
 
         // Shared checkpoint buffer for metadata propagation
         let checkpoint_buffer = Arc::new(Mutex::new(Vec::<CheckpointMessage>::new()));
@@ -2167,7 +2200,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
 
                             if deduped_to_empty {
                                 // Every key in this page was tombstoned. Emit one
-                                // empty provider_schema batch so any buffered
+                                // empty projected batch so any buffered
                                 // checkpoint messages still flow.
                                 let empty_batch = attach_checkpoints(RecordBatch::new_empty(
                                     empty_batch_schema.clone(),
@@ -2176,24 +2209,17 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                     receiver_dropped = true;
                                 }
                             } else {
-                                // Strip the dedup-only version column (if it was
-                                // force-included) so the emitted batches match
-                                // the external schema. Projection is total — a
-                                // failure here is unrecoverable for the scan.
-                                if let Some(drop_idx) = project_out_version_index {
-                                    match emit_batches
-                                        .into_iter()
-                                        .map(|b| {
-                                            project_out_column(b, drop_idx, schema.clone())
-                                        })
-                                        .collect::<Result<Vec<_>>>()
-                                    {
-                                        Ok(p) => emit_batches = p,
-                                        Err(e) => {
-                                            let _ = task_wait.send(tx.send(Err(e))).await;
-                                            scan_failed = true;
-                                            break;
-                                        }
+                                match shape_for_emit(
+                                    emit_batches,
+                                    project_out_version_index,
+                                    &schema,
+                                    projection.as_deref(),
+                                ) {
+                                    Ok(shaped) => emit_batches = shaped,
+                                    Err(e) => {
+                                        let _ = task_wait.send(tx.send(Err(e))).await;
+                                        scan_failed = true;
+                                        break;
                                     }
                                 }
                                 match emit_page(
@@ -4386,6 +4412,92 @@ mod tests {
         assert_eq!(chunks, 10);
     }
 
+    /// The emit-point shaping the projection depends on: the force-included
+    /// version column sits INSIDE the scan batch (here at index 2, between
+    /// `id` and `payload`), so the pushed indices — relative to the external
+    /// schema `[block_number, id, payload]` — are only valid after it is
+    /// stripped. Projecting first would read `insert_timestamp` as `payload`.
+    #[test]
+    fn shape_for_emit_strips_version_column_before_applying_projection() {
+        use arrow::array::{Int64Array, StringArray};
+
+        let scan_schema = Arc::new(Schema::new(vec![
+            Field::new("block_number", DataType::Int64, false),
+            Field::new("id", DataType::Utf8, false),
+            Field::new("insert_timestamp", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let external_schema = Arc::new(Schema::new(vec![
+            Field::new("block_number", DataType::Int64, false),
+            Field::new("id", DataType::Utf8, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let page = RecordBatch::try_new(
+            scan_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["a", "b"])),
+                Arc::new(Int64Array::from(vec![1000, 2000])),
+                Arc::new(StringArray::from(vec!["payload_a", "payload_b"])),
+            ],
+        )
+        .unwrap();
+
+        // Non-prefix, reordered projection over the EXTERNAL schema:
+        // [payload, block_number].
+        let shaped = shape_for_emit(vec![page.clone()], Some(2), &external_schema, Some(&[2, 0]))
+            .expect("shaping must succeed");
+        assert_eq!(shaped.len(), 1);
+        let out = &shaped[0];
+        let names: Vec<_> = out
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["payload".to_string(), "block_number".to_string()]
+        );
+        let payload = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("column 0 must be the utf8 payload, not the stripped version column");
+        assert_eq!(payload.value(0), "payload_a");
+        assert_eq!(payload.value(1), "payload_b");
+        let blocks = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("column 1 must be block_number");
+        assert_eq!(blocks.values().to_vec(), vec![1, 2]);
+
+        // No projection: exactly the external schema.
+        let shaped = shape_for_emit(vec![page.clone()], Some(2), &external_schema, None).unwrap();
+        assert_eq!(shaped[0].schema(), external_schema);
+
+        // No version column to strip, projection only.
+        let narrow = shaped[0].clone();
+        let shaped = shape_for_emit(vec![narrow], None, &external_schema, Some(&[1])).unwrap();
+        let names: Vec<_> = shaped[0]
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        assert_eq!(names, vec!["id".to_string()]);
+
+        // Empty projection keeps the rows (checkpoint attach must still work).
+        let shaped = shape_for_emit(vec![page], Some(2), &external_schema, Some(&[])).unwrap();
+        assert_eq!(shaped[0].num_columns(), 0);
+        assert_eq!(shaped[0].num_rows(), 2);
+        let enriched =
+            enrich_batch_with_metadata(shaped[0].clone(), std::collections::HashMap::new())
+                .expect("zero-column batch must survive metadata enrichment");
+        assert_eq!(enriched.num_rows(), 2);
+    }
+
     #[test]
     fn chunk_record_batch_splits_evenly() {
         let chunks = chunk_record_batch(make_int64_batch(10), 5);
@@ -6018,9 +6130,7 @@ mod tests {
         assert_eq!(value, 7);
     }
 
-    #[tokio::test]
-    async fn test_scan_seeds_exec_split_with_initial_start_args() {
-        use datafusion::execution::context::SessionContext;
+    fn test_scan_provider() -> ClickHouseTableProvider {
         use streamling_state::StateOperatorBackendFactory;
         use streamling_state::in_memory::InMemoryStateOperatorBackendFactory;
 
@@ -6035,7 +6145,11 @@ mod tests {
         };
         let query_builder = ClickHouseQueryBuilder::of(
             "test_table".to_string(),
-            vec!["block_number".to_string(), "id".to_string()],
+            vec![
+                "block_number".to_string(),
+                "id".to_string(),
+                "payload".to_string(),
+            ],
             None,
             Some(pagination_config),
         );
@@ -6047,11 +6161,12 @@ mod tests {
             state_backend: state_backend_factory.create::<ClickHouseSourceSplit>("test_ns"),
         });
 
-        let provider = ClickHouseTableProvider {
+        ClickHouseTableProvider {
             reference_name: "test_source".to_string(),
             schema: Arc::new(Schema::new(vec![
                 Field::new("block_number", DataType::Int64, false),
                 Field::new("id", DataType::Utf8, false),
+                Field::new("payload", DataType::Utf8, false),
             ])),
             client: ClickHouseClient::new(ClickHouseConfig {
                 url: "http://localhost:8123".to_string(),
@@ -6065,7 +6180,7 @@ mod tests {
             source_params: Some(SourceParams {
                 query_builder,
                 sorting_keys: vec!["block_number".to_string(), "id".to_string()],
-                initial_split_args: initial_split_args.clone(),
+                initial_split_args,
                 state_store,
                 datafusion_buffer_size: 16,
                 record_batch_size: 1000,
@@ -6079,8 +6194,31 @@ mod tests {
             metric_metadata_id: "test_metric".to_string(),
             scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
             checkpoint_control: None,
-        };
+        }
+    }
 
+    #[tokio::test]
+    async fn test_source_scan_reports_projected_schema() {
+        let provider = test_scan_provider();
+        let state = datafusion::execution::context::SessionContext::new().state();
+        for projection in [Some(vec![2, 0]), Some(vec![]), None] {
+            let plan = provider
+                .scan(&state, projection.as_ref(), &[], None)
+                .await
+                .unwrap();
+            let expected =
+                datafusion::physical_plan::project_schema(&provider.schema, projection.as_ref())
+                    .unwrap();
+            assert_eq!(plan.schema(), expected);
+            assert_eq!(plan.properties().eq_properties.schema(), &expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_scan_seeds_exec_split_with_initial_start_args() {
+        use datafusion::execution::context::SessionContext;
+        let provider = test_scan_provider();
+        let initial_split_args = &provider.source_params.as_ref().unwrap().initial_split_args;
         let session = SessionContext::new();
         let session_state = session.state();
         let plan = provider
@@ -6093,7 +6231,7 @@ mod tests {
             .expect("scan should return ClickHouseSourceExec");
 
         assert_eq!(
-            source_exec.split.args, initial_split_args,
+            &source_exec.split.args, initial_split_args,
             "scan should seed execution split with initial start args"
         );
     }
@@ -6152,8 +6290,9 @@ mod tests {
             checkpoint_control: None,
         }
         .with_checkpoint_control(control);
+        // A zero-column scan still owes the sink every row and checkpoint.
         let plan = provider
-            .scan(&SessionContext::new().state(), None, &[], None)
+            .scan(&SessionContext::new().state(), Some(&vec![]), &[], None)
             .await
             .expect("scan should succeed");
         (plan, state_store)
@@ -6175,18 +6314,23 @@ mod tests {
             .execute(0, Arc::new(TaskContext::default()))
             .expect("execute should succeed");
 
+        assert!(stream.schema().fields().is_empty());
         // The sink holds back its acks until the stream stalls on them.
+        let mut rows = 0;
         let mut markers = Vec::new();
         while let Ok(next) = tokio::time::timeout(Duration::from_millis(500), stream.next()).await {
             let batch = next
                 .expect("the stream ended without waiting on the terminal epoch")
                 .expect("batch");
+            rows += batch.num_rows();
+            assert_eq!(batch.num_columns(), 0);
             markers.extend(
                 extract_checkpoint_messages(batch.schema().metadata())
                     .into_iter()
                     .filter(|message| matches!(message, CheckpointMessage::Marker { .. })),
             );
         }
+        assert_eq!(rows, 1);
         assert!(
             !markers.is_empty(),
             "the terminal marker must reach the sink"
@@ -6205,7 +6349,7 @@ mod tests {
             .await
             .expect("the stream must end once the terminal epoch finalizes")
         {
-            batch.expect("batch");
+            assert_eq!(batch.expect("batch").num_columns(), 0);
         }
         let persisted = state_store
             .load_split()

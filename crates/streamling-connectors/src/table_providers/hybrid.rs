@@ -1142,12 +1142,9 @@ fn project_onto_source(
 
 /// Align a batch to `target` by selecting the target's columns by NAME.
 ///
-/// Inner phase plans do not reliably honor the projection pushed into the
-/// hybrid scan (the bounded ClickHouse provider ignores it entirely and emits
-/// every column, in ClickHouse DESCRIBE order rather than the hybrid/Kafka
-/// schema order), so the hybrid exec — which declares `target` as its output
-/// schema — must reshape each batch itself. Name-based selection is
-/// deliberately insensitive to both column order and extra columns.
+/// The phase may emit extra columns or order them differently. In particular,
+/// ClickHouse places `_gs_op` last even when Kafka carries it mid-schema.
+/// Keep each phase's field types for the subsequent normalization step.
 ///
 /// A nullable target column that `source` (the phase's declared schema) does
 /// not have at all — e.g. a Kafka field the ClickHouse dataset dropped — is
@@ -1487,11 +1484,8 @@ impl ExecutionPlan for HybridSourceExec {
                             let schema_clone = schema_for_main.clone();
                             let source_schema_clone = current_source_schema.clone();
                             let normalized = match reserved_meter.work(run_blocking(move || {
-                                // Inner phases do not reliably honor the pushed-down
-                                // projection (the bounded ClickHouse scan ignores it
-                                // and emits every column, in ClickHouse order), so
-                                // align each batch to the declared (projected)
-                                // schema by name before anything downstream sees it.
+                                // Align names and fill any absent nullable fields
+                                // before converting values to Kafka's types.
                                 let batch = align_batch_to_schema(
                                     &batch,
                                     &schema_clone,
@@ -1757,7 +1751,7 @@ impl PhaseCommits {
 /// helper is a strict additive safety net. Lock is held only long
 /// enough to drain.
 fn merge_pending_markers(
-    batch: RecordBatch,
+    mut batch: RecordBatch,
     pending: &Arc<Mutex<Vec<CheckpointMessage>>>,
 ) -> RecordBatch {
     let drained: Vec<CheckpointMessage> = {
@@ -1772,7 +1766,7 @@ fn merge_pending_markers(
     let mut seen_marker = HashSet::new();
     let mut seen_finalizer = HashSet::new();
     let mut combined = Vec::with_capacity(existing.len() + drained.len());
-    for msg in existing.into_iter().chain(drained.iter().cloned()) {
+    for msg in existing.into_iter().chain(drained) {
         let keep = match &msg {
             CheckpointMessage::Marker { epoch, .. } => seen_marker.insert(epoch.0),
             CheckpointMessage::Finalizer(epoch) => seen_finalizer.insert(epoch.0),
@@ -1783,33 +1777,9 @@ fn merge_pending_markers(
         }
     }
 
-    let mut md = batch.schema().metadata().clone();
-    enrich_batch_metadata_with_checkpoints(&mut md, &combined);
-    let new_schema = Arc::new(Schema::new_with_metadata(
-        batch.schema().fields().clone(),
-        md,
-    ));
-    match RecordBatch::try_new(new_schema, batch.columns().to_vec()) {
-        Ok(merged) => merged,
-        Err(e) => {
-            // Re-queue the drained markers so the next merge or the final
-            // synthetic flush gets another shot at attaching them. Without
-            // this, a transient try_new failure would silently lose every
-            // hybrid-buffered Marker for this batch. Note: a retry on the
-            // very next batch will likely fail for the same reason (same
-            // schema shape); the recovery point is typically the final
-            // synthetic flush in `flush_pending_to_synth_batch`, which uses
-            // `RecordBatch::new_empty` and cannot fail.
-            warn!(
-                "Hybrid source: failed to rebuild batch with merged markers \
-                 ({} marker(s) requeued for next successful attach or final flush): {}",
-                drained.len(),
-                e
-            );
-            pending.lock().unwrap().extend(drained);
-            batch
-        }
-    }
+    // Updating only the metadata preserves row counts even for zero columns.
+    enrich_batch_metadata_with_checkpoints(batch.schema_metadata_mut(), &combined);
+    batch
 }
 
 // The finalize-timeout bound lives in `streamling_core::shutdown`
@@ -2268,6 +2238,41 @@ mod tests {
             Field::new("id", DataType::Int32, false),
             Field::new("name", DataType::Utf8, false),
         ]))
+    }
+
+    /// A projection that prunes every column yields batches with rows but no
+    /// columns. Hybrid-buffered markers must still attach to them (and not be
+    /// requeued until phase end), so the merge must carry the row count
+    /// explicitly.
+    #[test]
+    fn test_merge_pending_markers_attaches_to_zero_column_batch() {
+        use streamling_core::checkpoints::checkpoint_management::{CheckpointEpoch, now_ms};
+
+        let zero_col = RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(2)),
+        )
+        .expect("zero-column batch with a row count");
+        let pending: Arc<Mutex<Vec<CheckpointMessage>>> =
+            Arc::new(Mutex::new(vec![CheckpointMessage::Marker {
+                epoch: CheckpointEpoch(7),
+                created_at_ms: now_ms(),
+            }]));
+
+        let merged = merge_pending_markers(zero_col, &pending);
+
+        assert_eq!(merged.num_rows(), 2, "row count must survive the re-tag");
+        assert_eq!(merged.num_columns(), 0);
+        let attached = extract_checkpoint_messages(merged.schema().metadata());
+        assert!(
+            matches!(attached.as_slice(), [CheckpointMessage::Marker { epoch, .. }] if epoch.0 == 7),
+            "marker must ride the zero-column batch, got {attached:?}"
+        );
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "marker must not be requeued"
+        );
     }
 
     /// The terminal path can buffer the same Finalizer twice: once forwarded
@@ -4012,9 +4017,8 @@ mod tests {
         );
     }
 
-    /// A bounded phase that behaves like the real ClickHouse provider: its
-    /// scan IGNORES the pushed-down projection and emits one full-width batch
-    /// whose column order differs from the hybrid (unbounded/Kafka) schema.
+    /// A bounded phase that ignores pushdown and emits full rows
+    /// in a different order from the hybrid schema.
     #[derive(Debug)]
     struct ReorderedBatchMockProvider {
         schema: SchemaRef,
@@ -4145,17 +4149,11 @@ mod tests {
             .expect("scan should succeed");
 
         let expected = Arc::new(create_test_schema().project(&projection).unwrap());
-        assert_eq!(
-            plan.schema(),
-            expected,
-            "plan must report the projected schema, not the full provider schema"
-        );
+        assert_eq!(plan.schema(), expected);
+        assert_eq!(plan.properties().eq_properties.schema(), &expected);
     }
 
-    /// The bounded ClickHouse provider ignores the pushed-down projection and
-    /// emits full-width batches in ITS OWN column order. The hybrid exec must
-    /// still deliver batches shaped exactly like its declared (projected)
-    /// schema, aligning columns by name.
+    /// The hybrid exec must align by name even when a phase ignores pushdown.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_execute_with_projection_aligns_reordered_phase_batches() {
         let config = HybridSourceConfig {
@@ -4207,6 +4205,88 @@ mod tests {
             assert_eq!(names.value(1), "b");
         }
         assert!(saw_data, "the bounded phase's batch must be forwarded");
+    }
+
+    /// Exercise DataFusion's ProjectionMapping and both phase paths. The
+    /// bounded mock returns full reordered rows. MemTable honors pushdown.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_datafusion_sql_projection_plans_and_executes_through_hybrid() {
+        use datafusion::arrow::array::{Int32Array, StringArray};
+        use datafusion::datasource::MemTable;
+
+        let schema = create_test_schema();
+        let kafka_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![3])),
+                Arc::new(StringArray::from(vec!["c"])),
+            ],
+        )
+        .unwrap();
+        let kafka = MemTable::try_new(schema.clone(), vec![vec![kafka_batch]]).unwrap();
+        let config = HybridSourceConfig {
+            bounded_sources: vec![Arc::new(ReorderedBatchMockProvider::new())],
+            unbounded_source: Arc::new(kafka),
+            offset_provider: None,
+            job_mode: false,
+        };
+        let provider = HybridTableProvider::new(
+            "src".to_string(),
+            config,
+            schema,
+            create_state_backend("sql_projection").await,
+            SESSION_MANAGER.clone(),
+        )
+        .unwrap();
+        // Use Streamling's physical optimizer. The stock DataFusion optimizer
+        // repartitions the bounded mock independently of the next phase.
+        let ctx = SESSION_MANAGER.session_context();
+        ctx.register_table("test_df_sql_projection", Arc::new(provider))
+            .unwrap();
+        let batches = ctx
+            .sql("SELECT upper(name) AS n FROM test_df_sql_projection")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let mut names = Vec::new();
+        for batch in &batches {
+            let column = batch
+                .column_by_name("n")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            names.extend(column.iter().flatten());
+        }
+        assert_eq!(names, ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn align_preserves_metadata_and_row_count_and_rejects_missing_declared_fields() {
+        use datafusion::arrow::array::{Int32Array, StringArray};
+
+        let source = ReorderedBatchMockProvider::new().schema();
+        let mut batch = RecordBatch::try_new(
+            source.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["a"])),
+                Arc::new(Int32Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        batch
+            .schema_metadata_mut()
+            .insert("marker".into(), "7".into());
+        let aligned = align_batch_to_schema(&batch, &create_test_schema(), &source).unwrap();
+        assert_eq!(aligned.schema().fields(), create_test_schema().fields());
+        assert_eq!(aligned.schema().metadata()["marker"], "7");
+        let empty = align_batch_to_schema(&batch, &Arc::new(Schema::empty()), &source).unwrap();
+        assert_eq!((empty.num_columns(), empty.num_rows()), (0, 1));
+        let missing = batch.project(&[0]).unwrap();
+        let err = align_batch_to_schema(&missing, &create_test_schema(), &source).unwrap_err();
+        assert!(err.to_string().contains("column 'id'"));
     }
 
     /// A bounded phase shaped like the ClickHouse scan under shutdown: it
