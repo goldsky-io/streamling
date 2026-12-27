@@ -116,8 +116,9 @@ impl Budget {
         Ok(())
     }
 
-    /// Doesn't wait for a table in use: that one evicts its own rows before it
-    /// is unlocked, in [`Self::evict_missed`].
+    /// Doesn't wait for a table in use: that one evicts its own rows before its
+    /// exclusive lock is released, in [`Self::evict_missed`]. If it is only
+    /// read, its next exclusive user does.
     fn evict(&self) -> Result<()> {
         let tables = self.tables.lock();
         let mut stores = Vec::new();
