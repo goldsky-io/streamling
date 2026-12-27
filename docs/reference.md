@@ -1355,7 +1355,7 @@ Side outputs allow emitting data to a "side" processor without modifying the mai
 (not visible in the LogicalPlan). The implementation can slightly differ between operators, but the general idea is that side outputs are executed
 right before the data is emitted (by receiving a `RecordBatch`).
 
-Side outputs populate dynamic tables (when a SQL query is defined) and tables. On a source with a `filter`, side outputs see every row the source reads, except a table's, which sees only the rows the filter keeps.
+Side outputs populate dynamic tables (when a SQL query is defined) and tables. On a source with a `filter`, side outputs see every row the source reads, except a table's, which sees only the rows the filter keeps. A source with a table or a dynamic table reads all of its columns, not only the ones its readers select.
 
 ## Checkpointing
 
