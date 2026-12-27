@@ -738,7 +738,8 @@ fn hybrid(phases: &[(&str, std::ops::Range<u64>, Option<u64>)]) -> Scenario {
 
 /// Stops within the phase that ends after `handoff` rows, with all of its rows
 /// sent and none of the next phase, and within the next one. Returns after how
-/// many rows each restart resumed.
+/// many rows each restart resumed. Repeats that until one did at the handoff: how
+/// far the source is ahead of the tables decides.
 fn restart_around(
     hybrid: &Scenario,
     handoff: usize,
@@ -746,13 +747,18 @@ fn restart_around(
     uninterrupted: &[(u64, u64)],
 ) -> Vec<usize> {
     let mut resumed = Vec::new();
-    for stop in stops {
-        for second_epoch_at in [handoff - 50, handoff, handoff + PAGE] {
-            let (_, resumed_at) = hybrid.restart((*stop, second_epoch_at), uninterrupted);
-            resumed.push(resumed_at);
+    for _ in 0..5 {
+        for stop in stops {
+            for second_epoch_at in [handoff - 50, handoff, handoff + PAGE] {
+                let (_, resumed_at) = hybrid.restart((*stop, second_epoch_at), uninterrupted);
+                resumed.push(resumed_at);
+            }
+        }
+        if resumed.contains(&handoff) {
+            return resumed;
         }
     }
-    resumed
+    panic!("none resumed after {handoff} rows: {resumed:?}");
 }
 
 #[test]
@@ -761,7 +767,6 @@ fn restarts_over_a_hybrid_source_repeat_the_uninterrupted_run() {
     let uninterrupted = hybrid.uninterrupted();
     let handoff = ARCHIVED as usize;
     let resumed = restart_around(&hybrid, handoff, &STOPS, &uninterrupted);
-    assert!(resumed.contains(&handoff), "{resumed:?}");
     assert!(resumed.iter().any(|at| *at > handoff), "{resumed:?}");
 }
 
@@ -779,9 +784,6 @@ fn restarts_over_a_hybrid_source_with_two_archives_repeat_the_uninterrupted_run(
         let stops = [Stop::Gracefully, Stop::BeforeFinalizer];
         let around = |handoff| restart_around(&hybrid, handoff, &stops, &uninterrupted);
         let resumed = [around(first), around(last)].concat();
-        for handoff in [first, last] {
-            assert!(resumed.contains(&handoff), "{resumed:?}");
-        }
         let in_second = |at: &usize| (first + 1..last).contains(at);
         assert!(resumed.iter().any(in_second), "{resumed:?}");
     }

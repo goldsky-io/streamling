@@ -19,7 +19,7 @@ use streamling_config::AppConfig;
 use streamling_core::checkpoints::channels::{next_message, subscribe_with_id, unsubscribe};
 use streamling_core::checkpoints::checkpoint_management::{
     CHECKPOINT_COORDINATOR_CHANNEL, CheckpointControl, CheckpointMessage,
-    enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages, last_marker_epoch,
+    enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages,
 };
 use streamling_core::checkpoints::positions::{SourcePositions, checkpoint_batch};
 use streamling_core::checkpoints::sources::LivePartition;
@@ -1599,7 +1599,7 @@ impl ExecutionPlan for HybridSourceExec {
                                 }
                             };
                             let mut merged = if provider.tables.is_some() {
-                                hold_markers_for_the_phase(&normalized, &pending_for_main);
+                                hold_for_the_phase(&normalized, &pending_for_main);
                                 normalized
                             } else {
                                 merge_pending_markers(normalized, &pending_for_main)
@@ -1855,18 +1855,27 @@ impl PhasePositions {
     }
 }
 
-/// Leaves the markers of `pending` to the running phase, which sends each one
-/// at the cut its position covers. Forgets those it sent on `batch`; the rest,
-/// which it never got, are sent once it ends.
-fn hold_markers_for_the_phase(batch: &RecordBatch, pending: &Arc<Mutex<Vec<CheckpointMessage>>>) {
+/// Leaves the messages of `pending` to the running phase, which sends each marker
+/// at the cut its position covers. Forgets those that `batch` or a batch before
+/// it had; the rest, which the phase never got, are sent once it ends.
+fn hold_for_the_phase(batch: &RecordBatch, pending: &Mutex<Vec<CheckpointMessage>>) {
     let sent = extract_checkpoint_messages(batch.schema_ref().metadata());
-    let sent = last_marker_epoch(&sent);
+    let is_sent = |message: &CheckpointMessage| {
+        sent.iter().any(|sent| match (sent, message) {
+            (
+                CheckpointMessage::Marker { epoch: sent, .. },
+                CheckpointMessage::Marker { epoch, .. },
+            )
+            | (CheckpointMessage::Finalizer(sent), CheckpointMessage::Finalizer(epoch)) => {
+                epoch <= sent
+            }
+            _ => false,
+        })
+    };
     pending
         .lock()
         .expect("pending markers mutex poisoned")
-        .retain(|message| {
-            matches!(message, CheckpointMessage::Marker { epoch, .. } if Some(epoch) > sent.as_ref())
-        });
+        .retain(|message| !is_sent(message));
 }
 
 /// Merge any markers buffered by the hybrid-level subscription into the
@@ -2298,6 +2307,30 @@ mod tests {
             Field::new("id", DataType::Int32, false),
             Field::new("name", DataType::Utf8, false),
         ]))
+    }
+
+    /// A phase that ended can still have batches on their way when the finalizer
+    /// comes. It won't send it, so the source must.
+    #[test]
+    fn what_the_phase_never_sent_is_kept_for_its_end() {
+        let marker = |epoch| CheckpointMessage::Marker {
+            epoch: CheckpointEpoch(epoch),
+            created_at_ms: 0,
+        };
+        let finalizer = |epoch| CheckpointMessage::Finalizer(CheckpointEpoch(epoch));
+        let pending = Mutex::new(vec![marker(1), finalizer(1), marker(2)]);
+        let kept = |mut on_batch: Vec<CheckpointMessage>| {
+            let schema = create_test_schema();
+            let batch = checkpoint_batch(&mut on_batch, &schema)
+                .unwrap_or_else(|| RecordBatch::new_empty(schema));
+            hold_for_the_phase(&batch, &pending);
+            format!("{:?}", pending.lock().unwrap())
+        };
+        let left = |messages: &[CheckpointMessage]| format!("{messages:?}");
+
+        assert_eq!(kept(vec![marker(1)]), left(&[finalizer(1), marker(2)]));
+        assert_eq!(kept(vec![]), left(&[finalizer(1), marker(2)]));
+        assert_eq!(kept(vec![finalizer(1), marker(2)]), left(&[]));
     }
 
     /// An aligner downstream counts one marker per input.
