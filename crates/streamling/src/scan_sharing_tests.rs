@@ -435,6 +435,41 @@ fn a_chain_of_transforms_that_read_the_last_one_twice_ends() {
     check(test, &[pipeline]);
 }
 
+/// The rows of a batch are applied to a table once, so an exchange inside its
+/// plan would send some of them on without.
+#[test]
+fn a_parallel_transform_reads_a_table() {
+    let even = |node: &str, parallelism: usize| {
+        let sql = sql(format!("SELECT * FROM {node} WHERE num % 2 = 0"));
+        format!("{sql}, parallelism: {parallelism}")
+    };
+    let evens = |rows: Vec<Row>| rows.into_iter().filter(|row| row.1 % 2 == 0).collect();
+    let evens: Vec<Row> = evens(src(""));
+    let t = || {
+        (
+            "t",
+            table("memory", "SELECT id, num FROM src WHERE num >= 0"),
+        )
+    };
+    let between = ("between", sql("SELECT id, num FROM t WHERE id >= 0"));
+    let second = ("second", table("memory", "SELECT id, num FROM t"));
+    let union = "SELECT id, num FROM t UNION ALL SELECT id, num FROM two";
+    let union = ("u", format!("{}, parallelism: 2", sql(union)));
+    let pipelines = [
+        Pipeline::new([t(), ("u", even("t", 2))]).sink("u", evens.clone()),
+        Pipeline::new([t(), between, ("u", even("between", 2))]).sink("u", evens.clone()),
+        Pipeline::new([t(), ("u", even("t", 2)), ("v", even("t", 3))])
+            .sink("u", evens.clone())
+            .sink("v", evens.clone()),
+        Pipeline::new([t(), second, ("u", even("second", 2))])
+            .sink("u", evens)
+            .table("second", src("")),
+        Pipeline::new([t(), union]).sink("u", [src(""), two("")].concat()),
+    ];
+    let pipelines = pipelines.map(|pipeline| pipeline.table("t", src("")));
+    check("a_parallel_transform_reads_a_table", &pipelines);
+}
+
 struct Random(u64);
 
 impl Random {
@@ -529,7 +564,13 @@ fn random_pipeline(seed: u64) -> Pipeline {
         nodes.push((name, rows));
         read.push(false);
     }
-    for (node, (name, rows)) in nodes.into_iter().enumerate().skip(SOURCES.len()) {
+    let first_transform = SOURCES.len();
+    for (node, (name, rows)) in nodes.into_iter().enumerate().skip(first_transform) {
+        let fields = &mut pipeline.transforms[node - first_transform].1;
+        // A transform can't read a parallel one.
+        if !read[node] && fields.starts_with("type: sql") {
+            *fields += &format!(", parallelism: {}", 1 + random.below(3));
+        }
         if !read[node] || random.below(2) == 0 {
             pipeline = pipeline.sink(&name, rows);
         }

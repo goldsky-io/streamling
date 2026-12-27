@@ -1111,68 +1111,74 @@ fn wrap_multi_sink_with_repartition(
 /// node it reads, so each branch of a `UNION` is widened too.
 ///
 /// `upstream_keys` maps each pipeline node the SQL may read to that node's key.
+/// The transforms `widened`, sorted by what they read, run at the same width: the
+/// exchange goes to their inputs instead.
+///
 /// `key_columns` is the transform's own key, which names its OUTPUT columns. A
 /// column the SQL computes is not in the scan, so the placement is chosen per
 /// scan by [`transform_input_placement`].
 fn wrap_transform_input_with_repartition(
     sql_plan: LogicalPlan,
     upstream_keys: &HashMap<String, Option<Vec<String>>>,
+    widened: &[&WrappingNode],
     key_columns: &[String],
     parallelism: usize,
     name: &str,
 ) -> Result<LogicalPlan> {
-    let transformed = sql_plan.transform_up(|plan| {
-        let node = wrapping_node(&plan);
-        let read = match (&plan, node) {
-            (LogicalPlan::TableScan(scan), _) => scan.table_name.table().to_string(),
-            (_, Some(node)) => get_reference_name_from_metric_key(&node.reference_name),
-            _ => return Ok(Transformed::no(plan)),
-        };
-        let Some(upstream_key) = upstream_keys.get(&read) else {
-            return Ok(Transformed::no(plan));
-        };
-        if let Some(node) = node {
-            let input = wrap_transform_input_with_repartition(
-                node.input.clone(),
-                upstream_keys,
-                key_columns,
-                parallelism,
-                name,
-            )?;
-            return Ok(Transformed::yes(LogicalPlan::Extension(Extension {
-                node: Arc::new(node.with_input(input)),
-            })));
-        }
-        let input_field_names: Vec<String> = plan
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.name().clone())
-            .collect();
-        let chosen =
-            transform_input_placement(key_columns, upstream_key.as_deref(), &input_field_names);
-        if !chosen.generated_columns.is_empty() {
-            warn!(
-                "{name}: primary key column(s) {:?} are produced by the SQL and are not in \
-                 its input schema; placing its input by {:?}",
-                chosen.generated_columns, chosen.placement
+    let mut widened_plans: HashMap<&str, LogicalPlan> = HashMap::new();
+    let wrap_inputs = |plan: LogicalPlan, widened_plans: &HashMap<&str, LogicalPlan>| {
+        let transformed = plan.transform_up(|plan| {
+            let read = match (&plan, wrapping_node(&plan)) {
+                (LogicalPlan::TableScan(scan), _) => scan.table_name.table().to_string(),
+                (_, Some(node)) => {
+                    if let Some(plan) = widened_plans.get(node.reference_name.as_str()) {
+                        return Ok(Transformed::yes(plan.clone()));
+                    }
+                    get_reference_name_from_metric_key(&node.reference_name)
+                }
+                _ => return Ok(Transformed::no(plan)),
+            };
+            let Some(upstream_key) = upstream_keys.get(&read) else {
+                return Ok(Transformed::no(plan));
+            };
+            let input_field_names: Vec<String> = plan
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect();
+            let chosen =
+                transform_input_placement(key_columns, upstream_key.as_deref(), &input_field_names);
+            if !chosen.generated_columns.is_empty() {
+                warn!(
+                    "{name}: primary key column(s) {:?} are produced by the SQL and are not in \
+                     its input schema; placing its input by {:?}",
+                    chosen.generated_columns, chosen.placement
+                );
+            }
+            Ok(Transformed::yes(wrap_with_repartition(
+                plan,
+                &chosen.placement,
+                Some(parallelism),
+                name.to_string(),
+            )))
+        })?;
+        if !transformed.transformed {
+            streamling_user_bail!(
+                "{name}: cannot apply parallelism {parallelism}, the transform's SQL \
+                 has no scan of an upstream node"
             );
         }
-        Ok(Transformed::yes(wrap_with_repartition(
-            plan,
-            &chosen.placement,
-            Some(parallelism),
-            name.to_string(),
-        )))
-    })?;
-
-    if !transformed.transformed {
-        streamling_user_bail!(
-            "{name}: cannot apply parallelism {parallelism}, the transform's SQL \
-             has no scan of an upstream node"
-        );
+        Ok(transformed.data)
+    };
+    for node in widened {
+        let input = wrap_inputs(node.input.clone(), &widened_plans)?;
+        let plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(node.with_input(input)),
+        });
+        widened_plans.insert(&node.reference_name, plan);
     }
-    Ok(transformed.data)
+    wrap_inputs(sql_plan, &widened_plans)
 }
 
 fn pk_columns(pk_metadata: &Option<PrimaryKeyMetadata>) -> Vec<String> {
@@ -1356,9 +1362,9 @@ impl Streamling {
             pipeline_topology.redacted_for_logging()
         );
 
+        let readers = Self::readers_by_node(&pipeline_topology);
         for (name, transform) in &pipeline_topology.transforms {
-            if matches!(transform, topology::Transform::table_agg(_))
-                && Self::reads_rows_of(&pipeline_topology, name)
+            if matches!(transform, topology::Transform::table_agg(_)) && readers.contains_key(name)
             {
                 streamling_user_bail!(
                     "'{}' is a table_agg; read it with {}",
@@ -2027,7 +2033,7 @@ impl Streamling {
 
         debug!("Transform order: {:?}", transform_order);
 
-        for reference_name in transform_order {
+        for reference_name in transform_order.clone() {
             let transform = pipeline_topology
                 .transforms
                 .get(&reference_name)
@@ -2348,9 +2354,20 @@ impl Streamling {
                                         (node.clone(), pk_registry.get(node).map(|m| m.columns))
                                     })
                                     .collect();
+                            let widened = Self::read_only_by(
+                                &reference_name,
+                                &readers,
+                                &transform_order,
+                                &pipeline_topology,
+                            );
+                            let widened: Vec<&WrappingNode> = widened
+                                .into_iter()
+                                .filter_map(|node| wrapping_node(pipeline_plans.get(node)?))
+                                .collect();
                             wrap_transform_input_with_repartition(
                                 sql_plan,
                                 &upstream_keys,
+                                &widened,
                                 &pk_columns,
                                 parallelism,
                                 &reference_name,
@@ -4422,21 +4439,35 @@ impl Streamling {
         }
     }
 
-    /// Whether a transform or sink reads the node `name`, other than by a lookup.
-    fn reads_rows_of(pipeline_topology: &PipelineTopology, name: &str) -> bool {
-        let mut transforms = pipeline_topology.transforms.values();
-        let mut sinks = pipeline_topology.sinks.values();
-        transforms.any(|transform| match transform {
-            topology::Transform::sql(topology::SqlTransform { sql, .. })
-            | topology::Transform::table(topology::TableTransform { sql, .. }) => {
-                referenced_tables(sql)
-                    .is_ok_and(|tables| tables.iter().any(|table| table.eq_ignore_ascii_case(name)))
+    /// The transforms that read each node, other than by a lookup, and `None` for
+    /// each sink that does.
+    fn readers_by_node(
+        pipeline_topology: &PipelineTopology,
+    ) -> HashMap<String, Vec<Option<String>>> {
+        let nodes = pipeline_topology.transforms.keys();
+        let nodes = nodes.chain(pipeline_topology.sources.keys());
+        let mut readers: HashMap<String, Vec<Option<String>>> = HashMap::new();
+        for (name, transform) in &pipeline_topology.transforms {
+            let tables = match transform {
+                topology::Transform::sql(topology::SqlTransform { sql, .. })
+                | topology::Transform::table(topology::TableTransform { sql, .. }) => {
+                    referenced_tables(sql).unwrap_or_default()
+                }
+                topology::Transform::handler(handler) => vec![handler.from.clone()],
+                topology::Transform::script(script) => vec![script.from.clone()],
+                topology::Transform::plugin(plugin) => vec![plugin.from.clone()],
+                topology::Transform::dynamic_table(_) | topology::Transform::table_agg(_) => {
+                    vec![]
+                }
+            };
+            for node in nodes.clone() {
+                if tables.iter().any(|table| table.eq_ignore_ascii_case(node)) {
+                    let readers = readers.entry(node.clone()).or_default();
+                    readers.push(Some(name.clone()));
+                }
             }
-            topology::Transform::handler(handler) => handler.from == name,
-            topology::Transform::script(script) => script.from == name,
-            topology::Transform::plugin(plugin) => plugin.from == name,
-            topology::Transform::dynamic_table(_) | topology::Transform::table_agg(_) => false,
-        }) || sinks.any(|sink| {
+        }
+        for sink in pipeline_topology.sinks.values() {
             let from = match sink {
                 topology::Sink::webhook(webhook) => &webhook.from,
                 topology::Sink::print(print) => &print.from,
@@ -4448,8 +4479,35 @@ impl Streamling {
                 topology::Sink::clickhouse(clickhouse) => &clickhouse.from,
                 topology::Sink::plugin(plugin) => &plugin.from,
             };
-            from == name
-        })
+            readers.entry(from.clone()).or_default().push(None);
+        }
+        readers
+    }
+
+    /// The transforms that nothing but `reader` reads, or another of them, in the
+    /// order of `transform_order`. Not a table, which has a driver as well.
+    fn read_only_by<'a>(
+        reader: &str,
+        readers: &HashMap<String, Vec<Option<String>>>,
+        transform_order: &'a [String],
+        pipeline_topology: &PipelineTopology,
+    ) -> Vec<&'a str> {
+        let mut only: Vec<&str> = vec![];
+        for node in transform_order.iter().rev() {
+            let is_table = matches!(
+                pipeline_topology.transforms.get(node),
+                Some(topology::Transform::table(_))
+            );
+            let is_only = |name: &Option<String>| {
+                let name = name.as_deref();
+                name.is_some_and(|name| name == reader || only.contains(&name))
+            };
+            if !is_table && readers.get(node).is_some_and(|all| all.iter().all(is_only)) {
+                only.push(node);
+            }
+        }
+        only.reverse();
+        only
     }
 
     fn build_node_contexts(pipeline_topology: &PipelineTopology) -> HashMap<String, NodeContext> {
@@ -4939,6 +4997,7 @@ mod tests {
         let sql_plan = wrap_transform_input_with_repartition(
             sql_plan,
             &HashMap::from([("blocks".to_string(), None)]),
+            &[],
             &names(&["id"]),
             4,
             "filter_blocks",
@@ -4971,6 +5030,93 @@ mod tests {
                 "expected {expected:?} in plan:\n{rendered}"
             );
         }
+    }
+
+    /// A transform that only the parallel one reads runs at its width, so the
+    /// exchange is below both. One with other readers is not to change.
+    #[tokio::test]
+    async fn transform_parallelism_widens_what_only_it_reads() {
+        use arrow_schema::{DataType, Field, Schema};
+        use datafusion::physical_plan::displayable;
+        use streamling_core::dynamic_table::DynamicTableRegistry;
+        use streamling_core::session::SessionManager;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("vid", DataType::Int64, false),
+            Field::new("_gs_op", DataType::Utf8, false),
+        ]));
+        let source = datafusion::datasource::MemTable::try_new(schema, vec![vec![]]).unwrap();
+        let session_manager = SessionManager::new(100, 10, DynamicTableRegistry::new(), 4).unwrap();
+        session_manager
+            .register_table("blocks", Arc::new(source))
+            .unwrap();
+        let read = async |sql: &str| {
+            let plan = session_manager.create_supported_logical_plan(sql.to_string());
+            plan.await.unwrap().0
+        };
+        let blocks_of_vid = WrappingNode::new(
+            read("select * from blocks where vid = 100").await,
+            metric_key("app", "blocks_of_vid"),
+            None,
+        );
+        let view = LogicalPlan::Extension(Extension {
+            node: Arc::new(blocks_of_vid.clone()),
+        });
+        session_manager
+            .register_table("blocks_of_vid", Arc::new(ViewTable::new(view, None)))
+            .unwrap();
+
+        const EXCHANGE: &str = "StreamingRepartitionExec: partitions=4, keys=[id@0]";
+        const FILTER: &str = "FilterExec: vid@1 = 100, partitions=";
+        let upstream_keys = HashMap::from([
+            ("blocks".to_string(), Some(names(&["id"]))),
+            ("blocks_of_vid".to_string(), Some(names(&["id"]))),
+        ]);
+        for (widened, lines) in [
+            (vec![&blocks_of_vid], [FILTER, EXCHANGE]),
+            (vec![], [EXCHANGE, FILTER]),
+        ] {
+            let plan = wrap_transform_input_with_repartition(
+                read("select id from blocks_of_vid").await,
+                &upstream_keys,
+                &widened,
+                &names(&["id"]),
+                4,
+                "wide",
+            )
+            .unwrap();
+            let queries = [("wide".to_string(), plan)];
+            let plans = session_manager.plan_pipeline(&queries).await.unwrap();
+            let plan = &plans[0].0;
+            let plan = displayable(plan.as_ref()).indent(true).to_string();
+            let [upper, lower] = lines.map(|line| plan.find(line));
+            assert!(upper.is_some() && upper < lower, "{widened:?}:\n{plan}");
+            assert_eq!(plan.matches(EXCHANGE).count(), 1, "{plan}");
+        }
+    }
+
+    #[test]
+    fn a_transform_is_read_only_by_what_all_its_readers_feed() {
+        let only = |sinks: &str| {
+            let sql = |from: &str| format!("{{ type: sql, primary_key: id, sql: {from} }}");
+            let topology = topology::PipelineTopology::load_from_string(&format!(
+                "sources:\n  src: {{ type: kafka, topic: t, primary_key: id }}\ntransforms:\n  stored: {{ type: table, backend_type: in_memory, primary_key: id, sql: SELECT id FROM src }}\n  a: {}\n  b: {}\n  c: {}\n  wide: {}\nsinks:\n  out: {{ type: print, from: wide }}\n{sinks}",
+                sql("SELECT id FROM stored"),
+                sql("SELECT id FROM a"),
+                sql("SELECT id FROM A"),
+                sql("SELECT id FROM b UNION ALL SELECT id FROM c"),
+            ))
+            .unwrap();
+            let order = topology_sort::sort_transforms(&topology.transforms, &HashMap::new());
+            let readers = Streamling::readers_by_node(&topology);
+            let only = Streamling::read_only_by("wide", &readers, &order, &topology);
+            let mut only: Vec<String> = only.into_iter().map(str::to_string).collect();
+            only.sort();
+            only
+        };
+        assert_eq!(only(""), ["a", "b", "c"]);
+        assert_eq!(only("  b_out: { type: print, from: b }\n"), ["c"]);
     }
 
     /// Regression: a SQL transform's `primary_key` names its OUTPUT columns,
@@ -5017,6 +5163,7 @@ mod tests {
         let sql_plan = wrap_transform_input_with_repartition(
             sql_plan,
             &upstream_keys,
+            &[],
             &names(&["chain", "id"]),
             4,
             "clean",
@@ -6709,18 +6856,6 @@ mod table_tests {
         ))
         .await;
         assert!(err.contains("JOIN queries not supported"), "{err}");
-    }
-
-    /// The exchange `parallelism` adds is placed at the scan of the reader's
-    /// root source, above the source's side outputs, so the table is applied
-    /// before the exchange.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn plans_parallelism_on_a_sql_transform_reading_a_table() {
-        dry_run(&format!(
-            "transforms:\n{TOKENS}  wide:\n    type: sql\n    primary_key: id\n    parallelism: 2\n    sql: SELECT id FROM tokens\nsinks:\n  out:\n    type: print\n    from: wide\n"
-        ))
-        .await
-        .expect("a table reader with parallelism must plan");
     }
 
     fn table(name: &str, backend: &str, fields: &str) -> String {
