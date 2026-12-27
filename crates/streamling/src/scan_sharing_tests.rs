@@ -484,8 +484,10 @@ impl Random {
     }
 }
 
-/// Predicates and which rows they keep.
-const PREDICATES: [(&str, fn(&Row) -> bool); 5] = [
+/// A predicate and which rows it keeps.
+type Predicate = (&'static str, fn(&Row) -> bool);
+
+const PREDICATES: [Predicate; 5] = [
     ("num >= 0", |_| true),
     ("num % 2 = 0", |row| row.1 % 2 == 0),
     ("false", |_| false),
