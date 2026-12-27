@@ -467,17 +467,6 @@ impl Namespace {
             .collect()
     }
 
-    fn lookup(
-        &self,
-        table: &str,
-        keys: &RecordBatch,
-        projection: &[usize],
-        mark: Option<Mark>,
-    ) -> Result<LookupRows> {
-        let encoded = self.encode_keys(table, keys.columns())?;
-        self.lookup_encoded(&encoded, projection, mark)
-    }
-
     fn lookup_encoded(
         &self,
         encoded: &Rows,
@@ -722,6 +711,40 @@ impl InMemoryBackend {
     fn unknown_namespace(&self, namespace: &str) -> StreamlingError {
         streamling_err!("table '{}': no namespace '{}'", self.table, namespace)
     }
+
+    /// A lookup that reads the rows it lacks from cold storage, and has the
+    /// table to itself meanwhile.
+    async fn lookup_through(
+        &self,
+        cold: &Cold,
+        namespace: &str,
+        keys: &RecordBatch,
+        projection: &[usize],
+        mark: Option<Mark>,
+    ) -> Result<LookupRows> {
+        let mut store = match self.store.try_write() {
+            Ok(store) => store,
+            Err(_) => self.store.write().await,
+        };
+        store.check_mark(&self.table, mark)?;
+        let Store {
+            namespaces,
+            uncommitted,
+            ..
+        } = &mut *store;
+        let ns = namespaces
+            .get_mut(namespace)
+            .ok_or_else(|| self.unknown_namespace(namespace))?;
+        let encoded = ns.encode_keys(&self.table, keys.columns())?;
+        ns.load(&self.table, &encoded, uncommitted.as_ref(), None)
+            .await?;
+        let result = ns.lookup_encoded(&encoded, projection, mark);
+        ns.account(uncommitted.as_ref());
+        cold.budget.evict_missed(cold, &mut store)?;
+        drop(store);
+        cold.budget.reclaim(false)?;
+        result
+    }
 }
 
 impl fmt::Debug for InMemoryBackend {
@@ -800,29 +823,12 @@ impl TableBackend for InMemoryBackend {
         projection: &[usize],
         mark: Option<Mark>,
     ) -> Result<LookupRows> {
-        if let Some(cold) = &self.cold {
-            let mut store = match self.store.try_write() {
-                Ok(store) => store,
-                Err(_) => self.store.write().await,
-            };
-            store.check_mark(&self.table, mark)?;
-            let Store {
-                namespaces,
-                uncommitted,
-                ..
-            } = &mut *store;
-            let ns = namespaces
-                .get_mut(namespace)
-                .ok_or_else(|| self.unknown_namespace(namespace))?;
-            let encoded = ns.encode_keys(&self.table, keys.columns())?;
-            ns.load(&self.table, &encoded, uncommitted.as_ref(), None)
-                .await?;
-            let result = ns.lookup_encoded(&encoded, projection, mark);
-            ns.account(uncommitted.as_ref());
-            cold.budget.evict_missed(cold, &mut store)?;
-            drop(store);
-            cold.budget.reclaim(false)?;
-            return result;
+        if let Some(cold) = &self.cold
+            && !cold.budget.is_roomy()
+        {
+            return self
+                .lookup_through(cold, namespace, keys, projection, mark)
+                .await;
         }
         // The synchronous lookup bridge needs an uncontended read to finish
         // on its first poll, even after Tokio's cooperative budget runs out.
@@ -831,11 +837,23 @@ impl TableBackend for InMemoryBackend {
             Err(_) => self.store.read().await,
         };
         store.check_mark(&self.table, mark)?;
-        store
+        let ns = store
             .namespaces
             .get(namespace)
-            .ok_or_else(|| self.unknown_namespace(namespace))?
-            .lookup(&self.table, keys, projection, mark)
+            .ok_or_else(|| self.unknown_namespace(namespace))?;
+        let encoded = ns.encode_keys(&self.table, keys.columns())?;
+        if let Some(cold) = &self.cold
+            && ns
+                .unloaded(&encoded, store.uncommitted.as_ref())
+                .next()
+                .is_some()
+        {
+            drop(store);
+            return self
+                .lookup_through(cold, namespace, keys, projection, mark)
+                .await;
+        }
+        ns.lookup_encoded(&encoded, projection, mark)
     }
 
     /// Nothing survives a crash.
@@ -1363,6 +1381,7 @@ mod tests {
     use arrow::array::{AsArray, Int64Array, ListArray, StringArray, StringViewArray, StructArray};
     use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
+    use futures::FutureExt;
 
     const TABLE: &str = "tokens";
     const NAMESPACE: &str = "rows";
@@ -1532,8 +1551,15 @@ mod tests {
 
     fn evict(backend: &InMemoryBackend) {
         let mut store = backend.store.try_write().unwrap();
-        let namespace = store.namespaces.get_mut(NAMESPACE).unwrap();
-        namespace.trim_cache(usize::MAX, None).unwrap();
+        let Store {
+            namespaces,
+            uncommitted,
+            ..
+        } = &mut *store;
+        let namespace = namespaces.get_mut(NAMESPACE).unwrap();
+        namespace
+            .trim_cache(usize::MAX, uncommitted.as_ref())
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1612,6 +1638,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lookups_of_rows_in_memory_run_side_by_side() {
+        let (database, budget) = (Arc::default(), budget(1024 * 1024));
+        let table = memory_table("t", &database, &budget).await;
+        table.create_namespace(&spec(false)).await.unwrap();
+        let store = &table.store;
+        write(store, &[(1, "a"), (2, "b")], &[]).await;
+        assert!(database.commit(1, &[&table], &[], &budget).await.unwrap());
+        write(store, &[(3, "c")], &[2]).await;
+
+        let resident = [1, 2, 3, 4];
+        let expected = [Some("a"), None, Some("c"), None].map(|name| name.map(str::to_string));
+        let other = store.store.read().await;
+        assert_eq!(
+            names(store, &resident, None).now_or_never().unwrap(),
+            expected
+        );
+        drop(other);
+
+        evict(store);
+        let reads = database.cold_reads();
+        let other = store.store.read().await;
+        // Changed since the commit, so storage isn't asked for it.
+        assert_eq!(
+            names(store, &[2, 3], None).now_or_never().unwrap(),
+            expected[1..3]
+        );
+        let mut waiting = std::pin::pin!(names(store, &resident, None));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        assert_eq!(database.cold_reads(), reads);
+        drop(other);
+        assert_eq!(waiting.await, expected);
+        assert_eq!(database.cold_reads(), reads + 1);
+    }
+
+    #[tokio::test]
     async fn a_large_table_gives_up_its_rows_before_a_small_one() {
         let (database, budget) = (Arc::default(), budget(256 * 1024));
         let small = memory_table("small", &database, &budget).await;
@@ -1685,7 +1746,8 @@ mod tests {
     #[tokio::test]
     async fn eviction_copies_the_kept_rows_in_chunks_of_a_bounded_size() {
         const ROWS: i64 = 160;
-        let (database, budget) = (Arc::default(), budget(1 << 30));
+        // Less than twice the rows, so that a lookup counts as a use.
+        let (database, budget) = (Arc::default(), budget(256 << 20));
         let table = memory_table(TABLE, &database, &budget).await;
         table.create_namespace(&spec(false)).await.unwrap();
         let store = &table.store;

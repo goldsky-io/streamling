@@ -235,8 +235,21 @@ impl Namespace {
         Ok(())
     }
 
-    /// Fetches the keys that are neither resident nor changed since the last
-    /// checkpoint.
+    /// The keys of which only cold storage knows whether there is a row: neither
+    /// resident nor changed since the last checkpoint.
+    pub(super) fn unloaded<'k>(
+        &self,
+        keys: &'k Rows,
+        uncommitted: Option<&Uncommitted>,
+    ) -> impl Iterator<Item = &'k [u8]> {
+        let dirty = uncommitted.and_then(|u| u.keys(&self.spec.name));
+        let cold = self.has_cold_rows();
+        keys.iter().map(|key| key.data()).filter(move |&key| {
+            cold && !self.index.contains_key(key) && !dirty.is_some_and(|d| d.contains(key))
+        })
+    }
+
+    /// Fetches the [`unloaded`](Self::unloaded) keys.
     pub(super) async fn load(
         &mut self,
         table: &str,
@@ -248,19 +261,11 @@ impl Namespace {
             return Ok(());
         };
         cache.accessed();
-        let dirty = uncommitted.keys(&self.spec.name);
-        let mut missing = HashSet::new();
-        for key in keys.iter() {
-            let key = key.data();
-            if !self.index.contains_key(key)
-                && cache.cold_rows > 0
-                && !dirty.is_some_and(|d| d.contains(key))
-                && !undo.as_ref().is_some_and(|u| u.index.contains_key(key))
-            {
-                missing.insert(key);
-            }
-        }
         let storage = Arc::clone(&cache.cold.storage);
+        let missing: HashSet<&[u8]> = self
+            .unloaded(keys, Some(uncommitted))
+            .filter(|&key| !undo.as_ref().is_some_and(|u| u.index.contains_key(key)))
+            .collect();
         let requests = missing.iter().copied().collect::<Vec<_>>();
         for page in requests.chunks(PAGE_ROWS) {
             let mut hashes = hash_keys(table, self, page.iter().copied())?;

@@ -55,6 +55,12 @@ impl Budget {
         self.used.load(Ordering::Relaxed)
     }
 
+    /// Whether the tables are far from an eviction, so that it doesn't matter
+    /// yet which rows were read last.
+    pub(super) fn is_roomy(&self) -> bool {
+        self.used() <= self.limit / 2
+    }
+
     pub(super) fn register(&self, store: &Arc<RwLock<Store>>, cold: &Arc<Cold>) {
         self.tables.lock().push(Table {
             store: Arc::downgrade(store),
