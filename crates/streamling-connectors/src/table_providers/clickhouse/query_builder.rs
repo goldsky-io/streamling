@@ -210,6 +210,196 @@ impl ClickHouseQueryBuilder {
     }
 }
 
+/// Whether the source may ask ClickHouse to ignore skipping indexes for
+/// `filter`: it has a `LIKE '<prefix>%'` whose whole pattern is one run of
+/// ASCII letters and digits followed by `%` (a single incomplete
+/// `splitByNonAlpha` token), and it calls no text-search function.
+///
+/// Analysing a `splitByNonAlpha` text index for such a LIKE can take minutes
+/// before ClickHouse reads any data. Text-search functions (`hasPhrase`,
+/// `hasAnyTokens`, ...) apply an index's preprocessor only on the index path,
+/// so ignoring the index could change which rows they match.
+pub(super) fn index_bypass_eligible(filter: &str) -> bool {
+    let Some(tokens) = lex(filter) else {
+        return false;
+    };
+    // A quoted identifier called as a function may be any function, so fail closed.
+    let calls_text_search = tokens.windows(2).any(|w| {
+        w[1].is_punct(b'(')
+            && match w[0].kind {
+                TokenKind::QuotedIdent => true,
+                TokenKind::Word => {
+                    let name = filter[w[0].start..w[0].end].to_ascii_lowercase();
+                    name.contains("token") || name.contains("phrase") || name.starts_with("search")
+                }
+                _ => false,
+            }
+    });
+    !calls_text_search
+        && tokens.windows(2).enumerate().any(|(k, w)| {
+            w[0].is_word(filter, "LIKE")
+                && w[1].kind == TokenKind::Str
+                && filter[w[1].start + 1..w[1].end - 1]
+                    .strip_suffix('%')
+                    .is_some_and(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_alphanumeric()))
+                // Anything binding tighter than LIKE (`||`, `::`, ...) would extend the pattern.
+                && tokens.get(k + 2).is_none_or(|t| {
+                    t.is_punct(b')')
+                        || t.is_punct(b',')
+                        || t.is_word(filter, "AND")
+                        || t.is_word(filter, "OR")
+                })
+        })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TokenKind {
+    Word,
+    QuotedIdent,
+    Str,
+    Heredoc,
+    Punct(u8),
+}
+
+#[derive(Debug)]
+struct Token {
+    kind: TokenKind,
+    start: usize,
+    end: usize,
+}
+
+impl Token {
+    fn is_word(&self, src: &str, word: &str) -> bool {
+        self.kind == TokenKind::Word && src[self.start..self.end].eq_ignore_ascii_case(word)
+    }
+
+    fn is_punct(&self, c: u8) -> bool {
+        self.kind == TokenKind::Punct(c)
+    }
+}
+
+/// ClickHouse-flavoured lexer: just enough to tell code from string literals,
+/// heredocs, quoted identifiers and comments. `None` on an unterminated quote,
+/// heredoc or comment, and on anything it does not classify (non-ASCII outside
+/// a quote, such as Unicode quotes, or a `#` that is not a comment).
+fn lex(src: &str) -> Option<Vec<Token>> {
+    let b = src.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    let line_end = |i: usize| {
+        b[i..]
+            .iter()
+            .position(|&x| x == b'\n')
+            .map_or(b.len(), |p| i + p)
+    };
+    while i < b.len() {
+        let c = b[i];
+        let start = i;
+        let kind = match c {
+            _ if c.is_ascii_whitespace() => {
+                i += 1;
+                continue;
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                i = line_end(i);
+                continue;
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                i = line_end(i);
+                continue;
+            }
+            b'#' if matches!(b.get(i + 1), Some(b' ' | b'!')) => {
+                i = line_end(i);
+                continue;
+            }
+            b'#' => return None,
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                // Block comments nest.
+                let mut nesting = 0usize;
+                loop {
+                    match (b.get(i)?, b.get(i + 1)) {
+                        (b'/', Some(b'*')) => {
+                            nesting += 1;
+                            i += 2;
+                        }
+                        (b'*', Some(b'/')) => {
+                            nesting -= 1;
+                            i += 2;
+                            if nesting == 0 {
+                                break;
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+                continue;
+            }
+            _ if !c.is_ascii() => return None,
+            b'\'' | b'"' | b'`' => {
+                i += 1;
+                loop {
+                    match *b.get(i)? {
+                        b'\\' => i += 2,
+                        q if q == c && b.get(i + 1) == Some(&c) => i += 2,
+                        q if q == c => break,
+                        _ => i += 1,
+                    }
+                }
+                i += 1;
+                if c == b'\'' {
+                    TokenKind::Str
+                } else {
+                    TokenKind::QuotedIdent
+                }
+            }
+            b'$' => match heredoc_tag_len(&b[i..]) {
+                Some(n) => {
+                    let tag = &src[i..i + n];
+                    i += n + src[i + n..].find(tag)? + n;
+                    TokenKind::Heredoc
+                }
+                None => {
+                    i = word_end(b, i);
+                    TokenKind::Word
+                }
+            },
+            _ if is_word_byte(c) => {
+                i = word_end(b, i);
+                TokenKind::Word
+            }
+            _ => {
+                i += 1;
+                TokenKind::Punct(c)
+            }
+        };
+        tokens.push(Token {
+            kind,
+            start,
+            end: i,
+        });
+    }
+    Some(tokens)
+}
+
+fn is_word_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
+}
+
+fn word_end(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && is_word_byte(b[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// Length of the `$tag$` opening a heredoc at the start of `b`, if one does.
+fn heredoc_tag_len(b: &[u8]) -> Option<usize> {
+    let tag = b[1..]
+        .iter()
+        .position(|&c| !(c.is_ascii_alphanumeric() || c == b'_'))?;
+    (b[1 + tag] == b'$').then_some(tag + 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,6 +858,79 @@ mod tests {
             query
         );
         assert!(query.contains("block_number >= 500"));
+    }
+
+    const T0: &str = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+
+    #[test]
+    fn single_token_prefix_likes_are_eligible() {
+        for filter in [
+            format!(
+                "block_number >= 10156394 AND block_number <= 10176394 \
+                 AND address = '0x9216f67a276b4bf1d883c4ec24095c2bc53c2ef4' AND topics LIKE '{T0}%'"
+            ),
+            "(topics like '0xa%' OR x = 1)".to_string(),
+            "f(topics LIKE '0xa%', 1)".to_string(),
+            "NOT t.`topics` LIKE 'abc%'".to_string(),
+            "lower(topics) LIKE 'abc%'".to_string(),
+            "topics // AND x\nLIKE 'abc%'".to_string(),
+            "/* a /* b */ x LIKE 'y' */ topics LIKE 'abc%'".to_string(),
+            "x = 1 # topics LIKE 'a b%'\nAND topics LIKE 'abc%'".to_string(),
+            "note = $$x$$ AND topics LIKE 'abc%'".to_string(),
+            // a column named like a text-search function is not a call
+            "tokens = 1 AND topics LIKE 'abc%'".to_string(),
+            // a quoted column is fine
+            "\"topics\" LIKE 'abc%' AND `address` = '0x1' AND \"x\" IN (1, 2)".to_string(),
+        ] {
+            assert!(index_bypass_eligible(&filter), "filter: {filter}");
+        }
+    }
+
+    #[test]
+    fn other_filters_are_not_eligible() {
+        for filter in [
+            // not a single alphanumeric prefix
+            format!("topics LIKE '{T0},%,%'"),
+            "topics LIKE '0x_bc%'".to_string(),
+            "topics LIKE '%'".to_string(),
+            "topics LIKE '0xa\\%%'".to_string(),
+            "topics LIKE '0xa'".to_string(),
+            "topics LIKE 'timeout error%'".to_string(),
+            "topics LIKE 'hé%'".to_string(),
+            "topics LIKE $$0xa%$$".to_string(),
+            "topics ILIKE '0xa%'".to_string(),
+            "block_number > 10".to_string(),
+            // the literal is only part of the pattern
+            "topics LIKE 'abc%' || 'xyz'".to_string(),
+            "topics LIKE 'abc%'::String".to_string(),
+            "topics LIKE 'abc%' ESCAPE '!'".to_string(),
+            "topics LIKE 'abc%' = 1".to_string(),
+            // text-search functions whose result depends on the index
+            "topics LIKE 'ABC%' AND hasPhrase(topics, 'abc def')".to_string(),
+            "topics LIKE 'abc%' AND hasAnyTokens (topics, ['abc'])".to_string(),
+            "topics LIKE 'abc%' OR hasAllTokens(topics, 'abc')".to_string(),
+            "topics LIKE 'abc%' AND hasToken(topics, 'abc')".to_string(),
+            "topics LIKE 'abc%' AND matchPhrase(topics, 'abc')".to_string(),
+            "topics LIKE 'abc%' AND searchAny(topics, ['abc'])".to_string(),
+            "topics LIKE 'ABC%' AND \"hasPhrase\"(topics, 'abc def')".to_string(),
+            "topics LIKE 'ABC%' AND `hasPhrase` (topics, 'abc def')".to_string(),
+            // LIKE inside a literal, heredoc or comment is not code
+            "note = 'topics LIKE ''0xa%''' AND x = 1".to_string(),
+            "note = $$topics LIKE '0xa%'$$ AND x = 1".to_string(),
+            "note = $t$topics LIKE '0xa%'$t$ AND x = 1".to_string(),
+            "x = 1 -- topics LIKE '0xa%'".to_string(),
+            "x = 1 // topics LIKE '0xa%'".to_string(),
+            "x = 1 /* /* */ topics LIKE '0xa%' */".to_string(),
+            // syntax the lexer does not classify, such as Unicode quotes
+            "note = ‘(topics LIKE '0xa%')’".to_string(),
+            "x = 1 #topics LIKE '0xa%'".to_string(),
+            // unterminated literal, heredoc or comment
+            "topics LIKE '0xa%".to_string(),
+            "note = $$x AND topics LIKE '0xa%'".to_string(),
+            "/* /* */ topics LIKE '0xa%'".to_string(),
+        ] {
+            assert!(!index_bypass_eligible(&filter), "filter: {filter}");
+        }
     }
 
     #[test]
