@@ -10,6 +10,7 @@ use arrow::compute::filter_record_batch;
 use datafusion::parquet::bloom_filter::Sbbf;
 use hashlink::LinkedHashSet;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Instant;
 
 /// Identifies a row in cold storage: the SHA-256 of its key as JSON, which is
@@ -62,6 +63,8 @@ pub trait ColdStorage: Send + Sync {
 pub(super) struct Cold {
     pub(super) storage: Arc<dyn ColdStorage>,
     pub(super) budget: Arc<Budget>,
+    /// The table was in use when the budget wanted to evict its rows.
+    pub(super) missed_eviction: AtomicBool,
 }
 
 pub(super) struct RowCache {
@@ -75,7 +78,8 @@ pub(super) struct RowCache {
     /// raises it, and an older row that becomes cold lowers it.
     expired: Option<(ScalarValue, bool)>,
     pub(super) last_used: Instant,
-    accounted: usize,
+    /// Bytes this namespace holds, as the budget knows it.
+    pub(super) accounted: usize,
     /// The keys cold storage may have.
     filter: Sbbf,
     filter_bytes: usize,
@@ -88,6 +92,7 @@ impl RowCache {
         let filter_bytes = (cold.budget.limit() / 256)
             .clamp(32, 2 * 1024 * 1024)
             .next_power_of_two();
+        cold.budget.namespaces.fetch_add(1, Relaxed);
         Self {
             cold,
             last_used: Instant::now(),
@@ -131,6 +136,7 @@ impl RowCache {
 impl Drop for RowCache {
     fn drop(&mut self) {
         self.cold.budget.account(self.accounted, 0);
+        self.cold.budget.namespaces.fetch_sub(1, Relaxed);
     }
 }
 

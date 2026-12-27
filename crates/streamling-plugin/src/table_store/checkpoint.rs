@@ -6,6 +6,7 @@ use arrow::datatypes::Schema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Deref;
+use std::sync::atomic::AtomicBool;
 
 const CATALOG_FORMAT: u8 = 3;
 
@@ -148,13 +149,14 @@ impl EvictingTable {
         let cold = Arc::new(Cold {
             storage,
             budget: Arc::clone(budget),
+            missed_eviction: AtomicBool::new(false),
         });
         let store = InMemoryBackend::with_cold(
             table,
             max_dead_ratio,
             Some((Arc::clone(&cold), Uncommitted::new(epoch))),
         )?;
-        budget.register(&store.store);
+        budget.register(&store.store, &cold);
         Ok(Self { store, cold })
     }
 

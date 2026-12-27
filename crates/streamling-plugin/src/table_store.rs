@@ -4,8 +4,9 @@
 //!   evicts, and starts empty after a restart.
 //! - [`EvictingTable`] is the same store for a durable backend. It tracks what
 //!   changed since the last checkpoint and, while the tables sharing a
-//!   [`Budget`] exceed it, drops the least recently used committed rows, which
-//!   it reads back from the backend's [`ColdStorage`] on demand.
+//!   [`Budget`] exceed it, the ones above an equal share of it drop their least
+//!   recently used committed rows, which they read back from the backend's
+//!   [`ColdStorage`] on demand.
 //!
 //! # Checkpoints of an [`EvictingTable`]
 //!
@@ -818,6 +819,7 @@ impl TableBackend for InMemoryBackend {
                 .await?;
             let result = ns.lookup_encoded(&encoded, projection, mark);
             ns.account(uncommitted.as_ref());
+            cold.budget.evict_missed(cold, &mut store)?;
             drop(store);
             cold.budget.reclaim(false)?;
             return result;
@@ -1323,6 +1325,7 @@ impl TableTransaction for InMemoryTransaction {
             }
         }
         if let Some(cold) = self.cold.take() {
+            cold.budget.evict_missed(&cold, &mut self.store)?;
             drop(self);
             cold.budget.reclaim(true)?;
         }
@@ -1587,6 +1590,77 @@ mod tests {
     async fn write_named(store: &InMemoryBackend, ids: std::ops::Range<i64>, name: &str) {
         let rows: Vec<_> = ids.map(|id| (id, name)).collect();
         write(store, &rows, &[]).await;
+    }
+
+    #[tokio::test]
+    async fn a_large_table_gives_up_its_rows_before_a_small_one() {
+        let (database, budget) = (Arc::default(), budget(256 * 1024));
+        let small = memory_table("small", &database, &budget).await;
+        let large = memory_table("large", &database, &budget).await;
+        for table in [&small, &large] {
+            table.create_namespace(&spec(false)).await.unwrap();
+        }
+        let tables = [&small, &large];
+        write_named(&small.store, 0..20, "dimension").await;
+        for epoch in 1..=10 {
+            let ids = epoch as i64 * 50;
+            write_named(&large.store, ids..ids + 50, &"x".repeat(1024)).await;
+            assert!(database.commit(epoch, &tables, &budget).await.unwrap());
+        }
+        assert!(resident(&large.store) < 500);
+        assert!(budget.used() <= budget.limit());
+        assert_eq!(resident(&small.store), 20);
+    }
+
+    #[tokio::test]
+    async fn a_table_in_use_is_trimmed_when_it_commits() {
+        let (database, budget) = (Arc::default(), budget(512 * 1024));
+        let busy = memory_table("busy", &database, &budget).await;
+        let other = memory_table("other", &database, &budget).await;
+        for table in [&busy, &other] {
+            table.create_namespace(&spec(false)).await.unwrap();
+        }
+        let tables = [&busy, &other];
+        write_named(&busy.store, 0..200, &"x".repeat(1024)).await;
+        assert!(database.commit(1, &tables, &budget).await.unwrap());
+        assert_eq!(resident(&busy.store), 200);
+
+        let transaction = busy.store.begin().await.unwrap();
+        // It gets the lock as soon as the transaction releases it.
+        let mut waiting = std::pin::pin!(busy.store.begin());
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        write_named(&other.store, 0..200, &"x".repeat(1024)).await;
+        assert!(budget.used() > budget.limit());
+        transaction.commit().await.unwrap();
+        assert!(budget.used() <= budget.limit());
+        assert_eq!(resident(&other.store), 200, "not committed");
+        drop(waiting.await.unwrap());
+        assert_consistent(&busy.store);
+    }
+
+    #[tokio::test]
+    async fn unchanged_rows_are_evicted_while_a_checkpoint_is_awaited() {
+        let (database, budget) = (Arc::default(), budget(64 * 1024));
+        let changing = memory_table("changing", &database, &budget).await;
+        let read = memory_table("read", &database, &budget).await;
+        for table in [&changing, &read] {
+            table.create_namespace(&spec(false)).await.unwrap();
+        }
+        let tables = [&changing, &read];
+        let name = "x".repeat(1024);
+        write_named(&read.store, 0..200, &name).await;
+        assert!(database.commit(1, &tables, &budget).await.unwrap());
+
+        write_named(&changing.store, 0..80, &name).await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), budget.pressure())
+            .await
+            .expect("a checkpoint is wanted");
+        for id in 0..200 {
+            assert_eq!(names(&read.store, &[id], None).await, some(&[&name]));
+        }
+        let kept = resident(&read.store);
+        assert!(kept < 50, "{kept} rows stayed in memory");
+        assert_eq!(resident(&changing.store), 80);
     }
 
     #[tokio::test]

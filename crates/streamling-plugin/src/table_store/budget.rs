@@ -3,6 +3,7 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Instant;
 use tokio::sync::Notify;
 
 /// A memory target shared by several [`EvictingTable`]s. Committed rows are
@@ -11,7 +12,13 @@ use tokio::sync::Notify;
 pub struct Budget {
     limit: usize,
     used: AtomicUsize,
-    tables: parking_lot::Mutex<Vec<Weak<RwLock<Store>>>>,
+    /// Usage that starts an eviction. The limit, or a step above what an
+    /// eviction had to leave, so uncommitted rows aren't gone through on every
+    /// access.
+    evict_above: AtomicUsize,
+    tables: parking_lot::Mutex<Vec<(Weak<RwLock<Store>>, Weak<Cold>)>>,
+    /// How many namespaces share the budget.
+    pub(super) namespaces: AtomicUsize,
     /// A checkpoint was requested and hasn't committed.
     pending: AtomicBool,
     pressure: Notify,
@@ -26,7 +33,9 @@ impl Budget {
         Arc::new(Self {
             limit,
             used: AtomicUsize::new(0),
+            evict_above: AtomicUsize::new(limit),
             tables: Default::default(),
+            namespaces: AtomicUsize::new(0),
             pending: AtomicBool::new(false),
             pressure: Notify::new(),
         })
@@ -41,8 +50,9 @@ impl Budget {
         self.used.load(Ordering::Relaxed)
     }
 
-    pub(super) fn register(&self, store: &Arc<RwLock<Store>>) {
-        self.tables.lock().push(Arc::downgrade(store));
+    pub(super) fn register(&self, store: &Arc<RwLock<Store>>, cold: &Arc<Cold>) {
+        let table = (Arc::downgrade(store), Arc::downgrade(cold));
+        self.tables.lock().push(table);
     }
 
     pub(super) fn account(&self, previous: usize, current: usize) {
@@ -70,46 +80,18 @@ impl Budget {
     /// unlocked.
     pub fn committed(&self) -> Result<()> {
         self.pending.store(false, Ordering::Release);
+        self.evict_above.store(self.limit, Ordering::Relaxed);
         self.reclaim(false)
     }
 
     /// Evicts committed rows while over the target, and asks for a checkpoint if
     /// that isn't enough and `changed`. Runs after the caller unlocked its
-    /// store, and skips stores in use instead of waiting for them.
+    /// store.
     pub(super) fn reclaim(&self, changed: bool) -> Result<()> {
-        if self.used.load(Ordering::Relaxed) <= self.limit || self.pending.load(Ordering::Acquire) {
-            return Ok(());
+        if self.used() > self.evict_above.load(Ordering::Relaxed) {
+            self.evict()?;
         }
-        let tables = self.tables.lock();
-        let mut stores: Vec<_> = tables
-            .iter()
-            .filter_map(Weak::upgrade)
-            .filter_map(|store| store.try_write_owned().ok())
-            .collect();
-        let mut candidates = Vec::new();
-        for store in &mut stores {
-            let Store {
-                namespaces,
-                uncommitted,
-                ..
-            } = &mut **store;
-            for ns in namespaces.values_mut() {
-                if let Some(cache) = &ns.cache {
-                    candidates.push((cache.last_used, ns, uncommitted.as_ref()));
-                }
-            }
-        }
-        candidates.sort_unstable_by_key(|c| c.0);
-        // Leave headroom to avoid a compaction on every subsequent insert.
-        let target = self.limit - self.limit / 10;
-        for (_, ns, uncommitted) in candidates {
-            let used = self.used.load(Ordering::Relaxed);
-            if used <= target {
-                break;
-            }
-            ns.trim_cache(used - target, uncommitted)?;
-        }
-        let used = self.used.load(Ordering::Relaxed);
+        let used = self.used();
         if changed && used > self.limit && !self.pending.swap(true, Ordering::AcqRel) {
             tracing::info!(
                 resident_bytes = used,
@@ -118,6 +100,80 @@ impl Budget {
             );
             self.pressure.notify_one();
         }
+        Ok(())
+    }
+
+    /// Doesn't wait for a table in use: that one evicts its own rows before it
+    /// is unlocked, in [`Self::evict_missed`].
+    fn evict(&self) -> Result<()> {
+        let tables = self.tables.lock();
+        let mut stores = Vec::new();
+        for (store, cold) in tables.iter() {
+            let (Some(store), Some(cold)) = (store.upgrade(), cold.upgrade()) else {
+                continue;
+            };
+            match store.try_write_owned() {
+                Ok(mut store) => {
+                    if self.above_share(&mut store).next().is_some() {
+                        stores.push(store);
+                    }
+                }
+                Err(_) => cold.missed_eviction.store(true, Ordering::Relaxed),
+            }
+        }
+        self.trim(stores.iter_mut().map(|store| &mut **store))
+    }
+
+    /// Call it with a changed or read `store` before unlocking it.
+    pub(super) fn evict_missed(&self, cold: &Cold, store: &mut Store) -> Result<()> {
+        if cold.missed_eviction.swap(false, Ordering::Relaxed) && self.used() > self.limit {
+            self.trim([store])?;
+        }
+        Ok(())
+    }
+
+    /// What an eviction goes down to. The headroom avoids a compaction on every
+    /// subsequent insert.
+    fn target(&self) -> usize {
+        self.limit - self.limit / 10
+    }
+
+    /// The namespaces of `store` with more than an equal share of the target,
+    /// and how much more. Only they give up rows, so a small table stays in
+    /// memory next to a large one, and together they always hold what is over
+    /// the target.
+    fn above_share<'a>(
+        &self,
+        store: &'a mut Store,
+    ) -> impl Iterator<Item = (Instant, usize, &'a mut Namespace, Option<&'a Uncommitted>)> {
+        let share = self.target() / self.namespaces.load(Ordering::Relaxed).max(1);
+        let uncommitted = store.uncommitted.as_ref();
+        store.namespaces.values_mut().filter_map(move |namespace| {
+            let cache = namespace.cache.as_ref()?;
+            let excess = cache.accounted.checked_sub(share).filter(|&e| e > 0)?;
+            Some((cache.last_used, excess, namespace, uncommitted))
+        })
+    }
+
+    /// Evicts from the least recently used namespaces first.
+    fn trim<'a>(&self, stores: impl IntoIterator<Item = &'a mut Store>) -> Result<()> {
+        let stores = stores.into_iter();
+        let mut namespaces: Vec<_> = stores.flat_map(|store| self.above_share(store)).collect();
+        namespaces.sort_unstable_by_key(|(last_used, ..)| *last_used);
+        for (_, excess, namespace, uncommitted) in namespaces {
+            let over = self.used().saturating_sub(self.target());
+            if over == 0 {
+                break;
+            }
+            namespace.trim_cache(over.min(excess), uncommitted)?;
+        }
+        let used = self.used();
+        let next = if used > self.limit {
+            used.saturating_add(self.limit / 10)
+        } else {
+            self.limit
+        };
+        self.evict_above.store(next, Ordering::Relaxed);
         Ok(())
     }
 }
