@@ -1269,13 +1269,13 @@ At startup:
 
 - A source that feeds a table and has no position in the tables' checkpoint is an error. A source that only feeds sinks starts from the state backend then, or where it is configured to.
 - If the tables have no checkpoint yet, sources start from the state backend. A warning says if one that feeds a table has a position there: the tables were lost or replaced, and miss all rows before it. Use a new application ID to read them.
-- Positions of plugin sources are not part of the commit. A crash between the commit and the save of such a position applies the rows of that checkpoint to the tables again, so totals can come out too high. A warning names each plugin source that feeds a table.
+- A plugin source takes part if it [reports its position](#source-positions). For one that doesn't, a crash between the commit and the save of its position applies the rows of that checkpoint to the tables again, so totals can come out too high. A warning names each such source that feeds a table.
 
 With a table on a durable backend, Kafka sources assign themselves their partitions instead of joining the consumer group, so run one process per application ID. A partition added to a topic is read from its first row after the next restart.
 
 A pipeline with a table on a durable backend is also checked at startup:
 
-- Transforms must be `sql`, `table` or `table_agg`.
+- Transforms must be `sql`, `table`, `table_agg`, or a plugin that declares that it [keeps no state](#source-positions).
 - Sinks must be `blackhole`, or `postgres` with `on_conflict: update` and a primary key, so replayed rows overwrite themselves.
 - `on_schema_change: reset` is rejected.
 - What decides the content of the stored rows must be the same as when they were stored. The error names what changed; undo it, or use a new application ID and replay the input. See below.
@@ -1291,11 +1291,11 @@ The backend saves the pipeline's definition with the rows, and compares it on a 
 | `clickhouse` source | `table_name`, `filter`, `start_at`, `columns`, `primary_key` |
 | `hybrid` source | The same of both phases, `offset_table`, `primary_key` |
 | `file` source | `path`, `format`, `primary_key`, and whether `mode` is `bounded` |
-| Plugin source | `type`, `primary_key`, and every option except those below |
+| Plugin source, plugin transform | `type`, `from`, `primary_key`, and every option except those below |
 
 - Names of nodes count, since positions and tables are saved under them. The layout of SQL, comments, and the case of keywords and unquoted names don't.
 - Everything else can change between runs: sinks, other branches of the pipeline, parallelism, batching, telemetry, the `kafka` options that get past an unreadable schema, the settings of the table backends, and a table's `lookup_versions` and `journal_trim`.
-- A plugin source's option is left out if its name, before a unit such as `_ms` or `_secs`, ends in `batch_size`, `page_size`, `buffer_size`, `buffered_items`, `blocks_per_batch`, `concurrency`, `parallelism`, `timeout`, `retries`, `backoff`, or `poll_`, `polling_`, `flush_` or `batch_interval`; or if it ends in `password`, `passwd`, `secret`, `secrets`, `credentials`, `api_key`, `access_key`, `access_key_id`, `secret_key`, `private_key`, `api_token`, `auth_token` or `access_token`. Any other option counts. An `http`, `https`, `ws` or `wss` URL, or a list of them with commas, counts by its scheme and host (with the port) only: another host can be another chain, while a key in the path, query or user info can be rotated. The URL of an object store counts with its path. The value is saved as a hash unless it is a number or a boolean, since it could hold a credential.
+- A plugin's option is left out if its name, before a unit such as `_ms` or `_secs`, ends in `batch_size`, `page_size`, `buffer_size`, `buffered_items`, `blocks_per_batch`, `concurrency`, `parallelism`, `timeout`, `retries`, `backoff`, or `poll_`, `polling_`, `flush_` or `batch_interval`; or if it ends in `password`, `passwd`, `secret`, `secrets`, `credentials`, `api_key`, `access_key`, `access_key_id`, `secret_key`, `private_key`, `api_token`, `auth_token` or `access_token`. Any other option counts. An `http`, `https`, `ws` or `wss` URL, or a list of them with commas, counts by its scheme and host (with the port) only: another host can be another chain, while a key in the path, query or user info can be rotated. The URL of an object store counts with its path. The value is saved as a hash unless it is a number or a boolean, since it could hold a credential.
 
 `in_memory` tables take no part in this, and pipelines without a durable backend have none of these restrictions.
 
@@ -2027,10 +2027,14 @@ pub trait SourcePlugin: SupportsGracefulShutdown + Send + Sync {
     /// successfully, and the mark should be propagated downstream.
     async fn process_checkpoint_marker(&self, epoch: CheckpointEpoch) -> Result<(), PluginError>;
     async fn process_checkpoint_finalizer(&self, epoch: CheckpointEpoch) -> Result<(), PluginError>;
+    /// See "Source positions". `None` by default.
+    fn restorable(&self) -> Option<&dyn RestorableSource>;
 }
 
 #[async_trait]
 pub trait TransformPlugin: SupportsGracefulShutdown + Send + Sync {
+    /// See "Source positions". `true` by default.
+    fn keeps_state(&self) -> bool;
     async fn initialize(&self) -> Result<(), PluginError>;
     fn output_schema(&self) -> Result<SchemaRef, PluginError>;
     /// Return an empty batch to indicate missing data if needed.
@@ -2545,6 +2549,20 @@ Checkpoint messages travel alongside data.
 1. `CheckpointMarker` tells a source to record its position and a sink to flush pending writes.
 2. `CheckpointAck` confirms a successful flush. The sink dispatcher sends it when `process_checkpoint_marker` returns success, so wait for writes to complete before returning.
 3. `CheckpointFinalizer` tells sources they can commit their recorded positions.
+
+#### Source positions
+
+Beside [tables on a durable backend](#table-recovery), the position of a source belongs in the commit of the tables. A source plugin takes part by returning itself from `SourcePlugin::restorable()` and implementing `RestorableSource`:
+
+- `position()` returns, as JSON, the position right behind the batches that `generate_batch` returned so far: not a row less, not a row more. It is called after each `process_checkpoint_marker`, and once more when the source ends. A source that can take rows back, for example after a reorg, includes what it needs to do so after a restart.
+- After a restart, `get()` of the state backend that `state_backend_factory.create()` made returns that position, so it has to be the JSON of what the source saves there. The state backend's own copy, which can be older or newer, is not read. The first `put()` ends this.
+- An instance of a partitioned source does the same for its partition. Such a source has to keep its `parallelism` as long as the tables live.
+
+`has_durable_tables()` on the factory and its backends tells whether the pipeline has such tables. Without them, `position()` is never called and nothing changes.
+
+After a restart, a transform only gets the rows behind the last commit, so one that remembers anything from earlier rows would put wrong rows into the tables. `TransformPlugin::keeps_state()` says so by default, and the host then refuses the transform beside tables on a durable backend. Return `false` if the output for a batch depends on that batch and the options only.
+
+Both work between any two versions of host and SDK: a plugin built with an SDK without them counts as a source without a position, or as a transform with state, and an older host ignores them.
 
 A restart can replay writes, including calls to external services. Make these operations idempotent, for example by passing a stable event ID as an idempotency key.
 

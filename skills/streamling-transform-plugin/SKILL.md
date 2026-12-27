@@ -19,6 +19,7 @@ pub trait TransformPlugin: SupportsGracefulShutdown + Send + Sync {
     async fn initialize(&self) -> Result<(), PluginError>;
     fn output_schema(&self) -> Result<SchemaRef, PluginError>;
     fn labels(&self) -> Vec<PluginLabel> { Vec::new() }
+    fn keeps_state(&self) -> bool { true }  // false allows it beside durable tables, see "Source positions" in docs/reference.md
     async fn process_batch(&self, data: RecordBatch) -> Result<RecordBatch, PluginError>;
     async fn process_checkpoint_marker(&self, epoch: CheckpointEpoch) -> Result<(), PluginError>;
     async fn process_checkpoint_finalizer(&self, epoch: CheckpointEpoch) -> Result<(), PluginError>;
