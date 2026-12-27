@@ -5,10 +5,12 @@ use crate::error::{Result, ResultExt};
 use crate::{streamling_bail, streamling_user_bail};
 use parking_lot::Mutex;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
+use streamling_plugin::api::table::SourcePosition;
 
 /// The keys and values under which the state backend stores a position.
 pub type Position = Vec<(String, Value)>;
@@ -53,16 +55,28 @@ impl TableSource {
         }
     }
 
+    fn restored_positions(&self) -> impl Iterator<Item = &SourcePosition> {
+        let positions = self.tables.restored().positions.iter();
+        positions.filter(|position| position.source == self.name)
+    }
+
     /// The keys of this source's positions in the commit that the tables start
     /// at. `None` if there are none, and the source starts as without tables.
     pub fn restored_keys(&self) -> Option<HashSet<String>> {
-        let positions = &self.tables.restored().positions;
-        let keys: HashSet<String> = positions
-            .iter()
-            .filter(|position| position.source == self.name)
-            .map(|position| position.key.clone())
-            .collect();
+        let keys = self.restored_positions().map(|p| p.key.clone());
+        let keys: HashSet<String> = keys.collect();
         (!keys.is_empty()).then_some(keys)
+    }
+
+    /// The value that commit holds under `key`.
+    pub fn restored<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        let position = self.restored_positions().find(|p| p.key == key);
+        position
+            .map(|position| {
+                serde_json::from_slice(&position.position)
+                    .streamling_with_context(|| format!("reading position '{key}' of the tables"))
+            })
+            .transpose()
     }
 
     /// Lets commits ask for the position of `partition`. Call it before the

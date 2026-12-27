@@ -40,7 +40,7 @@ use streamling_core::checkpoints::checkpoint_management::CheckpointControl;
 use streamling_core::data::COLUMN_NAME_OP;
 use streamling_core::error::Result;
 use streamling_core::session::SessionManager;
-use streamling_core::table::checkpoints::TableCheckpoints;
+use streamling_core::table::source::TableSource;
 use streamling_core::telemetry::task_wait::TaskWaitMeter;
 use streamling_core::topology::FileSourceFormat;
 use streamling_core::{streamling_user_bail, streamling_user_err};
@@ -82,15 +82,6 @@ pub enum FileSourceReadMode {
     },
 }
 
-/// Makes a source that feeds a table read one file at a time per partition, in
-/// path order if bounded and in `(last_modified, path)` order if continuous. A
-/// table keeps the version of a key that arrives last.
-pub struct TableFeed {
-    /// The checkpoints of the pipeline's table backend, if it has one. Progress
-    /// then covers exactly the rows each of them holds.
-    pub checkpoints: Option<Arc<TableCheckpoints>>,
-}
-
 /// The `file` source in either read mode; see the module docs.
 pub struct FileSourceTableProvider {
     reference_name: String,
@@ -106,7 +97,12 @@ pub struct FileSourceTableProvider {
     /// Whether `_gs_op` must be synthesized (false when the files already have it).
     append_op: bool,
     mode: FileSourceReadMode,
-    table_feed: Option<TableFeed>,
+    /// Whether the source feeds a table, which keeps the version of a key that
+    /// arrives last. Each partition then reads one file at a time, in path order
+    /// if bounded and in `(last_modified, path)` order if continuous.
+    feeds_table: bool,
+    /// The checkpoints of the pipeline's table backend, if it has one.
+    tables: Option<TableSource>,
     num_records_before_stop: Option<u64>,
     internal_buffer_size: u32,
     shutdown_rx: watch::Receiver<bool>,
@@ -121,7 +117,8 @@ impl FileSourceTableProvider {
         path: &str,
         format: FileSourceFormat,
         mode: FileSourceReadMode,
-        table_feed: Option<TableFeed>,
+        feeds_table: bool,
+        tables: Option<TableSource>,
         session_manager: &SessionManager,
         num_records_before_stop: Option<u64>,
         internal_buffer_size: u32,
@@ -231,7 +228,7 @@ impl FileSourceTableProvider {
             FileSourceReadMode::Bounded { parallelism, .. } => parallelism.unwrap_or(1),
             FileSourceReadMode::Continuous { parallelism, .. } => *parallelism,
         };
-        if table_feed.is_some() && parallelism > 1 {
+        if feeds_table && parallelism > 1 {
             warn!(
                 "File source '{}' feeds a table with parallelism {}: its partitions read files at \
                  the same time, so the older of two files can overwrite the newer one's rows. \
@@ -252,7 +249,8 @@ impl FileSourceTableProvider {
             full_schema,
             append_op,
             mode,
-            table_feed,
+            feeds_table,
+            tables,
             num_records_before_stop,
             internal_buffer_size,
             shutdown_rx,
@@ -305,10 +303,10 @@ impl FileSourceTableProvider {
             .collect();
         let remaining_count = remaining.len();
 
-        let target_partitions = match (parallelism, &self.table_feed) {
+        let target_partitions = match (parallelism, self.feeds_table) {
             (Some(parallelism), _) => parallelism.max(1),
-            (None, Some(_)) => 1,
-            (None, None) => state.config().target_partitions().max(1),
+            (None, true) => 1,
+            (None, false) => state.config().target_partitions().max(1),
         };
         // Mirrors `ListingTable` feeding `DataSourceExec`: one output partition per
         // group `split_files` returns (possibly fewer than `target_partitions`),
@@ -384,8 +382,10 @@ impl FileSourceTableProvider {
         })
     }
 
-    fn table_checkpoints(&self) -> Option<&Arc<TableCheckpoints>> {
-        self.table_feed.as_ref()?.checkpoints.as_ref()
+    /// Whether progress counts rows, because the checkpoint of a table holds
+    /// exactly those sent before its marker.
+    fn counts_rows(&self) -> bool {
+        self.feeds_table && self.tables.is_some()
     }
 
     /// Whether a checkpoint saved a position of this source.
@@ -463,7 +463,7 @@ impl TableProvider for FileSourceTableProvider {
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         // Pruned rows would shift the row counts of the tables' checkpoints.
-        let file_source = if self.table_checkpoints().is_some() {
+        let file_source = if self.counts_rows() {
             self.file_source.clone()
         } else {
             self.file_source_with_filters(state, filters)?
@@ -530,7 +530,8 @@ pub(super) struct FileSourceExec {
     limit: Option<usize>,
     pub(super) mode: ExecMode,
     feeds_table: bool,
-    tables: Option<Arc<TableCheckpoints>>,
+    counts_rows: bool,
+    tables: Option<TableSource>,
     num_records_before_stop: Option<u64>,
     /// Rows emitted across every partition, checked against
     /// `num_records_before_stop`.
@@ -574,8 +575,9 @@ impl FileSourceExec {
             projection: ScanProjection::new(projection, table_columns, provider.append_op),
             limit,
             mode,
-            feeds_table: provider.table_feed.is_some(),
-            tables: provider.table_checkpoints().cloned(),
+            feeds_table: provider.feeds_table,
+            counts_rows: provider.counts_rows(),
+            tables: provider.tables.clone(),
             num_records_before_stop: provider.num_records_before_stop,
             records_emitted: Arc::new(AtomicU64::new(0)),
             internal_buffer_size: provider.internal_buffer_size,
@@ -675,12 +677,19 @@ impl FileSourceExec {
             limit: self.limit,
             num_records_before_stop: self.num_records_before_stop,
             records_emitted: self.records_emitted.clone(),
-            tables: self.tables.clone(),
+            counts_rows: self.counts_rows,
             shutdown_rx: self.shutdown_rx.clone(),
             task_wait: TaskWaitMeter::claim(&context),
             context: context.clone(),
         };
 
+        // One progress covers every partition.
+        if let Some(tables) = self.tables.as_ref().filter(|_| partition == 0) {
+            match &self.mode {
+                ExecMode::Bounded { tracker, .. } => tracker.track(tables)?,
+                ExecMode::Continuous { tracker, .. } => tracker.track(tables)?,
+            }
+        }
         match &self.mode {
             ExecMode::Bounded {
                 queue,

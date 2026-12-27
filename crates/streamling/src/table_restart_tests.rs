@@ -2,13 +2,16 @@
 //! it, and compares every row its sink ever got with an uninterrupted run.
 //!
 //! A run is a process of its own, so a crash loses all it held in memory. Only
-//! the state backend (SQLite), the table backend's committed rows and what the
-//! sink got reach the next run.
+//! the state backend (SQLite) and what the table backend committed reach the
+//! next run.
+
+mod servers;
 
 use crate::table_tests::pipeline_of;
 use datafusion::arrow::json::LineDelimitedWriter;
-use std::collections::BTreeMap;
-use std::io::Write as _;
+use servers::{PAGE, Servers, TOPIC};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -21,38 +24,51 @@ use streamling_plugin::table_store::testing::{FILE, MemoryDatabase};
 use tokio::sync::MutexGuard;
 
 const DIR: &str = "STREAMLING_RESTART_TEST_DIR";
-const MODE: &str = "STREAMLING_RESTART_TEST_MODE";
 const STOP: &str = "STREAMLING_RESTART_TEST_STOP";
+const STOP_AT: &str = "STREAMLING_RESTART_TEST_STOP_AT";
+const HTTP: &str = "STREAMLING_RESTART_TEST_HTTP";
+const BROKERS: &str = "STREAMLING_RESTART_TEST_BROKERS";
 
 const FILES: usize = 3;
 const ROWS_PER_FILE: usize = 100;
 const ROWS: usize = FILES * ROWS_PER_FILE;
 /// Rows the sink has when the first epoch is asked for, inside the first file.
 const FIRST_EPOCH_AT: usize = 20;
-/// Rows the sink has at the stop, before a second epoch, if any.
-const STOP_AT: usize = 130;
+/// Rows the sink has at the stop, before a second epoch, if any. Inside the
+/// second file.
+const SECOND_EPOCH_AT: usize = 130;
 
-/// Where a run stops. Every stop but `Gracefully` is a crash.
+/// Where a run stops. Every stop but the graceful ones is a crash.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stop {
     Gracefully,
+    /// Shutdown comes while the source has the marker of the second epoch, but
+    /// may have to wait to send it.
+    GracefullyInAnEpoch,
     /// After the first epoch's Finalizer, before anything else.
     AfterFinalizer,
     /// Rows after the first epoch, and no marker behind them.
     BeforeMarker,
     /// The second epoch is staged, not committed.
     AfterPrepare,
-    /// The second epoch is committed; the source hasn't saved its position.
+    /// The second epoch is committed; no source knows it yet.
     BeforeFinalizer,
 }
 
-const STOPS: [Stop; 5] = [
+const STOPS: [Stop; 6] = [
     Stop::Gracefully,
+    Stop::GracefullyInAnEpoch,
     Stop::AfterFinalizer,
     Stop::BeforeMarker,
     Stop::AfterPrepare,
     Stop::BeforeFinalizer,
 ];
+
+impl Stop {
+    fn is_graceful(self) -> bool {
+        matches!(self, Stop::Gracefully | Stop::GracefullyInAnEpoch)
+    }
+}
 
 /// A row of the source: later rows replace earlier ones of the same `id`, so a
 /// row applied twice or out of order changes the totals.
@@ -73,15 +89,16 @@ fn row(seq: u64) -> Row {
     }
 }
 
-/// For each row of the source, the total of its group with all rows up to it.
-fn expected() -> Vec<u64> {
+/// What the sink gets if the source sends the rows `seqs` in this order: with
+/// each, the total of its group over all rows up to it.
+fn running_totals(seqs: impl IntoIterator<Item = u64>) -> Vec<(u64, u64)> {
     let mut nums = BTreeMap::new();
     let mut total = |row: Row| {
         nums.insert(row.id, (row.k, row.num));
         let group = nums.values().filter(|(k, _)| *k == row.k);
         group.map(|(_, num)| num).sum()
     };
-    (0..ROWS as u64).map(|seq| total(row(seq))).collect()
+    seqs.into_iter().map(|seq| (seq, total(row(seq)))).collect()
 }
 
 fn write_source(dir: &Path) {
@@ -101,14 +118,52 @@ fn write_source(dir: &Path) {
     }
 }
 
-fn yaml(dir: &Path, mode: &str) -> String {
-    let path = dir.join("src");
-    let path = path.display();
-    format!(
-        "sources:
-  src: {{ type: file, path: {path}/, format: csv, primary_key: seq, mode: {{ type: {mode} }} }}
-transforms:
-  tokens: {{ type: table, backend_type: memory, primary_key: id, sql: SELECT * FROM src }}
+/// A source of `ROWS` rows with a table over it, and a sink that gets the totals
+/// as of each row.
+struct Scenario {
+    /// YAML, in which `DIR` stands for the directory of a run.
+    sources: String,
+    /// SQL of a transform between the source and the table, if any.
+    input: Option<&'static str>,
+    /// YAML, for a sink that isn't fed by the table.
+    more_sinks: &'static str,
+    servers: Option<Servers>,
+}
+
+impl Scenario {
+    fn new(sources: impl Into<String>) -> Self {
+        Self {
+            sources: sources.into(),
+            input: None,
+            more_sinks: "",
+            servers: None,
+        }
+    }
+
+    fn files(mode: &str) -> Self {
+        Self::new(file_source("src", mode))
+    }
+
+    fn yaml(&self, dir: &Path) -> String {
+        let Self {
+            sources,
+            input,
+            more_sinks,
+            ..
+        } = self;
+        let sources = sources.replace("DIR", &dir.display().to_string());
+        let (from, input) = match input {
+            None => ("src", String::new()),
+            Some(sql) => (
+                "input",
+                format!("\n  input: {{ type: sql, primary_key: seq, sql: \"{sql}\" }}"),
+            ),
+        };
+        format!(
+            "sources:
+{sources}
+transforms:{input}
+  tokens: {{ type: table, backend_type: memory, primary_key: id, sql: SELECT * FROM {from} }}
   totals:
     type: table_agg
     sql: SELECT k, sum(num) AS total FROM tokens GROUP BY k
@@ -118,7 +173,14 @@ transforms:
     sql: SELECT seq, lookup_eq('totals', 'k', k, 'total') AS running FROM tokens
 sinks:
   out: {{ type: memory, from: running }}
-"
+{more_sinks}"
+        )
+    }
+}
+
+fn file_source(name: &str, mode: &str) -> String {
+    format!(
+        "  {name}: {{ type: file, path: DIR/src/, format: csv, primary_key: seq, mode: {{ type: {mode} }} }}\n"
     )
 }
 
@@ -157,14 +219,13 @@ fn sink_got_finalizer(epoch: u64) -> bool {
 
 /// Leaves what the sink got for the test.
 fn save_output(dir: &Path) {
-    let mut out = std::fs::File::options()
-        .create(true)
-        .append(true)
-        .open(dir.join("out"))
-        .unwrap();
+    let mut out = String::new();
     for (seq, running) in sink_rows() {
         writeln!(out, "{seq} {running}").unwrap();
     }
+    std::fs::write(dir.join("out"), out).unwrap();
+    let added = sink_json("added_out").join("\n");
+    std::fs::write(dir.join("added_out"), added).unwrap();
 }
 
 /// Lets the tables apply one batch at a time until `done`.
@@ -181,19 +242,23 @@ async fn advance_until<'a>(
     }
 }
 
-async fn stop_at(stop: Stop, database: &MemoryDatabase, dir: &Path) {
+async fn stop_at(stop: Stop, second_epoch_at: usize, database: &MemoryDatabase, dir: &Path) {
     let mut held = Some(database.write_gate.lock().await);
     let rows = |count: usize| move || sink_rows().len() >= count;
     advance_until(database, &mut held, rows(FIRST_EPOCH_AT)).await;
     database.checkpoint_wanted.notify_one();
     advance_until(database, &mut held, || sink_got_finalizer(1)).await;
     if stop != Stop::AfterFinalizer {
-        advance_until(database, &mut held, rows(STOP_AT)).await;
+        advance_until(database, &mut held, rows(second_epoch_at)).await;
     }
     // Held until the abort.
     let mut gates = Vec::new();
     match stop {
-        Stop::Gracefully => {
+        Stop::Gracefully | Stop::GracefullyInAnEpoch => {
+            if stop == Stop::GracefullyInAnEpoch {
+                database.checkpoint_wanted.notify_one();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             streamling_core::shutdown::request_shutdown();
             return advance_until(database, &mut held, || false).await;
         }
@@ -213,16 +278,16 @@ async fn stop_at(stop: Stop, database: &MemoryDatabase, dir: &Path) {
     std::process::abort();
 }
 
-/// One run of the pipeline; [`run`] starts it in a process of its own.
+/// One run of the pipeline; [`Scenario::run`] starts it in a process of its own.
 #[test]
 fn child() {
     let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
         return;
     };
-    let mode = std::env::var(MODE).unwrap();
     let stop = std::env::var(STOP).ok().map(|name| {
         let named = |stop: &Stop| format!("{stop:?}") == name;
-        STOPS.into_iter().find(named).unwrap()
+        let second_epoch_at = std::env::var(STOP_AT).unwrap().parse().unwrap();
+        (STOPS.into_iter().find(named).unwrap(), second_epoch_at)
     });
 
     tracing_subscriber::fmt()
@@ -231,8 +296,10 @@ fn child() {
     let database = MemoryDatabase::of("restart");
     let tables = dir.join("tables").display().to_string();
     let options = [(FILE, tables.as_str())];
-    let mut pipeline = pipeline_of("restart", &yaml(&dir, &mode), &options).unwrap();
-    pipeline.app_config.state_backend = StateBackendConfig {
+    let yaml = std::fs::read_to_string(dir.join("pipeline.yaml")).unwrap();
+    let mut pipeline = pipeline_of("restart", &yaml, &options).unwrap();
+    let config = &mut pipeline.app_config;
+    config.state_backend = StateBackendConfig {
         backend_type: StateBackendType::Sqlite,
         postgres: None,
         sqlite: Some(SqliteStateBackendConfig {
@@ -243,23 +310,34 @@ fn child() {
     };
     // Rows of one batch see each other, so a row's lookup would depend on where
     // the batches of a run begin.
-    pipeline.app_config.record_batch_size = 1;
+    config.record_batch_size = 1;
     // Epochs come from `checkpoint_wanted` only.
-    pipeline.app_config.checkpoint_interval_sec = 3600;
+    config.checkpoint_interval_sec = 3600;
+    if let Ok(http) = std::env::var(HTTP) {
+        config.clickhouse_source.connection.url = http.clone();
+        config.clickhouse_source.connection.database = "default".to_string();
+        config.clickhouse_source.page_size = Some(PAGE);
+        config.kafka_source.brokers = std::env::var(BROKERS).unwrap();
+        config.kafka_source.schema_registry_url = Some(http);
+        config.kafka_source.consumer_group_id = Some("restart".to_string());
+    }
 
+    // Any other run ends by itself.
+    let endless = ["continuous", "kafka"]
+        .iter()
+        .any(|word| yaml.contains(word));
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
         let run = pipeline.start();
         let control = async {
             match stop {
-                Some(stop) => stop_at(stop, &database, &dir).await,
-                // A bounded run ends by itself.
-                None if mode == "bounded" => {}
+                Some((stop, second_epoch_at)) => {
+                    stop_at(stop, second_epoch_at, &database, &dir).await;
+                }
+                None if !endless => {}
                 None => {
-                    while sink_rows()
-                        .last()
-                        .is_none_or(|(seq, _)| *seq + 1 < ROWS as u64)
-                    {
+                    let last = |(seq, _): &(u64, u64)| *seq + 1 == ROWS as u64;
+                    while !sink_rows().last().is_some_and(last) {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                     streamling_core::shutdown::request_shutdown();
@@ -270,191 +348,331 @@ fn child() {
         tokio::select! {
             result = run => result.unwrap(),
             () = control => {}
+            () = tokio::time::sleep(Duration::from_secs(60)) => panic!(
+                "still running, the sink has {} rows and the tables epoch {}",
+                sink_rows().len(),
+                database.epoch()
+            ),
         }
     });
     save_output(&dir);
 }
 
-/// Runs the pipeline in `dir` and returns what its sink got, including earlier
-/// runs.
-fn run(dir: &Path, mode: &str, stop: Option<Stop>) -> Vec<(u64, u64)> {
-    run_logged(dir, mode, stop).0
+/// What the sink got from one run, and what the run logged.
+struct Run {
+    rows: Vec<(u64, u64)>,
+    log: String,
 }
 
-/// [`run`], and what it logged.
-fn run_logged(dir: &Path, mode: &str, stop: Option<Stop>) -> (Vec<(u64, u64)>, String) {
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command
-        .args(["--exact", "--nocapture", "table_restart_tests::child"])
-        .env(DIR, dir)
-        .env(MODE, mode);
-    if let Some(stop) = stop {
-        command.env(STOP, format!("{stop:?}"));
-    }
-    let output = command.output().unwrap();
-    let crashes = stop.is_some_and(|stop| stop != Stop::Gracefully);
-    let ended = match output.status.code() {
-        Some(code) => code == 0 && !crashes,
-        // Aborted: killed by a signal.
-        None => crashes,
-    };
-    let log = [output.stdout, output.stderr].concat();
-    let log = String::from_utf8_lossy(&log).into_owned();
-    assert!(ended, "{stop:?}: {}\n{log}", output.status);
-    let rows = std::fs::read_to_string(dir.join("out"))
-        .unwrap()
-        .lines()
-        .map(|line| {
-            let (seq, running) = line.split_once(' ').unwrap();
-            (seq.parse().unwrap(), running.parse().unwrap())
-        })
-        .collect();
-    (rows, log)
-}
-
-/// How many rows of the source the tables that a run left behind have taken.
-fn rows_in_tables(dir: &Path) -> usize {
-    let database = MemoryDatabase::default();
-    database.keep_in(&dir.join("tables")).unwrap();
-    let rows = database.rows("tokens");
-    let seqs = rows.iter().filter_map(|row| {
-        let row: serde_json::Value = serde_json::from_str(row).unwrap();
-        row["seq"].as_u64()
-    });
-    seqs.max().unwrap() as usize + 1
-}
-
-/// What the sink got from a run that stopped and from the one after it.
-struct Restarted {
-    before: Vec<(u64, u64)>,
-    after: Vec<(u64, u64)>,
-    /// The rows of the source the tables had taken at the restart.
-    in_tables: usize,
-}
-
-impl Restarted {
-    fn new(mode: &str, stop: Stop) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        write_source(dir.path());
-        let before = run(dir.path(), mode, Some(stop));
-        assert!(before.len() < ROWS, "{stop:?} was at the end already");
-        let in_tables = rows_in_tables(dir.path());
-        let mut after = run(dir.path(), mode, None);
-        after.drain(..before.len());
-        Self {
-            before,
-            after,
-            in_tables,
+impl Scenario {
+    fn start(&self, dir: &Path, stop: Option<(Stop, usize)>) -> std::process::Output {
+        std::fs::write(dir.join("pipeline.yaml"), self.yaml(dir)).unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "--nocapture", "table_restart_tests::child"])
+            .env(DIR, dir);
+        if let Some(servers) = &self.servers {
+            command
+                .env(HTTP, &servers.http)
+                .env(BROKERS, &servers.brokers);
         }
+        if let Some((stop, second_epoch_at)) = stop {
+            command
+                .env(STOP, format!("{stop:?}"))
+                .env(STOP_AT, second_epoch_at.to_string());
+        }
+        command.output().unwrap()
     }
 
-    /// The first row the source read again.
-    fn resumed_at(&self) -> usize {
-        self.after[0].0 as usize
+    fn run(&self, dir: &Path, stop: Option<(Stop, usize)>) -> Run {
+        let output = self.start(dir, stop);
+        let crashes = stop.is_some_and(|(stop, _)| !stop.is_graceful());
+        let ended = match output.status.code() {
+            Some(code) => code == 0 && !crashes,
+            // Aborted: killed by a signal.
+            None => crashes,
+        };
+        let log = log_of(output.clone());
+        assert!(ended, "{stop:?}: {}\n{log}", output.status);
+        let rows = std::fs::read_to_string(dir.join("out"))
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let (seq, running) = line.split_once(' ').unwrap();
+                (seq.parse().unwrap(), running.parse().unwrap())
+            })
+            .collect();
+        Run { rows, log }
+    }
+
+    /// What an uninterrupted run sends.
+    fn uninterrupted(&self) -> Vec<(u64, u64)> {
+        let dir = directory();
+        let rows = self.run(dir.path(), None).rows;
+        assert_eq!(rows, running_totals(rows.iter().map(|(seq, _)| *seq)));
+        let seqs: BTreeSet<u64> = rows.iter().map(|(seq, _)| *seq).collect();
+        assert!(seqs.into_iter().eq(0..ROWS as u64), "a row is missing");
+        rows
+    }
+
+    /// Stops a run and starts another. Together they must send what the
+    /// `uninterrupted` one does; only the rows after the last checkpoint come
+    /// twice. Returns how many rows the first one sent, and how many of them the
+    /// checkpoint has.
+    fn restart(&self, stop: (Stop, usize), uninterrupted: &[(u64, u64)]) -> (usize, usize) {
+        let dir = directory();
+        let before = self.run(dir.path(), Some(stop)).rows;
+        assert!(before.len() < uninterrupted.len(), "{stop:?}: at the end");
+        assert_eq!(before, uninterrupted[..before.len()], "{stop:?}");
+        let in_tables = rows_in_tables(dir.path());
+
+        let after = self.run(dir.path(), None).rows;
+        assert!(after.len() <= uninterrupted.len(), "{stop:?}");
+        let resumed_at = uninterrupted.len() - after.len();
+        assert_eq!(after, uninterrupted[resumed_at..], "{stop:?}");
+        assert!(before.len() >= resumed_at, "{stop:?} lost rows");
+        let taken = uninterrupted[..resumed_at]
+            .iter()
+            .map(|(seq, _)| (row(*seq).id, *seq));
+        assert_eq!(taken.collect::<BTreeMap<_, _>>(), in_tables, "{stop:?}");
+        (before.len(), resumed_at)
     }
 }
 
-/// The rows an uninterrupted run doesn't have.
-fn wrong(rows: &[(u64, u64)]) -> Vec<(u64, u64)> {
-    let expected = expected();
-    let wrong = |(seq, running): &&(u64, u64)| expected[*seq as usize] != *running;
-    rows.iter().filter(wrong).copied().collect()
-}
-
-fn assert_restarts_repeat_the_uninterrupted_run(mode: &str) {
+/// With the files of the source.
+fn directory() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     write_source(dir.path());
-    let rows = run(dir.path(), mode, None);
-    let totals: Vec<_> = rows.iter().map(|(_, running)| *running).collect();
-    assert_eq!(totals, expected());
+    dir
+}
 
+fn log_of(output: std::process::Output) -> String {
+    let log = [output.stdout, output.stderr].concat();
+    String::from_utf8_lossy(&log).into_owned()
+}
+
+/// The rows that the last checkpoint of a run has, as `seq` by `id`.
+fn rows_in_tables(dir: &Path) -> BTreeMap<u64, u64> {
+    let database = MemoryDatabase::default();
+    database.keep_in(&dir.join("tables")).unwrap();
+    let seq_by_id = |row: &String| {
+        let row: serde_json::Value = serde_json::from_str(row).unwrap();
+        // The rows of the aggregate have none.
+        Some((row["id"].as_u64()?, row["seq"].as_u64()?))
+    };
+    let rows = database.rows("tokens");
+    rows.iter().filter_map(seq_by_id).collect()
+}
+
+/// Restarts `scenario` after every stop. Returns how many rows the restarts after
+/// a graceful one repeat.
+fn restart_after_every_stop(scenario: &Scenario) -> Vec<usize> {
+    let uninterrupted = scenario.uninterrupted();
+    let mut repeated = Vec::new();
     for stop in STOPS {
-        // Below: the window that is left.
-        if stop == Stop::BeforeFinalizer {
-            continue;
-        }
-        let run = Restarted::new(mode, stop);
-        assert_eq!(wrong(&run.before), [], "{stop:?}");
-        assert_eq!(wrong(&run.after), [], "{stop:?}");
-        assert_eq!(run.resumed_at(), run.in_tables, "{stop:?}");
-        let after: Vec<_> = run.after.iter().map(|(seq, _)| *seq as usize).collect();
-        assert!(after.into_iter().eq(run.in_tables..ROWS), "{stop:?}");
-        assert!(run.before.len() >= run.in_tables, "{stop:?} lost rows");
-        // A bounded source drains and checkpoints at a stop; a continuous one
-        // goes back to the last epoch.
-        if (mode, stop) == ("bounded", Stop::Gracefully) {
-            assert_eq!(run.before.len(), run.in_tables);
+        let (sent, resumed_at) = scenario.restart((stop, SECOND_EPOCH_AT), &uninterrupted);
+        match stop {
+            Stop::Gracefully | Stop::GracefullyInAnEpoch => repeated.push(sent - resumed_at),
+            Stop::BeforeFinalizer => assert!(resumed_at >= SECOND_EPOCH_AT, "{resumed_at}"),
+            _ => assert!((FIRST_EPOCH_AT..SECOND_EPOCH_AT).contains(&resumed_at)),
         }
     }
+    repeated
 }
 
 #[test]
 fn restarts_over_bounded_files_repeat_the_uninterrupted_run() {
-    assert_restarts_repeat_the_uninterrupted_run("bounded");
+    assert_eq!(
+        restart_after_every_stop(&Scenario::files("bounded")),
+        [0, 0]
+    );
 }
 
 #[test]
 fn restarts_over_continuous_files_repeat_the_uninterrupted_run() {
-    assert_restarts_repeat_the_uninterrupted_run("continuous");
+    assert_eq!(
+        restart_after_every_stop(&Scenario::files("continuous")),
+        [0, 0]
+    );
 }
 
-/// The window that is left: the tables commit an epoch before the sources save
-/// their positions for it. A crash in between replays the epoch's rows into
-/// tables that have them already, so the replayed rows see later ones. The
-/// tables are right again once the replay is past the epoch.
-///
-/// Storing the positions in the commit of the tables closes it; then
-/// `BeforeFinalizer` belongs in the tests above.
 #[test]
-fn a_crash_between_the_commit_and_the_saved_position_repeats_an_epoch_with_later_totals() {
-    for mode in ["bounded", "continuous"] {
-        let run = Restarted::new(mode, Stop::BeforeFinalizer);
-        assert_eq!(wrong(&run.before), [], "{mode}");
-        assert!(run.before.len() >= run.in_tables, "{mode}");
-        let resumed_at = run.resumed_at();
-        assert!((FIRST_EPOCH_AT..STOP_AT).contains(&resumed_at), "{mode}");
-        let (replayed, rest) = run.after.split_at(run.in_tables - resumed_at);
-        assert_ne!(wrong(replayed), [], "{mode}: the window is closed");
-        assert_eq!(wrong(rest), [], "{mode}");
-        assert_eq!(run.after.last().unwrap().0 as usize, ROWS - 1, "{mode}");
+fn restarts_over_kafka_repeat_the_uninterrupted_run() {
+    let mut kafka = Scenario::new(format!(
+        "  src: {{ type: kafka, topic: {TOPIC}, starting_offsets: earliest, primary_key: seq }}\n"
+    ));
+    kafka.servers = Some(Servers::start(&[], 0..ROWS as u64, 0));
+    assert_eq!(restart_after_every_stop(&kafka), [0, 0]);
+}
+
+/// Both scans of the source read one shared stream, which has one position.
+#[test]
+fn restarts_over_a_source_that_a_cte_reads_twice_repeat_the_uninterrupted_run() {
+    let mut twice = Scenario::files("bounded");
+    twice.input = Some(
+        "WITH twice AS (SELECT * FROM src UNION ALL SELECT * FROM src WHERE seq < 0) \
+         SELECT * FROM twice",
+    );
+    assert_eq!(restart_after_every_stop(&twice), [0, 0]);
+}
+
+/// The optimizer drops the scan of `unread`, which thus never has a position. A
+/// checkpoint must not wait for one, nor a restart miss it.
+#[test]
+fn restarts_with_a_pruned_scan_repeat_the_uninterrupted_run() {
+    let mut pruned = Scenario::files("bounded");
+    pruned.sources += &file_source("unread", "bounded");
+    pruned.input = Some("SELECT * FROM src UNION ALL SELECT * FROM unread WHERE 1 = 0");
+    assert_eq!(restart_after_every_stop(&pruned), [0, 0]);
+}
+
+/// A checkpoint has whole pages, so a stop inside one repeats its rows.
+#[test]
+fn restarts_over_clickhouse_repeat_the_uninterrupted_run() {
+    let mut clickhouse =
+        Scenario::new("  src: { type: clickhouse, table_name: archive, primary_key: seq }\n");
+    let rows = 0..ROWS as u64;
+    clickhouse.servers = Some(Servers::start(&[("archive", rows)], 0..0, 0));
+    restart_after_every_stop(&clickhouse);
+}
+
+/// Rows in the ClickHouse tables of [`hybrid`].
+const ARCHIVED: u64 = 200;
+
+/// Reads the rows up to `ARCHIVED` from `phases`: ClickHouse tables, their rows
+/// and the row to start at. The topic goes on one row before that.
+fn hybrid(phases: &[(&str, std::ops::Range<u64>, Option<u64>)]) -> Scenario {
+    let mut bounded = String::new();
+    for (table, _, start_at) in phases {
+        let start_at =
+            start_at.map(|seq| format!(", start_at: '{}'", seq * servers::BLOCKS_PER_ROW));
+        let start_at = start_at.unwrap_or_default();
+        bounded +=
+            &format!("      - {{ source_type: clickhouse, table_name: {table}{start_at} }}\n");
     }
+    let mut hybrid = Scenario::new(format!(
+        "  src:
+    type: hybrid
+    primary_key: seq
+    bounded_sources:
+{bounded}    unbounded_source: {{ source_type: kafka, topic: {TOPIC}, start_at: earliest }}
+    offset_table: {{ topic_name: {TOPIC}, table_name: kafka_offsets }}
+"
+    ));
+    let tables: Vec<_> = phases
+        .iter()
+        .map(|(table, rows, _)| (*table, rows.clone()))
+        .collect();
+    let servers = Servers::start(&tables, ARCHIVED - 10..ROWS as u64, 9);
+    hybrid.servers = Some(servers);
+    hybrid
 }
 
-/// Only a warning: a crash inside the window above leaves a healthy pipeline in
-/// the second state.
-#[test]
-fn a_restart_warns_if_only_the_tables_or_only_the_source_have_a_checkpoint() {
-    for mode in ["bounded", "continuous"] {
-        for (lost, warning) in [
-            (None, None),
-            (
-                Some("tables"),
-                Some("the tables are empty, but the source resumes from a saved position"),
-            ),
-            (
-                Some("state.db"),
-                Some(
-                    "the tables hold rows of an earlier run, but the source has no saved position",
-                ),
-            ),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            write_source(dir.path());
-            run(dir.path(), mode, Some(Stop::AfterFinalizer));
-            if let Some(lost) = lost {
-                for file in std::fs::read_dir(dir.path()).unwrap() {
-                    let file = file.unwrap();
-                    // With the files SQLite keeps beside its database.
-                    if file.file_name().to_string_lossy().starts_with(lost) {
-                        std::fs::remove_file(file.path()).unwrap();
-                    }
-                }
-            }
-            let (_, log) = run_logged(dir.path(), mode, None);
-            match warning {
-                Some(warning) => assert!(log.contains(warning), "{mode}, no {lost:?}: {log}"),
-                None => assert!(!log.contains("don't match"), "{mode}: {log}"),
-            }
+/// Stops within the phase that ends after `handoff` rows, with all of its rows
+/// sent and none of the next phase, and within the next one. Returns after how
+/// many rows each restart resumed.
+fn restart_around(
+    hybrid: &Scenario,
+    handoff: usize,
+    stops: &[Stop],
+    uninterrupted: &[(u64, u64)],
+) -> Vec<usize> {
+    let mut resumed = Vec::new();
+    for stop in stops {
+        for second_epoch_at in [handoff - 50, handoff, handoff + PAGE] {
+            let (_, resumed_at) = hybrid.restart((*stop, second_epoch_at), uninterrupted);
+            resumed.push(resumed_at);
         }
     }
+    resumed
+}
+
+#[test]
+fn restarts_over_a_hybrid_source_repeat_the_uninterrupted_run() {
+    let hybrid = hybrid(&[("archive", 0..ARCHIVED, None)]);
+    let uninterrupted = hybrid.uninterrupted();
+    let handoff = ARCHIVED as usize;
+    let resumed = restart_around(&hybrid, handoff, &STOPS, &uninterrupted);
+    assert!(resumed.contains(&handoff), "{resumed:?}");
+    assert!(resumed.iter().any(|at| *at > handoff), "{resumed:?}");
+}
+
+/// The phases save their position under one key, and the second one has keys
+/// that the first one passed.
+#[test]
+fn restarts_over_a_hybrid_source_with_two_archives_repeat_the_uninterrupted_run() {
+    for start_at in [None, Some(100)] {
+        let old = 0..120;
+        let new = 60..ARCHIVED;
+        let first = old.end as usize;
+        let last = first + (new.end - start_at.unwrap_or(new.start)) as usize;
+        let hybrid = hybrid(&[("old", old, None), ("new", new, start_at)]);
+        let uninterrupted = hybrid.uninterrupted();
+        let stops = [Stop::Gracefully, Stop::BeforeFinalizer];
+        let around = |handoff| restart_around(&hybrid, handoff, &stops, &uninterrupted);
+        let resumed = [around(first), around(last)].concat();
+        for handoff in [first, last] {
+            assert!(resumed.contains(&handoff), "{resumed:?}");
+        }
+        let in_second = |at: &usize| (first + 1..last).contains(at);
+        assert!(resumed.iter().any(in_second), "{resumed:?}");
+    }
+}
+
+/// Removes what a run left under this name, with the files that SQLite keeps
+/// beside its database.
+fn lose(dir: &Path, name: &str) {
+    for file in std::fs::read_dir(dir).unwrap() {
+        let file = file.unwrap();
+        if file.file_name().to_string_lossy().starts_with(name) {
+            std::fs::remove_file(file.path()).unwrap();
+        }
+    }
+}
+
+/// The positions in the tables' checkpoint are all a restart needs.
+#[test]
+fn a_restart_without_the_state_backend_repeats_the_uninterrupted_run() {
+    for mode in ["bounded", "continuous"] {
+        let files = Scenario::files(mode);
+        let dir = directory();
+        let stop = (Stop::AfterFinalizer, SECOND_EPOCH_AT);
+        files.run(dir.path(), Some(stop));
+        lose(dir.path(), "state.db");
+        let after = files.run(dir.path(), None).rows;
+        let uninterrupted = running_totals(0..ROWS as u64);
+        assert!(after.len() < ROWS, "{mode}");
+        assert_eq!(after, uninterrupted[ROWS - after.len()..], "{mode}");
+    }
+}
+
+#[test]
+fn a_restart_with_empty_tables_warns_about_the_rows_they_miss() {
+    for mode in ["bounded", "continuous"] {
+        let files = Scenario::files(mode);
+        let dir = directory();
+        files.run(dir.path(), Some((Stop::AfterFinalizer, SECOND_EPOCH_AT)));
+        let warning = "The tables are empty, but source 'src' resumes from a saved position";
+        assert!(!files.run(dir.path(), None).log.contains(warning), "{mode}");
+        lose(dir.path(), "tables");
+        let log = files.run(dir.path(), None).log;
+        assert!(log.contains(warning), "{mode}: {log}");
+    }
+}
+
+/// The tables' checkpoint has no position for it, and needs none.
+#[test]
+fn a_source_added_for_a_sink_starts_from_its_beginning() {
+    let dir = directory();
+    let mut scenario = Scenario::files("bounded");
+    let stop = (Stop::BeforeFinalizer, SECOND_EPOCH_AT);
+    scenario.run(dir.path(), Some(stop));
+
+    scenario.sources += &file_source("added", "bounded");
+    scenario.more_sinks = "  added_out: { type: memory, from: added }\n";
+    let after = scenario.run(dir.path(), None).rows;
+    let uninterrupted = running_totals(0..ROWS as u64);
+    assert_eq!(after, uninterrupted[ROWS - after.len()..]);
+    let added = std::fs::read_to_string(dir.path().join("added_out")).unwrap();
+    assert_eq!(added.lines().count(), ROWS);
 }

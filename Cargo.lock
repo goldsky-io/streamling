@@ -6909,6 +6909,7 @@ dependencies = [
  "humantime",
  "libc",
  "libmimalloc-sys",
+ "rdkafka",
  "reqwest 0.12.28",
  "semver",
  "serde",

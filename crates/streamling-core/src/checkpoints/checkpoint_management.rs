@@ -650,31 +650,6 @@ impl CheckpointControl {
         self.is_terminal_finalized()
     }
 
-    pub async fn final_epoch_on_completion(&self) -> Option<CheckpointEpoch> {
-        self.final_epoch_after(crate::shutdown::subscribe()).await
-    }
-
-    async fn final_epoch_after(
-        &self,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Option<CheckpointEpoch> {
-        let finalize_timeout = crate::shutdown::terminal_checkpoint_finalize_timeout();
-        let deadline = async {
-            let _ = shutdown.wait_for(|requested| *requested).await;
-            tokio::time::sleep(finalize_timeout).await;
-        };
-        tokio::select! {
-            _ = self.table_failure() => {}
-            _ = self.await_terminal_finalized() => {}
-            _ = deadline => {}
-        }
-        if self.is_terminal_finalized() {
-            return self.terminal_epoch.lock().clone();
-        }
-        let last = self.tables.as_ref()?.close().await.ok()?;
-        Some(CheckpointEpoch(last))
-    }
-
     /// Sink ids still expected to ack the terminal epoch, sorted. Empty when
     /// no terminal checkpoint was begun or it already finalized. Diagnostic
     /// only — the answer can be stale by the time the caller logs it, so it

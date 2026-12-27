@@ -24,11 +24,9 @@ use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info};
 
 use streamling_core::checkpoints::checkpoint_management::CheckpointEpoch;
-use streamling_core::table::checkpoints::TableCheckpoints;
 use streamling_core::telemetry::task_wait::TaskWaitHandle;
 
 use super::checkpoint::{CheckpointInbox, send_checkpoint_messages};
-use super::progress::{Progress, ProgressTracker};
 use super::{ScanProjection, build_output_batch};
 
 /// What a read plan hands the read loop next.
@@ -60,6 +58,11 @@ pub(super) trait ReadPlan: Send {
     async fn persist(&mut self, epoch: &CheckpointEpoch) -> DataFusionResult<()>;
 }
 
+/// Whether a partition sent every row its progress counts.
+pub(super) fn ended_clean(end: &DataFusionResult<ReadEnd>) -> bool {
+    matches!(end, Ok(ReadEnd::Exhausted | ReadEnd::Stopped))
+}
+
 /// Why a partition's read loop ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReadEnd {
@@ -83,9 +86,10 @@ pub(super) struct PartitionReader {
     pub(super) limit: Option<usize>,
     pub(super) num_records_before_stop: Option<u64>,
     pub(super) records_emitted: Arc<AtomicU64>,
-    /// The checkpoints of the tables this source feeds: progress then counts
-    /// rows, and a marker goes between two batches instead of on the later one.
-    pub(super) tables: Option<Arc<TableCheckpoints>>,
+    /// Whether the checkpoint of a table holds the rows sent before it: progress
+    /// then counts rows, and a marker goes between two batches instead of on the
+    /// later one.
+    pub(super) counts_rows: bool,
     pub(super) shutdown_rx: watch::Receiver<bool>,
     pub(super) context: Arc<TaskContext>,
     /// Reading files is the source's own work (`busy`); only the idle wait
@@ -128,23 +132,6 @@ impl PartitionReader {
             scan.execute(0, self.context.clone())
         }
     }
-}
-
-/// Saves the progress of the last epoch the tables committed, which no later one
-/// follows. Its finalizer may come after this partition ended, or not at all.
-pub(super) async fn save_last_epoch<P: Progress>(
-    tracker: &ProgressTracker<P>,
-    tables: Option<&Arc<TableCheckpoints>>,
-) -> DataFusionResult<()> {
-    let Some(tables) = tables else {
-        return Ok(());
-    };
-    let epoch = CheckpointEpoch(tables.close().await?);
-    // Without a recorded marker, the epoch is one of an earlier run.
-    if tracker.recorded(&epoch) {
-        tracker.persist(&epoch).await?;
-    }
-    Ok(())
 }
 
 /// Drives one partition through its plan's rounds. Checkpoint messages are
@@ -207,9 +194,9 @@ pub(super) async fn read_rounds<P: ReadPlan>(
             }
         };
 
-        // With tables, a round is one file.
-        let mut skip = match (&reader.tables, round.as_slice()) {
-            (Some(_), [file]) => plan.open(file) as usize,
+        // A round is one file then.
+        let mut skip = match round.as_slice() {
+            [file] if reader.counts_rows => plan.open(file) as usize,
             _ => 0,
         };
         let round_limit = reader
@@ -234,7 +221,7 @@ pub(super) async fn read_rounds<P: ReadPlan>(
             let source_complete = inbox.drain(plan).await?;
             let mut batch =
                 build_output_batch(batch, &reader.projection.columns, &reader.output_schema)?;
-            if reader.tables.is_some() {
+            if reader.counts_rows {
                 let messages = std::mem::take(&mut inbox.buffer);
                 let markers = send_checkpoint_messages(tx, &reader.output_schema, messages);
                 if !reader.task_wait.send(markers).await {

@@ -20,9 +20,7 @@ use streamling_state::StateKey;
 
 use super::checkpoint::{CheckpointInbox, send_checkpoint_messages};
 use super::progress::{FileKey, PartialFile, Progress, ProgressTracker};
-use super::reader::{
-    PartitionReader, ReadEnd, ReadPlan, RoundOutcome, read_rounds, save_last_epoch,
-};
+use super::reader::{PartitionReader, ReadEnd, ReadPlan, RoundOutcome, ended_clean, read_rounds};
 
 /// Metrics component the checkpoint counters are grouped under.
 const CHECKPOINT_METRICS_COMPONENT: &str = "checkpoint_coordinator";
@@ -195,7 +193,7 @@ pub(super) async fn read_bounded_partition(
     tx: Sender<DataFusionResult<RecordBatch>>,
 ) -> DataFusionResult<()> {
     let end = read_rounds(&mut plan, &mut reader, &mut inbox, &tx).await;
-    let is_last = plan.tracker.finish(plan.partition);
+    let is_last = plan.tracker.finish(plan.partition, ended_clean(&end));
     let end = end?;
     if end == ReadEnd::Disconnected {
         return Ok(());
@@ -232,20 +230,17 @@ pub(super) async fn read_bounded_partition(
         return Ok(());
     }
     let Some((control, epoch)) = terminal else {
-        if end == ReadEnd::Stopped {
-            save_last_epoch(&plan.tracker, reader.tables.as_ref()).await?;
-        }
         return Ok(());
     };
 
     // The send above is buffered and the sinks pull concurrently, so awaiting
     // here does not block their consumption of the marker batch. A wait on the
     // sinks is neither input, work, nor a send.
-    let last = reader
+    if !reader
         .task_wait
-        .untimed(control.final_epoch_on_completion())
-        .await;
-    if last.as_ref() != Some(&epoch) {
+        .untimed(control.await_terminal_finalized_on_completion())
+        .await
+    {
         // At least one live sink never confirmed its writes. Persisting would
         // advance progress past unconfirmed files and a restart would skip them,
         // so persist nothing and withhold the Finalizer; the files replay.
@@ -259,7 +254,6 @@ pub(super) async fn read_bounded_partition(
         );
         get_control_plane_metrics_recorder(CHECKPOINT_METRICS_COMPONENT)
             .record_count("checkpoint_terminal_finalizer_skipped", 1);
-        save_last_epoch(&plan.tracker, reader.tables.as_ref()).await?;
         return Ok(());
     }
     plan.tracker.persist(&epoch).await?;
@@ -281,7 +275,7 @@ pub(super) async fn read_bounded_partition(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::table_providers::file::provider::{ExecMode, FileSourceExec, TableFeed};
+    use crate::table_providers::file::provider::{ExecMode, FileSourceExec};
     use crate::table_providers::file::test_support::*;
     use datafusion::datasource::TableProvider;
     use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
@@ -392,7 +386,7 @@ mod tests {
 
         // Partition 0 finishes `d` and its stream ends.
         tracker.advance(0, file("d"));
-        assert!(!tracker.finish(0), "partition 1 is still reading");
+        assert!(!tracker.finish(0, true), "partition 1 is still reading");
         tracker.advance(1, file("f"));
 
         // Duplicate and older finalizers are no-ops, even though partition 0 has
@@ -409,7 +403,7 @@ mod tests {
 
         // Only the partition that takes the live count to zero is the last one.
         assert!(
-            tracker.finish(1),
+            tracker.finish(1, true),
             "the last partition to finish is the last"
         );
     }
@@ -692,7 +686,7 @@ mod tests {
         let dir = temp_dir_with(name, &csv_files(6));
         for (parallelism, partitions) in [(None, 1), (Some(3), 3)] {
             let (session_manager, provider) = bounded_provider_feeding(
-                Some(TableFeed { checkpoints: None }),
+                true,
                 &dir,
                 name,
                 parallelism,

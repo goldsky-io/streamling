@@ -7,11 +7,7 @@ use super::source::PositionAt;
 use crate::checkpoints::channels::{SubscriberId, next_subscriber_id, subscribed_since};
 use crate::checkpoints::checkpoint_management::CHECKPOINT_COORDINATOR_CHANNEL;
 use crate::error::{Result, ResultExt};
-use crate::side_output::SourceSideOutput;
 use crate::{streamling_bail, streamling_err};
-use async_trait::async_trait;
-use datafusion::arrow::array::RecordBatch;
-use datafusion::error::Result as DataFusionResult;
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -263,37 +259,6 @@ impl TableCheckpoints {
                 std::future::pending::<()>().await;
             }
         }
-    }
-}
-
-/// Closes the tables when a source's stream ends on shutdown, before any
-/// consumer sees the end, for a source that doesn't do so itself.
-#[derive(Debug)]
-pub struct CloseOnShutdown {
-    tables: Arc<TableCheckpoints>,
-    shutdown: watch::Receiver<bool>,
-}
-
-impl CloseOnShutdown {
-    pub fn new(tables: Arc<TableCheckpoints>) -> Self {
-        Self {
-            tables,
-            shutdown: crate::shutdown::subscribe(),
-        }
-    }
-}
-
-#[async_trait]
-impl SourceSideOutput for CloseOnShutdown {
-    async fn process(&self, _batch: &RecordBatch) -> DataFusionResult<HashMap<String, String>> {
-        Ok(HashMap::new())
-    }
-
-    async fn finish_partition(&self, _partition: usize, _width: usize) -> DataFusionResult<()> {
-        if *self.shutdown.borrow() {
-            self.tables.close().await?;
-        }
-        Ok(())
     }
 }
 

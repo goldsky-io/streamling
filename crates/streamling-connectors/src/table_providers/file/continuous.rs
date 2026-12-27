@@ -20,9 +20,7 @@ use streamling_state::StateKey;
 use super::checkpoint::{CheckpointInbox, send_checkpoint_messages};
 use super::discovery::FileDiscovery;
 use super::progress::{FileKey, PartialFile, Progress, ProgressTracker};
-use super::reader::{
-    PartitionReader, ReadEnd, ReadPlan, RoundOutcome, read_rounds, save_last_epoch,
-};
+use super::reader::{PartitionReader, ReadEnd, ReadPlan, RoundOutcome, ended_clean, read_rounds};
 
 /// Persisted discovery position for the continuous file source.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -291,11 +289,10 @@ pub(super) async fn read_continuous_partition(
     tx: Sender<DataFusionResult<RecordBatch>>,
 ) -> DataFusionResult<()> {
     let end = read_rounds(&mut plan, &mut reader, &mut inbox, &tx).await;
-    plan.tracker.finish(plan.partition);
+    plan.tracker.finish(plan.partition, ended_clean(&end));
     if end? == ReadEnd::Stopped {
         let messages = std::mem::take(&mut inbox.buffer);
         send_checkpoint_messages(&tx, &reader.output_schema, messages).await;
-        save_last_epoch(&plan.tracker, reader.tables.as_ref()).await?;
     }
     Ok(())
 }
@@ -304,7 +301,6 @@ pub(super) async fn read_continuous_partition(
 mod tests {
     use super::*;
     use crate::table_providers::file::checkpoint::handle_checkpoint_message;
-    use crate::table_providers::file::provider::TableFeed;
     use crate::table_providers::file::test_support::*;
     use datafusion::arrow::array::{Array, StringArray};
     use datafusion::datasource::TableProvider;
@@ -910,7 +906,7 @@ mod tests {
         }));
         let dir = temp_dir_with("continuous_feeds_table", &files);
         let (session_manager, provider) = continuous_provider_feeding(
-            Some(TableFeed { checkpoints: None }),
+            true,
             &format!("{}/", dir.to_str().unwrap()),
             "ordered_src",
             1,

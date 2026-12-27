@@ -58,6 +58,7 @@ streamling-plugin = { workspace = true, features = ["table-testing"] }
 serde.workspace = true
 serde_json.workspace = true
 axum.workspace = true
+rdkafka.workspace = true
 # dlsym allocator-identity check in tests/allocator_override.rs.
 libc = "0.2"
 

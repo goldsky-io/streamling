@@ -14,9 +14,7 @@ use std::time::Duration;
 use streamling_config::{AppConfig, TableBackendType};
 use streamling_connectors::table_providers::blackhole::BlackholeTableProvider;
 use streamling_connectors::table_providers::clickhouse::ClickHouseTableProvider;
-use streamling_connectors::table_providers::file::{
-    FileSourceReadMode, FileSourceTableProvider, TableFeed,
-};
+use streamling_connectors::table_providers::file::{FileSourceReadMode, FileSourceTableProvider};
 use streamling_connectors::table_providers::http::HttpTableProvider;
 use streamling_connectors::table_providers::hybrid::HybridTableProvider;
 use streamling_connectors::table_providers::kafka::{KafkaFormat, KafkaSourceTableProvider};
@@ -40,9 +38,10 @@ use streamling_core::operators::external_handlers::{
 use streamling_core::operators::wasm_runner::WasmRunnerNode;
 use streamling_core::session::{SessionManager, SubqueryHandling};
 use streamling_core::table::aggregate as table_aggregate;
-use streamling_core::table::checkpoints::{CloseOnShutdown, TableCheckpoints};
+use streamling_core::table::checkpoints::TableCheckpoints;
 use streamling_core::table::plugin::create_plugin_tables;
 use streamling_core::table::side_output::TableSideOutput;
+use streamling_core::table::source::TableSource;
 use streamling_core::table::{JournalTrim, OnSchemaChange, TableStore, WindowConfig};
 use streamling_core::topology::PipelineTopology;
 use streamling_core::utils::pg::PgTypeOptions;
@@ -92,7 +91,9 @@ use streamling_core::side_output::SupportsSideOutputs;
 use streamling_core::sql_parse::{extract_table_references_from_sql, strip_sql_quotes};
 use streamling_core::telemetry::recorder::{get_metrics_recorder, initialize_metrics_recorder};
 use streamling_core::telemetry::startup::{self, ProcessStartup};
-use streamling_state::{StateBackendFactories, StateOperatorBackendFactory};
+use streamling_state::{
+    StateBackendFactories, StateKey, StateOperatorBackend, StateOperatorBackendFactory,
+};
 use table_definition::{sources_of_tables, table_definition};
 
 /// The table backend plugin the pipeline's tables use, if any. In-memory tables
@@ -556,22 +557,28 @@ impl PreparedSource {
     }
 }
 
-/// What is wrong if the tables start at `epoch` and a source that feeds them
-/// has a saved position, or not. Only a warning: a crash between a commit and
-/// the save of the position leaves a healthy pipeline here.
-fn position_mismatch(epoch: u64, has_saved_position: bool) -> Option<&'static str> {
-    match (epoch, has_saved_position) {
-        (0, true) => Some(
-            "the tables are empty, but the source resumes from a saved position: \
-             the tables miss all rows before it. Use a new application ID to read them",
-        ),
-        (1.., false) => Some(
-            "the tables hold rows of an earlier run, but the source has no saved position: \
-             the tables miss the rows that it skips, and return to older values while it \
-             rereads others. Use a new application ID to start over",
-        ),
-        _ => None,
+/// Copies the source positions of the tables' last commit to the state backend,
+/// where the sources look for them. What it holds itself may be of a different
+/// checkpoint.
+async fn restore_positions(
+    tables: &TableCheckpoints,
+    state_backend: Arc<dyn StateOperatorBackend<serde_json::Value>>,
+) -> Result<()> {
+    let positions = tables.restored().positions.iter();
+    let entries = positions
+        .map(|position| {
+            let value = serde_json::from_slice(&position.position)?;
+            Ok((StateKey::from(position.key.as_str()), value))
+        })
+        .collect::<serde_json::Result<Vec<_>>>()
+        .streamling_context("reading the source positions of the tables")?;
+    if entries.is_empty() {
+        return Ok(());
     }
+    state_backend
+        .put_many(entries)
+        .await
+        .streamling_context("copying the source positions of the tables to the state backend")
 }
 
 /// Runs a synchronous source constructor on the blocking pool.
@@ -620,6 +627,12 @@ async fn build_source_providers(
     let mut source_names: Vec<&String> = topology.sources.keys().collect();
     source_names.sort();
 
+    let table_source = |name: &str| {
+        let tables = checkpoint_control.tables()?;
+        let feeds_table = table_sources.contains(name);
+        Some(TableSource::new(Arc::clone(tables), name, feeds_table))
+    };
+
     let mut builds: Vec<(String, BuildFuture)> = Vec::new();
     for reference_name in source_names {
         let source = &topology.sources[reference_name];
@@ -644,6 +657,7 @@ async fn build_source_providers(
                     state_backend_factory.create(app_config.state_backend_namespace());
                 let session_manager = session_manager.clone();
                 let internal_buffer_size = app_config.internal_buffer_size;
+                let tables = table_source(reference_name);
                 Box::pin(build_source_blocking(ctx.clone(), move || {
                     KafkaSourceTableProvider::new(
                         name,
@@ -676,7 +690,7 @@ async fn build_source_providers(
                         streamling_core::error::StreamlingError::from(e)
                             .context(format!("{}: failed to create Kafka source", ctx))
                     })
-                    .map(|provider| PreparedSource::Kafka(Box::new(provider)))
+                    .map(|provider| PreparedSource::Kafka(Box::new(provider.with_tables(tables))))
                 }))
             }
             topology::Source::clickhouse(clickhouse) => {
@@ -696,6 +710,10 @@ async fn build_source_providers(
                     state_backend_factory.create(app_config.state_backend_namespace());
                 let internal_buffer_size = app_config.internal_buffer_size.as_usize();
                 let record_batch_size = app_config.record_batch_size as usize;
+                let tables = table_source(reference_name);
+                // `start_at` would override the position of the tables.
+                let resumes = tables.as_ref().is_some_and(|t| t.restored_keys().is_some());
+                let start_at = start_at.filter(|_| !resumes);
                 Box::pin(build_source_blocking(ctx, move || {
                     let provider = ClickHouseTableProvider::new_source(
                         name,
@@ -708,7 +726,8 @@ async fn build_source_providers(
                         state_backend,
                         internal_buffer_size,
                         record_batch_size,
-                    )?;
+                    )?
+                    .with_tables(tables);
                     Ok(PreparedSource::Clickhouse(Box::new(provider)))
                 }))
             }
@@ -720,7 +739,7 @@ async fn build_source_providers(
                 // Out here because the controller is not shared with the build
                 // tasks; a scope is just an `Arc` handle.
                 let scope = shutdown_controller.scope(format!("hybrid-source:{reference_name}"));
-                let tables = checkpoint_control.tables().cloned();
+                let tables = table_source(reference_name);
                 Box::pin(build_source_blocking(ctx, move || {
                     let provider = HybridTableProvider::new_from_topology(
                         name,
@@ -754,9 +773,8 @@ async fn build_source_providers(
                 let internal_buffer_size = app_config.internal_buffer_size;
                 let file_source_config = app_config.file_source.clone();
                 let checkpoint_control = checkpoint_control.clone();
-                let table_feed = table_sources.contains(reference_name).then(|| TableFeed {
-                    checkpoints: checkpoint_control.tables().cloned(),
-                });
+                let feeds_table = table_sources.contains(reference_name);
+                let tables = table_source(reference_name);
                 Box::pin(async move {
                     let mode = match &file.mode {
                         // A bounded file source is bounded work, so the drain
@@ -796,7 +814,8 @@ async fn build_source_providers(
                         &file.path,
                         file.format,
                         mode,
-                        table_feed,
+                        feeds_table,
+                        tables,
                         &session_manager,
                         num_records_before_stop,
                         internal_buffer_size,
@@ -1446,6 +1465,8 @@ impl Streamling {
             if !dry_run {
                 let timeout = Duration::from_secs(app_config.checkpoint_timeout_sec);
                 let tables = TableCheckpoints::open(tables, timeout).await?;
+                let namespace = app_config.state_backend_namespace();
+                restore_positions(&tables, state_backend_factory.create(namespace)).await?;
                 checkpoint_coordinator.set_tables(tables)?;
             }
         }
@@ -1502,15 +1523,15 @@ impl Streamling {
         )
         .await?;
         process_startup.end_phase(startup::BUILD_SOURCES, build_sources_at);
-        if durable_tables && let Some(tables) = checkpoint_control.tables() {
-            let epoch = tables.epoch()?;
+        if durable_tables
+            && let Some(tables) = checkpoint_control.tables()
+            && tables.epoch()? == 0
+        {
             for (name, source) in &prepared_sources {
-                if table_sources.contains(name)
-                    && let Some(problem) =
-                        position_mismatch(epoch, source.has_saved_position().await?)
-                {
+                if table_sources.contains(name) && source.has_saved_position().await? {
                     warn!(
-                        "source '{name}' and the tables don't match (checkpoint {epoch}): {problem}"
+                        "The tables are empty, but source '{name}' resumes from a saved position: \
+                         the tables miss all rows before it. Use a new application ID to read them"
                     );
                 }
             }
@@ -1561,7 +1582,6 @@ impl Streamling {
                     };
                     let kafka_source_provider = Arc::new(
                         kafka_source_provider
-                            .with_tables(checkpoint_control.tables().cloned())
                             // Helper tasks (lag reporter) spawn through the scope
                             // so the teardown drain ladder tracks them.
                             .with_scope(
@@ -1958,14 +1978,6 @@ impl Streamling {
             for (hybrid, outer_wrapping) in &hybrid_providers {
                 for side_output in outer_wrapping.get_side_outputs() {
                     hybrid.add_side_output_to_inner_sources(side_output);
-                }
-            }
-
-            // Not for a hybrid source's phases, which end before it does, and
-            // ahead of the tables' own side outputs, which end the tables.
-            if let Some(tables) = checkpoint_control.tables() {
-                for source in operators.values() {
-                    source.add_side_output(Arc::new(CloseOnShutdown::new(Arc::clone(tables))));
                 }
             }
         }
@@ -4084,7 +4096,7 @@ impl Streamling {
             let epoch = tables.epoch()?;
             if checkpoint_control.is_terminal_finalized() {
                 info!("The tables hold every row, at checkpoint {epoch}");
-            } else if tables.is_closed() {
+            } else if tables.is_closed() || interrupted_by_signal {
                 info!("The tables stay at checkpoint {epoch}; a restart replays the rows after it");
             } else {
                 return Err(streamling_err!(

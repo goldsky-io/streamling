@@ -10,6 +10,8 @@ use serde_derive::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use streamling_core::checkpoints::checkpoint_management::CheckpointEpoch;
+use streamling_core::error::Result;
+use streamling_core::table::source::{TableSource, entry};
 use streamling_state::{StateKey, StateOperatorBackend};
 
 use super::to_df_err;
@@ -84,6 +86,8 @@ struct TrackerState<P> {
     reading: Vec<Option<PartialFile>>,
     /// Whether each partition's stream has ended.
     ended: Vec<bool>,
+    /// A partition ended with rows it could not send.
+    torn: bool,
     snapshots: BTreeMap<CheckpointEpoch, HashMap<usize, Snapshot>>,
 }
 
@@ -115,6 +119,43 @@ impl<P> TrackerState<P> {
     }
 }
 
+impl<P: Progress> TrackerState<P> {
+    /// Folds what each partition emitted before `epoch`'s marker into the
+    /// progress, and returns it with how many of each one's pending files that
+    /// took. Folding an epoch again changes nothing.
+    fn fold(&mut self, epoch: &CheckpointEpoch) -> (P::Persisted, Vec<usize>) {
+        let counted = self.pending_before(epoch);
+        let files: Vec<FileKey> = self
+            .pending
+            .iter()
+            .zip(&counted)
+            .flat_map(|(files, count)| files[..*count].iter().cloned())
+            .collect();
+        let snapshots = self.snapshots.get(epoch);
+        let reading: Vec<PartialFile> = (0..self.reading.len())
+            .filter_map(|partition| {
+                match snapshots.and_then(|snapshots| snapshots.get(&partition)) {
+                    Some(snapshot) => snapshot.reading.clone(),
+                    None if self.ended[partition] => started(&self.reading[partition]),
+                    None => None,
+                }
+            })
+            .collect();
+        let partial = self.progress.partial();
+        partial.retain(|partial| {
+            !files.contains(&partial.file)
+                && !reading.iter().any(|reading| reading.file == partial.file)
+        });
+        partial.extend(reading);
+        (self.progress.commit(files), counted)
+    }
+}
+
+/// `reading`, if any of its rows were emitted.
+fn started(reading: &Option<PartialFile>) -> Option<PartialFile> {
+    reading.clone().filter(|reading| reading.rows > 0)
+}
+
 impl<P: Progress> ProgressTracker<P> {
     pub(super) fn new(
         state_backend: Arc<dyn StateOperatorBackend<P::Persisted>>,
@@ -132,6 +173,7 @@ impl<P: Progress> ProgressTracker<P> {
                 persisted: vec![0; partitions],
                 reading: vec![None; partitions],
                 ended: vec![false; partitions],
+                torn: false,
                 snapshots: BTreeMap::new(),
             }),
             persist_lock: tokio::sync::Mutex::new(()),
@@ -179,9 +221,7 @@ impl<P: Progress> ProgressTracker<P> {
         let mut state = self.state();
         let snapshot = Snapshot {
             files: state.persisted[partition] + state.pending[partition].len(),
-            reading: state.reading[partition]
-                .clone()
-                .filter(|reading| reading.rows > 0),
+            reading: started(&state.reading[partition]),
         };
         state
             .snapshots
@@ -190,18 +230,35 @@ impl<P: Progress> ProgressTracker<P> {
             .insert(partition, snapshot);
     }
 
-    /// Whether a partition drained `epoch`'s `Marker` and no finalizer of it, or
-    /// of a later one, came yet.
-    pub(super) fn recorded(&self, epoch: &CheckpointEpoch) -> bool {
-        self.state().snapshots.contains_key(epoch)
-    }
-
     /// Marks `partition`'s stream as ended, returning whether it was the last
-    /// partition still reading.
-    pub(super) fn finish(&self, partition: usize) -> bool {
+    /// partition still reading. `clean` unless rows it counted were not sent.
+    pub(super) fn finish(&self, partition: usize, clean: bool) -> bool {
         let mut state = self.state();
+        state.torn |= !clean;
         state.ended[partition] = true;
         state.ended.iter().all(|ended| *ended)
+    }
+
+    /// Puts the progress into every commit of `tables`.
+    pub(super) fn track(self: &Arc<Self>, tables: &TableSource) -> Result<()> {
+        let tracker = Arc::clone(self);
+        tables.track(0, move |epoch| {
+            let progress = tracker.at(&CheckpointEpoch(epoch));
+            progress
+                .map(|progress| Ok(vec![entry(tracker.state_key.0.clone(), &progress)?]))
+                .transpose()
+        })
+    }
+
+    /// The progress at `epoch`. `None` if a partition neither drained its marker
+    /// nor ended.
+    fn at(&self, epoch: &CheckpointEpoch) -> Option<P::Persisted> {
+        let mut state = self.state();
+        let snapshots = state.snapshots.get(epoch);
+        let complete = (0..state.ended.len()).all(|partition| {
+            state.ended[partition] || snapshots.is_some_and(|s| s.contains_key(&partition))
+        });
+        (complete && !state.torn).then(|| state.fold(epoch).0)
     }
 
     pub(super) fn with_progress<R>(&self, access: impl FnOnce(&mut P) -> R) -> R {
@@ -223,27 +280,7 @@ impl<P: Progress> ProgressTracker<P> {
             {
                 return Ok(());
             }
-            let counted = state.pending_before(epoch);
-            let files: Vec<FileKey> = state
-                .pending
-                .iter()
-                .zip(&counted)
-                .flat_map(|(files, count)| files[..*count].iter().cloned())
-                .collect();
-            let reading: Vec<PartialFile> = state
-                .snapshots
-                .get(epoch)
-                .into_iter()
-                .flat_map(HashMap::values)
-                .filter_map(|snapshot| snapshot.reading.clone())
-                .collect();
-            let partial = state.progress.partial();
-            partial.retain(|partial| {
-                !files.contains(&partial.file)
-                    && !reading.iter().any(|reading| reading.file == partial.file)
-            });
-            partial.extend(reading);
-            (state.progress.commit(files), counted)
+            state.fold(epoch)
         };
 
         debug!(
