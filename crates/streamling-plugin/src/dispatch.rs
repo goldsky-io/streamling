@@ -180,6 +180,30 @@ struct MarkerCut {
     held: RMutex<Vec<PluginCheckpointEpoch>>,
     /// A marker went out after the last batch.
     marked: AtomicBool,
+    /// The host never got a batch that the position covers.
+    lost: AtomicBool,
+    /// The host puts the position into the commits of the pipeline's tables, so
+    /// each marker comes with it.
+    reports_position: bool,
+}
+
+/// Sends the position right behind the last batch.
+async fn send_position(
+    channels: &PluginChannels,
+    source_plugin: &Arc<dyn SourcePlugin>,
+    runtime: &PluginAsyncRuntimeObj,
+) -> Result<(), PluginError> {
+    let Some(source) = source_plugin.restorable() else {
+        return Ok(());
+    };
+    let position = source.position().await?;
+    channels
+        .output
+        .send_with_retry(runtime, "Source position", || {
+            let data = SafeArrowArray::of_position(&position);
+            NonExhaustive::new(PluginMsg::NextBatch { data })
+        })
+        .await
 }
 
 /// Records the source's position for `epoch`, then sends the marker behind the
@@ -194,6 +218,9 @@ async fn checkpoint_source(
     source_plugin
         .process_checkpoint_marker(epoch.into())
         .await?;
+    if cut.reports_position {
+        send_position(channels, source_plugin, runtime).await?;
+    }
     handle_checkpoint_marker(channels, epoch, runtime).await?;
     cut.marked.store(true, Ordering::SeqCst);
     Ok(())
@@ -333,6 +360,7 @@ where
 pub struct SourcePluginDispatcher {
     channels: PluginChannels,
     source_plugin: Arc<dyn SourcePlugin>,
+    reports_position: bool,
 }
 
 impl SourcePluginDispatcher {
@@ -340,7 +368,13 @@ impl SourcePluginDispatcher {
         SourcePluginDispatcher {
             channels,
             source_plugin,
+            reports_position: false,
         }
+    }
+
+    pub(crate) fn reporting_position(mut self, reports_position: bool) -> Self {
+        self.reports_position = reports_position;
+        self
     }
 
     /// Runs between batches: the held markers first, then the queued messages.
@@ -389,6 +423,8 @@ impl SourcePluginDispatcher {
         let cut = Arc::new(MarkerCut {
             held: RMutex::new(Vec::new()),
             marked: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
+            reports_position: self.reports_position,
         });
 
         loop {
@@ -428,8 +464,11 @@ impl SourcePluginDispatcher {
                                     *control_failure.lock() = Some(e);
                                     return false;
                                 }
-                                // Check if plugin is still running
+                                // Check if plugin is still running. The last batch of one
+                                // that reports its position has to arrive too.
                                 source_plugin.is_running()
+                                    || cut.reports_position
+                                        && !host_terminated.load(Ordering::SeqCst)
                             })
                         };
 
@@ -458,6 +497,7 @@ impl SourcePluginDispatcher {
                                 // The host must not get a marker whose position covers a
                                 // batch it never got.
                                 cut_clone.held.lock().clear();
+                                cut_clone.lost.store(true, Ordering::SeqCst);
                                 break;
                             }
                         }
@@ -505,6 +545,14 @@ impl SourcePluginDispatcher {
         // this message to tell a clean exit from an unexpected one.
         if host_terminated.load(Ordering::SeqCst) && crate::shutdown::is_shutting_down() {
             return Ok(());
+        }
+
+        if self.reports_position {
+            // Without the completion signal, a host that still reads fails.
+            if cut.lost.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            send_position(&self.channels, &self.source_plugin, &runtime).await?;
         }
 
         // The source stopped on its own (`is_running()` went false — bounded

@@ -13,6 +13,7 @@ use arrow::ffi::{FFI_ArrowSchema, from_ffi, to_ffi};
 use arrow_data::ffi::FFI_ArrowArray;
 use crossbeam_channel::TrySendError;
 use datafusion::common::DataFusionError;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -207,6 +208,29 @@ pub struct SafeArrowArray {
     #[sabi(unsafe_opaque_field)]
     pub array: FFI_ArrowArray,
     pub schema: SafeArrowSchema,
+}
+
+/// Key in the schema metadata of an empty batch that has no columns.
+const SOURCE_POSITION: &str = "streamling.source_position";
+
+impl SafeArrowArray {
+    /// Brings `position` to the host, which asked for it: a new [`PluginMsg`]
+    /// variant would break the ABI.
+    pub(crate) fn of_position(position: &Value) -> Self {
+        let metadata = HashMap::from([(SOURCE_POSITION.to_string(), position.to_string())]);
+        let schema = Schema::new_with_metadata(Vec::<Field>::new(), metadata);
+        RecordBatch::new_empty(Arc::new(schema)).into()
+    }
+
+    /// The position this brings, `None` if it is a batch of rows.
+    pub fn position(&self) -> Option<serde_json::Result<Value>> {
+        if !self.array.is_empty() {
+            return None;
+        }
+        let schema = self.schema.schema.lock();
+        let position = schema.metadata().ok()?.remove(SOURCE_POSITION)?;
+        Some(serde_json::from_str(&position))
+    }
 }
 
 impl From<SafeArrowArray> for RecordBatch {
