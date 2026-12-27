@@ -927,6 +927,8 @@ impl CheckpointCoordinator {
         #[allow(clippy::disallowed_methods)]
         let subscriber_handle = tokio::spawn(async move {
             let metrics_recorder = get_checkpoint_metrics_recorder();
+            // The last epoch that the table backend left to a later one.
+            let mut skipped = 0;
 
             while running.load(Ordering::SeqCst) {
                 match receiver.recv_timeout(Duration::from_millis(100)) {
@@ -1095,7 +1097,7 @@ impl CheckpointCoordinator {
                         let terminal = terminal_epoch.lock().clone();
                         let sinks = expected_sinks_sub.lock();
                         epochs
-                            .iter()
+                            .range(CheckpointEpoch(skipped + 1)..)
                             .filter_map(|(epoch, state)| {
                                 let (acked, created_at) = match state {
                                     EpochState::Started { created_at } => (false, created_at),
@@ -1123,7 +1125,10 @@ impl CheckpointCoordinator {
                     };
                     if let Some((epoch, created_at, live)) = ready {
                         match tables.commit(epoch.0, &live).await {
-                            Ok(false) => continue,
+                            Ok(false) => {
+                                skipped = epoch.0;
+                                continue;
+                            }
                             Ok(true) => {}
                             Err(error) => {
                                 error!("table checkpoint {} failed: {error}", epoch.0);
@@ -2703,10 +2708,12 @@ mod tests {
         pipeline.ack(1);
         let sent = pipeline.next().await;
         assert!(sent.is_none() || sent == Some(Sent::Marker(2)), "{sent:?}");
-        assert!(pipeline.commits().iter().all(|(_, _, done)| !done));
+        let live = || vec![TABLE.to_string()];
+        assert_eq!(pipeline.commits(), [(1, live(), false)], "asked once");
         pipeline.ack(2);
         assert_eq!(pipeline.next().await, Some(Sent::Finalizer(2)));
         assert_eq!(pipeline.next().await, None, "one finalizer covers both");
+        assert_eq!(pipeline.commits(), [(1, live(), false), (2, live(), true)]);
         pipeline.stop().await;
     }
 
