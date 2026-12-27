@@ -308,32 +308,39 @@ impl WrappingSourceTableProvider {
         Arc::new(output)
     }
 
-    /// `projection` with the event-time column added when it would leave it
-    /// out, so the source's freshness and delivery stamps can read it, and the
-    /// names of the requested columns to restore on top.
-    fn with_event_time_column(
-        &self,
-        projection: Option<&Vec<usize>>,
-    ) -> (Option<Vec<usize>>, Option<Vec<String>>) {
-        let (Some(instrumentation), Some(requested)) =
-            (&self.event_time_instrumentation, projection)
-        else {
-            return (projection.cloned(), None);
-        };
-        let schema = self.inner.schema();
-        let Ok(event_time) = schema.index_of(instrumentation.reader.column_name()) else {
-            return (Some(requested.clone()), None);
-        };
-        match projection_with(requested, event_time) {
-            Some(extended) => {
-                let names = requested
-                    .iter()
-                    .map(|&i| schema.field(i).name().clone())
-                    .collect();
-                (Some(extended), Some(names))
-            }
-            None => (Some(requested.clone()), None),
+    fn attached_side_outputs(&self) -> Vec<Arc<dyn SourceSideOutput>> {
+        self.side_outputs
+            .read()
+            .map(|side_outputs| side_outputs.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether the scan has to yield every row with every column: its readers
+    /// alone don't decide what a side output needs.
+    fn scans_whole_rows(&self) -> bool {
+        self.attached_side_outputs()
+            .iter()
+            .any(|side_output| side_output.needs_whole_rows())
+    }
+
+    /// What to scan for the `requested` columns, `None` for all of them. All when
+    /// a side output needs them, else those and the event-time column, which the
+    /// source's freshness and delivery stamps read.
+    fn scanned_columns(&self, requested: &[usize]) -> Option<Vec<usize>> {
+        if self.scans_whole_rows() {
+            return None;
         }
+        let event_time = self.event_time_instrumentation.as_ref().and_then(|event| {
+            self.inner
+                .schema()
+                .index_of(event.reader.column_name())
+                .ok()
+        });
+        Some(
+            event_time
+                .and_then(|event_time| projection_with(requested, event_time))
+                .unwrap_or_else(|| requested.to_vec()),
+        )
     }
 
     /// The `columns` of `plan` by name, keeping batch metadata. By name, since
@@ -500,13 +507,16 @@ impl TableProvider for WrappingSourceTableProvider {
 
     /// A shared scan is built once from the first consumer's arguments and
     /// broadcast to every consumer, so a pushed filter would drop rows the other
-    /// consumers need. Only an unshared source may push filters.
+    /// consumers need, as it would for a side output. Only an unshared source
+    /// without one may push filters.
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
     ) -> Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
         let sharing = self.scan_sharing_registry.as_ref();
-        if sharing.is_some_and(|registry| registry.is_shared(&self.reference_name)) {
+        if sharing.is_some_and(|registry| registry.is_shared(&self.reference_name))
+            || self.scans_whole_rows()
+        {
             return Ok(vec![
                 datafusion::logical_expr::TableProviderFilterPushDown::Unsupported;
                 filters.len()
@@ -533,17 +543,12 @@ impl TableProvider for WrappingSourceTableProvider {
                 // goes for its filters and limit, which would cut rows the other consumers need.
                 None => {
                     let inner_exec = self.inner.scan(state, None, &[], None).await?;
-                    let side_outputs: Vec<Arc<dyn SourceSideOutput>> = self
-                        .side_outputs
-                        .read()
-                        .map(|g| g.iter().cloned().collect())
-                        .unwrap_or_default();
                     // Suppress the source's own `blocked` emission: the BroadcastStream
                     // emits one per-edge series per consumer instead.
                     let wrapped_exec = Self::wrap_with_side_outputs(
                         inner_exec,
                         &self.reference_name,
-                        side_outputs,
+                        self.attached_side_outputs(),
                         self.event_time_instrumentation.clone(),
                         self.input_rows_id.clone(),
                         true,
@@ -562,31 +567,38 @@ impl TableProvider for WrappingSourceTableProvider {
                 projection.cloned(),
             )?))
         } else {
-            let (projection, requested_columns) = self.with_event_time_column(projection);
+            let scanned = projection.and_then(|requested| self.scanned_columns(requested));
+            // Of a scan of whole rows, `supports_filters_pushdown` took no filter.
+            let limit = limit.filter(|_| !self.scans_whole_rows());
             let inner_exec = self
                 .inner
-                .scan(state, projection.as_ref(), filters, limit)
+                .scan(state, scanned.as_ref(), filters, limit)
                 .await?;
-
-            let side_outputs: Vec<Arc<dyn SourceSideOutput>> = self
-                .side_outputs
-                .read()
-                .map(|g| g.iter().cloned().collect())
-                .unwrap_or_default();
 
             // No scan sharing: single linear downstream — the optimizer rule
             // stamps Edge(downstream_id), so don't suppress here.
             let wrapped = Self::wrap_with_side_outputs(
                 inner_exec,
                 &self.reference_name,
-                side_outputs,
+                self.attached_side_outputs(),
                 self.event_time_instrumentation.clone(),
                 self.input_rows_id.clone(),
                 false,
                 self.checkpoint_control.as_ref(),
             );
-            match requested_columns {
-                Some(columns) => Self::project_columns(wrapped, &columns),
+            let schema = self.inner.schema();
+            let requested = projection.filter(|requested| match &scanned {
+                Some(scanned) => scanned != *requested,
+                None => !requested.iter().copied().eq(0..schema.fields().len()),
+            });
+            match requested {
+                Some(requested) => {
+                    let columns: Vec<String> = requested
+                        .iter()
+                        .map(|&i| schema.field(i).name().clone())
+                        .collect();
+                    Self::project_columns(wrapped, &columns)
+                }
                 None => Ok(wrapped),
             }
         }
@@ -1836,55 +1848,74 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::datasource::MemTable;
+    use datafusion::logical_expr::{TableProviderFilterPushDown, lit};
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_plan::filter::FilterExec;
     use datafusion::prelude::SessionContext;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// The projection and the limit of a scan.
+    type Pushed = (Option<Vec<usize>>, Option<usize>);
+
+    /// The columns `a`, `b` and `c`. Takes any filter.
+    #[derive(Debug)]
+    struct Pushdown {
+        rows: MemTable,
+        scans: Mutex<Vec<Pushed>>,
+    }
+
+    impl Pushdown {
+        fn new() -> Arc<Self> {
+            let column = |name: &str| Field::new(name, DataType::Int64, false);
+            let schema = Arc::new(Schema::new(vec![column("a"), column("b"), column("c")]));
+            let columns = (0..3).map(|_| Arc::new(Int64Array::from(vec![1, 2])) as _);
+            let batch = RecordBatch::try_new(schema.clone(), columns.collect()).unwrap();
+            Arc::new(Self {
+                rows: MemTable::try_new(schema, vec![vec![batch]]).unwrap(),
+                scans: Mutex::default(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl TableProvider for Pushdown {
+        fn schema(&self) -> SchemaRef {
+            self.rows.schema()
+        }
+
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+
+        async fn scan(
+            &self,
+            state: &dyn Session,
+            projection: Option<&Vec<usize>>,
+            filters: &[Expr],
+            limit: Option<usize>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            self.scans
+                .lock()
+                .unwrap()
+                .push((projection.cloned(), limit));
+            self.rows.scan(state, projection, filters, limit).await
+        }
+
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&Expr],
+        ) -> Result<Vec<TableProviderFilterPushDown>> {
+            Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
+        }
+    }
+
     /// A shared scan is built once from the first consumer's arguments, so only
     /// an unshared source may push filters into its inner provider.
     #[test]
     fn filter_pushdown_is_delegated_only_without_scan_sharing() {
-        use datafusion::logical_expr::{TableProviderFilterPushDown, lit};
-
-        #[derive(Debug)]
-        struct InexactFilters;
-
-        #[async_trait]
-        impl TableProvider for InexactFilters {
-            fn schema(&self) -> SchemaRef {
-                Arc::new(Schema::empty())
-            }
-
-            fn table_type(&self) -> TableType {
-                TableType::Base
-            }
-
-            async fn scan(
-                &self,
-                _state: &dyn Session,
-                _projection: Option<&Vec<usize>>,
-                _filters: &[Expr],
-                _limit: Option<usize>,
-            ) -> Result<Arc<dyn ExecutionPlan>> {
-                unimplemented!("pushdown negotiation never scans")
-            }
-
-            fn supports_filters_pushdown(
-                &self,
-                filters: &[&Expr],
-            ) -> Result<Vec<TableProviderFilterPushDown>> {
-                Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
-            }
-        }
-
         let filter = lit(true);
-        let unshared = WrappingSourceTableProvider::new(
-            Arc::new(InexactFilters),
-            "src".to_string(),
-            None,
-            None,
-        );
+        let unshared =
+            WrappingSourceTableProvider::new(Pushdown::new(), "src".to_string(), None, None);
         assert_eq!(
             unshared.supports_filters_pushdown(&[&filter]).unwrap(),
             vec![TableProviderFilterPushDown::Inexact]
@@ -1892,7 +1923,7 @@ mod tests {
 
         let registry = SharedSourceRegistry::default();
         let shared = WrappingSourceTableProvider::new(
-            Arc::new(InexactFilters),
+            Pushdown::new(),
             "src".to_string(),
             Some(registry.clone()),
             None,
@@ -1907,6 +1938,80 @@ mod tests {
             shared.supports_filters_pushdown(&[&filter]).unwrap(),
             vec![TableProviderFilterPushDown::Unsupported]
         );
+    }
+
+    #[derive(Debug)]
+    struct ColumnsSeen {
+        whole_rows: bool,
+        columns: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl SourceSideOutput for ColumnsSeen {
+        async fn process(&self, batch: &RecordBatch) -> Result<HashMap<String, String>> {
+            let fields = batch.schema().fields().clone();
+            *self.columns.lock().unwrap() = fields.iter().map(|f| f.name().clone()).collect();
+            Ok(HashMap::new())
+        }
+
+        fn needs_whole_rows(&self) -> bool {
+            self.whole_rows
+        }
+    }
+
+    /// The readers of a source don't decide which of its rows and columns a side
+    /// output gets, and still get what they asked for.
+    #[tokio::test]
+    async fn a_side_output_gets_whole_rows_whatever_the_reader_selects() {
+        let all = ["a", "b", "c"];
+        for (requested, columns) in [
+            (None, &all[..]),
+            (Some(vec![2]), &["c"][..]),
+            (Some(vec![0, 1, 2]), &all[..]),
+            (Some(vec![]), &[][..]),
+        ] {
+            for whole_rows in [true, false] {
+                let inner = Pushdown::new();
+                let source =
+                    WrappingSourceTableProvider::new(inner.clone(), "src".to_string(), None, None);
+                let side_output = Arc::new(ColumnsSeen {
+                    whole_rows,
+                    columns: Mutex::default(),
+                });
+                source.add_side_output(side_output.clone());
+
+                let pushdown = source.supports_filters_pushdown(&[&lit(true)]).unwrap();
+                let ctx = SessionContext::new();
+                let plan = source
+                    .scan(&ctx.state(), requested.as_ref(), &[], Some(1))
+                    .await
+                    .unwrap();
+                let batches = datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx())
+                    .await
+                    .unwrap();
+
+                let names = |schema: SchemaRef| -> Vec<String> {
+                    schema.fields().iter().map(|f| f.name().clone()).collect()
+                };
+                assert_eq!(names(plan.schema()), columns);
+                assert_eq!(names(batches[0].schema()), columns);
+                let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                assert_eq!(rows, 2, "a memory table ignores the limit");
+                let (scans, seen) = (
+                    inner.scans.lock().unwrap().clone(),
+                    side_output.columns.lock().unwrap().clone(),
+                );
+                if whole_rows {
+                    assert_eq!(pushdown, [TableProviderFilterPushDown::Unsupported]);
+                    assert_eq!(scans, [(None, None)]);
+                    assert_eq!(seen, all);
+                } else {
+                    assert_eq!(pushdown, [TableProviderFilterPushDown::Inexact]);
+                    assert_eq!(scans, [(requested.clone(), Some(1))]);
+                    assert_eq!(seen, columns);
+                }
+            }
+        }
     }
 
     #[derive(Debug)]

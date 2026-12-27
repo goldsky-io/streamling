@@ -260,7 +260,7 @@ impl Pipeline {
     fn yaml(&self) -> String {
         let mut yaml = "transforms:\n".to_string();
         for (name, fields) in &self.transforms {
-            yaml += &format!("  {name}: {{ primary_key: id, {fields} }}\n");
+            yaml += &format!("  {name}: {{ {fields} }}\n");
         }
         yaml += "sinks:\n";
         for (node, _) in &self.sinks {
@@ -310,11 +310,11 @@ fn check(test: &str, pipelines: &[Pipeline]) {
 }
 
 fn sql(sql: impl AsRef<str>) -> String {
-    format!("type: sql, sql: \"{}\"", sql.as_ref())
+    format!("type: sql, primary_key: id, sql: \"{}\"", sql.as_ref())
 }
 
 fn table(backend: &str, sql: &str) -> String {
-    format!("type: table, backend_type: {backend}, sql: \"{sql}\"")
+    format!("type: table, primary_key: id, backend_type: {backend}, sql: \"{sql}\"")
 }
 
 /// The rows of `legs`, node and tag of each, that have the tag `tag`.
@@ -584,4 +584,59 @@ fn random_pipeline(seed: u64) -> Pipeline {
 fn random_pipelines_yield_the_rows_of_their_sql() {
     let pipelines: Vec<Pipeline> = (0..24).map(random_pipeline).collect();
     check("random_pipelines_yield_the_rows_of_their_sql", &pipelines);
+}
+
+/// The only reader of `src` selects fewer columns than the dynamic table's
+/// filter reads.
+#[test]
+fn a_dynamic_table_reads_columns_that_its_reader_leaves_out() {
+    let dynamic = |sql: &str| {
+        format!(
+            "type: dynamic_table, backend_type: InMemory, backend_entity_name: dt, sql: \"{sql}\""
+        )
+    };
+    let reader =
+        "SELECT id, 0 AS num, _gs_op FROM src WHERE dynamic_table_check('dt', CAST(id AS VARCHAR))";
+    let rows = src("").into_iter().filter(|row| row.1 == 1);
+    let rows: Vec<Row> = rows.map(|row| (row.0, 0, row.2)).collect();
+    let pipeline = Pipeline::new([
+        (
+            "dt",
+            dynamic("SELECT CAST(id AS VARCHAR) AS id FROM src WHERE num = 1"),
+        ),
+        ("u", sql(reader)),
+    ])
+    .sink("u", rows);
+    check(
+        "a_dynamic_table_reads_columns_that_its_reader_leaves_out",
+        &[pipeline],
+    );
+}
+
+/// The optimizer prunes the scan of the table itself, so the reader is the only
+/// one of `src`.
+#[test]
+fn a_table_without_rows_leaves_its_source_to_another_reader() {
+    let mut pipelines = vec![];
+    for backend in ["in_memory", "memory"] {
+        for filter in ["1 = 0", "num = 1 AND false", "num = NULL"] {
+            let pipeline = || {
+                let rows = src("").into_iter().map(|row| (row.0, 0, row.2)).collect();
+                Pipeline::new([
+                    (
+                        "t",
+                        table(backend, &format!("SELECT * FROM src WHERE {filter}")),
+                    ),
+                    ("u", sql("SELECT id, 0 AS num, _gs_op FROM src")),
+                ])
+                .sink("u", rows)
+            };
+            pipelines.push(pipeline().sink("t", vec![]));
+            pipelines.push(pipeline());
+        }
+    }
+    check(
+        "a_table_without_rows_leaves_its_source_to_another_reader",
+        &pipelines,
+    );
 }

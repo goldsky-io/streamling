@@ -37,6 +37,12 @@ pub trait SourceSideOutput: Send + Sync + Debug {
         Ok(())
     }
 
+    /// Whether it reads rows or columns that the readers of its source may not
+    /// select. The source then scans all of them.
+    fn needs_whole_rows(&self) -> bool {
+        true
+    }
+
     /// Ignored on a transform, which has no filter of its own.
     fn placement(&self) -> SideOutputPlacement {
         SideOutputPlacement::BeforeSourceFilter

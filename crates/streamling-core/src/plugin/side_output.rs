@@ -83,6 +83,12 @@ impl SourceSideOutput for PluginSideOutputAdapter {
             ))),
         }
     }
+
+    /// It reports on what its source yields. An enabled one is on every source,
+    /// so asking for whole rows would end projection pushdown everywhere.
+    fn needs_whole_rows(&self) -> bool {
+        false
+    }
 }
 
 pub fn register_plugin_side_outputs(
