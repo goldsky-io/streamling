@@ -29,6 +29,8 @@ use std::sync::Arc;
 /// Prefix of the batch metadata key holding a [`TableRows`] entry's id; the
 /// table's name follows.
 const ROWS_METADATA_PREFIX: &str = "streamling.table_rows.";
+/// Stands for the id of an entry without rows, which is not kept.
+const NO_ROWS: &str = "none";
 
 /// The rows a table's side output applied, until the table's node takes them.
 /// The upstream batch they were computed from carries their id.
@@ -57,6 +59,11 @@ impl TableRows {
     /// Keeps `rows` for the node, and returns the metadata entry that leads the
     /// batch they were computed from to them.
     pub fn put(&self, rows: RecordBatch) -> (String, String) {
+        if rows.num_rows() == 0 {
+            // Nobody takes the rows of a query that never has any: the
+            // optimizer plans its node without the upstream.
+            return (self.metadata_key.clone(), NO_ROWS.to_owned());
+        }
         let mut waiting = self.waiting.lock();
         let id = waiting.next_id;
         waiting.next_id += 1;
@@ -68,8 +75,8 @@ impl TableRows {
     fn take(&self, batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
         let mut metadata = batch.schema_ref().metadata().clone();
         let id = metadata.remove(&self.metadata_key);
-        if id.is_none() && batch.num_rows() == 0 {
-            // Markers released by an alignment travel alone.
+        // Markers released by an alignment travel alone, without an id.
+        if id.as_deref() == Some(NO_ROWS) || (id.is_none() && batch.num_rows() == 0) {
             return Ok(RecordBatch::new_empty(Arc::new(
                 schema.as_ref().clone().with_metadata(metadata),
             )));
@@ -172,8 +179,8 @@ pub struct TableOutputExtensionPlanner {}
 
 #[async_trait]
 impl ExtensionPlanner for TableOutputExtensionPlanner {
-    /// Plans the SQL, so the upstream gets the same projection and filters as
-    /// from a SQL transform, and then drops the SQL's own operators.
+    /// Plans the SQL for the partitioning and schema of its rows, and then drops
+    /// its operators, which the side output has applied.
     async fn plan_extension(
         &self,
         planner: &dyn PhysicalPlanner,
@@ -279,5 +286,31 @@ impl ExecutionPlan for TableOutputExec {
             Arc::clone(&self.schema),
             output,
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{ArrayRef, Int64Array};
+
+    fn ids(ids: &[i64]) -> RecordBatch {
+        let ids: ArrayRef = Arc::new(Int64Array::from(ids.to_vec()));
+        RecordBatch::try_from_iter([("id", ids)]).unwrap()
+    }
+
+    #[test]
+    fn only_rows_wait_for_the_node() {
+        let rows = TableRows::new("t");
+        for (applied, waiting) in [(ids(&[]), 0), (ids(&[1]), 1)] {
+            let stamp = rows.put(applied.clone());
+            assert_eq!(rows.waiting.lock().rows.len(), waiting);
+
+            let upstream = ids(&[1, 2]);
+            let stamped = upstream.schema().as_ref().clone();
+            let stamped = Arc::new(stamped.with_metadata(HashMap::from([stamp])));
+            let upstream = upstream.with_schema(stamped).unwrap();
+            assert_eq!(rows.take(&upstream, &applied.schema()).unwrap(), applied);
+        }
     }
 }
