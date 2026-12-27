@@ -472,7 +472,7 @@ fn check_retained(
 ) -> streamling_core::error::Result<()> {
     if offset < low {
         streamling_user_bail!(
-            "partition {partition} of topic '{topic}' starts at offset {low}, but source '{source}' has read it only up to offset {offset}. The rows in between were deleted before the tables got them. Use a new application ID to replay the input, and have the topic keep its rows for longer than the pipeline can be down or behind"
+            "partition {partition} of topic '{topic}' starts at offset {low}, but source '{source}' has read it only up to offset {offset}. The rows in between were deleted before it read them. Use a new application ID to replay the input, and have the topic keep its rows for longer than the pipeline can be down or behind"
         );
     }
     if offset > high {
