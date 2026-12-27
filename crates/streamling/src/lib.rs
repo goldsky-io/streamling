@@ -2091,29 +2091,14 @@ impl Streamling {
                             SubqueryHandling::Return,
                         )?;
 
-                        let (projection, filter) =
-                            SessionManager::extract_expressions_from_sql_query(&plan)
-                                .streamling_with_context(|| {
-                                    format!("{}: unsupported dynamic table SQL", ctx.format())
-                                })?;
-
-                        let schema = pipeline_plans.get(&source_name).unwrap().schema();
-                        // Recreating the same schema with field_qualifiers of the source_name
-                        // It's needed in order to support transforms
-                        // By default, transforms are just SubqueryAlias nodes and they return the schema
-                        // of the underlying source (with field qualifiers of that source)
-                        let schema = Arc::new(DFSchema::try_from_qualified_schema(
-                            source_name.clone(),
-                            schema.inner().as_ref(),
-                        )?);
-
-                        let side_output = DynamicTableSideOutput::new(
+                        let side_output = DynamicTableSideOutput::try_new(
                             dynamic_table_backend,
-                            projection,
-                            filter,
+                            plan,
                             &session_manager.session_state(),
-                            &schema,
-                        )?;
+                        )
+                        .streamling_with_context(|| {
+                            format!("{}: unsupported dynamic table SQL", ctx.format())
+                        })?;
 
                         if let Some(handle) = self.get_side_output_operator(&source_name) {
                             handle.add_side_output(Arc::new(side_output));
@@ -2221,7 +2206,7 @@ impl Streamling {
                     table_stores.push(Arc::clone(&store));
 
                     let mut side_output =
-                        TableSideOutput::try_new(store, &sql_plan, upstream.clone(), session_state)
+                        TableSideOutput::try_new(store, &sql_plan, &session_state)
                             .streamling_with_context(|| {
                                 format!("{}: unsupported table SQL", ctx.format())
                             })?;
@@ -6597,6 +6582,9 @@ mod scan_sharing_tests;
 
 #[cfg(test)]
 mod table_restart_tests;
+
+#[cfg(test)]
+mod table_sql_tests;
 
 #[cfg(test)]
 mod table_tests {

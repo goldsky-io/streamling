@@ -5,27 +5,21 @@
 //! sibling branch, even one reading the same source, reads the latest rows.
 //! The table's own node emits the applied rows too: see [`TableRows`].
 
+use crate::batch_query::BatchQuery;
 use crate::checkpoints::checkpoint_management::{CheckpointMessage, extract_checkpoint_messages};
 use crate::error::ResultExt;
 use crate::operators::table_output::TableRows;
-use crate::session::{SessionManager, simplify_context};
 use crate::side_output::{SideOutputPlacement, SourceSideOutput};
-use crate::streamling_err;
 use crate::table::TableStore;
 use crate::table::barrier::TableBarrier;
 use crate::table::checkpoints::TableCheckpoints;
-use crate::table::read::{bind_table_marks, mark_stamps};
-use arrow::array::{AsArray, RecordBatch, RecordBatchOptions};
-use arrow::compute::filter_record_batch;
-use arrow::datatypes::{Fields, SchemaRef};
+use crate::table::read::mark_stamps;
+use arrow::array::{RecordBatch, RecordBatchOptions};
+use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
-use datafusion::common::{DFSchema, Result};
-use datafusion::error::DataFusionError;
+use datafusion::common::Result;
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::{Expr, LogicalPlan};
-use datafusion::optimizer::simplify_expressions::ExprSimplifier;
-use datafusion::physical_expr::PhysicalExpr;
-use parking_lot::Mutex;
+use datafusion::logical_expr::LogicalPlan;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -34,44 +28,25 @@ use std::sync::Arc;
 pub struct TableSideOutput {
     store: Arc<TableStore>,
     barrier: Option<TableBarrier>,
-    projection: Vec<Expr>,
-    filter: Option<Expr>,
+    query: BatchQuery,
     /// The table SQL's output schema, which the table was built from.
     output_schema: SchemaRef,
-    /// Qualifies the columns in `projection` and `filter`.
-    upstream: String,
-    session_state: SessionState,
-    compiled_query: Mutex<Option<Arc<CompiledQuery>>>,
     rows: Arc<TableRows>,
 }
 
-/// `projection` and `filter` compiled against one set of upstream fields.
-struct CompiledQuery {
-    fields: Fields,
-    projection: Vec<Arc<dyn PhysicalExpr>>,
-    filter: Option<Arc<dyn PhysicalExpr>>,
-}
-
 impl TableSideOutput {
-    /// `sql_plan` is the table's SQL over `upstream`: a projection with an
-    /// optional filter.
+    /// `sql_plan` is the table's SQL: projections and filters over its upstream.
     pub fn try_new(
         store: Arc<TableStore>,
         sql_plan: &LogicalPlan,
-        upstream: String,
-        session_state: SessionState,
+        session_state: &SessionState,
     ) -> Result<Self> {
-        let (projection, filter) = SessionManager::extract_expressions_from_sql_query(sql_plan)?;
         Ok(Self {
             rows: Arc::new(TableRows::new(store.name())),
             store,
             barrier: None,
-            projection,
-            filter,
+            query: BatchQuery::optimized(session_state, sql_plan)?,
             output_schema: Arc::clone(sql_plan.schema().inner()),
-            upstream,
-            session_state,
-            compiled_query: Mutex::new(None),
         })
     }
 
@@ -99,67 +74,12 @@ impl TableSideOutput {
 
     /// The table SQL's output for `batch`.
     fn evaluate(&self, batch: &RecordBatch) -> Result<RecordBatch> {
-        let compiled_query = self.compiled_query(&batch.schema())?;
-        let input = match &compiled_query.filter {
-            Some(filter) => {
-                let mask = filter.evaluate(batch)?.into_array(batch.num_rows())?;
-                let mask = mask.as_boolean_opt().ok_or_else(|| {
-                    DataFusionError::from(streamling_err!(
-                        "table '{}': the filter must return booleans, got {}",
-                        self.store.name(),
-                        mask.data_type()
-                    ))
-                })?;
-                filter_record_batch(batch, mask)?
-            }
-            None => batch.clone(),
-        };
-        let columns = compiled_query
-            .projection
-            .iter()
-            .map(|expr| expr.evaluate(&input)?.into_array(input.num_rows()))
-            .collect::<Result<Vec<_>>>()?;
+        let output = self.query.evaluate(batch)?;
         Ok(RecordBatch::try_new_with_options(
             Arc::clone(&self.output_schema),
-            columns,
-            &RecordBatchOptions::new().with_row_count(Some(input.num_rows())),
+            output.columns().to_vec(),
+            &RecordBatchOptions::new().with_row_count(Some(output.num_rows())),
         )?)
-    }
-
-    /// Compiled per set of fields because physical columns are positional,
-    /// and an upstream may hand over its consumer's projection: a Kafka
-    /// source without a filter does when the table is its only consumer.
-    fn compiled_query(&self, schema: &SchemaRef) -> Result<Arc<CompiledQuery>> {
-        let mut cache = self.compiled_query.lock();
-        if let Some(compiled_query) = cache
-            .as_ref()
-            .filter(|compiled_query| compiled_query.fields == *schema.fields())
-        {
-            return Ok(Arc::clone(compiled_query));
-        }
-        let compiled_query = Arc::new(self.compile(schema)?);
-        *cache = Some(Arc::clone(&compiled_query));
-        Ok(compiled_query)
-    }
-
-    fn compile(&self, schema: &SchemaRef) -> Result<CompiledQuery> {
-        let df_schema =
-            DFSchema::try_from_qualified_schema(self.upstream.as_str(), schema.as_ref())?;
-        // A SQL transform goes through the optimizer, whose simplifier can
-        // change what a cast matches. The same SQL must give the same rows here.
-        let simplifier = ExprSimplifier::new(simplify_context(
-            &self.session_state,
-            Arc::new(df_schema.clone()),
-        ));
-        let compile = |expr: &Expr| {
-            let expr = simplifier.simplify(simplifier.coerce(expr.clone(), &df_schema)?)?;
-            bind_table_marks(self.session_state.create_physical_expr(expr, &df_schema)?)
-        };
-        Ok(CompiledQuery {
-            fields: schema.fields().clone(),
-            projection: self.projection.iter().map(compile).collect::<Result<_>>()?,
-            filter: self.filter.as_ref().map(compile).transpose()?,
-        })
     }
 }
 
@@ -198,7 +118,7 @@ impl fmt::Debug for TableSideOutput {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("TableSideOutput")
             .field("table", &self.store.name())
-            .field("upstream", &self.upstream)
+            .field("query", &self.query)
             .finish()
     }
 }
@@ -208,9 +128,10 @@ mod tests {
     use super::*;
     use crate::data::COLUMN_NAME_OP;
     use crate::dynamic_table::DynamicTableRegistry;
+    use crate::session::SessionManager;
     use crate::table::testing::store;
     use crate::table::{Table, VersionRetention};
-    use arrow::array::{ArrayRef, Int64Array, StringArray};
+    use arrow::array::{ArrayRef, AsArray, Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion::datasource::empty::EmptyTable;
 
@@ -233,7 +154,7 @@ mod tests {
                 Arc::new(EmptyTable::new(Arc::new(Schema::new(src_fields())))),
             )
             .unwrap();
-        let (plan, upstream) = session_manager
+        let (plan, _) = session_manager
             .create_supported_logical_plan(sql.to_string())
             .await
             .unwrap();
@@ -246,13 +167,7 @@ mod tests {
         )
         .unwrap();
         table.start().await.unwrap();
-        TableSideOutput::try_new(
-            Arc::new(table),
-            &plan,
-            upstream,
-            session_manager.session_state(),
-        )
-        .unwrap()
+        TableSideOutput::try_new(Arc::new(table), &plan, &session_manager.session_state()).unwrap()
     }
 
     fn src_batch(rows: &[(i64, &str)]) -> RecordBatch {
@@ -302,31 +217,6 @@ mod tests {
         assert_eq!(
             names(&output.store.table(), &[1, 2]),
             [None, Some("b".to_string())]
-        );
-    }
-
-    /// An upstream may hand over its consumer's projection, in another order.
-    #[tokio::test]
-    async fn compiles_against_the_fields_of_each_batch() {
-        let output = side_output("SELECT id, name FROM src").await;
-        let projected = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new("name", DataType::Utf8, true),
-                Field::new("id", DataType::Int64, false),
-                Field::new(COLUMN_NAME_OP, DataType::Utf8, false),
-            ])),
-            vec![
-                Arc::new(StringArray::from(vec!["p"])),
-                Arc::new(Int64Array::from(vec![5])),
-                Arc::new(StringArray::from(vec!["i"])),
-            ],
-        )
-        .unwrap();
-        output.process(&projected).await.unwrap();
-        output.process(&src_batch(&[(6, "q")])).await.unwrap();
-        assert_eq!(
-            names(&output.store.table(), &[5, 6]),
-            [Some("p".to_string()), Some("q".to_string())]
         );
     }
 

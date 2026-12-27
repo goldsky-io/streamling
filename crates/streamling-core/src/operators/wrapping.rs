@@ -1709,19 +1709,24 @@ pub fn wrapping_node(plan: &LogicalPlan) -> Option<&WrappingNode> {
     }
 }
 
-/// Optimizes the plan that a node wraps. It isn't the root of a query, whose
-/// view types DataFusion casts.
+/// Optimizes the plan that a node wraps.
 pub(crate) fn optimize_node_input(
     state: &SessionState,
     input: &LogicalPlan,
 ) -> Result<LogicalPlan> {
+    node_input_state(state).optimize(input)
+}
+
+/// The state to analyze and optimize the plan in that a node wraps. It isn't
+/// the root of a query, whose view types DataFusion casts.
+pub(crate) fn node_input_state(state: &SessionState) -> SessionState {
     let mut state = state.clone();
     state
         .config_mut()
         .options_mut()
         .optimizer
         .expand_views_at_output = false;
-    state.optimize(input)
+    state
 }
 
 /// The readers of `node` are planned with the schema it declares, so its plan
@@ -2787,7 +2792,7 @@ mod tests {
                 .register_table("blocks", Arc::new(EmptyTable::new(blocks_schema)))
                 .unwrap();
             let sql = "SELECT id, block_timestamp, 'i' AS _gs_op FROM blocks";
-            let (plan, upstream) = session
+            let (plan, _) = session
                 .create_supported_logical_plan(sql.to_string())
                 .await
                 .unwrap();
@@ -2797,8 +2802,7 @@ mod tests {
             store.start().await.unwrap();
             let table = store.table();
             let state = session.session_state();
-            let side_output =
-                TableSideOutput::try_new(Arc::new(store), &plan, upstream, state).unwrap();
+            let side_output = TableSideOutput::try_new(Arc::new(store), &plan, &state).unwrap();
 
             let batches = filtered_into(vec![Arc::new(side_output)], &[5, 50, 9], 10, 7).await;
 

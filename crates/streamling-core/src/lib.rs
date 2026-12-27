@@ -15,6 +15,7 @@ pub mod utils;
 
 pub mod admin_api;
 pub mod app_config;
+mod batch_query;
 pub mod checkpoints;
 mod declared_schema;
 pub mod dynamic_table;

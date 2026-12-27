@@ -249,31 +249,39 @@ struct StreamingProjectionStream {
     baseline_metrics: BaselineMetrics,
 }
 
+/// Evaluates `exprs` over `batch`, whose schema metadata the result keeps.
+pub fn batch_project(
+    batch: &RecordBatch,
+    exprs: &[Arc<dyn PhysicalExpr>],
+    schema: &SchemaRef,
+) -> Result<RecordBatch> {
+    let arrays = exprs
+        .iter()
+        .map(|expr| {
+            expr.evaluate(batch)
+                .and_then(|v| v.into_array(batch.num_rows()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let enriched_schema = crate::utils::arrow::build_schema_from_columns(
+        schema,
+        &arrays,
+        batch.schema().metadata().clone(),
+    );
+
+    if arrays.is_empty() {
+        let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+        RecordBatch::try_new_with_options(enriched_schema, arrays, &options).map_err(Into::into)
+    } else {
+        RecordBatch::try_new(enriched_schema, arrays).map_err(Into::into)
+    }
+}
+
 impl StreamingProjectionStream {
     fn batch_project(&self, batch: &RecordBatch) -> Result<RecordBatch> {
         // Records time on drop
         let _timer = self.baseline_metrics.elapsed_compute().timer();
-        let arrays = self
-            .expr
-            .iter()
-            .map(|expr| {
-                expr.evaluate(batch)
-                    .and_then(|v| v.into_array(batch.num_rows()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let enriched_schema = crate::utils::arrow::build_schema_from_columns(
-            &self.schema,
-            &arrays,
-            batch.schema().metadata().clone(),
-        );
-
-        if arrays.is_empty() {
-            let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-            RecordBatch::try_new_with_options(enriched_schema, arrays, &options).map_err(Into::into)
-        } else {
-            RecordBatch::try_new(enriched_schema, arrays).map_err(Into::into)
-        }
+        batch_project(batch, &self.expr, &self.schema)
     }
 }
 
