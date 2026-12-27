@@ -1253,23 +1253,27 @@ A pipeline can mix `in_memory` tables with tables on one plugin backend. Two dif
 
 ### Table recovery
 
-A durable backend commits its tables together with the pipeline's checkpoints:
+A durable backend commits its tables together with the pipeline's checkpoints and the positions of the sources:
 
-1. A source sends a checkpoint's marker right after the rows that the position it will save covers. A table waits until the marker has arrived on every live partition of its input, then has the backend prepare its changes, which are exactly those of these rows.
-2. Once every table and sink has acknowledged the checkpoint, the backend commits the changes of all its tables at once.
-3. Only then is the checkpoint finalized, which is when sources save their positions.
+1. A source notes its position, then sends a checkpoint's marker right after the rows that the position covers. A table waits until the marker has arrived on every live partition of its input, then has the backend prepare its changes, which are exactly those of these rows.
+2. Once every table and sink has acknowledged the checkpoint, the backend commits the changes of all its tables and the positions of all sources at once.
+3. Only then is the checkpoint finalized, which is when sources save their positions to the state backend, and Kafka sources commit their offsets, as in any other pipeline.
 
 A checkpoint that every table prepared doesn't time out, however long a sink takes to acknowledge it, and the next one starts only after it commits. `checkpoint_timeout_sec` applies while a table still waits for the marker.
 
-So a source is never ahead of the tables. After a restart the tables hold their last committed rows, and the sources replay from that checkpoint or an earlier one. A failed commit stops the pipeline without finalizing the checkpoint. A backend can ask for a checkpoint before the next interval, for example to free memory.
+After a restart the tables hold their last committed rows and every source reads on from the position committed with them, whatever the state backend or the broker says. So the tables take every row once, and the rows sent after a restart have values that a run without one could have sent. Rows sent after the last commit are sent again: sinks see them at least once, and so do external side effects. A failed commit stops the pipeline without finalizing the checkpoint. A backend can ask for a checkpoint before the next interval, for example to free memory.
 
-When every input ends, one last checkpoint commits the remaining rows. A shutdown doesn't end the inputs: the tables stay at the last committed checkpoint, the process exits cleanly, and a restart replays the rows after it. They would otherwise hold rows that no saved position covers.
+When every input ends, one last checkpoint commits the remaining rows. So does a shutdown if `drain_policy` has the pipeline drain, and every source stops where it can read on. A ClickHouse source inside a page can't: the tables then stay at the last committed checkpoint, a warning names the source, and a restart replays the rows after it. The process exits cleanly either way.
 
-So a restart after a shutdown, or after a crash before the commit, continues from tables and positions that agree. Recovery is still at least once: a crash between the commit and a source saving its position replays that checkpoint's input onto tables that already hold it. The tables converge when every key's changes replay in the same order. Lookups during the replay can return values they did not return the first time, and external side effects can repeat.
+At startup:
 
-At startup, a warning says if the tables are empty but a source that feeds them has a saved position, or the reverse: one of the two stores was lost or replaced. The pipeline runs, since a crash right after the first commit looks the same, but its tables miss the rows that the source skips. Use a new application ID to start over. The positions of plugin sources are not checked.
+- A source that feeds a table and has no position in the tables' checkpoint is an error. A source that only feeds sinks starts from the state backend then, or where it is configured to.
+- If the tables have no checkpoint yet, sources start from the state backend. A warning says if one that feeds a table has a position there: the tables were lost or replaced, and miss all rows before it. Use a new application ID to read them.
+- Positions of plugin sources are not part of the commit. A crash between the commit and the save of such a position applies the rows of that checkpoint to the tables again, so totals can come out too high. A warning names each plugin source that feeds a table.
 
-To keep that true, a pipeline with a table on a durable backend is checked at startup:
+With a table on a durable backend, Kafka sources assign themselves their partitions instead of joining the consumer group, so run one process per application ID. A partition added to a topic is read from its first row after the next restart.
+
+A pipeline with a table on a durable backend is also checked at startup:
 
 - Transforms must be `sql`, `table` or `table_agg`.
 - Sinks must be `blackhole`, or `postgres` with `on_conflict: update` and a primary key, so replayed rows overwrite themselves.
@@ -2190,9 +2194,9 @@ Implement `streamling_plugin::api::table::TableBackendPlugin` and register it wi
 | --- | --- |
 | `create(context, options, metrics)` | Checks the options. Must not connect: a dry run stops here. |
 | `durable()` | Whether tables survive a restart; default `true`. A durable backend's pipelines get the checks under [Table recovery](#table-recovery). |
-| `open()` | Takes ownership of the application's rows and returns the last committed epoch. Retried while it fails retriably, for example while the previous process still holds a lock. |
+| `open()` | Takes ownership of the application's rows and returns the last committed epoch, with the source positions of that commit. Retried while it fails retriably, for example while the previous process still holds a lock. |
 | `table(name)` | The storage of one table, holding its last committed rows. |
-| `commit(epoch, live)` | Makes every prepared change durable at once. The finalizer is sent only after it returns `true`; `false` means a later prepared epoch covers this one. An error fails the pipeline. |
+| `commit(epoch, live, positions)` | Makes every prepared change durable at once, together with `positions`, which replace those of the last commit. The finalizer is sent only after it returns `true`; `false` means a later prepared epoch covers this one. An error fails the pipeline. |
 | `checkpoint_wanted()` | Resolves when the backend wants a checkpoint early. |
 
 `context.definition` is what decides the content of the rows, as JSON (see [Table recovery](#table-recovery)). A durable backend must save it and refuse rows of another definition, which `table_store::check_definition` does with an error that says what changed.
@@ -2207,7 +2211,7 @@ A store holds namespaces: keyed sets of rows with a schema. Every apply is one t
 6. **Single writer.** A durable backend never lets two processes write one store: `open` waits for the store, failing retriably, and an apply fails once another writer shows up.
 7. **Errors** carry a `retriable` flag. Connection failures are retriable. A retriable failure leaves the store as if the transaction never began, or, after an unknown commit outcome, committed: the host re-runs the same apply either way.
 8. **Meta** is opaque bytes per key, written in transactions and returned by `open`.
-9. **Durability.** `prepare(epoch)` stages every version committed so far; nothing commits until it returns. Once the plugin's `commit(epoch, ..)` returns, those versions survive a crash, together with every other table's. After a restart a store holds exactly the rows of the last committed epoch.
+9. **Durability.** `prepare(epoch)` stages every version committed so far; nothing commits until it returns. Once the plugin's `commit(epoch, ..)` returns, those versions survive a crash, together with every other table's. After a restart a store holds exactly the rows of the last committed epoch, and `open` returns exactly its positions.
 
 #### Building on `table_store`
 
