@@ -259,6 +259,51 @@ async fn arithmetic_downstream_of_a_case_plans_and_computes() {
     );
 }
 
+/// NULLs have no scale, whichever transform they come from.
+#[tokio::test]
+async fn a_null_column_of_another_transform_unites_with_a_decimal() {
+    let numbers = ["1500000", "2000000", "3"].map(|text| Some(text.to_string()));
+    let mut wrong = vec![];
+    for null in [
+        "NULL",
+        "CAST(NULL AS VARCHAR)",
+        "arrow_cast(NULL, 'LargeBinary')",
+        "CASE WHEN false THEN a END",
+    ] {
+        for columns in ["*", "id, v, _gs_op"] {
+            let nulls = format!("SELECT {columns} FROM renamed");
+            let decimals = "SELECT id, a AS v, _gs_op FROM t WHERE id < 4";
+            for (union, expected) in [
+                (
+                    format!("{decimals} UNION ALL {nulls}"),
+                    [&numbers[..], &[None, None, None, None]].concat(),
+                ),
+                (
+                    format!("{nulls} UNION ALL {decimals}"),
+                    [&[None, None, None, None], &numbers[..]].concat(),
+                ),
+            ] {
+                let p = Pipeline::new();
+                let nulls = format!("SELECT id, {null} AS n, _gs_op FROM t");
+                p.transform("nulls", &nulls).await.unwrap();
+                let renamed = "SELECT id, n AS v, _gs_op FROM nulls";
+                p.transform("renamed", renamed).await.unwrap();
+                let read = "SELECT id, CAST(v AS VARCHAR) AS txt FROM united";
+                let rows = async {
+                    p.transform("united", &union).await?;
+                    p.transform("read", read).await?;
+                    p.drain("read").await
+                };
+                let rows = rows.await.map(|rows| texts(&rows, "txt"));
+                if rows.as_ref() != Ok(&expected) {
+                    wrong.push(format!("{null}: {union}: {rows:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[tokio::test]
 async fn columns_that_were_already_declared_correctly_are_untouched() {
     // COALESCE and a plain column carry their metadata at plan time; the fix must not add a
@@ -546,6 +591,9 @@ to_timestamp_millis(k) => Timestamp(ms, None) => 1970-01-01T00:00:00.001 NULL 19
 b AND k > 1 => Boolean => false false false
 SELECT id, CAST(NULL AS VARCHAR) AS x FROM t UNION ALL SELECT id, v AS x FROM t => arb(78, 0) => NULL NULL NULL 5 NULL 7
 SELECT id, NULL AS x FROM t UNION ALL SELECT id, v AS x FROM t => arb(78, 0) => NULL NULL NULL 5 NULL 7
+SELECT id, v AS x FROM t UNION ALL SELECT id, CAST(NULL AS VARCHAR) AS x FROM t => arb(78, 0) => 5 NULL 7 NULL NULL NULL
+SELECT id, v AS x FROM t UNION ALL SELECT id, NULL AS x FROM t => arb(78, 0) => 5 NULL 7 NULL NULL NULL
+SELECT id, v AS x FROM t UNION ALL SELECT id, NULL AS x FROM t UNION ALL SELECT id, w AS x FROM t => arb(81, 3) => 5.000 NULL 7.000 NULL NULL NULL 5.125 NULL 7.500
 SELECT id, v AS x FROM t UNION ALL SELECT id, w AS x FROM t => arb(81, 3) => 5.000 NULL 7.000 5.125 NULL 7.500
 SELECT id, w AS x FROM t UNION ALL SELECT id, v AS x FROM t => arb(81, 3) => 5.125 NULL 7.500 5.000 NULL 7.000
 SELECT id, nvl(v, 0) AS x FROM t UNION ALL SELECT id, w AS x FROM t => arb(81, 3) => 5.000 0 7.000 5.125 NULL 7.500

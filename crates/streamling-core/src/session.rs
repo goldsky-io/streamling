@@ -268,7 +268,9 @@ impl SessionManager {
             // Bring decimal_arb columns to one scale where DataFusion matches
             // rows on raw bytes: UNION branches and JOIN keys (incl. the
             // semi/anti joins `IN (SELECT …)` decorrelates into).
-            .with_optimizer_rule(Arc::new(DecimalArbScaleUnifyRule::new()))
+            .with_optimizer_rule(Arc::new(
+                DecimalArbScaleUnifyRule::new().with_inputs(inputs_through_nodes),
+            ))
             .build();
 
         let mut ctx = SessionContext::new_with_state(state);
