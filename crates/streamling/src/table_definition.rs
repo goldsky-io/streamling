@@ -14,9 +14,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use streamling_common::error::ResultExt;
 use streamling_config::TableBackendType;
-use streamling_core::sql_parse::{
-    canonical_expr, canonical_sql, extract_table_references_from_sql,
-};
+use streamling_core::sql_parse::{canonical_expr, canonical_sql, referenced_tables};
 use streamling_core::topology::{
     ClickhouseSource, FileSource, FileSourceMode, HybridBoundedSource, HybridSource,
     HybridUnboundedSource, KafkaSource, PipelineTopology, PluginSource, PluginTransform, Source,
@@ -160,16 +158,14 @@ fn with_upstream(
 /// can't be told.
 fn references(topology: &PipelineTopology, sql: &str) -> Vec<String> {
     let nodes = || topology.sources.keys().chain(topology.transforms.keys());
-    let Ok(tables) = extract_table_references_from_sql(sql) else {
+    let Ok(tables) = referenced_tables(sql) else {
         return nodes().cloned().collect();
     };
     let looked_up = lookup_tables(sql);
     nodes()
         .filter(|node| {
-            tables.iter().any(|table| match table.strip_prefix('"') {
-                Some(quoted) => quoted.strip_suffix('"') == Some(node.as_str()),
-                None => table.eq_ignore_ascii_case(node),
-            }) || looked_up.contains(&node.to_lowercase())
+            tables.iter().any(|table| table.eq_ignore_ascii_case(node))
+                || looked_up.contains(&node.to_lowercase())
         })
         .cloned()
         .collect()

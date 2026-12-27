@@ -3,6 +3,8 @@
 //! only once even if multiple downstream transforms/sinks consume from it.
 
 use crate::operators::broadcast::broadcast_stream::{BroadcastConsumer, BroadcastStream};
+use crate::operators::wrapping::{WrappingExec, WrappingRole};
+use crate::optimizer::attribute_scan_shared_producer_base_exec;
 use arrow_schema::SchemaRef;
 use datafusion::common::internal_err;
 use datafusion::error::Result;
@@ -14,71 +16,158 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
 };
 use futures::StreamExt;
-use once_cell::sync::Lazy;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fmt::Debug;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use tracing::debug;
+use std::sync::{Arc, Mutex, OnceLock};
+use tracing::{debug, info};
 
-/// Shared expected consumer counts (accessible by both sources and transforms)
-static EXPECTED_CONSUMERS: Lazy<Mutex<HashMap<String, usize>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
-
-/// Registry that tracks shared sources and coordinates scan sharing across multiple consumers
-#[derive(Clone, Debug)]
+/// Which nodes of a pipeline have several readers, and the plans those share.
+///
+/// Only the physical plans tell how often a node is read: the optimizer drops
+/// the branches that yield nothing, and plans a CTE once per use. So the
+/// pipeline is planned with every node unshared, and planned again with those
+/// shared that [`Self::settle`] found several readers of.
+#[derive(Clone, Debug, Default)]
 pub struct SharedSourceRegistry {
-    pub(crate) sources: Arc<RwLock<HashMap<String, Arc<SharedSourceHandle>>>>,
+    planning: Arc<Mutex<Planning>>,
     /// DataPath-stage scope the broadcast driver tasks spawn through. Set by
     /// the run loop right after construction; the detached fallback covers
     /// direct-construction tests (equivalent to the raw spawn it replaced).
-    scope: Arc<std::sync::OnceLock<Arc<crate::shutdown::ComponentScope>>>,
+    scope: Arc<OnceLock<Arc<crate::shutdown::ComponentScope>>>,
+}
+
+/// Nodes go by their metric key.
+#[derive(Debug, Default)]
+struct Planning {
+    shared: HashSet<String>,
+    handles: HashMap<String, Arc<SharedSourceHandle>>,
+    /// The plans of the unshared transforms. A node that wraps another plans it
+    /// again, so without these a chain of transforms takes exponential time.
+    unshared: HashMap<String, Arc<dyn ExecutionPlan>>,
 }
 
 impl SharedSourceRegistry {
-    pub fn new() -> Self {
-        Self {
-            sources: Arc::new(RwLock::new(HashMap::new())),
-            scope: Arc::new(std::sync::OnceLock::new()),
-        }
-    }
-
     /// Attach the run loop's scope for shared-scan broadcast drivers. First
     /// caller wins; later calls are no-ops (the registry is cloned freely).
     pub fn set_scope(&self, scope: Arc<crate::shutdown::ComponentScope>) {
         let _ = self.scope.set(scope);
     }
 
-    pub(crate) fn scope(&self) -> Arc<crate::shutdown::ComponentScope> {
+    fn scope(&self) -> Arc<crate::shutdown::ComponentScope> {
         self.scope
             .get_or_init(|| crate::shutdown::ComponentScope::detached("shared-scans"))
             .clone()
     }
 
-    /// Pre-register expected consumer count during topology analysis (before scans).
-    pub fn set_expected_consumers(&self, name: String, count: usize) {
-        let mut expected = EXPECTED_CONSUMERS.lock().unwrap();
-        expected.insert(name.clone(), count);
-        debug!(
-            "Pre-registered expected consumers for '{}': {}",
-            name, count
-        );
+    fn planning(&self) -> std::sync::MutexGuard<'_, Planning> {
+        self.planning.lock().expect("scan sharing lock poisoned")
     }
 
-    /// Get pre-registered expected consumer count (shared via static storage).
-    pub(crate) fn get_expected_consumers(name: &str) -> Option<usize> {
-        let expected = EXPECTED_CONSUMERS.lock().unwrap();
-        let count = expected.get(name).copied();
-        debug!("Getting expected consumers for '{}': {:?}", name, count);
-        count
+    pub(crate) fn is_shared(&self, name: &str) -> bool {
+        self.planning().shared.contains(name)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_shared(&self, name: &str) {
+        self.planning().shared.insert(name.to_string());
+    }
+
+    /// The handle of the shared node `name`, once it is planned.
+    pub(crate) fn handle(&self, name: &str) -> Option<Arc<SharedSourceHandle>> {
+        self.planning().handles.get(name).cloned()
+    }
+
+    /// Shares `base_exec`, the plan of the node `name`, or the one that was
+    /// planned meanwhile.
+    ///
+    /// The optimizer doesn't reach a shared plan, so the edges inside it get
+    /// their `downstream_id` here. Those of the node itself come from the
+    /// `BroadcastStream`, one per consumer.
+    pub(crate) fn share(
+        &self,
+        name: &str,
+        schema: SchemaRef,
+        base_exec: Arc<dyn ExecutionPlan>,
+        channel_capacity: usize,
+    ) -> Result<Arc<SharedSourceHandle>> {
+        let handle = Arc::new(SharedSourceHandle::new(
+            schema,
+            attribute_scan_shared_producer_base_exec(base_exec)?,
+            channel_capacity,
+            Some(Arc::from(name)),
+            self.scope(),
+        ));
+        let mut planning = self.planning();
+        let handle = planning.handles.entry(name.to_string()).or_insert(handle);
+        Ok(Arc::clone(handle))
+    }
+
+    /// The plan of the unshared transform `name`, once it is planned.
+    pub(crate) fn unshared(&self, name: &str) -> Option<Arc<dyn ExecutionPlan>> {
+        self.planning().unshared.get(name).cloned()
+    }
+
+    pub(crate) fn keep_unshared(&self, name: &str, plan: &Arc<dyn ExecutionPlan>) {
+        let plan = Arc::clone(plan);
+        self.planning().unshared.insert(name.to_string(), plan);
+    }
+
+    /// Counts the readers of every node in `plans`, which are all plans of the
+    /// pipeline. If an unshared node has several, returns `false`: it is shared
+    /// from now on, and the pipeline is to be planned again. Otherwise the
+    /// shared scans wait for as many consumers as they have readers.
+    pub fn settle<'a>(&self, plans: impl IntoIterator<Item = &'a Arc<dyn ExecutionPlan>>) -> bool {
+        let mut readers = HashMap::new();
+        for plan in plans {
+            count_readers(plan, &mut readers);
+        }
+        let mut planning = self.planning();
+        // A plan that nothing reads must not outlive the planning: its sources
+        // count as still to read.
+        let handles = std::mem::take(&mut planning.handles);
+        planning.unshared.clear();
+        let shared_before = planning.shared.len();
+        let several = readers.iter().filter(|(_, readers)| **readers > 1);
+        planning
+            .shared
+            .extend(several.map(|(name, _)| name.clone()));
+        if planning.shared.len() > shared_before {
+            return false;
+        }
+        for (name, handle) in handles {
+            if let Some(readers) = readers.get(&name) {
+                info!("'{name}' has {readers} consumers, which share one scan");
+                handle.expect_consumers(*readers);
+            }
+        }
+        true
     }
 }
 
-impl Default for SharedSourceRegistry {
-    fn default() -> Self {
-        Self::new()
+/// Adds the readers of each node in `plan` to `readers`. What a node reads
+/// counts once, however many read the node.
+fn count_readers(plan: &Arc<dyn ExecutionPlan>, readers: &mut HashMap<String, usize>) {
+    if let Some(shared) = plan.downcast_ref::<BroadcastingExec>() {
+        return count_readers(&shared.handle.base_exec, readers);
     }
+    let Some(node) = plan.downcast_ref::<WrappingExec>() else {
+        for child in plan.children() {
+            count_readers(child, readers);
+        }
+        return;
+    };
+    // A source has another wrapper on top of this one.
+    if !matches!(node.role(), WrappingRole::SourceInput { .. }) {
+        let readers = readers
+            .entry(node.reference_name().to_string())
+            .or_default();
+        *readers += 1;
+        if *readers > 1 {
+            return;
+        }
+    }
+    count_readers(node.inner(), readers);
 }
 
 /// Broadcast state for one partition of the shared base plan.
@@ -99,9 +188,9 @@ pub struct SharedSourceHandle {
     /// One independent broadcast per base-plan partition.
     partitions: Mutex<Vec<PartitionBroadcast>>,
     channel_capacity: usize,
-    /// Number of consumer plans. Each executes every partition, so this is also
-    /// the count a single partition waits for.
-    expected_consumers: AtomicUsize,
+    /// Number of consumer plans, once all are planned. Each executes every
+    /// partition, so this is also the count a single partition waits for.
+    expected_consumers: OnceLock<usize>,
     /// `metric_metadata_id` (metric_key form) of the shared producer, threaded
     /// into the `BroadcastStream` so per-consumer blocked-send time is attributed
     /// to the producer.
@@ -114,7 +203,7 @@ impl Debug for SharedSourceHandle {
         f.debug_struct("SharedSourceHandle")
             .field("schema", &self.schema)
             .field("channel_capacity", &self.channel_capacity)
-            .field("expected", &self.expected_consumers.load(Ordering::SeqCst))
+            .field("expected", &self.expected_consumers.get())
             .field("partitions", &self.partition_count())
             .finish()
     }
@@ -125,7 +214,6 @@ impl SharedSourceHandle {
         schema: SchemaRef,
         base_exec: Arc<dyn ExecutionPlan>,
         channel_capacity: usize,
-        expected_consumers: usize,
         upstream_metadata_id: Option<Arc<str>>,
         scope: Arc<crate::shutdown::ComponentScope>,
     ) -> Self {
@@ -139,10 +227,14 @@ impl SharedSourceHandle {
                     .collect(),
             ),
             channel_capacity,
-            expected_consumers: AtomicUsize::new(expected_consumers),
+            expected_consumers: OnceLock::new(),
             upstream_metadata_id,
             scope,
         }
+    }
+
+    fn expect_consumers(&self, consumers: usize) {
+        let _ = self.expected_consumers.set(consumers);
     }
 
     pub fn schema(&self) -> SchemaRef {
@@ -173,6 +265,9 @@ impl SharedSourceHandle {
         context: Arc<TaskContext>,
         downstream_id: String,
     ) -> Result<BroadcastConsumer> {
+        let Some(&expected) = self.expected_consumers.get() else {
+            return internal_err!("shared source is read before its consumers are counted");
+        };
         let mut partitions = self.partitions.lock().unwrap();
         let partition_count = partitions.len();
         let Some(state) = partitions.get_mut(partition) else {
@@ -196,7 +291,6 @@ impl SharedSourceHandle {
         let consumer = broadcast.add_consumer(downstream_id);
 
         state.registered_consumers += 1;
-        let expected = self.expected_consumers.load(Ordering::SeqCst);
         if !state.started && state.registered_consumers >= expected {
             state.started = true;
             debug!(
@@ -255,11 +349,6 @@ impl BroadcastingExec {
             cache: Arc::new(cache),
             downstream_id: None,
         })
-    }
-
-    /// The shared plan, which isn't among this node's children.
-    pub fn base(&self) -> Arc<dyn ExecutionPlan> {
-        self.handle.base_exec()
     }
 
     /// Stamp the plain name of the consumer this leaf feeds (set by the
@@ -402,10 +491,10 @@ mod tests {
             base.schema(),
             base,
             10,
-            2,
             None,
             crate::shutdown::ComponentScope::detached("test"),
         ));
+        handle.expect_consumers(2);
         let first = BroadcastingExec::new(handle.clone(), None).unwrap();
         let second = BroadcastingExec::new(handle.clone(), None).unwrap();
         let ctx = SessionContext::new();
@@ -446,10 +535,10 @@ mod tests {
             base.schema(),
             base,
             10,
-            2,
             None,
             crate::shutdown::ComponentScope::detached("test"),
         ));
+        handle.expect_consumers(2);
         let first = BroadcastingExec::new(handle.clone(), None).unwrap();
         let second = BroadcastingExec::new(handle, None).unwrap();
         assert_eq!(

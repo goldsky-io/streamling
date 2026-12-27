@@ -6,7 +6,7 @@ use crate::checkpoints::sources::SourceScan;
 use crate::operators::filter::StreamingFilterExec;
 use crate::operators::inspect::LiveDataInspect;
 use crate::operators::projection::StreamingProjectionExec;
-use crate::operators::scan_sharing::{BroadcastingExec, SharedSourceHandle, SharedSourceRegistry};
+use crate::operators::scan_sharing::{BroadcastingExec, SharedSourceRegistry};
 use crate::session::{get_streamling_config, get_streamling_config_from_session};
 use crate::side_output::{
     SideOutputPlacement, SourceSideOutput, SupportsSideOutputs, with_metadata,
@@ -503,7 +503,8 @@ impl TableProvider for WrappingSourceTableProvider {
         &self,
         filters: &[&Expr],
     ) -> Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
-        if self.scan_sharing_registry.is_some() {
+        let sharing = self.scan_sharing_registry.as_ref();
+        if sharing.is_some_and(|registry| registry.is_shared(&self.reference_name)) {
             return Ok(vec![
                 datafusion::logical_expr::TableProviderFilterPushDown::Unsupported;
                 filters.len()
@@ -519,99 +520,46 @@ impl TableProvider for WrappingSourceTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        // If scan sharing is enabled, use lazy initialization to ensure inner.scan is called only once
-        if let Some(registry) = &self.scan_sharing_registry {
-            let schema = self.inner.schema();
-            let reference_name = self.reference_name.clone();
-
-            // Check if handle already exists (scan already happened)
-            {
-                let sources = registry.sources.read().unwrap();
-                if let Some(handle) = sources.get(&reference_name) {
-                    trace!(
-                        "Reusing existing shared source handle for: {}",
-                        reference_name
+        let sharing = self.scan_sharing_registry.as_ref();
+        if let Some(registry) = sharing.filter(|registry| registry.is_shared(&self.reference_name))
+        {
+            let handle = match registry.handle(&self.reference_name) {
+                Some(handle) => handle,
+                // The shared source broadcasts full rows so each consumer can apply its own
+                // projection independently (see `project_broadcast`); pass `None` here so the
+                // first consumer's projection isn't baked into the shared scan. The same
+                // goes for its filters and limit, which would cut rows the other consumers need.
+                None => {
+                    let inner_exec = self.inner.scan(state, None, &[], None).await?;
+                    let side_outputs: Vec<Arc<dyn SourceSideOutput>> = self
+                        .side_outputs
+                        .read()
+                        .map(|g| g.iter().cloned().collect())
+                        .unwrap_or_default();
+                    // Suppress the source's own `blocked` emission: the BroadcastStream
+                    // emits one per-edge series per consumer instead.
+                    let wrapped_exec = Self::wrap_with_side_outputs(
+                        inner_exec,
+                        &self.reference_name,
+                        side_outputs,
+                        self.event_time_instrumentation.clone(),
+                        self.input_rows_id.clone(),
+                        true,
+                        self.checkpoint_control.as_ref(),
                     );
-                    return Ok(Arc::new(BroadcastingExec::new(
-                        handle.clone(),
-                        projection.cloned(),
-                    )?));
-                }
-            }
-
-            // First scan - call inner.scan and create the handle.
-            // The shared source broadcasts full rows so each consumer can apply its own
-            // projection independently (see `project_broadcast`); pass `None` here so the
-            // first consumer's projection isn't baked into the shared scan. The same
-            // goes for its limit, which would cut rows the other consumers need.
-            debug!(
-                "First scan for source: {}, calling inner.scan",
-                reference_name
-            );
-            let inner_exec = self.inner.scan(state, None, filters, None).await?;
-
-            let side_outputs: Vec<Arc<dyn SourceSideOutput>> = self
-                .side_outputs
-                .read()
-                .map(|g| g.iter().cloned().collect())
-                .unwrap_or_default();
-
-            // Scan-shared source: stashed as the SharedSourceHandle's base_exec
-            // before the optimizer runs, so unreachable by the attribution rule.
-            // Suppress its own emission — the BroadcastStream emits one per-edge
-            // series per consumer instead.
-            let wrapped_exec = Self::wrap_with_side_outputs(
-                inner_exec,
-                &reference_name,
-                side_outputs,
-                self.event_time_instrumentation.clone(),
-                self.input_rows_id.clone(),
-                true,
-                self.checkpoint_control.as_ref(),
-            );
-
-            // This sub-plan is stashed in the SharedSourceHandle below and is
-            // unreachable by the main DownstreamAttributionRule pass. Attribute
-            // its upstream edges now (e.g. source -> this producer) so they carry
-            // a `downstream_id` instead of emitting an untagged `blocked` series;
-            // the producer's own WrappingExec stays suppressed (its per-consumer
-            // edges are emitted by the BroadcastStream).
-            let wrapped_exec =
-                crate::optimizer::attribute_scan_shared_producer_base_exec(wrapped_exec)?;
-
-            // Get internal_buffer_size from Session config
-            let internal_buffer_size =
-                get_streamling_config_from_session(state)?.internal_buffer_size;
-
-            // Store in registry
-            let handle = {
-                let mut sources = registry.sources.write().unwrap();
-                // Double-check in case another thread created it
-                if let Some(existing_handle) = sources.get(&reference_name) {
-                    trace!("Another thread created the handle first, using that");
-                    existing_handle.clone()
-                } else {
-                    let expected_count =
-                        SharedSourceRegistry::get_expected_consumers(&reference_name).unwrap_or(0);
-                    let handle = Arc::new(SharedSourceHandle::new(
-                        schema.clone(),
+                    registry.share(
+                        &self.reference_name,
+                        self.inner.schema(),
                         wrapped_exec,
-                        internal_buffer_size,
-                        expected_count,
-                        Some(Arc::from(reference_name.as_str())),
-                        registry.scope(),
-                    ));
-                    sources.insert(reference_name.clone(), handle.clone());
-                    handle
+                        get_streamling_config_from_session(state)?.internal_buffer_size,
+                    )?
                 }
             };
-
             Ok(Arc::new(BroadcastingExec::new(
                 handle,
                 projection.cloned(),
             )?))
         } else {
-            // No scan sharing - use the old behavior
             let (projection, requested_columns) = self.with_event_time_column(projection);
             let inner_exec = self
                 .inner
@@ -1610,17 +1558,12 @@ lazy_static::lazy_static! {
     // Registry to store side outputs for WrappingNode instances
     static ref SIDE_OUTPUTS_REGISTRY: Mutex<HashMap<String, Vec<Arc<dyn SourceSideOutput>>>> =
         Mutex::new(HashMap::new());
-
-    // Registry to store scan sharing configuration for transforms
-    static ref SCAN_SHARING_REGISTRY: Mutex<HashMap<String, Arc<SharedSourceHandle>>> =
-        Mutex::new(HashMap::new());
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Hash, Clone)]
 pub struct WrappingNode {
     pub input: LogicalPlan,
     pub reference_name: String,
-    pub enable_scan_sharing: bool,
     pub forced_non_null_columns: Vec<String>,
     pub telemetry: Option<Telemetry>,
 }
@@ -1644,16 +1587,10 @@ impl SupportsSideOutputs for WrappingNode {
 }
 
 impl WrappingNode {
-    pub fn new(
-        input: LogicalPlan,
-        reference_name: String,
-        enable_scan_sharing: bool,
-        telemetry: Option<Telemetry>,
-    ) -> Self {
+    pub fn new(input: LogicalPlan, reference_name: String, telemetry: Option<Telemetry>) -> Self {
         Self {
             input,
             reference_name,
-            enable_scan_sharing,
             forced_non_null_columns: Vec::new(),
             telemetry,
         }
@@ -1662,14 +1599,12 @@ impl WrappingNode {
     pub fn new_with_non_null_cols(
         input: LogicalPlan,
         reference_name: String,
-        enable_scan_sharing: bool,
         forced_non_null_columns: Vec<String>,
         telemetry: Option<Telemetry>,
     ) -> Self {
         Self {
             input,
             reference_name,
-            enable_scan_sharing,
             forced_non_null_columns,
             telemetry,
         }
@@ -1725,7 +1660,6 @@ impl UserDefinedLogicalNodeCore for WrappingNode {
         Ok(Self {
             input: inputs.swap_remove(0),
             reference_name: self.reference_name.clone(),
-            enable_scan_sharing: self.enable_scan_sharing,
             forced_non_null_columns: self.forced_non_null_columns.clone(),
             telemetry: self.telemetry.clone(),
         })
@@ -1752,15 +1686,18 @@ impl ExtensionPlanner for WrappingExtensionPlanner {
             if let Some(wrapping_node) = node.as_any().downcast_ref::<WrappingNode>() {
                 let reference_name = wrapping_node.reference_name.clone();
 
-                // Check if this transform should use scan sharing (handle already exists)
-                {
-                    let registry = SCAN_SHARING_REGISTRY.lock().unwrap();
-                    if let Some(handle) = registry.get(&reference_name) {
-                        debug!(
-                            "Transform '{}' using scan sharing (reusing existing handle)",
-                            reference_name
-                        );
-                        return Ok(Some(Arc::new(BroadcastingExec::new(handle.clone(), None)?)));
+                let sharing = session_state
+                    .config()
+                    .get_extension::<SharedSourceRegistry>();
+                let is_shared = sharing
+                    .as_ref()
+                    .is_some_and(|registry| registry.is_shared(&reference_name));
+                if let Some(registry) = &sharing {
+                    if let Some(handle) = registry.handle(&reference_name) {
+                        return Ok(Some(Arc::new(BroadcastingExec::new(handle, None)?)));
+                    }
+                    if let Some(plan) = registry.unshared(&reference_name) {
+                        return Ok(Some(plan));
                     }
                 }
 
@@ -1797,11 +1734,9 @@ impl ExtensionPlanner for WrappingExtensionPlanner {
                     wrapping_node.forced_non_null_columns.clone(),
                     EventTimeInstrumentation::from_telemetry(wrapping_node.telemetry.as_ref()),
                 );
-                // A scan-shared transform is stashed as a SharedSourceHandle
-                // base_exec before the optimizer runs (unreachable by the
-                // rule), so suppress its own emission — the BroadcastStream
-                // emits one per-edge series per consumer instead.
-                let wrapping_exec = if wrapping_node.enable_scan_sharing {
+                // The BroadcastStream of a shared transform emits one `blocked`
+                // series per consumer instead of the transform's own.
+                let wrapping_exec = if is_shared {
                     wrapping_exec.suppress_backpressure()
                 } else {
                     wrapping_exec
@@ -1809,68 +1744,22 @@ impl ExtensionPlanner for WrappingExtensionPlanner {
                 let exec =
                     with_side_outputs(Arc::new(wrapping_exec), &reference_name, side_outputs);
 
-                // Check if we should store this in the scan sharing registry for future reuse
-                if wrapping_node.enable_scan_sharing {
-                    let mut registry = SCAN_SHARING_REGISTRY.lock().unwrap();
-
-                    // Double-check in case another thread created it first
-                    return if let Some(existing_handle) = registry.get(&reference_name) {
-                        debug!(
-                            "Transform '{}' - another thread created the handle first",
-                            reference_name
-                        );
-                        Ok(Some(Arc::new(BroadcastingExec::new(
-                            existing_handle.clone(),
-                            None,
-                        )?)))
-                    } else {
-                        // Create and store the handle for this transform.
-                        // `exec` (the suppressed producer WrappingExec plus its
-                        // whole upstream sub-plan) is stashed as the handle's
-                        // base_exec BEFORE the DownstreamAttributionRule runs, so
-                        // the main pass can't reach it. Attribute its upstream
-                        // edges now (e.g. `up_source -> this producer`) so they
-                        // carry a `downstream_id` instead of emitting an untagged
-                        // `blocked` series; the producer's own WrappingExec stays
-                        // suppressed (its per-consumer edges come from the
-                        // BroadcastStream). Mirrors the source path in
-                        // `WrappingSourceTableProvider::scan`.
-                        let attributed_exec =
-                            crate::optimizer::attribute_scan_shared_producer_base_exec(
-                                exec.clone(),
-                            )?;
-                        let schema = attributed_exec.schema();
-                        let internal_buffer_size =
-                            get_streamling_config(session_state)?.internal_buffer_size;
-                        let expected_count =
-                            SharedSourceRegistry::get_expected_consumers(&reference_name)
-                                .unwrap_or(0);
-                        let handle = Arc::new(SharedSourceHandle::new(
-                            schema,
-                            attributed_exec,
-                            internal_buffer_size,
-                            expected_count,
-                            Some(Arc::from(reference_name.as_str())),
-                            // Transform scan sharing goes through the global
-                            // SCAN_SHARING_REGISTRY, which no run loop owns, so
-                            // there is no controller scope to thread here yet.
-                            // Detached = the pre-port behavior (driver ends when
-                            // the transform stream ends); thread a real scope
-                            // when this registry moves off the global.
-                            crate::shutdown::ComponentScope::detached("shared-scans:transform"),
-                        ));
-                        registry.insert(reference_name.clone(), handle.clone());
-
-                        debug!(
-                            "Transform '{}' has {} consumers - created shared handle",
-                            reference_name, expected_count
-                        );
-                        Ok(Some(Arc::new(BroadcastingExec::new(handle, None)?)))
-                    };
-                }
-
-                // No scan sharing needed - return the exec directly
-                Some(exec)
+                Some(match sharing {
+                    Some(registry) if is_shared => {
+                        let handle = registry.share(
+                            &reference_name,
+                            exec.schema(),
+                            exec,
+                            get_streamling_config(session_state)?.internal_buffer_size,
+                        )?;
+                        Arc::new(BroadcastingExec::new(handle, None)?)
+                    }
+                    Some(registry) => {
+                        registry.keep_unshared(&reference_name, &exec);
+                        exec
+                    }
+                    None => exec,
+                })
             } else {
                 None
             },
@@ -1940,12 +1829,19 @@ mod tests {
             vec![TableProviderFilterPushDown::Inexact]
         );
 
+        let registry = SharedSourceRegistry::default();
         let shared = WrappingSourceTableProvider::new(
             Arc::new(InexactFilters),
             "src".to_string(),
-            Some(SharedSourceRegistry::new()),
+            Some(registry.clone()),
             None,
         );
+        assert_eq!(
+            shared.supports_filters_pushdown(&[&filter]).unwrap(),
+            vec![TableProviderFilterPushDown::Inexact],
+            "not shared yet"
+        );
+        registry.mark_shared("src");
         assert_eq!(
             shared.supports_filters_pushdown(&[&filter]).unwrap(),
             vec![TableProviderFilterPushDown::Unsupported]
@@ -2379,13 +2275,8 @@ mod tests {
             ),
         });
 
-        let node_a = WrappingNode::new(
-            dummy_input.clone(),
-            "shared_ref".to_string(),
-            false,
-            Some(ts_a),
-        );
-        let node_b = WrappingNode::new(dummy_input, "shared_ref".to_string(), false, Some(ts_b));
+        let node_a = WrappingNode::new(dummy_input.clone(), "shared_ref".to_string(), Some(ts_a));
+        let node_b = WrappingNode::new(dummy_input, "shared_ref".to_string(), Some(ts_b));
 
         assert_eq!(
             node_a

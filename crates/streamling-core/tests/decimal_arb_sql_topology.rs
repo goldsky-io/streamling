@@ -91,7 +91,6 @@ async fn topology(native: bool, membership: bool, sql: &str) -> Vec<RecordBatch>
         node: Arc::new(WrappingNode::new_with_non_null_cols(
             checkpoint,
             format!("decimal_arb_transform_{}", uuid::Uuid::new_v4()),
-            false,
             vec!["id".into()],
             None,
         )),

@@ -1,6 +1,8 @@
 use crate::dynamic_table::DynamicTableRegistry;
+use crate::error::ResultExt;
 use crate::functions::StreamlingFunctions;
 use crate::operators::planner::StreamlingQueryPlanner;
+use crate::operators::scan_sharing::SharedSourceRegistry;
 use crate::optimizer::StreamlingPhysicalOptimizerRules;
 use crate::table::TableRegistry;
 use crate::types::bigint_sql_preprocessor::{preprocess_bigint_predicate, preprocess_bigint_sql};
@@ -26,6 +28,7 @@ use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, ScalarUDF, cast, col};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_expr::{PhysicalExpr, create_physical_expr};
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use datafusion::scalar::ScalarValue;
 use datafusion::sql::sqlparser::ast::ExprWithAlias as SQLExprWithAlias;
@@ -245,7 +248,8 @@ impl SessionManager {
                 "datafusion.execution.listing_table_ignore_subdirectory",
                 false,
             )
-            .with_option_extension(StreamlingConfig::new(internal_buffer_size as usize));
+            .with_option_extension(StreamlingConfig::new(internal_buffer_size as usize))
+            .with_extension(Arc::new(SharedSourceRegistry::default()));
 
         let runtime = Arc::new(RuntimeEnv::default());
 
@@ -597,6 +601,41 @@ impl SessionManager {
         }
     }
 
+    /// Who shares the scans of this pipeline. [`Self::plan_pipeline`] decides it.
+    pub fn scan_sharing(&self) -> SharedSourceRegistry {
+        let state = self.ctx.state_ref();
+        let registry = state
+            .read()
+            .config()
+            .get_extension::<SharedSourceRegistry>();
+        registry.as_deref().cloned().unwrap_or_default()
+    }
+
+    /// The physical plans of `queries`, each with the context to run it in, and
+    /// with the nodes shared that several of them read. They are to be all queries
+    /// of the pipeline, by what they feed: a scan waits for its readers in them.
+    pub async fn plan_pipeline(
+        &self,
+        queries: &[(String, LogicalPlan)],
+    ) -> crate::error::Result<Vec<(Arc<dyn ExecutionPlan>, Arc<TaskContext>)>> {
+        let scan_sharing = self.scan_sharing();
+        loop {
+            let mut plans = Vec::with_capacity(queries.len());
+            for (name, query) in queries {
+                let df = self.new_df(query.clone());
+                let context = Arc::new(df.task_ctx());
+                let plan = df.create_physical_plan().await;
+                let plan = plan.streamling_with_context(|| {
+                    format!("failed to plan {name}: the query plan would fail at runtime")
+                })?;
+                plans.push((plan, context));
+            }
+            if scan_sharing.settle(plans.iter().map(|(plan, _)| plan)) {
+                return Ok(plans);
+            }
+        }
+    }
+
     pub fn new_df(&self, plan: LogicalPlan) -> DataFrame {
         DataFrame::new(self.ctx.state(), plan)
     }
@@ -865,6 +904,86 @@ mod tests {
     use super::*;
     use arrow::array::{Float64Array, Int64Array, RecordBatch};
     use arrow::datatypes::{DataType, Field, Schema};
+
+    mod plan_pipeline {
+        use super::*;
+        use crate::operators::wrapping::WrappingSourceTableProvider;
+        use arrow::array::ArrayRef;
+        use datafusion::datasource::MemTable;
+        use datafusion::physical_plan::{collect, displayable};
+        use futures::future::try_join_all;
+        use std::time::Duration;
+
+        /// The plans of `queries` over the source `src` with the ids 1 to 3.
+        async fn plans(
+            queries: &[&str],
+            shares_scans: bool,
+        ) -> Vec<(Arc<dyn ExecutionPlan>, Arc<TaskContext>)> {
+            let session = SessionManager::new(1024, 10, DynamicTableRegistry::new(), 1).unwrap();
+            let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+            let rows = RecordBatch::try_from_iter([("id", Arc::clone(&ids)), ("num", ids)]);
+            let rows = rows.unwrap();
+            let table = MemTable::try_new(rows.schema(), vec![vec![rows]]).unwrap();
+            let sharing = shares_scans.then(|| session.scan_sharing());
+            let source = WrappingSourceTableProvider::new(
+                Arc::new(table),
+                "app::src".to_string(),
+                sharing,
+                None,
+            );
+            session.register_table("src", Arc::new(source)).unwrap();
+            let mut plans = Vec::new();
+            for query in queries {
+                // Not through `create_logical_plan`, which refuses a join.
+                let plan = session.ctx.state().create_logical_plan(query).await;
+                plans.push((query.to_string(), plan.unwrap()));
+            }
+            session.plan_pipeline(&plans).await.unwrap()
+        }
+
+        fn shared_scans(plan: &Arc<dyn ExecutionPlan>) -> usize {
+            let plan = displayable(plan.as_ref()).indent(true).to_string();
+            plan.matches("BroadcastingExec").count()
+        }
+
+        #[tokio::test]
+        async fn both_sides_of_a_self_join_read_one_scan() {
+            let plans = plans(
+                &[
+                    "SELECT a.id, b.id AS other FROM src a JOIN src b ON a.id > b.id",
+                    "SELECT id FROM src",
+                    "SELECT id FROM src WHERE false",
+                ],
+                true,
+            )
+            .await;
+            let scans: Vec<usize> = plans.iter().map(|(plan, _)| shared_scans(plan)).collect();
+            assert_eq!(scans, [2, 1, 0]);
+            let runs = plans
+                .into_iter()
+                .map(|(plan, context)| collect(plan, context));
+            let run = tokio::time::timeout(Duration::from_secs(10), try_join_all(runs));
+            let results = run.await.expect("every reader must be counted").unwrap();
+            let rows = |batches: &Vec<RecordBatch>| -> usize {
+                batches.iter().map(RecordBatch::num_rows).sum()
+            };
+            let rows: Vec<usize> = results.iter().map(rows).collect();
+            assert_eq!(rows, [3, 3, 0]);
+        }
+
+        #[tokio::test]
+        async fn the_only_reader_of_a_source_is_planned_as_without_sharing() {
+            let query = "SELECT id FROM src WHERE id > 1 UNION ALL SELECT id FROM src WHERE false";
+            let mut displayed = Vec::new();
+            for shares_scans in [true, false] {
+                let plans = plans(&[query], shares_scans).await;
+                let plan = &plans[0].0;
+                assert_eq!(shared_scans(plan), 0);
+                displayed.push(displayable(plan.as_ref()).indent(true).to_string());
+            }
+            assert_eq!(displayed[0], displayed[1]);
+        }
+    }
 
     mod identifier_case {
         use super::*;

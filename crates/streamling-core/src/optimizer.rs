@@ -784,7 +784,6 @@ mod attribution_tests {
             schema(),
             leaf(),
             1,
-            1,
             Some(Arc::from("app::kafka_source")),
             crate::shutdown::ComponentScope::detached("test"),
         ));
@@ -811,7 +810,6 @@ mod attribution_tests {
         let handle = Arc::new(SharedSourceHandle::new(
             schema(),
             leaf(),
-            1,
             1,
             Some(Arc::from("app::kafka_source")),
             crate::shutdown::ComponentScope::detached("test"),

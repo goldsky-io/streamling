@@ -779,7 +779,6 @@ impl Pipeline {
             node: Arc::new(WrappingNode::new_with_non_null_cols(
                 checkpoint,
                 format!("numeric_cast_{name}_{}", uuid::Uuid::new_v4()),
-                false,
                 vec!["id".into()],
                 None,
             )),

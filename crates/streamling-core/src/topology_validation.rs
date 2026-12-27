@@ -6,10 +6,16 @@
 //! Post-deserialization: validates configuration constraints (e.g. job_mode requires
 //! hybrid sources).
 
-use crate::sql_parse::{extract_table_references_from_sql, strip_sql_quotes};
+use crate::sql_parse::extract_table_references_from_sql;
 use crate::streamling_user_err;
 use crate::topology::{FileSourceMode, PipelineTopology, Source};
 use std::collections::HashMap;
+
+fn strip_sql_quotes(name: &str) -> &str {
+    name.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(name)
+}
 
 /// Validates that all sources and transforms have at least one consumer.
 /// Runs on the raw config before preprocessing.
