@@ -41,7 +41,7 @@
 //!
 //! Every commit then cleans a little. While dead rows exceed `max_dead_ratio`
 //! of the live ones, the live rows of the oldest chunks, which are mostly
-//! dead, are copied into one new chunk, the index is pointed at the copies
+//! dead, are copied into new chunks, the index is pointed at the copies
 //! and the old chunks are dropped. A step visits a budget of rows
 //! proportional to the rows just written (`clean` explains the factor), so
 //! the work is spread over writes, and a step that runs out mid-chunk resumes
@@ -119,6 +119,9 @@ pub const DEFAULT_MAX_DEAD_RATIO: f64 = 0.25;
 /// Floor of a cleaning step's budget, so tiny writes still merge old chunks
 /// into chunks of a useful size.
 const MIN_CLEANING_ROWS: usize = 1024;
+/// Limit on what the cleaner copies into one chunk, so its copies take little
+/// memory at a time and no string column outgrows its 32-bit offsets.
+const MAX_MOVED_BYTES: usize = 64 * 1024 * 1024;
 /// Bytes of a scan cursor: the chunk id, then the row, as little-endian u64s.
 const CURSOR_BYTES: usize = 16;
 
@@ -534,8 +537,8 @@ impl Namespace {
     }
 
     /// While dead rows exceed `max_dead_ratio` of the live ones, moves the
-    /// live rows of the oldest chunks into one new chunk, visiting at most a
-    /// budget of rows. A chunk without live rows is dropped unvisited.
+    /// live rows of the oldest chunks into new ones, visiting at most a budget
+    /// of rows. A chunk without live rows is dropped unvisited.
     ///
     /// Visiting k = 1 + 1/max_dead_ratio rows per written row reclaims dead
     /// rows as fast as writes create them once they make up 1/k of storage,
@@ -545,9 +548,6 @@ impl Namespace {
     /// A chunk keeps its input's buffers alive. If upstream hands over slices
     /// of larger buffers, memory exceeds what the row counts suggest. The
     /// upgrade path is to trigger on `get_array_memory_size` instead.
-    ///
-    /// An error leaves the index pointing at dropped chunks. It fails the
-    /// pipeline, and an in_memory table starts empty after a restart.
     fn clean(&mut self, max_dead_ratio: f64, written_rows: usize) -> Result<()> {
         let rows_per_write = 1.0 + 1.0 / max_dead_ratio;
         let budget =
@@ -556,15 +556,8 @@ impl Namespace {
     }
 
     fn clean_with_budget(&mut self, max_dead_ratio: f64, budget: usize) -> Result<()> {
-        let target = self.next_chunk_id();
-        // Moved rows as `(position in sources, row)`, in their order in `target`.
-        let mut sources: Vec<RecordBatch> = Vec::new();
-        let mut moved: Vec<(usize, usize)> = Vec::new();
         let mut visited = 0;
-        // `moved` rows count toward storage: `target` will hold them.
-        while visited < budget
-            && self.too_many_dead_rows(max_dead_ratio, self.total_rows + moved.len())
-        {
+        while visited < budget && self.too_many_dead_rows(max_dead_ratio, self.total_rows) {
             let Some(front) = self.chunks.front() else {
                 break;
             };
@@ -572,58 +565,93 @@ impl Namespace {
                 self.pop_front_chunk();
                 continue;
             }
-            let front_id = self.first_chunk_id;
-            let batch = front.batch.clone();
-            let start = self.cleaning_cursor;
-            let end = batch.num_rows().min(start.saturating_add(budget - visited));
+            visited += self.move_live_rows(max_dead_ratio, budget - visited)?;
+        }
+        Ok(())
+    }
+
+    /// Moves live rows of the oldest chunks into one new chunk, up to
+    /// [`MAX_MOVED_BYTES`] or one chunk's, and returns how many rows it
+    /// visited. An error changes nothing.
+    fn move_live_rows(&mut self, max_dead_ratio: f64, budget: usize) -> Result<usize> {
+        let mut sources: Vec<&RecordBatch> = Vec::new();
+        // The visited keys of each source, from the row it starts at.
+        let mut visited_keys: Vec<(usize, Rows)> = Vec::new();
+        // Moved rows as `(position in sources, row)`, in their new order.
+        let mut moved: Vec<(usize, usize)> = Vec::new();
+        let mut visited = 0;
+        let mut bytes = 0;
+        // `moved` rows count toward storage: the new chunk will hold them.
+        let mut total_rows = self.total_rows;
+        for (id, chunk) in (self.first_chunk_id..).zip(&self.chunks) {
+            if visited == budget
+                || !self.too_many_dead_rows(max_dead_ratio, total_rows + moved.len())
+                || (!sources.is_empty() && bytes + chunk.bytes > MAX_MOVED_BYTES)
+            {
+                break;
+            }
+            let start = if sources.is_empty() {
+                self.cleaning_cursor
+            } else {
+                0
+            };
+            let rows = if chunk.live_rows == 0 {
+                0
+            } else {
+                (chunk.batch.num_rows() - start).min(budget - visited)
+            };
             let key_columns: Vec<ArrayRef> = self
                 .key_indices
                 .iter()
-                .map(|&index| batch.column(index).slice(start, end - start))
+                .map(|&index| chunk.batch.column(index).slice(start, rows))
                 .collect();
             let keys = self
                 .converter
                 .convert_columns(&key_columns)
                 .streamling_context("failed to encode the stored keys")?;
-            let source = sources.len();
-            let mut moved_from_front = 0;
+            let moved_before = moved.len();
             for (offset, key) in keys.iter().enumerate() {
                 let row = start + offset;
                 // A row is live if the index still points to it.
-                if let Some(entry) = self.index.get_mut(key.as_ref())
-                    && entry.location
-                        == (RowLocation {
-                            chunk: front_id,
-                            row,
-                        })
+                if let Some(entry) = self.index.get(key.as_ref())
+                    && entry.location == (RowLocation { chunk: id, row })
                 {
-                    entry.location = RowLocation {
-                        chunk: target,
-                        row: moved.len(),
-                    };
-                    moved.push((source, row));
-                    moved_from_front += 1;
+                    moved.push((sources.len(), row));
                 }
             }
-            visited += end - start;
-            let finished = end == batch.num_rows();
-            sources.push(batch);
-            self.chunk_mut(front_id).live_rows -= moved_from_front;
-            // The rest of a chunk without live rows is dead.
-            if finished || self.chunk(front_id).live_rows == 0 {
-                self.pop_front_chunk();
-            } else {
-                self.cleaning_cursor = end;
+            if moved.len() - moved_before == chunk.live_rows {
+                total_rows -= chunk.batch.num_rows();
             }
+            visited += rows;
+            bytes += chunk.bytes;
+            sources.push(&chunk.batch);
+            visited_keys.push((start, keys));
         }
+
+        let target = self.next_chunk_id();
         if !moved.is_empty() {
-            let sources: Vec<&RecordBatch> = sources.iter().collect();
             let batch = interleave_record_batch(&sources, &moved)
                 .streamling_context("failed to move the live rows")?;
-            let live_rows = moved.len();
-            self.push_chunk(batch, live_rows)?;
+            self.push_chunk(batch, moved.len())?;
         }
-        Ok(())
+        for (row, (source, source_row)) in moved.into_iter().enumerate() {
+            let (start, keys) = &visited_keys[source];
+            let entry = self
+                .index
+                .get_mut(keys.row(source_row - start).as_ref())
+                .expect("moved row is indexed");
+            entry.location = RowLocation { chunk: target, row };
+            self.chunk_mut(self.first_chunk_id + source).live_rows -= 1;
+        }
+        for (start, keys) in &visited_keys {
+            // The rest of a chunk without live rows is dead.
+            if self.chunk(self.first_chunk_id).live_rows == 0 {
+                self.pop_front_chunk();
+            } else {
+                self.cleaning_cursor = start + keys.num_rows();
+            }
+        }
+        Ok(visited)
     }
 
     fn stats(&self) -> NamespaceStats {
@@ -1553,6 +1581,45 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// Writes `ids`, each with `name`, without committing them to storage.
+    async fn write_named(store: &InMemoryBackend, ids: std::ops::Range<i64>, name: &str) {
+        let rows: Vec<_> = ids.map(|id| (id, name)).collect();
+        write(store, &rows, &[]).await;
+    }
+
+    #[tokio::test]
+    async fn eviction_copies_the_kept_rows_in_chunks_of_a_bounded_size() {
+        const ROWS: i64 = 160;
+        let (database, budget) = (Arc::default(), budget(1 << 30));
+        let table = memory_table(TABLE, &database, &budget).await;
+        table.create_namespace(&spec(false)).await.unwrap();
+        let store = &table.store;
+        let name = "x".repeat(1024 * 1024);
+        for id in (0..ROWS).step_by(2) {
+            write_named(store, id..id + 2, &name).await;
+        }
+        let even: Vec<i64> = (0..ROWS).step_by(2).collect();
+        store
+            .lookup(NAMESPACE, &keys(&even), &[0], None)
+            .await
+            .unwrap();
+        {
+            let mut store = store.store.try_write().unwrap();
+            let namespace = store.namespaces.get_mut(NAMESPACE).unwrap();
+            // Half of the rows, one of each chunk.
+            namespace
+                .trim_cache(namespace.chunk_bytes / 2, None)
+                .unwrap();
+        }
+        assert_eq!(resident(store), even.len());
+        let chunks = inspect(store, |n| {
+            n.chunks.iter().map(|c| c.bytes).collect::<Vec<_>>()
+        });
+        assert!(chunks.iter().all(|&bytes| bytes <= MAX_MOVED_BYTES));
+        assert!(chunks.len() < 5, "small chunks are merged");
+        assert_consistent(store);
     }
 
     #[tokio::test]
