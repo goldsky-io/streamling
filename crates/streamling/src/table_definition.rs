@@ -22,6 +22,7 @@ use streamling_core::topology::{
     HybridUnboundedSource, KafkaSource, PipelineTopology, PluginSource, Source, SqlTransform,
     TableAggTransform, TableTransform, Transform,
 };
+use url::Url;
 
 /// Increase it when the same pipeline gets another definition.
 const VERSION: u32 = 1;
@@ -367,7 +368,8 @@ fn source_definition(source: &Source) -> Result<Value> {
     })
 }
 
-/// Drops the options that are clearly tuning or a credential, at any depth.
+/// Drops the options that are clearly tuning or a credential, at any depth, and
+/// what can be a credential in a URL.
 fn retain_identity(options: &mut Value) {
     match options {
         Value::Object(options) => {
@@ -375,8 +377,21 @@ fn retain_identity(options: &mut Value) {
             options.values_mut().for_each(retain_identity);
         }
         Value::Array(options) => options.iter_mut().for_each(retain_identity),
+        Value::String(option) => *option = without_url_keys(option),
         _ => {}
     }
+}
+
+/// Leaves scheme and host of the web URLs in `option`, one or a list with commas.
+/// The rest can have a key, and a new key doesn't make another source.
+fn without_url_keys(option: &str) -> String {
+    let keyless = |part: &str| match Url::parse(part.trim()) {
+        Ok(url) if matches!(url.scheme(), "http" | "https" | "ws" | "wss") => {
+            url.origin().ascii_serialization()
+        }
+        _ => part.to_owned(),
+    };
+    option.split(',').map(keyless).collect::<Vec<_>>().join(",")
 }
 
 fn is_tuning(option: &str) -> bool {
@@ -394,7 +409,7 @@ fn is_secret(option: &str) -> bool {
 }
 
 /// Replaces the value of a plugin's option, which can hold a credential under
-/// any name, such as a URL with a key in its path. Numbers and booleans stay
+/// any name. Numbers and booleans stay
 /// readable. Plugins get every value as a string, so `1` and `"1"` are equal.
 fn hide(value: &mut Value) {
     let text = match &*value {
@@ -635,11 +650,43 @@ mod tests {
         for (from, to) in [
             ("chain_id: '1'", "chain_id: '2'"),
             ("https://rpc/key-123", "https://other/key-123"),
+            ("https://rpc/key-123", "wss://rpc/key-123"),
+            ("https://rpc/key-123", "https://rpc:8545/key-123"),
             ("a: 1", "a: 2"),
             ("fetch_batch_size: 9", "bucket_seconds: 60"),
             ("type: chain", "type: other"),
         ] {
             assert_ne!(saved, pipeline(&same.replace(from, to), TABLES), "{to}");
+        }
+    }
+
+    /// Its key can be anywhere after the scheme, and can be rotated.
+    #[test]
+    fn a_web_url_of_a_plugin_counts_by_scheme_and_host() {
+        let with = |options: &str| {
+            let source = format!("{{ type: chain, options: {{ {options} }} }}");
+            pipeline(&source, TABLES)
+        };
+        let of = |url: &str| {
+            with(&format!(
+                "rpc: '{url}', all: 'https://first/v2/key, {url}', more: {{ urls: ['{url}'] }}"
+            ))
+        };
+        for (before, after) in [
+            ("https://rpc.io/v2/key-1", "https://rpc.io/v2/key-2"),
+            ("https://rpc.io/?key=1&a=b", "https://rpc.io/?key=2"),
+            ("https://user:key-1@rpc.io/", "https://user:key-2@rpc.io"),
+            ("ws://rpc.io:8546/key-1", "ws://rpc.io:8546/#key-2"),
+            ("wss://rpc.io/key-1", "WSS://RPC.io:443/key-2"),
+        ] {
+            assert_eq!(of(before), of(after), "{after}");
+        }
+        for (before, after) in [
+            ("s3://bucket/a", "s3://bucket/b"),
+            ("https://rpc.io/a", "https://rpc.com/a"),
+            ("/https://rpc.io/a", "/https://rpc.io/b"),
+        ] {
+            assert_ne!(of(before), of(after), "{after}");
         }
     }
 
