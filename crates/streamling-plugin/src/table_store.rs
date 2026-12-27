@@ -76,6 +76,7 @@ mod page;
 mod range;
 #[cfg(any(test, feature = "table-testing"))]
 pub mod testing;
+mod views;
 
 pub use budget::Budget;
 pub use cache::{ColdRows, ColdStorage, KeyHash};
@@ -110,6 +111,7 @@ use streamling_common::{
     streamling_bail, streamling_err, streamling_user_bail, streamling_user_err,
 };
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
+use views::compact_views;
 
 /// A `max_dead_ratio` that keeps storage within 1.25 times the live rows.
 pub const DEFAULT_MAX_DEAD_RATIO: f64 = 0.25;
@@ -329,6 +331,7 @@ impl Namespace {
     }
 
     fn push_chunk(&mut self, batch: RecordBatch, live_rows: usize) -> Result<()> {
+        let batch = compact_views(batch)?;
         let statistics = self
             .range_index
             .map(|index| ColumnStatistics::of(batch.column(index)))
@@ -1323,7 +1326,8 @@ mod tests {
     use super::testing::conformance::{self, BackendFactory};
     use super::testing::{MemoryDatabase, MemoryTable};
     use super::*;
-    use arrow::array::{AsArray, Int64Array, StringArray};
+    use arrow::array::{AsArray, Int64Array, ListArray, StringArray, StringViewArray, StructArray};
+    use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 
     const TABLE: &str = "tokens";
@@ -1549,6 +1553,65 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn evicted_views_are_freed() {
+        let text = |id: i64| format!("{id:0>200}");
+        let ids = || Int64Array::from_iter_values(0..1000);
+        let views =
+            || -> ArrayRef { Arc::new(StringViewArray::from_iter_values((0..1000).map(text))) };
+        let field =
+            |name: &str, values: &ArrayRef| Field::new(name, values.data_type().clone(), true);
+        let inner = views();
+        let nested: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(field("text", &inner)),
+            inner,
+        )]));
+        let list: ArrayRef = Arc::new(ListArray::new(
+            Arc::new(field("item", &nested)),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1, 1000)),
+            Arc::clone(&nested),
+            None,
+        ));
+        for column in [views(), nested, list] {
+            let (database, budget) = (Arc::default(), budget(1 << 30));
+            let table = memory_table(TABLE, &database, &budget).await;
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                field("column", &column),
+            ]));
+            let spec = NamespaceSpec {
+                schema: Arc::clone(&schema),
+                range_column: None,
+                ..spec(false)
+            };
+            table.create_namespace(&spec).await.unwrap();
+            let rows = RecordBatch::try_new(schema, vec![Arc::new(ids()), column]).unwrap();
+            let mut tx = table.store.begin().await.unwrap();
+            tx.write(NAMESPACE, &rows, &keys(&[])).await.unwrap();
+            tx.commit().await.unwrap();
+            let before = inspect(&table.store, |n| n.chunk_bytes);
+            {
+                let mut store = table.store.store.try_write().unwrap();
+                let namespace = store.namespaces.get_mut(NAMESPACE).unwrap();
+                namespace.trim_cache(before / 2, None).unwrap();
+            }
+            let kept = resident(&table.store);
+            let after = inspect(&table.store, |n| n.chunk_bytes);
+            assert!((300..700).contains(&kept), "{kept} rows");
+            assert!(after < before * 7 / 10, "{after} of {before} bytes");
+            assert_eq!(rows.slice(1000 - kept, kept), stored(&table.store));
+        }
+    }
+
+    /// The rows in memory, in order.
+    fn stored(backend: &InMemoryBackend) -> RecordBatch {
+        inspect(backend, |namespace| {
+            let mut locations: Vec<_> = namespace.index.values().map(|e| e.location).collect();
+            locations.sort_unstable_by_key(|l| (l.chunk, l.row));
+            namespace.rows_at(&locations).unwrap()
+        })
     }
 
     #[tokio::test]
