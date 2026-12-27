@@ -1189,7 +1189,7 @@ mod tests {
         assert_eq!(lookup_names(&table, &[Some(1)]), [None]);
     }
 
-    /// The README's windows that skip stored rows wholly inside them, and
+    /// The windows of docs/reference.md that skip stored rows wholly inside them, and
     /// two that don't.
     #[test]
     fn range_windows_compare_a_column_or_a_cast_of_one() {
@@ -1337,7 +1337,7 @@ mod tests {
     const KEEP_LAST_HOUR_OF_DATA: &str = "ts >= watermark(ts) - interval '1 hour'";
     const MINUTE_NANOS: i64 = 60_000_000_000;
 
-    /// The README's walkthrough: every apply that writes rows runs a GC pass,
+    /// The walkthrough of docs/reference.md: every apply that writes rows runs a GC pass,
     /// whatever the GC interval.
     #[tokio::test]
     async fn watermark_window_keeps_the_hour_before_the_largest_stored_time() {

@@ -1232,7 +1232,7 @@ mod tests {
         fixture
     }
 
-    /// The README's watermark walkthrough, read back as of each apply after
+    /// The watermark walkthrough of docs/reference.md, read back as of each apply after
     /// all of them ran.
     #[tokio::test]
     async fn aggregates_read_as_of_a_batch() {
