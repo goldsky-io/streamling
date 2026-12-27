@@ -113,12 +113,11 @@ fn arrow_to_avro(name: &str, dt: &DataType) -> serde_json::value::Value {
         DataType::Int64 | DataType::UInt32 | DataType::UInt64 => "long",
         DataType::Float16 | DataType::Float32 => "float",
         DataType::Float64 => "double",
-        DataType::Timestamp(t, tz) => {
-            let logical = match (t, tz) {
-                (TimeUnit::Microsecond | TimeUnit::Nanosecond, None) => "timestamp-micros",
-                (TimeUnit::Microsecond | TimeUnit::Nanosecond, Some(_)) => "local-timestamp-micros",
-                (TimeUnit::Millisecond | TimeUnit::Second, None) => "timestamp-millis",
-                (TimeUnit::Millisecond | TimeUnit::Second, Some(_)) => "local-timestamp-millis",
+        // With or without a zone it is an instant, which is how `serialize_column` writes it.
+        DataType::Timestamp(t, _) => {
+            let logical = match t {
+                TimeUnit::Microsecond | TimeUnit::Nanosecond => "timestamp-micros",
+                TimeUnit::Millisecond | TimeUnit::Second => "timestamp-millis",
             };
 
             return json!({
@@ -1194,6 +1193,46 @@ mod tests {
                 TimestampMillis(ts_seconds * 1_000)
             )])]
         );
+    }
+
+    #[test]
+    fn timestamps_of_every_unit_and_zone_fit_their_schema() {
+        use datafusion::arrow::{
+            array::{Int64Array, ListArray, StructArray},
+            buffer::OffsetBuffer,
+        };
+
+        let instants = Int64Array::from(vec![Some(1_710_720_000), None]);
+        for unit in [
+            TimeUnit::Second,
+            TimeUnit::Millisecond,
+            TimeUnit::Microsecond,
+            TimeUnit::Nanosecond,
+        ] {
+            for zone in [None, Some("UTC"), Some("+02:00")] {
+                let data_type = DataType::Timestamp(unit, zone.map(Into::into));
+                let column = datafusion::arrow::compute::cast(&instants, &data_type).unwrap();
+                let item = Arc::new(Field::new("item", data_type.clone(), true));
+                let list = ListArray::new(
+                    item.clone(),
+                    OffsetBuffer::from_lengths([1, 1]),
+                    column.clone(),
+                    None,
+                );
+                let nested = StructArray::from(vec![(item, column.clone())]);
+                let batch = RecordBatch::try_from_iter([
+                    ("ts", column),
+                    ("list", Arc::new(list) as ArrayRef),
+                    ("nested", Arc::new(nested)),
+                ])
+                .unwrap();
+
+                let schema = to_avro("Test", batch.schema().fields());
+                for value in serialize(&schema, &batch).unwrap() {
+                    assert!(value.validate(&schema), "{data_type}: {value:?}");
+                }
+            }
+        }
     }
 
     #[test]

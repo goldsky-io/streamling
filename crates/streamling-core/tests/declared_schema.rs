@@ -18,8 +18,9 @@ use datafusion::{
     prelude::SessionContext,
 };
 use std::sync::Arc;
-use streamling_common::types::decimal_arb::{
-    DecimalArbArrayBuilder, DecimalArbType, DecimalArbValue, NativeIntKind,
+use streamling_common::{
+    formats::avro::{serialize, to_avro},
+    types::decimal_arb::{DecimalArbArrayBuilder, DecimalArbType, DecimalArbValue, NativeIntKind},
 };
 use streamling_core::{
     dynamic_table::DynamicTableRegistry,
@@ -680,6 +681,34 @@ async fn a_transform_declares_what_it_produces() {
         match check_column(expression).await {
             Ok((t, r)) if t == data_type && r == rows => {}
             other => wrong.push(format!("{expression}: {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A Kafka sink registers the Avro schema of the declared columns and encodes what comes.
+#[tokio::test]
+async fn the_timestamps_of_a_transform_fit_its_avro_schema() {
+    let with_now = [
+        "CASE WHEN b THEN to_timestamp(k) ELSE now() END",
+        "make_array(CASE WHEN b THEN tn ELSE now() END)",
+        "SELECT id, tn AS x FROM t UNION ALL SELECT id, now() AS x FROM t",
+    ];
+    let columns = COLUMNS
+        .lines()
+        .filter_map(|line| line.split_once(" => Timestamp"))
+        .map(|(expression, _)| expression);
+    let mut wrong = vec![];
+    for expression in columns.chain(with_now) {
+        let p = Pipeline::over(wide_source());
+        let declared = p.transform("up", &query(expression)).await.unwrap();
+        let schema = to_avro("rows", declared.fields());
+        for batch in p.drain("up").await.unwrap() {
+            for row in serialize(&schema, &batch).unwrap() {
+                if !row.validate(&schema) {
+                    wrong.push(format!("{expression}: {row:?} is not of {declared:?}"));
+                }
+            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
