@@ -422,7 +422,6 @@ fn transform_definition(transform: &Transform) -> Result<Option<Value>> {
                 primary_key,
                 window,
                 sql: query,
-                max_dead_ratio: _,
                 lookup_versions: _,
                 journal_trim: _,
                 on_schema_change: _,
@@ -548,10 +547,7 @@ mod tests {
         assert_eq!(saved, pipeline(tuned, TABLES));
         let reformatted = TABLES
             .replace("SELECT", "select ")
-            .replace(
-                "FROM clean\n",
-                "FROM Clean\n    max_dead_ratio: 0.5\n    lookup_versions: latest\n",
-            )
+            .replace("FROM clean\n", "FROM Clean\n    lookup_versions: latest\n")
             .replace("ts >= w", "TS  >=  W");
         assert_eq!(saved, pipeline(KAFKA, &reformatted));
 

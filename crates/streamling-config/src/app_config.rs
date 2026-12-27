@@ -705,8 +705,8 @@ pub struct TableConfig {
     /// the cost of more passes.
     #[serde(deserialize_with = "deserialize_window_gc_interval")]
     pub window_gc_interval: Duration,
-    /// Settings of the table backends plugins provide, by backend id. Every
-    /// table on a backend gets its settings as the backend's options.
+    /// Settings of the table backends, by backend id. Every table on a backend
+    /// gets its settings as the backend's options.
     #[serde(default)]
     pub backends: HashMap<String, HashMap<String, String>>,
 }

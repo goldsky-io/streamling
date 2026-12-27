@@ -11,7 +11,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use streamling_config::{AppConfig, TableBackendType};
+use streamling_config::{AppConfig, TableBackendType, TableConfig};
 use streamling_connectors::table_providers::blackhole::BlackholeTableProvider;
 use streamling_connectors::table_providers::clickhouse::ClickHouseTableProvider;
 use streamling_connectors::table_providers::file::{FileSourceReadMode, FileSourceTableProvider};
@@ -47,7 +47,7 @@ use streamling_core::topology::PipelineTopology;
 use streamling_core::utils::pg::PgTypeOptions;
 use streamling_core::{streamling_bail, streamling_err, streamling_user_bail, streamling_user_err};
 use streamling_plugin::api::table::TableBackendContext;
-use streamling_plugin::table_store::InMemoryBackend;
+use streamling_plugin::table_store::{DEFAULT_MAX_DEAD_RATIO, InMemoryBackend};
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
 // Re-export for convenience
@@ -95,6 +95,22 @@ use streamling_state::{
     StateBackendFactories, StateKey, StateOperatorBackend, StateOperatorBackendFactory,
 };
 use table_definition::{sources_of_tables, table_definition};
+
+/// The one setting of `table.backends.in_memory`.
+fn in_memory_max_dead_ratio(config: &TableConfig) -> Result<f64> {
+    let mut ratio = DEFAULT_MAX_DEAD_RATIO;
+    for (name, value) in config.backends.get("in_memory").into_iter().flatten() {
+        if name != "max_dead_ratio" {
+            streamling_user_bail!("table.backends.in_memory has no setting '{name}'");
+        }
+        ratio = value.parse().map_err(|_| {
+            streamling_user_err!(
+                "table.backends.in_memory.max_dead_ratio must be a number, got '{value}'"
+            )
+        })?;
+    }
+    Ok(ratio)
+}
 
 /// The table backend plugin the pipeline's tables use, if any. In-memory tables
 /// can stand beside it.
@@ -2165,23 +2181,13 @@ impl Streamling {
                             }
                             None
                         }
-                        TableBackendType::Plugin(_) => {
-                            if table.max_dead_ratio.is_some() {
-                                streamling_user_bail!(
-                                    "{}: max_dead_ratio only applies to backend_type: in_memory",
-                                    ctx.format()
-                                );
-                            }
-                            checkpoint_control.tables()
-                        }
+                        TableBackendType::Plugin(_) => checkpoint_control.tables(),
                     };
                     let backend = match checkpoints {
                         Some(checkpoints) => checkpoints.table(&reference_name).await?,
                         None => Arc::new(InMemoryBackend::try_new(
                             &reference_name,
-                            table
-                                .max_dead_ratio
-                                .unwrap_or(topology::DEFAULT_MAX_DEAD_RATIO),
+                            in_memory_max_dead_ratio(&app_config.table)?,
                         )?),
                     };
                     let store = Arc::new(TableStore::try_new(
@@ -6836,7 +6842,6 @@ mod table_tests {
         .await
         .expect("in_memory tables can stand beside one plugin backend");
 
-        let ratio = table("tokens", "memory", "    max_dead_ratio: 0.5\n");
         let other = table("extra", "other", "");
         let missing = table("tokens", "missing", "");
         for (transforms_and_sinks, expected) in [
@@ -6848,12 +6853,33 @@ mod table_tests {
                 format!("{durable}{other}{BLACKHOLE}"),
                 "tables use the backends [memory, other]",
             ),
-            (
-                format!("{ratio}{BLACKHOLE}"),
-                "max_dead_ratio only applies to backend_type: in_memory",
-            ),
         ] {
             let err = dry_run_error(&format!("transforms:\n{transforms_and_sinks}")).await;
+            assert!(err.contains(expected), "{err}");
+        }
+
+        for (setting, value, expected) in [
+            (
+                "max_dead_ratio",
+                "low",
+                "max_dead_ratio must be a number, got 'low'",
+            ),
+            (
+                "max_dead_ratio",
+                "0",
+                "max_dead_ratio must be a positive number",
+            ),
+            ("dead_ratio", "0.1", "in_memory has no setting 'dead_ratio'"),
+        ] {
+            let transforms = format!(
+                "transforms:\n{}{BLACKHOLE}",
+                table("tokens", "in_memory", "")
+            );
+            let mut run = pipeline("invalid", &transforms, &[]).unwrap();
+            let settings = [(setting.to_string(), value.to_string())];
+            let backends = &mut run.app_config.table.backends;
+            backends.insert("in_memory".to_string(), settings.into());
+            let err = run.start_with(true).await.unwrap_err().to_string();
             assert!(err.contains(expected), "{err}");
         }
 

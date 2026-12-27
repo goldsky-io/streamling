@@ -327,7 +327,6 @@ mod tests {
             backend_type: streamling_config::TableBackendType::InMemory,
             reduce_list: None,
             primary_key: "id".to_string(),
-            max_dead_ratio: None,
             window: None,
             lookup_versions: Default::default(),
             journal_trim: Default::default(),

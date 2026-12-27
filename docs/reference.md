@@ -1093,7 +1093,6 @@ transforms:
     type: table
     backend_type: in_memory # required: in_memory, or a table backend's id from a plugin library
     primary_key: address # required; comma-separated for composite keys
-    max_dead_ratio: 0.25 # optional, default 0.25; in_memory only
     window: block_time >= watermark(block_time) - interval '1 hour' # optional
     lookup_versions: journal # optional: journal (default) or latest
     journal_trim: on_finalize # optional: on_finalize (default) or never
@@ -1113,7 +1112,6 @@ sinks:
 | -------------- | ------------------------------------------------------------------------------------------------------------- |
 | `backend_type` | Required. `in_memory`, or the id of a table backend a plugin library provides. See [Backends](#backends). |
 | `primary_key`  | Required. Key columns must be in the SQL output. A null key value fails the pipeline.                         |
-| `max_dead_ratio` | `in_memory` only; default `0.25`. Storage stays within about (1 + `max_dead_ratio`) × the live rows. Each batch cleans up to (1 + 1/`max_dead_ratio`) stored rows per written row, at least 1024. Lower values use less memory and more CPU. |
 | `window`       | Optional. A SQL predicate; the table keeps only the rows it is true for. See [Windows](#windows). |
 | `lookup_versions` | Default `journal`: a lookup reads the table as of its batch (see [Lookups](#lookups)). `latest`: every lookup reads the latest rows. |
 | `journal_trim` | Default `on_finalize`: the earlier versions lookups read are dropped once a checkpoint finalizes. `never` keeps every version; on `in_memory` the table's memory grows without bound, and startup logs a warning. |
@@ -1234,14 +1232,16 @@ With `window: block_time >= watermark(block_time) - interval '1 hour'`, applying
 
 A backend stores the table and its aggregates. It decides what stays in memory, what it evicts, and whether the table survives a restart.
 
-`in_memory` is built in. It keeps every row in memory and nothing on disk. After a restart the table starts empty and its source replays from the last committed offsets, so keys written before the last checkpoint are missing until they are written again.
+`in_memory` is built in. It keeps every row in memory and nothing on disk. After a restart the table starts empty and its source replays from the last committed offsets, so keys written before the last checkpoint are missing until they are written again. It has one setting, `max_dead_ratio`, default `0.25`: storage stays within about (1 + `max_dead_ratio`) × the live rows. Each batch cleans up to (1 + 1/`max_dead_ratio`) stored rows per written row, at least 1024. Lower values use less memory and more CPU.
 
-Other backends come from plugin libraries (see [Table Backends](#table-backends) under the plugin system). `backend_type` takes the backend's id. Its settings go in the app config, not the pipeline, so credentials stay out of pipelines:
+Other backends come from plugin libraries (see [Table Backends](#table-backends) under the plugin system). `backend_type` takes the backend's id. The settings of a backend go in the app config, not the pipeline, so credentials stay out of pipelines:
 
 ```yaml
 # config.yaml
 table:
   backends:
+    in_memory:
+      max_dead_ratio: "0.1"
     my_backend:
       host: localhost
       port: "5432"
@@ -1290,7 +1290,7 @@ The backend saves the pipeline's definition with the rows, and compares it on a 
 | Plugin source | `type`, `primary_key`, and every option except those below |
 
 - Names of nodes count, since positions and tables are saved under them. The layout of SQL, comments, and the case of keywords and unquoted names don't.
-- Everything else can change between runs: sinks, other branches of the pipeline, parallelism, batching, telemetry, the `kafka` options that get past an unreadable schema, and a table's `max_dead_ratio`, `lookup_versions` and `journal_trim`.
+- Everything else can change between runs: sinks, other branches of the pipeline, parallelism, batching, telemetry, the `kafka` options that get past an unreadable schema, the settings of the table backends, and a table's `lookup_versions` and `journal_trim`.
 - A plugin source's option is left out if its name, before a unit such as `_ms` or `_secs`, ends in `batch_size`, `page_size`, `buffer_size`, `buffered_items`, `blocks_per_batch`, `concurrency`, `parallelism`, `timeout`, `retries`, `backoff`, or `poll_`, `polling_`, `flush_` or `batch_interval`; or if it ends in `password`, `passwd`, `secret`, `secrets`, `credentials`, `api_key`, `access_key`, `access_key_id`, `secret_key`, `private_key`, `api_token`, `auth_token` or `access_token`. Any other option counts, a URL too, because another endpoint can be another chain. Its value is saved as a hash unless it is a number or a boolean, since it could hold a credential.
 
 `in_memory` tables take no part in this, and pipelines without a durable backend have none of these restrictions.

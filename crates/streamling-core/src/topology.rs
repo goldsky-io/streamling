@@ -570,10 +570,6 @@ pub struct TableTransform {
     pub reduce_list: Option<ListReduction>,
     /// Comma-separated for composite keys.
     pub primary_key: String,
-    /// `in_memory` only, [`DEFAULT_MAX_DEAD_RATIO`] when unset. Storage stays
-    /// within about (1 + max_dead_ratio) × the live rows. Lower values use
-    /// less memory and spend more time cleaning.
-    pub max_dead_ratio: Option<f64>,
     /// SQL predicate over the table's columns, `__timestamp`, the wall-clock
     /// time a row was applied, and `watermark(column)`, the largest value of
     /// `column` stored. The table keeps the rows it is true for and
@@ -859,9 +855,6 @@ pub struct PostgresSink {
 fn default_on_conflict() -> String {
     "update".to_string()
 }
-
-/// Default for [`TableTransform::max_dead_ratio`].
-pub use streamling_plugin::table_store::DEFAULT_MAX_DEAD_RATIO;
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -3727,7 +3720,6 @@ sinks: {}
         };
         assert_eq!(table.backend_type, TableBackendType::InMemory);
         assert_eq!(table.primary_key, "chain, address");
-        assert_eq!(table.max_dead_ratio, None);
         assert_eq!(table.on_schema_change, OnSchemaChange::Fail);
         assert_eq!(table.window, None);
         assert_eq!(table.lookup_versions, VersionRetention::Journal);
@@ -3759,27 +3751,6 @@ sinks: {}
         ] {
             assert!(parse(invalid).is_err(), "{invalid}");
         }
-    }
-
-    #[test]
-    fn table_transform_parses_max_dead_ratio() {
-        let yaml = r#"
-sources:
-  src: { type: kafka, topic: t, primary_key: id }
-transforms:
-  tokens:
-    type: table
-    backend_type: in_memory
-    primary_key: id
-    max_dead_ratio: 0.1
-    sql: SELECT id FROM src
-sinks: {}
-"#;
-        let topology = PipelineTopology::load_from_string(yaml).unwrap();
-        let Transform::table(table) = &topology.transforms["tokens"] else {
-            panic!("expected a table transform");
-        };
-        assert_eq!(table.max_dead_ratio, Some(0.1));
     }
 
     #[test]
