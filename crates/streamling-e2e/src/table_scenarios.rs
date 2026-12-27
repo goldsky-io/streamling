@@ -6,6 +6,7 @@ use crate::resources::KafkaResource;
 use crate::{init_tracing, PipelineOpts, TestContext, TestContextOptions};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,6 +17,16 @@ const TABLE_FIELD_INDENT: &str = "    ";
 /// App config settings, as env vars, for a test's pipelines.
 pub type BackendEnv = fn(&TestContext) -> Vec<(String, String)>;
 
+/// Queries on the test's Postgres that show that a backend, which drops every
+/// row it commits from memory, had to read them back.
+#[derive(Clone, Copy, Debug)]
+pub struct Eviction {
+    /// Counts the committed rows of a pipeline's only `table` transform.
+    pub committed: &'static str,
+    /// 1 once the running pipeline has read a row back.
+    pub read_back: &'static str,
+}
+
 /// The backend a scenario's tables run on: the table fields that select it,
 /// and for a plugin backend, its app config.
 #[derive(Clone, Debug)]
@@ -24,6 +35,7 @@ pub struct TableBackend {
     /// Set for a plugin backend.
     plugin_env: Option<BackendEnv>,
     library: Option<PathBuf>,
+    eviction: Option<Eviction>,
 }
 
 impl TableBackend {
@@ -32,6 +44,7 @@ impl TableBackend {
             fields: vec!["backend_type: in_memory".to_string()],
             plugin_env: None,
             library: None,
+            eviction: None,
         }
     }
 
@@ -44,6 +57,7 @@ impl TableBackend {
             fields: fields.iter().map(|field| field.to_string()).collect(),
             plugin_env: Some(env),
             library: None,
+            eviction: None,
         }
     }
 
@@ -51,6 +65,33 @@ impl TableBackend {
     pub fn library(mut self, path: PathBuf) -> Self {
         self.library = Some(path);
         self
+    }
+
+    /// The backend drops every row it commits from memory.
+    pub fn evicting(mut self, eviction: Eviction) -> Self {
+        self.eviction = Some(eviction);
+        self
+    }
+
+    /// Between two parts of a scenario's input, so that the second one finds
+    /// the table's `rows` rows dropped.
+    async fn dropped(&self, ctx: &TestContext, rows: i64) {
+        if let Some(Eviction { committed, .. }) = self.eviction {
+            assert!(
+                wait_for_count(ctx, committed, rows, LOAD_TIMEOUT).await,
+                "the table didn't commit {rows} rows"
+            );
+        }
+    }
+
+    /// After the second part.
+    async fn read_back(&self, ctx: &TestContext) {
+        if let Some(Eviction { read_back, .. }) = self.eviction {
+            assert!(
+                wait_for_count(ctx, read_back, 1, LOAD_TIMEOUT).await,
+                "the table read no row back"
+            );
+        }
     }
 
     /// A test context whose pipelines load the backend's plugin.
@@ -119,6 +160,35 @@ transforms:
     )
 }
 
+/// Runs a pipeline whose first input leaves `rows` rows in the table. It then
+/// gets `rest`, and stops once `query` counts `expected`.
+async fn run_in_two_parts(
+    backend: &TableBackend,
+    ctx: &TestContext,
+    pipeline: &str,
+    rows: i64,
+    rest: impl Future<Output = ()>,
+    (query, expected): (&str, i64),
+) {
+    let signal_when = async {
+        backend.dropped(ctx, rows).await;
+        rest.await;
+        assert!(
+            wait_for_count(ctx, query, expected, LOAD_TIMEOUT).await,
+            "the output is incomplete"
+        );
+        backend.read_back(ctx).await;
+    };
+    let opts = backend
+        .pipeline_opts(ctx)
+        .env("STREAMLING__RECORD_BATCH_SIZE", "1");
+    let (status, _) = ctx
+        .run_pipeline_with_sigterm_when(pipeline, opts, signal_when, EXIT_DEADLINE)
+        .await
+        .expect("Streamling must exit after SIGTERM");
+    assert!(status.success());
+}
+
 fn record(id: i64, value: &str) -> TestRecord {
     TestRecord {
         id,
@@ -150,22 +220,22 @@ pub async fn table_output_to_postgres(backend: &TableBackend) {
         .await
         .expect("Failed to register schema");
 
-    let upserts = [
-        record(1, "a"),
-        record(2, "b"),
-        record(3, "c"),
-        record(1, "a2"),
-        record(3, "c2"),
-    ];
-    let deletes = [record(2, ""), record(99, "")];
+    const CHANGED: &str = "SELECT count(*) FILTER (WHERE value IN ('a2', 'c2')) \
+         - count(*) FILTER (WHERE id = 2) FROM public.table_output";
     ctx.kafka
-        .produce_avro_records(&upserts)
+        .produce_avro_records(&[record(1, "a"), record(2, "b"), record(3, "c")])
         .await
-        .expect("Failed to produce upserts");
-    ctx.kafka
-        .produce_avro_records_with_op(&deletes, "d")
-        .await
-        .expect("Failed to produce deletes");
+        .expect("Failed to produce rows");
+    let changes = async {
+        ctx.kafka
+            .produce_avro_records(&[record(1, "a2"), record(3, "c2")])
+            .await
+            .expect("Failed to produce upserts");
+        ctx.kafka
+            .produce_avro_records_with_op(&[record(2, ""), record(99, "")], "d")
+            .await
+            .expect("Failed to produce deletes");
+    };
 
     let pipeline = format!(
         r#"{source}{table_transform}
@@ -183,19 +253,7 @@ sinks:
         source = kafka_source(&ctx.kafka_topic),
     );
 
-    // The table's node emits its SQL output, one row per input row.
-    let output_rows = (upserts.len() + deletes.len()) as u64;
-    let status = ctx
-        .run_pipeline_with_opts(
-            &pipeline,
-            backend
-                .pipeline_opts(&ctx)
-                .record_limit(output_rows)
-                .env("STREAMLING__RECORD_BATCH_SIZE", "1"),
-        )
-        .await
-        .expect("Streamling execution failed");
-    assert!(status.success());
+    run_in_two_parts(backend, &ctx, &pipeline, 3, changes, (CHANGED, 2)).await;
 
     let rows: Vec<(i64, String)> = ctx
         .postgres
@@ -388,6 +446,7 @@ sinks:
         if !wait_for_count(&ctx, RATES_LOADED, 2, LOAD_TIMEOUT).await {
             return;
         }
+        backend.dropped(&ctx, 2).await;
         let transaction = |id, address: &str| Transaction {
             id,
             address: address.to_string(),
@@ -401,6 +460,7 @@ sinks:
             .await
             .expect("Failed to produce transactions");
         wait_for_count(&ctx, ENRICHED, 3, LOAD_TIMEOUT).await;
+        backend.read_back(&ctx).await;
     };
 
     let (status, _stderr) = ctx
@@ -556,6 +616,7 @@ sinks:
         if !wait_for_count(&ctx, BALANCES_LOADED, 2, LOAD_TIMEOUT).await {
             return;
         }
+        backend.dropped(&ctx, 2).await;
         let payment = |id, address: &str, token: &str| Payment {
             id,
             address: address.to_string(),
@@ -571,6 +632,7 @@ sinks:
             .await
             .expect("Failed to produce payments");
         wait_for_count(&ctx, ENRICHED, 4, LOAD_TIMEOUT).await;
+        backend.read_back(&ctx).await;
     };
 
     let (status, _stderr) = ctx
@@ -717,6 +779,7 @@ sinks:
             return;
         }
         tokio::time::sleep(GC_WAIT).await;
+        backend.dropped(&ctx, 1).await;
         let transaction = |id, address: &str| Transaction {
             id,
             address: address.to_string(),
@@ -726,6 +789,7 @@ sinks:
             .await
             .expect("Failed to produce transactions");
         wait_for_count(&ctx, ENRICHED, 2, LOAD_TIMEOUT).await;
+        backend.read_back(&ctx).await;
     };
 
     let (status, _stderr) = ctx
@@ -815,14 +879,9 @@ pub async fn table_agg_sliding_window(backend: &TableBackend) {
             transfer(2, "0xa", 5, now - TWO_HOURS_SECS),
             transfer(3, "0xb", 7, now),
             transfer(4, "0xb", 100, now),
-            transfer(1, "0xa", 30, now),
         ])
         .await
         .expect("Failed to produce transfers");
-    ctx.kafka
-        .produce_avro_records_with_op(&[transfer(4, "0xb", 100, now)], "d")
-        .await
-        .expect("Failed to produce the delete");
 
     let pipeline = format!(
         r#"
@@ -883,6 +942,16 @@ sinks:
     // applied them. The idle transfers source keeps delivering empty batches,
     // which run the table's GC passes.
     let signal_when = async {
+        // Transfer 2 is outside the window.
+        backend.dropped(&ctx, 3).await;
+        ctx.kafka
+            .produce_avro_records(&[transfer(1, "0xa", 30, now)])
+            .await
+            .expect("Failed to produce the upsert");
+        ctx.kafka
+            .produce_avro_records_with_op(&[transfer(4, "0xb", 100, now)], "d")
+            .await
+            .expect("Failed to produce the delete");
         if !wait_for_count(&ctx, UPSERTS_LOADED, 3, LOAD_TIMEOUT).await
             || !wait_for_count(&ctx, DELETED, 0, LOAD_TIMEOUT).await
         {
@@ -902,6 +971,7 @@ sinks:
             .await
             .expect("Failed to produce transactions");
         wait_for_count(&ctx, ENRICHED, 3, LOAD_TIMEOUT).await;
+        backend.read_back(&ctx).await;
     };
 
     let (status, _stderr) = ctx
@@ -969,10 +1039,14 @@ pub async fn table_watermark_window_backfill(backend: &TableBackend) {
         transfer(5, 10, LATE_AMOUNT),
         transfer(6, 125, 1),
     ];
-    ctx.kafka
-        .produce_avro_records(&transfers)
-        .await
-        .expect("Failed to produce transfers");
+    let (first_hour, later) = transfers.split_at(3);
+    let produce = async |transfers: &[Transfer]| {
+        ctx.kafka
+            .produce_avro_records(transfers)
+            .await
+            .expect("Failed to produce transfers");
+    };
+    produce(first_hour).await;
 
     let pipeline = format!(
         r#"
@@ -1014,17 +1088,9 @@ sinks:
         topic = ctx.kafka_topic,
     );
 
-    let status = ctx
-        .run_pipeline_with_opts(
-            &pipeline,
-            backend
-                .pipeline_opts(&ctx)
-                .record_limit(transfers.len() as u64)
-                .env("STREAMLING__RECORD_BATCH_SIZE", "1"),
-        )
-        .await
-        .expect("Streamling execution failed");
-    assert!(status.success());
+    let output = "SELECT count(*) FROM public.backfill_enriched";
+    let output = (output, transfers.len() as i64);
+    run_in_two_parts(backend, &ctx, &pipeline, 3, produce(later), output).await;
 
     let rows: Vec<(i64, Option<i64>, Option<i64>)> = ctx
         .postgres
@@ -1072,10 +1138,14 @@ pub async fn table_read_by_two_consumers_at_once(backend: &TableBackend) {
             block_timestamp: start + id * MINUTES_APART * MINUTE_SECS,
         })
         .collect();
-    ctx.kafka
-        .produce_avro_records(&transfers)
-        .await
-        .expect("Failed to produce transfers");
+    let (first_half, second_half) = transfers.split_at(transfers.len() / 2);
+    let produce = async |transfers: &[Transfer]| {
+        ctx.kafka
+            .produce_avro_records(transfers)
+            .await
+            .expect("Failed to produce transfers");
+    };
+    produce(first_half).await;
 
     let pipeline = format!(
         r#"
@@ -1125,17 +1195,11 @@ sinks:
         edge_offset = IN_WINDOW - 1,
     );
 
-    let status = ctx
-        .run_pipeline_with_opts(
-            &pipeline,
-            backend
-                .pipeline_opts(&ctx)
-                .record_limit(NUM_TRANSFERS as u64)
-                .env("STREAMLING__RECORD_BATCH_SIZE", "1"),
-        )
-        .await
-        .expect("Streamling execution failed");
-    assert!(status.success());
+    const OUTPUT: &str = "SELECT (SELECT count(*) FROM public.two_readers_counted) \
+         + (SELECT count(*) FROM public.two_readers_edge)";
+    let output = (OUTPUT, 2 * NUM_TRANSFERS);
+    let rest = produce(second_half);
+    run_in_two_parts(backend, &ctx, &pipeline, IN_WINDOW, rest, output).await;
 
     let counted: Vec<(i64, Option<i64>)> = ctx
         .postgres
@@ -1185,14 +1249,16 @@ async fn assert_self_join_never_misses(
         .register_schema(TEST_SCHEMA)
         .await
         .expect("Failed to register schema");
-    let records: Vec<TestRecord> = (1..=NUM_IDS)
-        .map(|id| record(id, &format!("v{id}")))
-        .chain((1..=NUM_UPDATED).map(|id| record(id, &format!("u{id}"))))
-        .collect();
-    topic
-        .produce_avro_records_keyed(&records, |record| record.id.to_string())
-        .await
-        .expect("Failed to produce records");
+    let produce = async |ids: i64, value: &str| {
+        let records: Vec<TestRecord> = (1..=ids)
+            .map(|id| record(id, &format!("{value}{id}")))
+            .collect();
+        topic
+            .produce_avro_records_keyed(&records, |record| record.id.to_string())
+            .await
+            .expect("Failed to produce records");
+    };
+    produce(NUM_IDS, "v").await;
 
     let pipeline = format!(
         r#"{source}    parallelism: {parallelism}{table_transform}  joined:
@@ -1222,17 +1288,11 @@ sinks:
         source = kafka_source(&topic.topic),
     );
 
-    let status = ctx
-        .run_pipeline_with_opts(
-            &pipeline,
-            backend
-                .pipeline_opts(ctx)
-                .record_limit(records.len() as u64)
-                .env("STREAMLING__RECORD_BATCH_SIZE", "1"),
-        )
-        .await
-        .expect("Streamling execution failed");
-    assert!(status.success());
+    const UPDATED: &str = "SELECT (SELECT count(*) FROM public.self_join WHERE value LIKE 'u%') \
+         + (SELECT count(*) FROM public.self_join_table WHERE value LIKE 'u%')";
+    let output = (UPDATED, 2 * NUM_UPDATED);
+    let updates = produce(NUM_UPDATED, "u");
+    run_in_two_parts(backend, ctx, &pipeline, NUM_IDS, updates, output).await;
 
     assert_eq!(
         ctx.postgres
@@ -1348,10 +1408,14 @@ pub async fn table_agg_across_partitions(backend: &TableBackend) {
             block_timestamp: start + NUM_IDS + id,
         }))
         .collect();
-    transfers_topic
-        .produce_avro_records_keyed(&transfers, |transfer| transfer.id.to_string())
-        .await
-        .expect("Failed to produce transfers");
+    let (first, moved) = transfers.split_at(NUM_IDS as usize);
+    let produce = async |transfers: &[Transfer]| {
+        transfers_topic
+            .produce_avro_records_keyed(transfers, |transfer| transfer.id.to_string())
+            .await
+            .expect("Failed to produce transfers");
+    };
+    produce(first).await;
 
     let pipeline = format!(
         r#"
@@ -1422,6 +1486,8 @@ sinks:
     // A transfer reaches Postgres only after the table, and so the
     // aggregate, applied it.
     let signal_when = async {
+        backend.dropped(&ctx, NUM_IDS).await;
+        produce(moved).await;
         if !wait_for_count(&ctx, ENRICHED, transfers.len() as i64, LOAD_TIMEOUT).await {
             return;
         }
@@ -1437,6 +1503,7 @@ sinks:
             .await
             .expect("Failed to produce queries");
         wait_for_count(&ctx, TOTALS, ADDRESSES.len() as i64, LOAD_TIMEOUT).await;
+        backend.read_back(&ctx).await;
     };
 
     let (status, _stderr) = ctx
@@ -1504,11 +1571,13 @@ pub async fn table_reads_a_sql_transform(backend: &TableBackend) {
         .await
         .expect("Failed to register schema");
 
-    let records = [record(1, "a"), record(2, "b"), record(1, "a2")];
-    ctx.kafka
-        .produce_avro_records(&records)
-        .await
-        .expect("Failed to produce records");
+    let produce = async |records: &[TestRecord]| {
+        ctx.kafka
+            .produce_avro_records(records)
+            .await
+            .expect("Failed to produce records");
+    };
+    produce(&[record(1, "a"), record(2, "b")]).await;
 
     let pipeline = format!(
         r#"{source}
@@ -1536,17 +1605,9 @@ sinks:
         source = kafka_source(&ctx.kafka_topic),
     );
 
-    let status = ctx
-        .run_pipeline_with_opts(
-            &pipeline,
-            backend
-                .pipeline_opts(&ctx)
-                .record_limit(records.len() as u64)
-                .env("STREAMLING__RECORD_BATCH_SIZE", "1"),
-        )
-        .await
-        .expect("Streamling execution failed");
-    assert!(status.success());
+    const UPDATED: &str = "SELECT count(*) FROM public.table_over_transform WHERE value = 'a2'";
+    let update = [record(1, "a2")];
+    run_in_two_parts(backend, &ctx, &pipeline, 2, produce(&update), (UPDATED, 1)).await;
 
     let rows: Vec<(i64, String)> = ctx
         .postgres
@@ -1562,6 +1623,7 @@ pub async fn table_over_a_filtered_source(backend: &TableBackend) {
     let table_transform = table_transform(backend);
     const NUM_IDS: i64 = 20;
     const KEPT_IDS: i64 = NUM_IDS / 2;
+    const NUM_UPDATED: i64 = 4;
     const MISMATCHES: &str =
         "SELECT count(*) FROM public.filtered_join WHERE looked_up IS DISTINCT FROM value";
 
@@ -1571,13 +1633,16 @@ pub async fn table_over_a_filtered_source(backend: &TableBackend) {
         .register_schema(TEST_SCHEMA)
         .await
         .expect("Failed to register schema");
-    let records: Vec<TestRecord> = (1..=NUM_IDS)
-        .map(|id| record(id, &format!("v{id}")))
-        .collect();
-    ctx.kafka
-        .produce_avro_records(&records)
-        .await
-        .expect("Failed to produce records");
+    let produce = async |ids: i64, value: &str| {
+        let records: Vec<TestRecord> = (1..=ids)
+            .map(|id| record(id, &format!("{value}{id}")))
+            .collect();
+        ctx.kafka
+            .produce_avro_records(&records)
+            .await
+            .expect("Failed to produce records");
+    };
+    produce(NUM_IDS, "v").await;
 
     let pipeline = format!(
         r#"{source}    filter: "id % 2 = 0"{table_transform}  joined:
@@ -1607,17 +1672,19 @@ sinks:
         source = kafka_source(&ctx.kafka_topic),
     );
 
-    let status = ctx
-        .run_pipeline_with_opts(
-            &pipeline,
-            backend
-                .pipeline_opts(&ctx)
-                .record_limit(KEPT_IDS as u64)
-                .env("STREAMLING__RECORD_BATCH_SIZE", "1"),
-        )
-        .await
-        .expect("Streamling execution failed");
-    assert!(status.success());
+    const UPDATED: &str =
+        "SELECT (SELECT count(*) FROM public.filtered_join WHERE value LIKE 'u%') \
+         + (SELECT count(*) FROM public.filtered_table WHERE value LIKE 'u%')";
+    let updates = produce(NUM_UPDATED, "u");
+    run_in_two_parts(
+        backend,
+        &ctx,
+        &pipeline,
+        KEPT_IDS,
+        updates,
+        (UPDATED, NUM_UPDATED),
+    )
+    .await;
 
     let rows: Vec<(i64, String)> = ctx
         .postgres
@@ -1626,7 +1693,10 @@ sinks:
         .expect("Failed to query");
     let kept: Vec<(i64, String)> = (1..=NUM_IDS)
         .filter(|id| id % 2 == 0)
-        .map(|id| (id, format!("v{id}")))
+        .map(|id| match id {
+            ..=NUM_UPDATED => (id, format!("u{id}")),
+            _ => (id, format!("v{id}")),
+        })
         .collect();
     assert_eq!(
         rows, kept,
