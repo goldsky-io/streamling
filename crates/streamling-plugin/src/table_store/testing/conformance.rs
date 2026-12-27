@@ -1,7 +1,9 @@
 //! Checks of the [`TableBackend`] contract. Run them with [`run`] on a
 //! multi-threaded Tokio runtime; a failed check panics.
 
-use crate::api::table::{Mark, NamespaceSpec, TableBackend};
+use crate::api::table::{
+    Committed, Mark, NamespaceSpec, SourcePosition, TableBackend, TableBackendPlugin,
+};
 use arrow::array::{
     Array, ArrayRef, AsArray, Float32Array, Float64Array, Int64Array, ListArray, RecordBatch,
     StringArray, StructArray,
@@ -43,6 +45,67 @@ pub async fn run(factory: &dyn BackendFactory) {
     unversioned_namespaces_keep_no_journal(factory).await;
     a_paged_scan_visits_every_row_once(factory).await;
     floats_keep_their_bits(factory).await;
+}
+
+/// Checks that a durable backend commits the sources' positions with the rows.
+/// `restart` opens an application's backend, whose last instance was dropped.
+pub async fn positions_commit_with_the_rows<B: TableBackendPlugin>(
+    restart: impl AsyncFn() -> (B, Committed),
+) {
+    const TABLE: &str = "positions";
+    let live = [TABLE.to_string()];
+    let position = |key: &str, epoch: u64| SourcePosition {
+        source: "source".to_string(),
+        key: key.to_string(),
+        position: epoch.to_string().into_bytes(),
+    };
+    let sorted = |mut committed: Committed| {
+        committed.positions.sort();
+        committed
+    };
+    let open = async |backend: &B| {
+        let table = backend.table(TABLE).await.expect("table");
+        table.create_namespace(&spec(true)).await.expect("create");
+        table
+    };
+
+    let (backend, committed) = restart().await;
+    assert_eq!(committed, Committed::default());
+    let table = open(&backend).await;
+    apply(&*table, &[(1, "a", None)], &[]).await;
+    table.prepare(1).await.expect("prepare");
+    let first = [position("a", 1), position("b", 1)];
+    assert!(backend.commit(1, &live, &first).await.expect("commit"));
+    // A commit that a later epoch rules out, and one that never comes.
+    apply(&*table, &[(2, "b", None)], &[]).await;
+    table.prepare(2).await.expect("prepare");
+    table.prepare(3).await.expect("prepare");
+    let second = [position("a", 2)];
+    assert!(!backend.commit(2, &live, &second).await.expect("commit"));
+    drop((table, backend));
+
+    let (backend, committed) = restart().await;
+    let first = Committed {
+        epoch: 1,
+        positions: first.to_vec(),
+    };
+    assert_eq!(sorted(committed), first);
+    let table = open(&backend).await;
+    assert_eq!(
+        names(&*table, &[1, 2], None).await,
+        expected(&[Some("a"), None])
+    );
+    // Nothing changed but the positions, and `b` has none any more.
+    table.prepare(4).await.expect("prepare");
+    let fourth = [position("a", 4)];
+    assert!(backend.commit(4, &live, &fourth).await.expect("commit"));
+    drop((table, backend));
+
+    let fourth = Committed {
+        epoch: 4,
+        positions: fourth.to_vec(),
+    };
+    assert_eq!(restart().await.1, fourth);
 }
 
 fn schema() -> SchemaRef {

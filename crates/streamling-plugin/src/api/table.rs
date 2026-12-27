@@ -16,16 +16,19 @@
 //!    database backend begins its transaction, if none is open, and writes the
 //!    table's changes.
 //! 2. Every table and sink acknowledges `e`. The host calls
-//!    [`TableBackendPlugin::commit`]`(e)`, which completes the transaction.
-//! 3. Only then does the host broadcast the finalizer of `e`, on which sources
-//!    save their positions. A source is never ahead of the tables, so a crash
-//!    replays input instead of losing it.
+//!    [`TableBackendPlugin::commit`]`(e)` with the sources' positions at `e`,
+//!    which completes the transaction.
+//! 3. Only then does the host broadcast the finalizer of `e`.
+//!
+//! A restart reads the sources from the positions [`TableBackendPlugin::open`]
+//! returns, so the tables get every row once.
 
 use crate::ffi::PluginMetricsRecorder;
 use arrow::array::{BooleanArray, RecordBatch};
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
 use datafusion::common::ScalarValue;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 pub use streamling_common::error::{Result, StreamlingError};
@@ -103,6 +106,22 @@ pub struct TableBackendContext {
     pub definition: String,
 }
 
+/// Where a source continues after a restart: one entry of its state.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SourcePosition {
+    pub source: String,
+    /// Unique within `source`.
+    pub key: String,
+    pub position: Vec<u8>,
+}
+
+/// What a backend committed last. The default if there is nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Committed {
+    pub epoch: u64,
+    pub positions: Vec<SourcePosition>,
+}
+
 /// The storage of a pipeline's tables. An error with the `retriable` flag,
 /// such as a lost connection, is retried with backoff where the call says so;
 /// any other error fails the pipeline.
@@ -126,8 +145,8 @@ pub trait TableBackendPlugin: Send + Sync + 'static {
 
     /// Called once, before any table opens. A durable backend takes ownership
     /// of the application's rows here, failing retriably while another process
-    /// has it. Returns the last committed epoch, 0 if there is none.
-    async fn open(&self) -> Result<u64>;
+    /// has it. Returns the last commit.
+    async fn open(&self) -> Result<Committed>;
 
     /// The storage of `table`, holding its last committed rows. Called once per
     /// table, before data flows.
@@ -138,12 +157,20 @@ pub trait TableBackendPlugin: Send + Sync + 'static {
     /// is. `live` names the tables still receiving input, each prepared for
     /// `epoch`. The others ended, and their last rows belong to this epoch.
     ///
+    /// `positions` are stored with the rows, in place of those of the last
+    /// commit: a key that is not among them is gone.
+    ///
     /// A pipeline that stops before its inputs end doesn't commit the rows after
     /// the last epoch. They replay, so the store must drop what it staged of them.
     ///
     /// Returns false, having committed nothing, when a later epoch was already
     /// prepared, which then covers this one. Not retried.
-    async fn commit(&self, epoch: u64, live: &[String]) -> Result<bool>;
+    async fn commit(
+        &self,
+        epoch: u64,
+        live: &[String],
+        positions: &[SourcePosition],
+    ) -> Result<bool>;
 
     /// Resolves when the backend wants a checkpoint before the next interval,
     /// for example to evict rows it may not drop until they are committed.

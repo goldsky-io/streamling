@@ -7,8 +7,9 @@
 //! of Tokio.
 
 use crate::api::table::{
-    LookupRows, Mark, NamespaceSpec, NamespaceStats, Result, ScanCursor, StoredState,
-    StreamlingError, TableBackend, TableBackendContext, TableBackendPlugin, TableTransaction,
+    Committed, LookupRows, Mark, NamespaceSpec, NamespaceStats, Result, ScanCursor, SourcePosition,
+    StoredState, StreamlingError, TableBackend, TableBackendContext, TableBackendPlugin,
+    TableTransaction,
 };
 use crate::r#async::{DirectTokioProxy, PluginAsyncRuntimeObj};
 use crate::ffi::{
@@ -70,6 +71,59 @@ impl From<TableBackendContext> for PluginTableBackendContext {
         Self {
             application_id: context.application_id.into(),
             definition: context.definition.into(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(StableAbi)]
+pub struct FfiSourcePosition {
+    pub source: RString,
+    pub key: RString,
+    pub position: RVec<u8>,
+}
+
+impl From<SourcePosition> for FfiSourcePosition {
+    fn from(position: SourcePosition) -> Self {
+        Self {
+            source: position.source.into(),
+            key: position.key.into(),
+            position: position.position.into(),
+        }
+    }
+}
+
+impl From<FfiSourcePosition> for SourcePosition {
+    fn from(position: FfiSourcePosition) -> Self {
+        Self {
+            source: position.source.into(),
+            key: position.key.into(),
+            position: position.position.into(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(StableAbi)]
+pub struct FfiCommitted {
+    pub epoch: u64,
+    pub positions: RVec<FfiSourcePosition>,
+}
+
+impl From<Committed> for FfiCommitted {
+    fn from(committed: Committed) -> Self {
+        Self {
+            epoch: committed.epoch,
+            positions: committed.positions.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<FfiCommitted> for Committed {
+    fn from(committed: FfiCommitted) -> Self {
+        Self {
+            epoch: committed.epoch,
+            positions: committed.positions.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -244,9 +298,14 @@ pub fn scalar_from_ffi(value: SafeArrowColumn) -> Result<ScalarValue> {
 #[sabi_trait]
 pub trait TableBackendPluginFfi: Send + Sync {
     fn durable(&self) -> bool;
-    fn open(&self) -> FfiFuture<TableResult<u64>>;
+    fn open(&self) -> FfiFuture<TableResult<FfiCommitted>>;
     fn table(&self, table: RString) -> FfiFuture<TableResult<TableBackendFfiObj>>;
-    fn commit(&self, epoch: u64, live: RVec<RString>) -> FfiFuture<TableResult<bool>>;
+    fn commit(
+        &self,
+        epoch: u64,
+        live: RVec<RString>,
+        positions: RVec<FfiSourcePosition>,
+    ) -> FfiFuture<TableResult<bool>>;
     /// Await one future until it resolves before asking for the next: dropping
     /// it can lose a wakeup.
     fn checkpoint_wanted(&self) -> FfiFuture<TableResult<()>>;
@@ -404,9 +463,9 @@ impl<T: TableBackendPlugin> TableBackendPluginFfi for Plugin<T> {
         self.durable
     }
 
-    fn open(&self) -> FfiFuture<TableResult<u64>> {
+    fn open(&self) -> FfiFuture<TableResult<FfiCommitted>> {
         let inner = Arc::clone(&self.inner);
-        run(&self.runtime, async move { inner.open().await })
+        run(&self.runtime, async move { Ok(inner.open().await?.into()) })
     }
 
     fn table(&self, table: RString) -> FfiFuture<TableResult<TableBackendFfiObj>> {
@@ -421,11 +480,17 @@ impl<T: TableBackendPlugin> TableBackendPluginFfi for Plugin<T> {
         })
     }
 
-    fn commit(&self, epoch: u64, live: RVec<RString>) -> FfiFuture<TableResult<bool>> {
+    fn commit(
+        &self,
+        epoch: u64,
+        live: RVec<RString>,
+        positions: RVec<FfiSourcePosition>,
+    ) -> FfiFuture<TableResult<bool>> {
         let inner = Arc::clone(&self.inner);
         run(&self.runtime, async move {
             let live: Vec<String> = live.into_iter().map(Into::into).collect();
-            inner.commit(epoch, &live).await
+            let positions: Vec<SourcePosition> = positions.into_iter().map(Into::into).collect();
+            inner.commit(epoch, &live, &positions).await
         })
     }
 

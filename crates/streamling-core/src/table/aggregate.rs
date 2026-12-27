@@ -1861,7 +1861,12 @@ mod tests {
                 if crashes {
                     database.crash();
                 } else {
-                    assert!(database.commit(epoch, &[&table], &budget).await.unwrap());
+                    assert!(
+                        database
+                            .commit(epoch, &[&table], &[], &budget)
+                            .await
+                            .unwrap()
+                    );
                 }
             }
         }

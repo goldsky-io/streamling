@@ -3,7 +3,7 @@
 pub mod conformance;
 
 use super::*;
-use crate::api::table::{TableBackendContext, TableBackendPlugin};
+use crate::api::table::{Committed, SourcePosition, TableBackendContext, TableBackendPlugin};
 use crate::ffi::PluginMetricsRecorder;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,7 @@ impl Epochs {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Snapshot {
     epoch: u64,
+    positions: Vec<SourcePosition>,
     definition: String,
     tables: BTreeMap<String, SavedTable>,
 }
@@ -106,6 +107,19 @@ impl MemoryDatabase {
     /// The last committed epoch.
     pub fn epoch(&self) -> u64 {
         self.state.lock().committed.epoch
+    }
+
+    /// The position of `source` in the last commit, by key.
+    pub fn positions(&self, source: &str) -> BTreeMap<String, String> {
+        let state = self.state.lock();
+        let positions = state.committed.positions.iter();
+        positions
+            .filter(|position| position.source == source)
+            .map(|position| {
+                let json = String::from_utf8_lossy(&position.position);
+                (position.key.clone(), json.into_owned())
+            })
+            .collect()
     }
 
     /// The epoch staged since.
@@ -208,6 +222,7 @@ impl MemoryDatabase {
         &self,
         epoch: u64,
         tables: &[&MemoryTable],
+        positions: &[SourcePosition],
         budget: &Budget,
     ) -> Result<bool> {
         let mut locked = Vec::new();
@@ -232,6 +247,7 @@ impl MemoryDatabase {
                 Some(staged) => state.committed = staged,
                 None => state.committed.epoch = epoch,
             }
+            state.committed.positions = positions.to_vec();
             state.save()?;
         }
         for (_, table) in &mut locked {
@@ -365,7 +381,10 @@ impl MemoryTable {
     async fn before_read(&self) -> Result<()> {
         if self.evict_eagerly {
             let epoch = self.database.epoch() + 1;
-            self.database.commit(epoch, &[self], &self.budget).await?;
+            let positions = self.database.state.lock().committed.positions.clone();
+            self.database
+                .commit(epoch, &[self], &positions, &self.budget)
+                .await?;
         }
         Ok(())
     }
@@ -493,7 +512,7 @@ impl TableBackendPlugin for MemoryTables {
         !self.options.contains_key(VOLATILE)
     }
 
-    async fn open(&self) -> Result<u64> {
+    async fn open(&self) -> Result<Committed> {
         match self.options.get(FAIL_OPEN).map(String::as_str) {
             Some("retriable") => return Err(streamling_retriable_err!("connection refused")),
             Some("panic") => panic!("open blew up"),
@@ -513,7 +532,11 @@ impl TableBackendPlugin for MemoryTables {
             self.database.keep_in(Path::new(file))?;
         }
         self.database.claim(&self.definition)?;
-        Ok(self.database.epoch())
+        let committed = &self.database.state.lock().committed;
+        Ok(Committed {
+            epoch: committed.epoch,
+            positions: committed.positions.clone(),
+        })
     }
 
     async fn table(&self, name: &str) -> Result<Arc<dyn TableBackend>> {
@@ -528,7 +551,12 @@ impl TableBackendPlugin for MemoryTables {
         Ok(table)
     }
 
-    async fn commit(&self, epoch: u64, live: &[String]) -> Result<bool> {
+    async fn commit(
+        &self,
+        epoch: u64,
+        live: &[String],
+        positions: &[SourcePosition],
+    ) -> Result<bool> {
         let _gate = self.database.commit_gate.lock().await;
         if self.database.fail_commits.load(Ordering::SeqCst) {
             streamling_bail!("the disk is full");
@@ -541,7 +569,10 @@ impl TableBackendPlugin for MemoryTables {
         }
         self.reach("prepared", epoch);
         let refs: Vec<&MemoryTable> = tables.iter().map(Arc::as_ref).collect();
-        let committed = self.database.commit(epoch, &refs, &self.budget).await?;
+        let committed = self
+            .database
+            .commit(epoch, &refs, positions, &self.budget)
+            .await?;
         self.reach("committed", epoch);
         let commit = (epoch, live.to_vec(), committed);
         self.database.commits.lock().push(commit);

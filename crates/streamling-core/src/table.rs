@@ -15,6 +15,7 @@ pub mod list_reduction;
 pub mod plugin;
 pub mod read;
 pub mod side_output;
+pub mod source;
 mod watermark;
 mod window;
 

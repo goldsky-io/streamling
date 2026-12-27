@@ -18,8 +18,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use streamling_plugin::PluginOptions;
 use streamling_plugin::api::table::{
-    LookupRows, Mark, NamespaceSpec, NamespaceStats, ScanCursor, StoredState, TableBackend,
-    TableBackendContext, TableTransaction, Version,
+    Committed, LookupRows, Mark, NamespaceSpec, NamespaceStats, ScanCursor, SourcePosition,
+    StoredState, TableBackend, TableBackendContext, TableTransaction, Version,
 };
 use streamling_plugin::ffi::{PluginMetricsChannel, PluginMetricsRecorder};
 use streamling_plugin::table_backend::{
@@ -110,8 +110,8 @@ impl PluginTables {
         &self.name
     }
 
-    pub(super) async fn open(&self) -> Result<u64> {
-        result(&self.name, self.plugin.open().await)
+    pub(super) async fn open(&self) -> Result<Committed> {
+        Ok(result(&self.name, self.plugin.open().await)?.into())
     }
 
     pub(super) async fn table(&self, table: &str) -> Result<Arc<dyn TableBackend>> {
@@ -120,9 +120,15 @@ impl PluginTables {
         Ok(Arc::new(PluginTable { name, backend }))
     }
 
-    pub(super) async fn commit(&self, epoch: u64, live: Vec<String>) -> Result<bool> {
+    pub(super) async fn commit(
+        &self,
+        epoch: u64,
+        live: Vec<String>,
+        positions: Vec<SourcePosition>,
+    ) -> Result<bool> {
         let live = live.into_iter().map(RString::from).collect();
-        result(&self.name, self.plugin.commit(epoch, live).await)
+        let positions = positions.into_iter().map(Into::into).collect();
+        result(&self.name, self.plugin.commit(epoch, live, positions).await)
     }
 
     /// Await it until it resolves before asking again: dropping it can lose a

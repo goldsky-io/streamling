@@ -1,0 +1,152 @@
+//! Where a source stood at each checkpoint marker it sent.
+
+use crate::checkpoints::checkpoint_management::{
+    CheckpointMessage, enrich_batch_metadata_with_checkpoints,
+};
+use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use parking_lot::Mutex;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// The positions one source partition recorded: at each marker, before it sent
+/// the marker. The live position runs ahead of the sinks by every row still
+/// queued downstream, so an epoch's own position is the one to save.
+#[derive(Debug)]
+pub struct SourcePositions<V>(Arc<Mutex<Recorded<V>>>);
+
+#[derive(Debug)]
+struct Recorded<V> {
+    markers: BTreeMap<u64, V>,
+    end: Option<V>,
+}
+
+impl<V> Clone for SourcePositions<V> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<V> Default for SourcePositions<V> {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Recorded {
+            markers: BTreeMap::new(),
+            end: None,
+        })))
+    }
+}
+
+impl<V: Clone> SourcePositions<V> {
+    /// Records `position` for every marker among `messages`. Call it before
+    /// they are sent. A marker sent twice keeps its first position.
+    pub fn record(&self, messages: &[CheckpointMessage], position: &V) {
+        let mut recorded = self.0.lock();
+        for message in messages {
+            if let CheckpointMessage::Marker { epoch, .. } = message {
+                recorded
+                    .markers
+                    .entry(epoch.0)
+                    .or_insert_with(|| position.clone());
+            }
+        }
+    }
+
+    /// The source sent its last row: `position` holds at every marker it did
+    /// not record. Call it before the stream ends.
+    pub fn finish(&self, position: V) {
+        self.0.lock().end = Some(position);
+    }
+
+    /// The position at `epoch`. `None` if the source neither sent its marker nor
+    /// finished.
+    pub fn at(&self, epoch: u64) -> Option<V> {
+        let recorded = self.0.lock();
+        recorded
+            .markers
+            .get(&epoch)
+            .or(recorded.end.as_ref())
+            .cloned()
+    }
+
+    /// [`Self::at`] for a finalized epoch. Commits are cumulative, so this
+    /// forgets the markers up to it.
+    pub fn finalized(&self, epoch: u64) -> Option<V> {
+        let position = self.at(epoch);
+        self.0.lock().markers.retain(|marker, _| *marker > epoch);
+        position
+    }
+}
+
+/// Moves `messages` to an empty batch, for when no batch with rows follows that
+/// they could ride. `None` without messages.
+pub fn checkpoint_batch(
+    messages: &mut Vec<CheckpointMessage>,
+    schema: &SchemaRef,
+) -> Option<RecordBatch> {
+    if messages.is_empty() {
+        return None;
+    }
+    let mut metadata = schema.metadata().clone();
+    enrich_batch_metadata_with_checkpoints(&mut metadata, messages);
+    messages.clear();
+    let schema = Schema::new_with_metadata(schema.fields().clone(), metadata);
+    Some(RecordBatch::new_empty(Arc::new(schema)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checkpoints::checkpoint_management::{CheckpointEpoch, extract_checkpoint_messages};
+
+    fn marker(epoch: u64) -> CheckpointMessage {
+        CheckpointMessage::Marker {
+            epoch: CheckpointEpoch(epoch),
+            created_at_ms: 0,
+        }
+    }
+
+    /// Epoch 1's finalizer must save where the source stood at marker 1, not
+    /// where it stands when the finalizer comes.
+    #[test]
+    fn a_finalizer_gets_the_position_of_its_own_marker() {
+        let positions = SourcePositions::default();
+        let finalizer = CheckpointMessage::Finalizer(CheckpointEpoch(9));
+        positions.record(&[marker(1), finalizer], &100);
+        positions.record(&[marker(2), marker(3)], &200);
+        positions.record(&[marker(3)], &300);
+        assert_eq!(positions.at(3), Some(200), "sent twice");
+        assert_eq!(positions.at(9), None, "a finalizer records nothing");
+
+        assert_eq!(positions.finalized(1), Some(100));
+        assert_eq!(positions.at(1), None);
+        assert_eq!(positions.finalized(3), Some(200));
+        assert_eq!(positions.at(2), None, "3 covers it");
+        assert_eq!(positions.finalized(4), None, "its marker was never sent");
+    }
+
+    #[test]
+    fn the_last_position_holds_at_every_later_marker() {
+        let positions = SourcePositions::default();
+        positions.record(&[marker(1)], &100);
+        assert_eq!(positions.at(2), None, "still on its way there");
+        positions.finish(150);
+        assert_eq!(positions.at(1), Some(100));
+        assert_eq!(positions.finalized(2), Some(150));
+        assert_eq!(positions.at(7), Some(150));
+    }
+
+    #[test]
+    fn a_checkpoint_batch_takes_the_messages_and_keeps_the_schema() {
+        let metadata = [("source".to_string(), "a".to_string())].into();
+        let schema = Arc::new(Schema::empty().with_metadata(metadata));
+        let mut messages = vec![marker(1), marker(2)];
+        let batch = checkpoint_batch(&mut messages, &schema).unwrap();
+        assert!(messages.is_empty());
+        assert_eq!(batch.num_rows(), 0);
+        let schema = batch.schema();
+        assert_eq!(schema.metadata()["source"], "a");
+        assert_eq!(extract_checkpoint_messages(schema.metadata()).len(), 2);
+
+        assert!(checkpoint_batch(&mut messages, &schema).is_none());
+    }
+}

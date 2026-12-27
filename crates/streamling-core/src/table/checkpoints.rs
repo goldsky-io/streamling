@@ -3,31 +3,36 @@
 
 use super::apply::retry;
 use super::plugin::PluginTables;
+use super::source::PositionAt;
 use crate::checkpoints::channels::{SubscriberId, next_subscriber_id, subscribed_since};
 use crate::checkpoints::checkpoint_management::CHECKPOINT_COORDINATOR_CHANNEL;
-use crate::error::Result;
+use crate::error::{Result, ResultExt};
 use crate::side_output::SourceSideOutput;
-use crate::streamling_err;
+use crate::{streamling_bail, streamling_err};
 use async_trait::async_trait;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::error::Result as DataFusionResult;
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use streamling_plugin::api::table::TableBackend;
+use streamling_plugin::api::table::{Committed, SourcePosition, TableBackend};
 use tokio::sync::watch;
-use tracing::info;
+use tracing::{info, warn};
 
 pub struct TableCheckpoints {
     backend: PluginTables,
     timeout: Duration,
     /// Every table, with the last epoch it staged.
     tables: Mutex<HashMap<String, Option<Stage>>>,
+    /// What the backend held when it opened.
+    restored: Committed,
+    /// The position of each source partition that runs, at a given epoch.
+    pub(super) sources: Mutex<BTreeMap<(String, usize), PositionAt>>,
     /// Subscribers from this one on may have missed the last marker.
     late_subscribers: AtomicU64,
     /// The last committed epoch, or why checkpoints failed.
@@ -47,13 +52,15 @@ impl TableCheckpoints {
     /// Takes ownership of the pipeline's stored tables, waiting while another
     /// process has it. `timeout` is the coordinator's.
     pub async fn open(backend: PluginTables, timeout: Duration) -> Result<Arc<Self>> {
-        let epoch = retry(backend.name(), "open", || backend.open()).await?;
+        let restored = retry(backend.name(), "open", || backend.open()).await?;
         Ok(Arc::new(Self {
             backend,
             timeout,
             tables: Mutex::default(),
+            sources: Mutex::default(),
             late_subscribers: AtomicU64::new(SubscriberId::MAX),
-            state: watch::channel(Ok(epoch)).0,
+            state: watch::channel(Ok(restored.epoch)).0,
+            restored,
             committing: tokio::sync::Mutex::default(),
             closed: AtomicBool::new(false),
         }))
@@ -64,6 +71,11 @@ impl TableCheckpoints {
         let backend = retry(table, "open", || self.backend.table(table)).await?;
         self.tables.lock().insert(table.to_string(), None);
         Ok(backend)
+    }
+
+    /// The epoch the tables start at, and the source positions of its commit.
+    pub fn restored(&self) -> &Committed {
+        &self.restored
     }
 
     pub(super) fn timeout(&self) -> Duration {
@@ -140,8 +152,9 @@ impl TableCheckpoints {
             .map_err(|error| streamling_err!("{}", error))
     }
 
-    /// Commits `epoch`, which every sink of `live` acknowledged. Returns false
-    /// if a later epoch covers it, or the tables closed.
+    /// Commits `epoch`, which every sink of `live` acknowledged, together with
+    /// the position of each source at it. Returns false if a later epoch covers
+    /// it, or the tables closed.
     pub(crate) async fn commit(&self, epoch: u64, live: &HashSet<String>) -> Result<bool> {
         let _committing = self.committing.lock().await;
         if epoch <= self.epoch()? {
@@ -150,12 +163,15 @@ impl TableCheckpoints {
         if self.is_closed() {
             return Ok(false);
         }
+        let Some(positions) = self.positions(epoch)? else {
+            return Ok(false);
+        };
         let live = {
             let tables = self.tables.lock();
             let live = tables.keys().filter(|table| live.contains(*table));
             live.cloned().collect()
         };
-        let committed = self.backend.commit(epoch, live).await?;
+        let committed = self.backend.commit(epoch, live, positions).await?;
         if committed {
             self.state.send_if_modified(|state| match state {
                 Ok(last) => {
@@ -168,10 +184,46 @@ impl TableCheckpoints {
         Ok(committed)
     }
 
+    /// Where every source stood at `epoch`. Closes the tables if shutdown
+    /// stopped one between two positions: they would hold rows that a restart
+    /// reads again.
+    fn positions(&self, epoch: u64) -> Result<Option<Vec<SourcePosition>>> {
+        let mut positions = Vec::new();
+        for ((source, _), at) in &*self.sources.lock() {
+            match at(epoch)? {
+                Some(position) => {
+                    for (key, value) in position {
+                        positions.push(SourcePosition {
+                            source: source.clone(),
+                            key,
+                            position: serde_json::to_vec(&value)
+                                .streamling_context("serializing a source position")?,
+                        });
+                    }
+                }
+                None if *crate::shutdown::subscribe().borrow() => {
+                    warn!(
+                        "The tables take no further checkpoints: source '{source}' stopped at no \
+                         position that a restart could resume from"
+                    );
+                    self.closed.store(true, Ordering::SeqCst);
+                    return Ok(None);
+                }
+                None => streamling_bail!(
+                    "source '{}' recorded no position for checkpoint {}",
+                    source,
+                    epoch
+                ),
+            }
+        }
+        Ok(Some(positions))
+    }
+
     /// Lets no further epoch commit, and returns the last that did. A source
-    /// that stops on shutdown calls this before it ends its stream, then saves
-    /// its position at the returned epoch: the epoch's finalizer may come too
-    /// late, and rows committed later would replay into tables that hold them.
+    /// whose position is not in the commit calls this when shutdown stops it,
+    /// before it ends its stream, then saves its position at the returned epoch:
+    /// the epoch's finalizer may come too late, and rows committed later would
+    /// replay into tables that hold them.
     pub async fn close(&self) -> Result<u64> {
         if !self.closed.swap(true, Ordering::SeqCst) {
             info!("The tables take no further checkpoints: a source stopped");

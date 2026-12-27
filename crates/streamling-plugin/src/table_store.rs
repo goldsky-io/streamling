@@ -1355,8 +1355,11 @@ impl Drop for InMemoryTransaction {
 #[cfg(test)]
 mod tests {
     use super::testing::conformance::{self, BackendFactory};
-    use super::testing::{MemoryDatabase, MemoryTable};
+    use super::testing::{MemoryDatabase, MemoryTable, MemoryTables};
     use super::*;
+    use crate::api::table::{TableBackendContext, TableBackendPlugin};
+    use crate::ffi::{PluginMetricsChannel, PluginMetricsRecorder};
+    use abi_stable::external_types::crossbeam_channel;
     use arrow::array::{AsArray, Int64Array, ListArray, StringArray, StringViewArray, StructArray};
     use arrow::buffer::OffsetBuffer;
     use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
@@ -1377,6 +1380,22 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn satisfies_the_backend_contract() {
         conformance::run(&Factory).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_durable_backend_commits_positions_with_the_rows() {
+        conformance::positions_commit_with_the_rows(async || {
+            let context = TableBackendContext {
+                application_id: "positions".to_string(),
+                definition: String::new(),
+            };
+            let metrics = PluginMetricsChannel::new(crossbeam_channel::bounded(1));
+            let recorder = PluginMetricsRecorder::new(metrics.sender.clone());
+            let tables = MemoryTables::create(context, HashMap::new(), recorder).unwrap();
+            let committed = tables.open().await.unwrap();
+            (tables, committed)
+        })
+        .await;
     }
 
     fn schema() -> SchemaRef {
@@ -1527,7 +1546,7 @@ mod tests {
         write(store, &[(1, "old"), (2, "keep")], &[]).await;
         table.prepare(1).await.unwrap();
         write(store, &[(1, "new"), (3, "added")], &[2]).await;
-        assert!(database.commit(1, &tables, &budget).await.unwrap());
+        assert!(database.commit(1, &tables, &[], &budget).await.unwrap());
         let latest = [Some("new".into()), None, Some("added".into())];
         assert_eq!(names(store, &[1, 2, 3], None).await, latest);
         let saved = database.rows(TABLE);
@@ -1536,11 +1555,11 @@ mod tests {
 
         table.prepare(2).await.unwrap();
         assert_eq!(database.rows(TABLE), saved, "staged, not committed");
-        assert!(database.commit(2, &tables, &budget).await.unwrap());
+        assert!(database.commit(2, &tables, &[], &budget).await.unwrap());
         write(store, &[(1, "uncommitted")], &[]).await;
         table.prepare(3).await.unwrap();
         table.prepare(4).await.unwrap();
-        assert!(!database.commit(3, &tables, &budget).await.unwrap());
+        assert!(!database.commit(3, &tables, &[], &budget).await.unwrap());
 
         database.crash();
         let table = memory_table(TABLE, &database, &budget).await;
@@ -1560,7 +1579,7 @@ mod tests {
         let (left, right) = (&left.store, &right.store);
         let large = "x".repeat(19 * 1024);
         write(left, &[(1, &large)], &[]).await;
-        assert!(database.commit(1, &tables, &budget).await.unwrap());
+        assert!(database.commit(1, &tables, &[], &budget).await.unwrap());
         assert_eq!(resident(left), 1);
         write(right, &[(1, &large)], &[]).await;
         assert_eq!(resident(left), 0, "an idle table gives up its rows");
@@ -1570,7 +1589,7 @@ mod tests {
             .await
             .expect("uncommitted rows over the limit ask for a checkpoint");
         assert_eq!(resident(right), 2, "uncommitted rows stay in memory");
-        assert!(database.commit(2, &tables, &budget).await.unwrap());
+        assert!(database.commit(2, &tables, &[], &budget).await.unwrap());
         assert_eq!(resident(right), 1);
         assert_eq!(names(left, &[1], None).await, some(&[&large]));
         assert_eq!(resident(right), 0);
@@ -1605,7 +1624,7 @@ mod tests {
         for epoch in 1..=10 {
             let ids = epoch as i64 * 50;
             write_named(&large.store, ids..ids + 50, &"x".repeat(1024)).await;
-            assert!(database.commit(epoch, &tables, &budget).await.unwrap());
+            assert!(database.commit(epoch, &tables, &[], &budget).await.unwrap());
         }
         assert!(resident(&large.store) < 500);
         assert!(budget.used() <= budget.limit());
@@ -1622,7 +1641,7 @@ mod tests {
         }
         let tables = [&busy, &other];
         write_named(&busy.store, 0..200, &"x".repeat(1024)).await;
-        assert!(database.commit(1, &tables, &budget).await.unwrap());
+        assert!(database.commit(1, &tables, &[], &budget).await.unwrap());
         assert_eq!(resident(&busy.store), 200);
 
         let transaction = busy.store.begin().await.unwrap();
@@ -1649,7 +1668,7 @@ mod tests {
         let tables = [&changing, &read];
         let name = "x".repeat(1024);
         write_named(&read.store, 0..200, &name).await;
-        assert!(database.commit(1, &tables, &budget).await.unwrap());
+        assert!(database.commit(1, &tables, &[], &budget).await.unwrap());
 
         write_named(&changing.store, 0..80, &name).await;
         tokio::time::timeout(std::time::Duration::from_secs(1), budget.pressure())
@@ -1772,7 +1791,7 @@ mod tests {
         tx.write(NAMESPACE, &initial, &keys(&[])).await.unwrap();
         tx.commit().await.unwrap();
         assert_eq!(resident(store), 4);
-        assert!(database.commit(1, &tables, &budget).await.unwrap());
+        assert!(database.commit(1, &tables, &[], &budget).await.unwrap());
         evict(store);
         assert_eq!(resident(store), 0);
         assert_eq!(store.stats().await.unwrap()[0].live_rows, 4);
@@ -1807,7 +1826,7 @@ mod tests {
         );
         names(store, &[1], None).await;
         names(store, &[3], None).await;
-        assert!(database.commit(2, &tables, &budget).await.unwrap());
+        assert!(database.commit(2, &tables, &[], &budget).await.unwrap());
         evict(store);
         assert_eq!(
             names(store, &[2, 4], Some(Mark(1))).await,
@@ -1866,7 +1885,7 @@ mod tests {
             names(store, &[1, 2, 3, 4], None).await,
             [None, None, Some("C".into()), None]
         );
-        assert!(database.commit(3, &tables, &budget).await.unwrap());
+        assert!(database.commit(3, &tables, &[], &budget).await.unwrap());
         let table = memory_table(TABLE, &database, &budget).await;
         assert_eq!(table.stats().await.unwrap()[0].live_rows, 1);
         assert_eq!(names(&table.store, &[3], None).await, some(&["C"]));
@@ -1887,7 +1906,7 @@ mod tests {
             .await
             .unwrap();
         tx.commit().await.unwrap();
-        assert!(database.commit(1, &[&table], budget).await.unwrap());
+        assert!(database.commit(1, &[&table], &[], budget).await.unwrap());
         evict(&table.store);
         assert_eq!(resident(&table.store), 0);
         table
@@ -1924,7 +1943,7 @@ mod tests {
         assert_consistent(&table.store);
 
         // The deleted rows leave the storage, and restored rows are found again.
-        assert!(database.commit(2, &[&table], &budget).await.unwrap());
+        assert!(database.commit(2, &[&table], &[], &budget).await.unwrap());
         let restored = memory_table(TABLE, &database, &budget).await;
         let mut tx = restored.store.begin().await.unwrap();
         let expired = expire(&mut *tx, PASSES + 2, 100).await;
@@ -1980,7 +1999,7 @@ mod tests {
             ]);
             tx.write(NAMESPACE, &late, &keys(&[])).await.unwrap();
             tx.commit().await.unwrap();
-            assert!(database.commit(2, &[&table], &budget).await.unwrap());
+            assert!(database.commit(2, &[&table], &[], &budget).await.unwrap());
             evict(store);
             let mut tx = store.begin().await.unwrap();
             assert_eq!(expire(&mut *tx, 10, 100).await, [30, 31]);
@@ -2001,7 +2020,7 @@ mod tests {
         let store = &table.store;
         store.create_namespace(&spec(true)).await.unwrap();
         write(store, &[(1, "base"), (3, "removed")], &[]).await;
-        assert!(database.commit(1, &tables, &budget).await.unwrap());
+        assert!(database.commit(1, &tables, &[], &budget).await.unwrap());
         let mut tx = store.begin().await.unwrap();
         tx.write(NAMESPACE, &rows(&[(2, "abort", None)]), &keys(&[1]))
             .await
@@ -2011,7 +2030,7 @@ mod tests {
         write(store, &[(1, "first")], &[3]).await;
         write(store, &[(1, "last")], &[]).await;
         assert_eq!(changed(&table).await, 2);
-        assert!(database.commit(2, &tables, &budget).await.unwrap());
+        assert!(database.commit(2, &tables, &[], &budget).await.unwrap());
         let restored = memory_table(TABLE, &database, &budget).await;
         assert_eq!(changed(&restored).await, 0);
         assert_eq!(
@@ -2021,7 +2040,7 @@ mod tests {
         store.drop_namespace(NAMESPACE).await.unwrap();
         store.create_namespace(&spec(true)).await.unwrap();
         assert_eq!(changed(&table).await, 0);
-        assert!(database.commit(3, &tables, &budget).await.unwrap());
+        assert!(database.commit(3, &tables, &[], &budget).await.unwrap());
         assert!(database.rows(TABLE).is_empty());
         let restored = memory_table(TABLE, &database, &budget).await;
         assert_eq!(

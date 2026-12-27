@@ -3,6 +3,7 @@ use crate::checkpoints::checkpoint_management::{
     enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages, now_ms,
     report_marker_at_sink,
 };
+use crate::checkpoints::positions::checkpoint_batch;
 use crate::operators::parallel_sink::{ParallelSinkExec, ParallelSinks};
 use crate::plugin::partitioned::{PluginInstance, PluginInstances};
 use crate::utils::batch::enrich_batch_with_metadata;
@@ -60,22 +61,12 @@ async fn flush_checkpoint_buffer_on_empty_batch(
     schema: &SchemaRef,
     checkpoint_buffer: &mut Vec<CheckpointMessage>,
 ) {
-    let empty = RecordBatch::new_empty(schema.clone());
-    let mut metadata = schema.metadata().clone();
-    enrich_batch_metadata_with_checkpoints(&mut metadata, checkpoint_buffer);
-    match enrich_batch_with_metadata(empty, metadata) {
-        Ok(batch) => {
-            if tx.send(Ok(batch)).await.is_err() {
-                warn!(
-                    "PluginSourceExec: downstream closed before the synthetic checkpoint batch could be sent"
-                );
-            }
-            checkpoint_buffer.clear();
-        }
-        Err(e) => warn!(
-            "PluginSourceExec: failed to build synthetic checkpoint batch: {:?}",
-            e
-        ),
+    if let Some(batch) = checkpoint_batch(checkpoint_buffer, schema)
+        && tx.send(Ok(batch)).await.is_err()
+    {
+        warn!(
+            "PluginSourceExec: downstream closed before the synthetic checkpoint batch could be sent"
+        );
     }
 }
 
@@ -661,6 +652,13 @@ impl ExecutionPlan for PluginSourceExec {
                         }
                     }
                 }
+            }
+
+            // The tables may hold rows past the last epoch the plugin persisted.
+            if let Some(tables) = &tables
+                && *shutdown_rx.borrow()
+            {
+                tables.close().await?;
             }
 
             // Shutdown drain complete. Coordinator messages still queued on
