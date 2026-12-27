@@ -3,6 +3,7 @@ use crate::error::ResultExt;
 use crate::functions::StreamlingFunctions;
 use crate::operators::planner::StreamlingQueryPlanner;
 use crate::operators::scan_sharing::SharedSourceRegistry;
+use crate::operators::wrapping::{inputs_through_nodes, optimize_node_input};
 use crate::optimizer::StreamlingPhysicalOptimizerRules;
 use crate::table::TableRegistry;
 use crate::types::bigint_sql_preprocessor::{preprocess_bigint_predicate, preprocess_bigint_sql};
@@ -419,16 +420,8 @@ impl SessionManager {
     /// The cast matches the column execution already produces, so it changes only the declared
     /// field. A plan that needs no relabelling is returned as is.
     fn declare_resolved_fields(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
-        // Resolve the plan as a node inside a pipeline produces it: `expand_views_at_output`
-        // only casts view types at the root of the plan being executed, which a transform isn't.
-        let mut state = self.ctx.state();
-        state
-            .config_mut()
-            .options_mut()
-            .optimizer
-            .expand_views_at_output = false;
         // A plan that cannot be resolved fails later with its usual context, not from here.
-        let Ok(resolved) = state.optimize(&plan) else {
+        let Ok(resolved) = optimize_node_input(&self.ctx.state(), &plan) else {
             return Ok(plan);
         };
         let declared = plan.schema();
@@ -554,7 +547,7 @@ impl SessionManager {
                 match name {
                     "WrappingNode" | "Checkpointable" | "Plugin" | "TableOutput" => {
                         Self::validate_plan_and_extract_source_name(
-                            extension.node.inputs()[0],
+                            inputs_through_nodes(plan)[0],
                             subquery_handling,
                         )
                     }
@@ -914,11 +907,10 @@ mod tests {
         use futures::future::try_join_all;
         use std::time::Duration;
 
-        /// The plans of `queries` over the source `src` with the ids 1 to 3.
-        async fn plans(
-            queries: &[&str],
-            shares_scans: bool,
-        ) -> Vec<(Arc<dyn ExecutionPlan>, Arc<TaskContext>)> {
+        type Plans = Vec<(Arc<dyn ExecutionPlan>, Arc<TaskContext>)>;
+
+        /// A session with the source `src`, which has the ids 1 to 3.
+        fn session(shares_scans: bool) -> SessionManager {
             let session = SessionManager::new(1024, 10, DynamicTableRegistry::new(), 1).unwrap();
             let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
             let rows = RecordBatch::try_from_iter([("id", Arc::clone(&ids)), ("num", ids)]);
@@ -932,6 +924,10 @@ mod tests {
                 None,
             );
             session.register_table("src", Arc::new(source)).unwrap();
+            session
+        }
+
+        async fn plans(session: SessionManager, queries: &[&str]) -> Plans {
             let mut plans = Vec::new();
             for query in queries {
                 // Not through `create_logical_plan`, which refuses a join.
@@ -941,24 +937,8 @@ mod tests {
             session.plan_pipeline(&plans).await.unwrap()
         }
 
-        fn shared_scans(plan: &Arc<dyn ExecutionPlan>) -> usize {
-            let plan = displayable(plan.as_ref()).indent(true).to_string();
-            plan.matches("BroadcastingExec").count()
-        }
-
-        #[tokio::test]
-        async fn both_sides_of_a_self_join_read_one_scan() {
-            let plans = plans(
-                &[
-                    "SELECT a.id, b.id AS other FROM src a JOIN src b ON a.id > b.id",
-                    "SELECT id FROM src",
-                    "SELECT id FROM src WHERE false",
-                ],
-                true,
-            )
-            .await;
-            let scans: Vec<usize> = plans.iter().map(|(plan, _)| shared_scans(plan)).collect();
-            assert_eq!(scans, [2, 1, 0]);
+        /// How many rows each of `plans` yields.
+        async fn rows_of(plans: Plans) -> Vec<usize> {
             let runs = plans
                 .into_iter()
                 .map(|(plan, context)| collect(plan, context));
@@ -967,8 +947,39 @@ mod tests {
             let rows = |batches: &Vec<RecordBatch>| -> usize {
                 batches.iter().map(RecordBatch::num_rows).sum()
             };
-            let rows: Vec<usize> = results.iter().map(rows).collect();
-            assert_eq!(rows, [3, 3, 0]);
+            results.iter().map(rows).collect()
+        }
+
+        fn shared_scans(plan: &Arc<dyn ExecutionPlan>) -> usize {
+            let plan = displayable(plan.as_ref()).indent(true).to_string();
+            plan.matches("BroadcastingExec").count()
+        }
+
+        #[tokio::test]
+        async fn both_sides_of_a_self_join_read_one_scan() {
+            let queries = [
+                "SELECT a.id, b.id AS other FROM src a JOIN src b ON a.id > b.id",
+                "SELECT id FROM src",
+                "SELECT id FROM src WHERE false",
+            ];
+            let plans = plans(session(true), &queries).await;
+            let scans: Vec<usize> = plans.iter().map(|(plan, _)| shared_scans(plan)).collect();
+            assert_eq!(scans, [2, 1, 0]);
+            assert_eq!(rows_of(plans).await, [3, 3, 0]);
+        }
+
+        /// The final plans can have fewer readers than the ones that decided
+        /// what is shared.
+        #[tokio::test]
+        async fn a_shared_scan_waits_for_the_readers_that_are_left() {
+            let (one, none) = ("SELECT id FROM src", "SELECT id FROM src WHERE false");
+            for (query, rows) in [(one, 3), (none, 0)] {
+                let session = session(true);
+                session.scan_sharing().mark_shared("app::src");
+                let plans = plans(session, &[query]).await;
+                assert_eq!(shared_scans(&plans[0].0), usize::from(rows > 0));
+                assert_eq!(rows_of(plans).await, [rows]);
+            }
         }
 
         #[tokio::test]
@@ -976,7 +987,7 @@ mod tests {
             let query = "SELECT id FROM src WHERE id > 1 UNION ALL SELECT id FROM src WHERE false";
             let mut displayed = Vec::new();
             for shares_scans in [true, false] {
-                let plans = plans(&[query], shares_scans).await;
+                let plans = plans(session(shares_scans), &[query]).await;
                 let plan = &plans[0].0;
                 assert_eq!(shared_scans(plan), 0);
                 displayed.push(displayable(plan.as_ref()).indent(true).to_string());

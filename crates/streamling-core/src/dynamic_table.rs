@@ -12,7 +12,7 @@ use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::{ColumnarValue, Expr, LogicalPlan};
 use datafusion::physical_expr::PhysicalExpr;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::num::NonZeroU32;
 use std::sync::{Arc, RwLock};
@@ -22,6 +22,7 @@ use crate::error::Result as StreamlingResult;
 use crate::{streamling_err, streamling_user_err};
 
 use crate::dynamic_table::postgres::PostgresDynamicTableBackendFactory;
+use crate::operators::wrapping::{inputs_through_nodes, wrapping_node};
 use crate::session::{SessionManager, create_side_output_expr};
 use crate::side_output::SourceSideOutput;
 use crate::topology::{DynamicTableTransform, PipelineTopology, Transform};
@@ -409,23 +410,29 @@ pub async fn validate_dynamic_table_usage(
 /// Returns a vector of table names used in dynamic_table_check UDF calls
 pub fn find_dynamic_table_udfs(plan: &LogicalPlan) -> Result<Vec<String>> {
     let mut table_names = Vec::new();
-    find_dynamic_table_udfs_recursive(plan, &mut table_names)?;
+    find_dynamic_table_udfs_recursive(plan, &mut table_names, &mut HashSet::new())?;
     Ok(table_names)
 }
 
-/// Recursive helper function to traverse the logical plan and collect dynamic table names
-fn find_dynamic_table_udfs_recursive(
-    plan: &LogicalPlan,
+/// Recursive helper function to traverse the logical plan and collect dynamic table names.
+/// Visits each of the `nodes` of the pipeline once.
+fn find_dynamic_table_udfs_recursive<'a>(
+    plan: &'a LogicalPlan,
     table_names: &mut Vec<String>,
+    nodes: &mut HashSet<&'a str>,
 ) -> Result<()> {
+    if wrapping_node(plan).is_some_and(|node| !nodes.insert(&node.reference_name)) {
+        return Ok(());
+    }
+
     // Check expressions in the current plan node
     for expr in plan.expressions() {
         find_dynamic_table_udfs_in_expr(&expr, table_names)?;
     }
 
     // Recursively check child plans
-    for child in plan.inputs() {
-        find_dynamic_table_udfs_recursive(child, table_names)?;
+    for child in inputs_through_nodes(plan) {
+        find_dynamic_table_udfs_recursive(child, table_names, nodes)?;
     }
 
     Ok(())

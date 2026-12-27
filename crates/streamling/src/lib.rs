@@ -64,11 +64,14 @@ use streamling_core::operators::pg_aggregation::PostgresAggregator;
 use streamling_core::operators::rebatch::{RebatchConfig, RebatchNode};
 use streamling_core::operators::repartition::{Placement, RepartitionNode};
 use streamling_core::operators::table_output::TableOutputNode;
-use streamling_core::operators::wrapping::{WrappingNode, WrappingSourceTableProvider};
+use streamling_core::operators::wrapping::{
+    WrappingNode, WrappingSourceTableProvider, wrapping_node,
+};
 
 use streamling_core::telemetry::PipelineMetricMetadata;
 use streamling_core::telemetry::provider::{
-    metric_key, metric_key_hybrid_src_bounded, metric_key_hybrid_src_unbounded, metric_tags,
+    get_reference_name_from_metric_key, metric_key, metric_key_hybrid_src_bounded,
+    metric_key_hybrid_src_unbounded, metric_tags,
 };
 
 pub mod error_format;
@@ -1104,8 +1107,8 @@ fn wrap_multi_sink_with_repartition(
     }
 }
 
-/// Inserts a transform's exchange at its *input* — directly above every scan of
-/// an upstream node it reads, so each branch of a `UNION` is widened too.
+/// Inserts a transform's exchange at its *input* — directly above every upstream
+/// node it reads, so each branch of a `UNION` is widened too.
 ///
 /// `upstream_keys` maps each pipeline node the SQL may read to that node's key.
 /// `key_columns` is the transform's own key, which names its OUTPUT columns. A
@@ -1118,47 +1121,58 @@ fn wrap_transform_input_with_repartition(
     parallelism: usize,
     name: &str,
 ) -> Result<LogicalPlan> {
-    let mut wrapped = 0;
-    let plan = sql_plan
-        .transform_up(|node| {
-            let upstream_key = match &node {
-                LogicalPlan::TableScan(scan) => match upstream_keys.get(scan.table_name.table()) {
-                    Some(key) => key.as_deref(),
-                    None => return Ok(Transformed::no(node)),
-                },
-                _ => return Ok(Transformed::no(node)),
-            };
-            wrapped += 1;
-            let input_field_names: Vec<String> = node
-                .schema()
-                .fields()
-                .iter()
-                .map(|f| f.name().clone())
-                .collect();
-            let chosen = transform_input_placement(key_columns, upstream_key, &input_field_names);
-            if !chosen.generated_columns.is_empty() {
-                warn!(
-                    "{name}: primary key column(s) {:?} are produced by the SQL and are not in \
-                     its input schema; placing its input by {:?}",
-                    chosen.generated_columns, chosen.placement
-                );
-            }
-            Ok(Transformed::yes(wrap_with_repartition(
-                node,
-                &chosen.placement,
-                Some(parallelism),
-                name.to_string(),
-            )))
-        })
-        .map(|transformed| transformed.data)?;
+    let transformed = sql_plan.transform_up(|plan| {
+        let node = wrapping_node(&plan);
+        let read = match (&plan, node) {
+            (LogicalPlan::TableScan(scan), _) => scan.table_name.table().to_string(),
+            (_, Some(node)) => get_reference_name_from_metric_key(&node.reference_name),
+            _ => return Ok(Transformed::no(plan)),
+        };
+        let Some(upstream_key) = upstream_keys.get(&read) else {
+            return Ok(Transformed::no(plan));
+        };
+        if let Some(node) = node {
+            let input = wrap_transform_input_with_repartition(
+                node.input.clone(),
+                upstream_keys,
+                key_columns,
+                parallelism,
+                name,
+            )?;
+            return Ok(Transformed::yes(LogicalPlan::Extension(Extension {
+                node: Arc::new(node.with_input(input)),
+            })));
+        }
+        let input_field_names: Vec<String> = plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let chosen =
+            transform_input_placement(key_columns, upstream_key.as_deref(), &input_field_names);
+        if !chosen.generated_columns.is_empty() {
+            warn!(
+                "{name}: primary key column(s) {:?} are produced by the SQL and are not in \
+                 its input schema; placing its input by {:?}",
+                chosen.generated_columns, chosen.placement
+            );
+        }
+        Ok(Transformed::yes(wrap_with_repartition(
+            plan,
+            &chosen.placement,
+            Some(parallelism),
+            name.to_string(),
+        )))
+    })?;
 
-    if wrapped == 0 {
+    if !transformed.transformed {
         streamling_user_bail!(
             "{name}: cannot apply parallelism {parallelism}, the transform's SQL \
              has no scan of an upstream node"
         );
     }
-    Ok(plan)
+    Ok(transformed.data)
 }
 
 fn pk_columns(pk_metadata: &Option<PrimaryKeyMetadata>) -> Vec<String> {
@@ -6821,23 +6835,43 @@ mod table_tests {
     /// The end of a run shuts its process down, so it gets one of its own: runs
     /// `test` in a child process and returns whether this is the child.
     pub(super) fn in_a_child_process(test: &str) -> bool {
+        in_child_processes(test, 1).is_some()
+    }
+
+    /// Like [`in_a_child_process`] for several `runs`, a few at a time. Returns
+    /// which of them this child is.
+    pub(super) fn in_child_processes(test: &str, runs: usize) -> Option<usize> {
         const CHILD: &str = "STREAMLING_TABLE_TEST_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            return true;
+        if let Ok(run) = std::env::var(CHILD) {
+            return Some(run.parse().unwrap());
         }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "--nocapture"])
-            .arg(test)
-            .env(CHILD, "")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        false
+        let next = AtomicUsize::new(0);
+        let run_children = || {
+            loop {
+                let run = next.fetch_add(1, Ordering::SeqCst);
+                if run >= runs {
+                    return;
+                }
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "--nocapture"])
+                    .arg(test)
+                    .env(CHILD, run.to_string())
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..runs.min(4) {
+                scope.spawn(run_children);
+            }
+        });
+        None
     }
 
     #[test]

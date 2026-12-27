@@ -22,8 +22,9 @@ use crate::telemetry::task_wait::TaskWaitMeter;
 use crate::telemetry::types::RowCountMeasurementType;
 use crate::telemetry::wake_timed::WakeTimed;
 use crate::topology::Telemetry;
+use crate::types::decimal_arb::DecimalArbType;
 use crate::utils::dedup::{deduplicate_record_batch, deduplicate_record_batch_by_version};
-use arrow_schema::{Field as ArrowField, Schema as ArrowSchema, SchemaRef};
+use arrow_schema::{Field as ArrowField, FieldRef, Schema as ArrowSchema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::Session;
@@ -51,6 +52,7 @@ use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fmt::Debug;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -1560,12 +1562,25 @@ lazy_static::lazy_static! {
         Mutex::new(HashMap::new());
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Hash, Clone)]
+/// A node of the pipeline.
+///
+/// It is a leaf to the optimizer, which would push a reader's predicate without
+/// columns into it, while all readers share one plan of it. Its `input` is
+/// optimized when the node is planned. [`inputs_through_nodes`] sees it.
+#[derive(PartialEq, Eq, PartialOrd, Clone)]
 pub struct WrappingNode {
     pub input: LogicalPlan,
     pub reference_name: String,
     pub forced_non_null_columns: Vec<String>,
     pub telemetry: Option<Telemetry>,
+}
+
+// Without the input: the optimizer hashes a plan often, and one where every
+// node reads another twice takes exponential time.
+impl Hash for WrappingNode {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.reference_name.hash(state);
+    }
 }
 
 impl SupportsSideOutputs for WrappingNode {
@@ -1610,6 +1625,14 @@ impl WrappingNode {
         }
     }
 
+    /// This node with another `input` of the same schema.
+    pub fn with_input(&self, input: LogicalPlan) -> Self {
+        Self {
+            input,
+            ..self.clone()
+        }
+    }
+
     fn get_side_outputs(&self) -> Vec<Arc<dyn SourceSideOutput>> {
         if let Ok(registry) = SIDE_OUTPUTS_REGISTRY.lock() {
             registry
@@ -1635,7 +1658,7 @@ impl UserDefinedLogicalNodeCore for WrappingNode {
     }
 
     fn inputs(&self) -> Vec<&LogicalPlan> {
-        vec![&self.input]
+        vec![]
     }
 
     fn schema(&self) -> &DFSchemaRef {
@@ -1650,24 +1673,63 @@ impl UserDefinedLogicalNodeCore for WrappingNode {
         write!(f, "Wrapper id: {}", self.reference_name)
     }
 
-    fn with_exprs_and_inputs(
-        &self,
-        _exprs: Vec<Expr>,
-        mut inputs: Vec<LogicalPlan>,
-    ) -> Result<Self> {
-        assert_eq!(inputs.len(), 1, "input size inconsistent");
-
-        Ok(Self {
-            input: inputs.swap_remove(0),
-            reference_name: self.reference_name.clone(),
-            forced_non_null_columns: self.forced_non_null_columns.clone(),
-            telemetry: self.telemetry.clone(),
-        })
+    fn with_exprs_and_inputs(&self, _exprs: Vec<Expr>, inputs: Vec<LogicalPlan>) -> Result<Self> {
+        if !inputs.is_empty() {
+            return internal_err!("WrappingNode is a leaf, got {} inputs", inputs.len());
+        }
+        Ok(self.clone())
     }
+}
 
-    fn supports_limit_pushdown(&self) -> bool {
-        false
+/// The inputs of `plan`, and of a pipeline node what it wraps.
+pub fn inputs_through_nodes(plan: &LogicalPlan) -> Vec<&LogicalPlan> {
+    match wrapping_node(plan) {
+        Some(node) => vec![&node.input],
+        None => plan.inputs(),
     }
+}
+
+/// The pipeline node that `plan` is, if it is one.
+pub fn wrapping_node(plan: &LogicalPlan) -> Option<&WrappingNode> {
+    match plan {
+        LogicalPlan::Extension(extension) => extension.node.as_any().downcast_ref(),
+        _ => None,
+    }
+}
+
+/// Optimizes the plan that a node wraps. It isn't the root of a query, whose
+/// view types DataFusion casts.
+pub(crate) fn optimize_node_input(
+    state: &SessionState,
+    input: &LogicalPlan,
+) -> Result<LogicalPlan> {
+    let mut state = state.clone();
+    state
+        .config_mut()
+        .options_mut()
+        .optimizer
+        .expand_views_at_output = false;
+    state.optimize(input)
+}
+
+/// The readers of `node` are planned with the schema it declares, so its plan
+/// has to produce that. Optimizing it can only show that a column has no nulls.
+fn check_schema(node: &WrappingNode, produced: &SchemaRef) -> Result<()> {
+    let same = |(declared, produced): (&FieldRef, &FieldRef)| {
+        declared.name() == produced.name()
+            && declared.data_type().equals_datatype(produced.data_type())
+            && DecimalArbType::precision_scale_from_field(declared)
+                == DecimalArbType::precision_scale_from_field(produced)
+    };
+    let declared = node.input.schema().fields();
+    let produced = produced.fields();
+    if declared.len() != produced.len() || !declared.iter().zip(produced).all(same) {
+        return internal_err!(
+            "'{}' declares the columns {declared:?}, but its plan has {produced:?}",
+            node.reference_name
+        );
+    }
+    Ok(())
 }
 
 pub struct WrappingExtensionPlanner {}
@@ -1701,10 +1763,9 @@ impl ExtensionPlanner for WrappingExtensionPlanner {
                     }
                 }
 
-                // Create the physical plan
-                let input_physical = planner
-                    .create_physical_plan(&wrapping_node.input, session_state)
-                    .await?;
+                let input = optimize_node_input(session_state, &wrapping_node.input)?;
+                let input_physical = planner.create_physical_plan(&input, session_state).await?;
+                check_schema(wrapping_node, &input_physical.schema())?;
 
                 let side_outputs = wrapping_node.get_side_outputs();
 
@@ -2298,12 +2359,8 @@ mod tests {
         // `with_exprs_and_inputs` is DataFusion's node-rebuild hook. Dropping
         // the telemetry.clone() line there would silently lose the config
         // every time the optimizer reconstructs the node.
-        let rebuilt = UserDefinedLogicalNodeCore::with_exprs_and_inputs(
-            &node_a,
-            vec![],
-            vec![node_a.input.clone()],
-        )
-        .expect("rebuild should succeed");
+        let rebuilt = UserDefinedLogicalNodeCore::with_exprs_and_inputs(&node_a, vec![], vec![])
+            .expect("rebuild should succeed");
         assert_eq!(
             rebuilt
                 .telemetry
