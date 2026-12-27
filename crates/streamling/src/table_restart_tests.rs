@@ -5,6 +5,7 @@
 //! the state backend (SQLite) and what the table backend committed reach the
 //! next run.
 
+mod plugins;
 mod servers;
 
 use crate::table_tests::pipeline_of;
@@ -20,6 +21,7 @@ use streamling_connectors::table_providers::memory::get_memory_sink_results;
 use streamling_core::checkpoints::checkpoint_management::{
     CheckpointMessage, extract_checkpoint_messages,
 };
+use streamling_core::plugin::register_plugin_module;
 use streamling_plugin::table_store::testing::{FILE, MemoryDatabase};
 use tokio::sync::MutexGuard;
 
@@ -136,8 +138,8 @@ fn csv(seqs: std::ops::Range<usize>) -> String {
 struct Scenario {
     /// YAML, in which `DIR` stands for the directory of a run.
     sources: String,
-    /// SQL of a transform between the source and the table, if any.
-    input: Option<&'static str>,
+    /// YAML of a transform between the source and the table, if any.
+    input: Option<String>,
     /// YAML, for a table that has another source.
     more_tables: &'static str,
     /// YAML, for a sink that isn't fed by the table.
@@ -160,6 +162,12 @@ impl Scenario {
         Self::new(file_source("src", "src", mode))
     }
 
+    fn plugin(mode: &str) -> Self {
+        Self::new(format!(
+            "  src: {{ type: restart.rows, primary_key: seq, options: {{ mode: {mode} }} }}\n"
+        ))
+    }
+
     fn yaml(&self, dir: &Path) -> String {
         let Self {
             sources,
@@ -171,10 +179,7 @@ impl Scenario {
         let sources = sources.replace("DIR", &dir.display().to_string());
         let (from, input) = match input {
             None => ("src", String::new()),
-            Some(sql) => (
-                "input",
-                format!("\n  input: {{ type: sql, primary_key: seq, sql: \"{sql}\" }}"),
-            ),
+            Some(input) => ("input", format!("\n  input: {input}")),
         };
         format!(
             "sources:
@@ -194,6 +199,10 @@ sinks:
 {more_sinks}"
         )
     }
+}
+
+fn sql(sql: &str) -> Option<String> {
+    Some(format!("{{ type: sql, primary_key: seq, sql: \"{sql}\" }}"))
 }
 
 fn file_source(name: &str, directory: &str, mode: &str) -> String {
@@ -336,6 +345,7 @@ fn child_pipeline(dir: &Path, checkpoint_interval_sec: u64) -> crate::Streamling
     // Rows of one batch see each other, so a row's lookup would depend on where
     // the batches of a run begin.
     config.record_batch_size = 1;
+    register_plugin_module(plugins::get_module(), config).unwrap();
     config.checkpoint_interval_sec = checkpoint_interval_sec;
     pipeline
 }
@@ -575,6 +585,59 @@ fn restarts_over_kafka_repeat_the_uninterrupted_run() {
     assert_eq!(restart_after_every_stop(&kafka), [0, 0]);
 }
 
+/// The plugin reports its position with every marker, and the tables hold it. The
+/// source also finishes with its last batch, which must not get lost.
+#[test]
+fn restarts_over_a_plugin_source_repeat_the_uninterrupted_run() {
+    for mode in ["bounded", "continuous"] {
+        let mut plugin = Scenario::plugin(mode);
+        plugin.input = Some("{ type: restart.same, primary_key: seq, from: src }".to_string());
+        assert_eq!(restart_after_every_stop(&plugin), [0, 0], "{mode}");
+    }
+}
+
+/// It resumes from the position that it saved itself, as does one that began to
+/// report after the last checkpoint.
+#[test]
+fn a_plugin_source_without_a_position_in_the_tables_runs_with_a_warning() {
+    let silent = "Plugin source 'src' can't report its position to the tables that it feeds";
+    let missing = "Checkpoint 1 of the tables has no position of plugin source 'src'";
+    for (options, warning) in [("bounded, silent: true", silent), ("bounded", missing)] {
+        let plugin = Scenario::plugin(options);
+        let dir = directory();
+        let stop = (Stop::AfterFinalizer, SECOND_EPOCH_AT);
+        let before = plugin.run(dir.path(), Some(stop));
+        assert_eq!(before.log.contains(silent), warning == silent, "{options}");
+        assert_eq!(
+            forget_positions(dir.path()),
+            usize::from(warning == missing)
+        );
+
+        let after = plugin.run(dir.path(), None);
+        assert!(after.log.contains(warning), "{options}: {}", after.log);
+        let uninterrupted = running_totals(0..ROWS as u64);
+        assert!(after.rows.len() < ROWS, "{options}");
+        assert_eq!(
+            after.rows,
+            uninterrupted[ROWS - after.rows.len()..],
+            "{options}"
+        );
+    }
+}
+
+#[test]
+fn a_plugin_transform_with_state_is_refused() {
+    let mut plugin = Scenario::plugin("bounded");
+    let input = "{ type: restart.same, primary_key: seq, from: src, options: { stateful: 'yes' } }";
+    plugin.input = Some(input.to_string());
+    let output = plugin.start(directory().path(), None);
+    assert!(!output.status.success());
+    let log = log_of(output);
+    let error = "transform 'input' can't be restored with tables on a durable backend: plugin \
+                 'restart.same' does not declare that it keeps no state";
+    assert!(log.contains(error), "{log}");
+}
+
 /// A source that ends leaves the checkpoints to the others.
 #[test]
 fn restarts_after_one_source_finished_repeat_the_uninterrupted_run() {
@@ -674,7 +737,7 @@ sinks:
 #[test]
 fn restarts_over_a_source_that_a_cte_reads_twice_repeat_the_uninterrupted_run() {
     let mut twice = Scenario::files("bounded");
-    twice.input = Some(
+    twice.input = sql(
         "WITH twice AS (SELECT * FROM src UNION ALL SELECT * FROM src WHERE seq < 0) \
          SELECT * FROM twice",
     );
@@ -687,7 +750,7 @@ fn restarts_over_a_source_that_a_cte_reads_twice_repeat_the_uninterrupted_run() 
 fn restarts_with_a_pruned_scan_repeat_the_uninterrupted_run() {
     let mut pruned = Scenario::files("bounded");
     pruned.sources += &file_source("unread", "src", "bounded");
-    pruned.input = Some("SELECT * FROM src UNION ALL SELECT * FROM unread WHERE 1 = 0");
+    pruned.input = sql("SELECT * FROM src UNION ALL SELECT * FROM unread WHERE 1 = 0");
     assert_eq!(restart_after_every_stop(&pruned), [0, 0]);
 }
 
@@ -830,6 +893,17 @@ fn a_restart_with_empty_tables_warns_about_the_rows_they_miss() {
     }
 }
 
+/// Drops the positions from the tables' checkpoint. Returns how many it had.
+fn forget_positions(dir: &Path) -> usize {
+    let tables = dir.join("tables");
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&tables).unwrap()).unwrap();
+    let positions = saved["positions"].as_array_mut().unwrap();
+    let count = positions.drain(..).count();
+    std::fs::write(&tables, saved.to_string()).unwrap();
+    count
+}
+
 /// From its beginning, it would repeat rows that the tables hold.
 #[test]
 fn a_source_of_a_table_without_a_position_in_its_checkpoint_fails() {
@@ -837,14 +911,7 @@ fn a_source_of_a_table_without_a_position_in_its_checkpoint_fails() {
     let files = Scenario::files("bounded");
     files.run(dir.path(), Some((Stop::BeforeFinalizer, SECOND_EPOCH_AT)));
 
-    let tables = dir.path().join("tables");
-    let mut saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&tables).unwrap()).unwrap();
-    assert_eq!(
-        saved["positions"].as_array_mut().unwrap().drain(..).count(),
-        1
-    );
-    std::fs::write(&tables, saved.to_string()).unwrap();
+    assert_eq!(forget_positions(dir.path()), 1);
 
     let output = files.start(dir.path(), None);
     assert!(!output.status.success());

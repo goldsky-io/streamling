@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
+use streamling_plugin::SourcePositionsByKey;
 use streamling_plugin::api::table::SourcePosition;
 
 /// The keys and values under which the state backend stores a position.
@@ -55,6 +56,14 @@ impl TableSource {
         }
     }
 
+    pub fn checkpoints(&self) -> &Arc<TableCheckpoints> {
+        &self.tables
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     fn restored_positions(&self) -> impl Iterator<Item = &SourcePosition> {
         let positions = self.tables.restored().positions.iter();
         positions.filter(|position| position.source == self.name)
@@ -77,6 +86,16 @@ impl TableSource {
                     .streamling_with_context(|| format!("reading position '{key}' of the tables"))
             })
             .transpose()
+    }
+
+    /// The keys and values of this source in that commit.
+    pub fn restored_by_key(&self) -> Result<SourcePositionsByKey> {
+        let keys = self.restored_keys().unwrap_or_default().into_iter();
+        keys.filter_map(|key| {
+            let value = self.restored(&key).transpose()?;
+            Some(value.map(|value| (key, value)))
+        })
+        .collect()
     }
 
     /// Lets commits ask for the position of `partition`. Call it before the

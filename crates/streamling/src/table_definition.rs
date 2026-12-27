@@ -19,15 +19,15 @@ use streamling_core::sql_parse::{
 };
 use streamling_core::topology::{
     ClickhouseSource, FileSource, FileSourceMode, HybridBoundedSource, HybridSource,
-    HybridUnboundedSource, KafkaSource, PipelineTopology, PluginSource, Source, SqlTransform,
-    TableAggTransform, TableTransform, Transform,
+    HybridUnboundedSource, KafkaSource, PipelineTopology, PluginSource, PluginTransform, Source,
+    SqlTransform, TableAggTransform, TableTransform, Transform,
 };
 use url::Url;
 
 /// Increase it when the same pipeline gets another definition.
 const VERSION: u32 = 1;
 
-/// The names of plugin source options that are only about speed. A name counts
+/// The names of plugin options that are only about speed. A name counts
 /// if it ends in one of these, before an optional unit such as `_ms`.
 const TUNING_OPTIONS: [&str; 14] = [
     "batch_size",
@@ -350,22 +350,26 @@ fn source_definition(source: &Source) -> Result<Value> {
                 parallelism: _,
                 telemetry: _,
             } = source;
-            let mut options = serde_json::to_value(options)
-                .streamling_context("failed to encode the options of a plugin source")?;
-            options.sort_all_objects();
-            retain_identity(&mut options);
-            if let Value::Object(options) = &mut options {
-                options.values_mut().for_each(hide);
-            }
             node(
                 r#type,
                 [
-                    ("options", options.is_object().then_some(options)),
+                    ("options", plugin_options(options)?),
                     ("primary_key", primary_key.as_deref().map(key)),
                 ],
             )
         }
     })
+}
+
+fn plugin_options(options: &impl Serialize) -> Result<Option<Value>> {
+    let mut options = serde_json::to_value(options)
+        .streamling_context("failed to encode the options of a plugin")?;
+    options.sort_all_objects();
+    retain_identity(&mut options);
+    if let Value::Object(options) = &mut options {
+        options.values_mut().for_each(hide);
+    }
+    Ok(options.is_object().then_some(options))
 }
 
 /// Drops the options that are clearly tuning or a credential, at any depth, and
@@ -500,6 +504,26 @@ fn transform_definition(transform: &Transform) -> Result<Option<Value>> {
                         "preserve_identifier_case",
                         preserve_identifier_case.then_some(json!(true)),
                     ),
+                ],
+            ))
+        }
+        Transform::plugin(plugin) => {
+            let PluginTransform {
+                r#type,
+                from,
+                options,
+                primary_key,
+                parallelism: _,
+                telemetry: _,
+                batch_size: _,
+                batch_flush_interval: _,
+            } = plugin;
+            Some(node(
+                r#type,
+                [
+                    ("from", Some(json!(from))),
+                    ("options", plugin_options(options)?),
+                    ("primary_key", primary_key.as_deref().map(key)),
                 ],
             ))
         }
@@ -657,6 +681,44 @@ mod tests {
             ("type: chain", "type: other"),
         ] {
             assert_ne!(saved, pipeline(&same.replace(from, to), TABLES), "{to}");
+        }
+    }
+
+    #[test]
+    fn a_plugin_transform_counts_like_a_plugin_source() {
+        let transforms = format!(
+            "
+  decoded:
+    type: decoder
+    from: src
+    primary_key: id
+    options: {{ kind: logs, api_key: x, batch_size: 5 }}
+{}",
+            TABLES
+                .trim_start_matches('\n')
+                .replace("FROM src", "FROM decoded")
+        );
+        let saved = pipeline(KAFKA, &transforms);
+        assert!(saved.contains(r#""from":"src""#), "{saved}");
+        for (from, to) in [
+            ("api_key: x", "api_key: y"),
+            ("batch_size: 5", "batch_size: 6"),
+        ] {
+            assert_eq!(
+                saved,
+                pipeline(KAFKA, &transforms.replace(from, to)),
+                "{to}"
+            );
+        }
+        for (from, to) in [
+            ("kind: logs", "kind: traces"),
+            ("type: decoder", "type: other"),
+        ] {
+            assert_ne!(
+                saved,
+                pipeline(KAFKA, &transforms.replace(from, to)),
+                "{to}"
+            );
         }
     }
 

@@ -55,6 +55,8 @@ libmimalloc-sys = { version = "0.1.49", default-features = false }
 [dev-dependencies]
 # Test dependencies
 streamling-plugin = { workspace = true, features = ["table-testing"] }
+abi_stable.workspace = true
+async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 axum.workspace = true

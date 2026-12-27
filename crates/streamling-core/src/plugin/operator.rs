@@ -596,6 +596,7 @@ mod tests {
             Some(source_schema()),
             options(node, extra),
             None,
+            None,
         )
         .unwrap()
         .unwrap()
@@ -664,6 +665,7 @@ mod tests {
             LEGACY_TRANSFORM.to_string(),
             options("coalesced", &[]),
             source_schema(),
+            false,
         )
         .unwrap();
         let instance = legacy.instance("coalesced".to_string());

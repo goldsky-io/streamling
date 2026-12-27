@@ -25,9 +25,9 @@ use streamling_plugin::table_store::testing::MemoryTables;
 use streamling_plugin::{
     CheckpointEpoch, InputPlacement, PartitionCount, PartitionedSinkPlugin,
     PartitionedSourcePlugin, PartitionedTransformPlugin, PluginError, PluginInstanceContext,
-    PluginLabel, SinkDescription, SinkPlugin, SourceDescription, SourcePlugin,
-    TransformDescription, TransformPlugin, init_plugin, partition_instance_name,
-    register_partitioned_plugin_sink, register_partitioned_plugin_source,
+    PluginLabel, PluginStateBackend, RestorableSource, SinkDescription, SinkPlugin,
+    SourceDescription, SourcePlugin, TransformDescription, TransformPlugin, init_plugin,
+    partition_instance_name, register_partitioned_plugin_sink, register_partitioned_plugin_source,
     register_partitioned_plugin_transform, register_plugin_sink, register_plugin_table_backend,
     register_plugin_transform,
 };
@@ -116,13 +116,8 @@ pub(crate) fn install() {
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
         let app_config = AppConfig::load().expect("embedded config must load");
-        let library = super::initialize_plugin_module(
-            get_module(),
-            &app_config,
-            std::path::Path::new("in-process test plugins"),
-        )
-        .expect("test plugins must initialize");
-        super::register_plugin_library(library).expect("test plugins must register");
+        super::register_plugin_module(get_module(), &app_config)
+            .expect("test plugins must register");
     });
 }
 
@@ -329,6 +324,14 @@ struct TestSource {
     instance: Instance,
     rows: Option<usize>,
     emitted: AtomicUsize,
+    state: Arc<PluginStateBackend<usize>>,
+}
+
+#[async_trait]
+impl RestorableSource for TestSource {
+    async fn position(&self) -> Result<serde_json::Value, PluginError> {
+        Ok(self.emitted.load(Ordering::SeqCst).into())
+    }
 }
 
 #[async_trait]
@@ -346,7 +349,13 @@ impl SupportsGracefulShutdown for TestSource {
 impl SourcePlugin for TestSource {
     async fn initialize(&self) -> Result<(), PluginError> {
         self.instance.initialize();
+        if let Some(emitted) = self.state.get().await.map_err(PluginError::State)? {
+            self.emitted.store(emitted, Ordering::SeqCst);
+        }
         Ok(())
+    }
+    fn restorable(&self) -> Option<&dyn RestorableSource> {
+        Some(self)
     }
     fn output_schema(&self) -> Result<SchemaRef, PluginError> {
         Ok(source_schema())
@@ -402,7 +411,7 @@ impl PartitionedSourcePlugin for TestSource {
     fn create(
         context: PluginInstanceContext,
         _: PluginAsyncRuntimeObj,
-        _: PluginStateBackendFactory,
+        state: PluginStateBackendFactory,
         _: PluginMetricsRecorder,
         options: HashMap<String, String>,
     ) -> Result<Self, PluginInitializationError> {
@@ -411,6 +420,7 @@ impl PartitionedSourcePlugin for TestSource {
             instance: Instance::create(Some(context), &options)?,
             rows: options.number(ROWS),
             emitted: AtomicUsize::new(0),
+            state: state.create(),
         })
     }
 }

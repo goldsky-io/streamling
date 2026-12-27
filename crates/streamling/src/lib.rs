@@ -82,7 +82,9 @@ use streamling_core::plugin::partitioned::{PartitionedPlugin, PluginInstances, P
 use streamling_core::plugin::side_output::{
     register_plugin_side_outputs, shutdown_plugin_side_outputs,
 };
-use streamling_core::plugin::table_provider::{PluginSinkProvider, PluginSourceProvider};
+use streamling_core::plugin::table_provider::{
+    PluginSinkProvider, PluginSourceProvider, SourceTables,
+};
 use streamling_core::plugin::{
     DEFAULT_PLUGIN_METRICS_CHANNEL_CAPACITY, ExecutionFuture, InitializedPlugin,
     create_sink_plugin, create_source_plugin, create_transform_plugin, terminate_all_plugins,
@@ -150,11 +152,13 @@ fn check_replayable(topology: &PipelineTopology) -> Result<()> {
                     name
                 )
             }
+            // Whether a plugin keeps state is known once it runs.
             topology::Transform::table(_)
             | topology::Transform::table_agg(_)
-            | topology::Transform::sql(_) => {}
+            | topology::Transform::sql(_)
+            | topology::Transform::plugin(_) => {}
             _ => streamling_user_bail!(
-                "transform '{}' can't be restored with tables on a durable backend; use table, table_agg and sql transforms",
+                "transform '{}' can't be restored with tables on a durable backend; use table, table_agg and sql transforms, or a plugin that keeps no state",
                 name
             ),
         }
@@ -1860,6 +1864,17 @@ impl Streamling {
                     let opts =
                         Self::convert_plugin_options(plugin.options.clone().unwrap_or_default());
                     let primary_key_opt = &plugin.primary_key;
+                    let tables = checkpoint_control.tables().map(|tables| SourceTables {
+                        // `false`: a plugin may have saved its position itself.
+                        source: TableSource::new(tables.clone(), reference_name, false),
+                        feeds_table: table_sources.contains(reference_name),
+                        control: checkpoint_control.clone(),
+                    });
+                    // A dry run has no tables open.
+                    let committed = match &tables {
+                        Some(tables) => Some(tables.source.restored_by_key()?),
+                        None => durable_tables.then(Default::default),
+                    };
 
                     let described = PartitionedPlugin::describe(
                         &app_config,
@@ -1869,6 +1884,7 @@ impl Streamling {
                         None,
                         opts.clone(),
                         plugin.parallelism,
+                        committed.clone(),
                     )
                     .map_err(|e| {
                         e.context(format!("{}: failed to describe plugin", ctx.format()))
@@ -1893,6 +1909,7 @@ impl Streamling {
                                     reference_name.clone(),
                                     plugin.r#type.clone(),
                                     opts,
+                                    committed,
                                 )
                                 .map_err(|e| {
                                     e.context(format!(
@@ -1913,13 +1930,6 @@ impl Streamling {
                             )
                         }
                     };
-                    if durable_tables && table_sources.contains(reference_name) {
-                        warn!(
-                            "Plugin source '{reference_name}' saves its position after the tables \
-                             that it feeds commit: a crash between the two applies its last rows \
-                             to them twice"
-                        );
-                    }
                     let plugin_source_provider = PluginSourceProvider::new(
                         output_schema,
                         instances,
@@ -1930,7 +1940,7 @@ impl Streamling {
                             streamling_core::shutdown::DrainStage::PostPlugin,
                         ),
                     )
-                    .with_tables(checkpoint_control.tables().cloned());
+                    .with_tables(tables);
                     // Same terminal checkpointing as the Kafka source: under
                     // the drain policy a SIGTERM checkpoints the shutdown point.
                     let plugin_source_provider = Arc::new(if drain_on_shutdown {
@@ -2691,6 +2701,7 @@ impl Streamling {
                         Some(source_plan.schema().inner().clone()),
                         options.clone(),
                         plugin_transform.parallelism,
+                        durable_tables.then(Default::default),
                     )
                     .map_err(|e| {
                         e.context(format!("{}: failed to describe plugin", ctx.format()))
@@ -2752,6 +2763,7 @@ impl Streamling {
                                 r#type.clone(),         // plugin_type
                                 options,
                                 transform_input.schema().inner().clone(),
+                                durable_tables,
                             )
                             .map_err(|e| {
                                 e.context(format!("{}: failed to initialize plugin", ctx.format()))
@@ -3513,6 +3525,7 @@ impl Streamling {
                         Some(source_schema.clone()),
                         plugin_opts.clone(),
                         plugin_sink.parallelism,
+                        None,
                     )
                     .map_err(|e| {
                         e.context(format!("{}: failed to describe plugin", ctx.format()))

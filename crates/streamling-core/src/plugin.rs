@@ -13,7 +13,7 @@ pub use preprocessor::build_plugin_preprocessors;
 
 use crate::app_config::AppConfig;
 use crate::data::COLUMN_NAME_OP;
-use crate::error::Result;
+use crate::error::{Result, StreamlingError};
 use crate::session::SessionManager;
 use crate::telemetry::provider::metric_key;
 use crate::telemetry::recorder::merge_metadata_tags;
@@ -46,6 +46,7 @@ pub use streamling_plugin::{
 };
 use streamling_plugin::{
     PluginRuntimeConfiguration, PluginSideOutputDescriptor, PluginUdfDescriptor,
+    SourcePositionsByKey,
 };
 use tokio::runtime::Handle;
 use tracing::{error, info, warn};
@@ -593,6 +594,12 @@ fn initialize_plugin_library(
     Ok(initialized)
 }
 
+/// Registers the plugins of a module that is part of this binary.
+pub fn register_plugin_module(module: PluginModuleRef, app_config: &AppConfig) -> Result<()> {
+    let path = Path::new("in-process plugins");
+    register_plugin_library(initialize_plugin_module(module, app_config, path)?)
+}
+
 /// Runs a loaded module's `init`.
 fn initialize_plugin_module(
     module: PluginModuleRef,
@@ -950,17 +957,34 @@ fn create_shutdown_signal() -> streamling_plugin::shutdown::ShutdownSignalObj {
     streamling_plugin::shutdown::ShutdownSignal_TO::from_value(HostShutdownSignal, TD_Opaque)
 }
 
+/// With tables on a durable backend, `committed` has the positions of the node in
+/// their last commit, none for a transform.
 fn create_plugin_state_backend_config(
     app_config: &AppConfig,
     reference_name: &str,
+    committed: Option<&SourcePositionsByKey>,
 ) -> PluginStateBackendConfig {
     let serialized_state_backend_config = serde_json::to_string(&app_config.state_backend)
         .expect("Failed to serialize state backend config");
 
-    PluginStateBackendConfig::new(
+    let config = PluginStateBackendConfig::new(
         app_config.state_backend_namespace().to_string(),
         reference_name.to_string(),
         serialized_state_backend_config,
+    );
+    match committed {
+        Some(positions) => config
+            .with_committed_positions(positions)
+            .expect("Failed to serialize the committed source positions"),
+        None => config,
+    }
+}
+
+/// A restart gives a transform just the rows behind the tables' last commit.
+fn stateful_transform(reference_name: &str, plugin_type: &PluginId) -> StreamlingError {
+    streamling_user_err!(
+        "transform '{reference_name}' can't be restored with tables on a durable backend: plugin \
+         '{plugin_type}' does not declare that it keeps no state between batches"
     )
 }
 
@@ -1220,6 +1244,8 @@ pub struct InitializedPlugin {
     pub channels: PluginChannels,
     /// Expected to be defined for sources and transforms, but not for sinks.
     pub output_schema: Option<SchemaRef>,
+    /// See [`partitioned::PluginInstance::restorable`].
+    restorable: bool,
 }
 
 impl InitializedPlugin {
@@ -1242,6 +1268,7 @@ impl InitializedPlugin {
             exit,
             channels,
             output_schema,
+            restorable: false,
         })
     }
 
@@ -1251,6 +1278,7 @@ impl InitializedPlugin {
             key: reference_name,
             channels: Arc::new(self.channels.clone()),
             exit: self.exit.clone(),
+            restorable: self.restorable,
         }
     }
 }
@@ -1269,12 +1297,13 @@ pub fn create_source_plugin(
     reference_name: String,
     plugin_type: String,
     options: HashMap<String, String>,
+    committed: Option<SourcePositionsByKey>,
 ) -> Result<InitializedPlugin> {
     let plugin_type: PluginId = plugin_type.into();
     let plugin_module = require_plugin(&plugin_type)?;
     let plugin_async_runtime = create_plugin_async_runtime(Handle::current());
     let plugin_state_backend_config =
-        create_plugin_state_backend_config(app_config, &reference_name);
+        create_plugin_state_backend_config(app_config, &reference_name, committed.as_ref());
     let plugin_channels = create_channels_for_plugin(app_config, &plugin_type);
 
     let create_fn = plugin_module.create();
@@ -1287,9 +1316,10 @@ pub fn create_source_plugin(
         plugin_channels.clone(),
     );
 
-    let result = create_result
+    let mut result = create_result
         .into_rust()
         .map_err(|e| streamling_err!("Plugin creation failed: {:?}", e))?;
+    let restorable = result.take_restorable();
     // Validate schema before registering so a missing/invalid output schema does
     // not leave a half-initialized entry in the plugin instance registry.
     let output_schema = result.output_schema.into_option().ok_or_else(|| {
@@ -1302,12 +1332,13 @@ pub fn create_source_plugin(
     let mapped_future = result
         .execution_future
         .map(|r| r.into_rust().map_err(|msg| msg.into_string()));
-    let initialized = InitializedPlugin::new(
+    let mut initialized = InitializedPlugin::new(
         plugin_type.to_string(),
         Box::pin(mapped_future),
         plugin_channels.clone(),
         Some(output_schema.into()),
     )?;
+    initialized.restorable = restorable;
     register_plugin_instance(reference_name.as_str(), plugin_channels);
     merge_metadata_tags(
         &metric_key(&app_config.application_id, &reference_name),
@@ -1322,12 +1353,14 @@ pub fn create_transform_plugin(
     plugin_type: String,
     options: HashMap<String, String>,
     input_schema: SchemaRef,
+    durable_tables: bool,
 ) -> Result<InitializedPlugin> {
     let plugin_type: PluginId = plugin_type.into();
     let plugin_module = require_plugin(&plugin_type)?;
     let plugin_async_runtime = create_plugin_async_runtime(Handle::current());
+    let committed = durable_tables.then(SourcePositionsByKey::new);
     let plugin_state_backend_config =
-        create_plugin_state_backend_config(app_config, &reference_name);
+        create_plugin_state_backend_config(app_config, &reference_name, committed.as_ref());
     let plugin_channels = create_channels_for_plugin(app_config, &plugin_type);
 
     let create_fn = plugin_module.create();
@@ -1340,9 +1373,10 @@ pub fn create_transform_plugin(
         plugin_channels.clone(),
     );
 
-    let result = create_result
+    let mut result = create_result
         .into_rust()
         .map_err(|e| streamling_err!("Plugin creation failed: {:?}", e))?;
+    let restorable = result.take_restorable();
     // Validate schema before registering so a missing/invalid output schema does
     // not leave a half-initialized entry in the plugin instance registry.
     let output_schema = result.output_schema.into_option().ok_or_else(|| {
@@ -1362,6 +1396,9 @@ pub fn create_transform_plugin(
         Some(output_schema.into()),
     )?;
     register_plugin_instance(reference_name.as_str(), plugin_channels);
+    if durable_tables && !restorable {
+        return Err(stateful_transform(&reference_name, &plugin_type));
+    }
     merge_metadata_tags(
         &metric_key(&app_config.application_id, &reference_name),
         labels,
@@ -1380,7 +1417,7 @@ pub fn create_sink_plugin(
     let plugin_module = require_plugin(&plugin_type)?;
     let plugin_async_runtime = create_plugin_async_runtime(Handle::current());
     let plugin_state_backend_config =
-        create_plugin_state_backend_config(app_config, &reference_name);
+        create_plugin_state_backend_config(app_config, &reference_name, None);
     let plugin_channels = create_channels_for_plugin(app_config, &plugin_type);
 
     let create_fn = plugin_module.create();
@@ -1426,7 +1463,7 @@ pub fn create_preprocessor_plugin(
     let plugin_module = require_plugin(&plugin_type)?;
     let plugin_async_runtime = create_plugin_async_runtime(Handle::current());
     let plugin_state_backend_config =
-        create_plugin_state_backend_config(app_config, &reference_name);
+        create_plugin_state_backend_config(app_config, &reference_name, None);
     let plugin_channels = create_channels_with_caps(1, 1, 1);
 
     let create_fn = plugin_module.create();
@@ -1458,6 +1495,7 @@ pub fn create_preprocessor_plugin(
         exit,
         channels: plugin_channels,
         output_schema: None,
+        restorable: false,
     })
 }
 
@@ -1737,6 +1775,7 @@ mod tests {
             "ref".to_string(),
             UNKNOWN_PLUGIN.to_string(),
             HashMap::new(),
+            None,
         ) {
             Ok(_) => panic!("expected Err for unknown plugin"),
             Err(err) => assert_unknown_plugin_user_error(err),
@@ -1753,6 +1792,7 @@ mod tests {
             UNKNOWN_PLUGIN.to_string(),
             HashMap::new(),
             empty_schema,
+            false,
         ) {
             Ok(_) => panic!("expected Err for unknown plugin"),
             Err(err) => assert_unknown_plugin_user_error(err),
