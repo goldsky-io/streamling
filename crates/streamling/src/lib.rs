@@ -1905,6 +1905,13 @@ impl Streamling {
                             )
                         }
                     };
+                    if durable_tables && table_sources.contains(reference_name) {
+                        warn!(
+                            "Plugin source '{reference_name}' saves its position after the tables \
+                             that it feeds commit: a crash between the two applies its last rows \
+                             to them twice"
+                        );
+                    }
                     let plugin_source_provider = PluginSourceProvider::new(
                         output_schema,
                         instances,
