@@ -2,7 +2,7 @@
 //! https://github.com/ArroyoSystems/arroyo/blob/master/crates/arroyo-formats/src/avro/ser.rs
 
 use apache_avro::Schema;
-use apache_avro::schema::Name;
+use apache_avro::schema::{Name, Namespace};
 use apache_avro::types::{Record, Value};
 use arrow_schema::{DataType, Field, Fields, TimeUnit};
 use datafusion::arrow::array::cast::AsArray;
@@ -20,6 +20,7 @@ use regex::Regex;
 use serde_json::{Value as Json, json};
 
 use crate::error::{Result, StreamlingError};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 trait SerializeTarget {
@@ -49,20 +50,52 @@ impl SerializeTarget for Vec<Value> {
     }
 }
 
-/// Build the Avro record-schema JSON for a struct's `fields`, preserving nested
-/// `logicalType` attributes (decimal, date, timestamp, …).
-///
-/// This must be assembled as JSON directly: Avro's Parsing Canonical Form
-/// (`Schema::canonical_form`) *strips* `logicalType`, so round-tripping a nested
-/// struct schema through it silently demotes nested decimals to plain `bytes`
-/// (the F7 cause — the value encoder then emits `Decimal` against a `Bytes`
-/// schema and fails).
-fn record_schema_json(name: &str, avro_fields: Vec<Json>) -> Json {
-    json!({
-        "type": "record",
-        "name": record_name(name).fullname(None),
-        "fields": avro_fields,
-    })
+/// Where a type is in a row. A record there takes its name from it.
+struct Place {
+    /// The name that a record here has in the schemas of topics. Not each place has its own: the
+    /// items of all lists are `item_item`.
+    name: String,
+    /// The topic and every column, field and list on the way here.
+    path: String,
+    /// That of the record around it, for a `name` without one.
+    namespace: Namespace,
+}
+
+impl Place {
+    fn topic(name: &str) -> Place {
+        Place {
+            name: name.to_string(),
+            path: name.to_string(),
+            namespace: None,
+        }
+    }
+
+    fn field(&self, name: &str) -> Place {
+        Place {
+            name: format!("{}_{name}", self.name),
+            path: format!("{}_{name}", self.path),
+            namespace: self.namespace.clone(),
+        }
+    }
+
+    fn item(&self, name: &str) -> Place {
+        Place {
+            name: format!("item_{name}"),
+            ..self.field(name)
+        }
+    }
+
+    /// The first name for a record here that is not `taken`. Only the records before it have taken
+    /// theirs, so a column that is added at the end changes no name.
+    fn take_name(&self, taken: &mut HashSet<Name>) -> Name {
+        let numbered = (2..).map(|n| format!("{}_{n}", self.path));
+        [self.name.clone(), self.path.clone()]
+            .into_iter()
+            .chain(numbered)
+            .map(|name| record_name(&name).fully_qualified_name(&self.namespace))
+            .find(|name| taken.insert(name.clone()))
+            .expect("there is always another number")
+    }
 }
 
 /// The Avro name for `name`, which comes from a topic and its columns: they can have dashes, or parts
@@ -83,27 +116,60 @@ fn record_name(name: &str) -> Name {
     })
 }
 
-/// Computes an avro schema from an arrow schema. A column that Avro has no type for is a user
-/// error that names it.
-pub fn to_avro(name: &str, fields: &Fields) -> Result<Schema> {
+/// Build the Avro record-schema JSON for a struct's `fields`, preserving nested
+/// `logicalType` attributes (decimal, date, timestamp, …). Fails with the name of the field that has
+/// a type Avro doesn't have, and that type.
+///
+/// This must be assembled as JSON directly: Avro's Parsing Canonical Form
+/// (`Schema::canonical_form`) *strips* `logicalType`, so round-tripping a nested
+/// struct schema through it silently demotes nested decimals to plain `bytes`
+/// (the F7 cause — the value encoder then emits `Decimal` against a `Bytes`
+/// schema and fails).
+fn record_to_avro(
+    place: Place,
+    fields: &Fields,
+    names: &mut HashSet<Name>,
+) -> std::result::Result<Json, (String, DataType)> {
+    let name = place.take_name(names);
+    let record = Place {
+        name: name.fullname(None),
+        path: place.path,
+        namespace: name.namespace,
+    };
     let avro_fields = fields
         .iter()
         .map(|field| {
-            field_to_avro(name, field).map_err(|unsupported| {
-                crate::streamling_user_err!(
-                    "column '{}' cannot be written as Avro, which has no type for {unsupported}",
-                    field.name()
-                )
-            })
+            field_to_avro(record.field(field.name()), field, names)
+                .map_err(|unsupported| (field.name().clone(), unsupported))
         })
-        .collect::<Result<_>>()?;
-    Schema::parse_str(&record_schema_json(name, avro_fields).to_string())
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(json!({
+        "type": "record",
+        "name": record.name,
+        "fields": avro_fields,
+    }))
+}
+
+/// Computes an avro schema from an arrow schema. A column that Avro has no type for is a user
+/// error that names it.
+pub fn to_avro(name: &str, fields: &Fields) -> Result<Schema> {
+    let schema = record_to_avro(Place::topic(name), fields, &mut HashSet::new()).map_err(
+        |(column, dt)| {
+            crate::streamling_user_err!(
+                "column '{column}' cannot be written as Avro, which has no type for {dt}"
+            )
+        },
+    )?;
+    Schema::parse_str(&schema.to_string())
         .map_err(|e| crate::streamling_user_err!("the columns do not make an Avro record: {e}"))
 }
 
 /// The Avro field for `field`, or the type in it that Avro doesn't have.
-fn field_to_avro(name: &str, field: &Field) -> std::result::Result<Json, DataType> {
-    let next_name = format!("{}_{}", name, &field.name());
+fn field_to_avro(
+    place: Place,
+    field: &Field,
+    names: &mut HashSet<Name>,
+) -> std::result::Result<Json, DataType> {
     // decimal_arb fields are LargeBinary at the DataType level but
     // carry extension metadata that promotes them to Avro's `decimal`
     // logical type with the user-declared (precision, scale). Detect and
@@ -119,7 +185,7 @@ fn field_to_avro(name: &str, field: &Field) -> std::result::Result<Json, DataTyp
             "precision": precision,
         })
     } else {
-        arrow_to_avro(&next_name, field.data_type())?
+        arrow_to_avro(place, field.data_type(), names)?
     };
 
     if field.is_nullable() {
@@ -150,7 +216,11 @@ fn plain_type(data_type: &DataType) -> Option<DataType> {
     })
 }
 
-fn arrow_to_avro(name: &str, dt: &DataType) -> std::result::Result<Json, DataType> {
+fn arrow_to_avro(
+    place: Place,
+    dt: &DataType,
+    names: &mut HashSet<Name>,
+) -> std::result::Result<Json, DataType> {
     let typ = match dt {
         DataType::Boolean => "boolean",
         DataType::Int8 | DataType::Int32 | DataType::UInt8 => "int",
@@ -193,18 +263,14 @@ fn arrow_to_avro(name: &str, dt: &DataType) -> std::result::Result<Json, DataTyp
         DataType::List(t) => {
             return Ok(json!({
                 "type": "array",
-                "items": field_to_avro("item", t)?,
+                "items": field_to_avro(place.item(t.name()), t, names)?,
             }));
         }
         DataType::Struct(fields) => {
             // Build the nested record JSON directly — NOT via canonical_form,
             // which strips nested logicalType (decimal/date/timestamp) and breaks
             // nested decimal encoding (F7).
-            let avro_fields = fields.iter().map(|f| field_to_avro(name, f));
-            return Ok(record_schema_json(
-                name,
-                avro_fields.collect::<std::result::Result<_, _>>()?,
-            ));
+            return record_to_avro(place, fields, names).map_err(|(_, unsupported)| unsupported);
         }
         // An Avro decimal has no negative scale.
         DataType::Decimal128(_, scale) | DataType::Decimal256(_, scale) if *scale < 0 => {
@@ -227,7 +293,7 @@ fn arrow_to_avro(name: &str, dt: &DataType) -> std::result::Result<Json, DataTyp
             }));
         }
         other => match plain_type(other) {
-            Some(plain) => return arrow_to_avro(name, &plain),
+            Some(plain) => return arrow_to_avro(place, &plain, names),
             None => return Err(other.clone()),
         },
     };
@@ -1342,6 +1408,78 @@ mod tests {
         }
     }
 
+    fn list(item: DataType) -> DataType {
+        DataType::List(Arc::new(Field::new("item", item, true)))
+    }
+
+    #[test]
+    fn a_record_changes_its_name_only_when_another_has_it() {
+        let long = |name: &str| Field::new(name, DataType::Int64, true);
+        let field = |name: &str, data_type| Field::new(name, data_type, true);
+        let record = || structure(vec![long("z")]);
+        let nested = || structure(vec![field("a", record())]);
+
+        for (fields, names) in [
+            // The names of the schemas that topics have.
+            (
+                vec![
+                    field("x", nested()),
+                    field("l", list(nested())),
+                    field("y", record()),
+                ],
+                vec!["t", "t_x", "t_x_a", "item_item", "item_item_a", "t_y"],
+            ),
+            (
+                vec![field("a.b", structure(vec![field("l", list(record()))]))],
+                vec!["t", "t_a.b", "t_a.item_item"],
+            ),
+            (
+                vec![
+                    field("a.b", structure(vec![field("l", list(record()))])),
+                    field("l", list(record())),
+                ],
+                vec!["t", "t_a.b", "t_a.item_item", "item_item"],
+            ),
+            // The names of the others.
+            (
+                vec![
+                    field("x", list(nested())),
+                    field("y", list(nested())),
+                    field("z", list(list(record()))),
+                ],
+                vec![
+                    "t",
+                    "item_item",
+                    "item_item_a",
+                    "t_y_item",
+                    "t_y_item_a",
+                    "t_z_item_item",
+                ],
+            ),
+            (
+                vec![field(
+                    "x",
+                    list(structure(vec![field("l", list(record()))])),
+                )],
+                vec!["t", "item_item", "t_x_item_l_item"],
+            ),
+            (
+                vec![field("x", nested()), field("x_a", nested())],
+                vec!["t", "t_x", "t_x_a", "t_x_a_2", "t_x_a_2_a"],
+            ),
+            (
+                vec![field("x_a", record()), field("x", nested())],
+                vec!["t", "t_x_a", "t_x", "t_x_a_2"],
+            ),
+        ] {
+            assert_eq!(record_names("t", &fields), names);
+            for n in 0..fields.len() {
+                let fewer = record_names("t", &fields[..n]);
+                assert_eq!(fewer, names[..fewer.len()], "without the last columns");
+            }
+        }
+    }
+
     /// Without a schema for one column there is none to register for the others.
     #[test]
     fn a_column_without_an_avro_type_is_an_error_that_names_it() {
@@ -1776,7 +1914,8 @@ mod tests {
         // "bytes") would have lost numeric semantics on the consumer side.
         let field =
             crate::types::decimal_arb::DecimalArbType::field("amount", 100, 18, false).unwrap();
-        let avro_field = field_to_avro("payload", &field).unwrap();
+        let avro_field =
+            field_to_avro(Place::topic("payload"), &field, &mut HashSet::new()).unwrap();
         // The schema is: { "name": "amount", "type": { ... decimal logical ... } }
         let type_field = avro_field.get("type").unwrap();
         assert_eq!(type_field.get("type").unwrap(), "bytes");
@@ -1794,7 +1933,8 @@ mod tests {
         // key).
         let field =
             crate::types::decimal_arb::DecimalArbType::field("amount", 80, 30, true).unwrap();
-        let avro_field = field_to_avro("payload", &field).unwrap();
+        let avro_field =
+            field_to_avro(Place::topic("payload"), &field, &mut HashSet::new()).unwrap();
         let nested_type = avro_field.get("type").unwrap();
         // {"type": ["null", { ... decimal ... }]}
         let outer = nested_type.get("type").unwrap();
@@ -1813,7 +1953,8 @@ mod tests {
         // {"type": "bytes"} (the avro schema for primitive types is itself
         // wrapped in an object by arrow_to_avro).
         let field = Field::new("blob", DataType::LargeBinary, false);
-        let avro_field = field_to_avro("payload", &field).unwrap();
+        let avro_field =
+            field_to_avro(Place::topic("payload"), &field, &mut HashSet::new()).unwrap();
         let nested_type = avro_field.get("type").unwrap();
         // No logicalType key — stays as plain bytes.
         assert!(nested_type.get("logicalType").is_none());
