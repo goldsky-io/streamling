@@ -86,7 +86,7 @@ pub(super) struct PartitionReader {
     pub(super) limit: Option<usize>,
     pub(super) num_records_before_stop: Option<u64>,
     pub(super) records_emitted: Arc<AtomicU64>,
-    /// Whether the checkpoint of a table holds the rows sent before it: progress
+    /// Whether a checkpoint has to hold exactly the rows sent before it: progress
     /// then counts rows, and a marker goes between two batches instead of on the
     /// later one.
     pub(super) counts_rows: bool,

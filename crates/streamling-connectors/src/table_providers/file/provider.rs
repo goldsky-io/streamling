@@ -102,6 +102,9 @@ pub struct FileSourceTableProvider {
     /// arrives last. Each partition then reads one file at a time, in path order
     /// if bounded and in `(last_modified, path)` order if continuous.
     feeds_table: bool,
+    /// Whether progress counts rows, because a checkpoint has to hold exactly
+    /// those sent before its marker.
+    pub(super) counts_rows: bool,
     /// The checkpoints of the pipeline's table backend, if it has one.
     tables: Option<TableSource>,
     num_records_before_stop: Option<u64>,
@@ -119,6 +122,7 @@ impl FileSourceTableProvider {
         format: FileSourceFormat,
         mode: FileSourceReadMode,
         feeds_table: bool,
+        counts_rows: bool,
         tables: Option<TableSource>,
         session_manager: &SessionManager,
         num_records_before_stop: Option<u64>,
@@ -251,6 +255,7 @@ impl FileSourceTableProvider {
             append_op,
             mode,
             feeds_table,
+            counts_rows,
             tables,
             num_records_before_stop,
             internal_buffer_size,
@@ -383,12 +388,6 @@ impl FileSourceTableProvider {
         })
     }
 
-    /// Whether progress counts rows, because the checkpoint of a table holds
-    /// exactly those sent before its marker.
-    fn counts_rows(&self) -> bool {
-        self.feeds_table && self.tables.is_some()
-    }
-
     /// Whether a checkpoint saved a position of this source.
     pub async fn has_saved_position(&self) -> DataFusionResult<bool> {
         let name = &self.reference_name;
@@ -463,8 +462,8 @@ impl TableProvider for FileSourceTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        // Pruned rows would shift the row counts of the tables' checkpoints.
-        let file_source = if self.counts_rows() {
+        // Pruned rows would shift the row counts of the checkpoints.
+        let file_source = if self.counts_rows {
             self.file_source.clone()
         } else {
             self.file_source_with_filters(state, filters)?
@@ -577,7 +576,7 @@ impl FileSourceExec {
             limit,
             mode,
             feeds_table: provider.feeds_table,
-            counts_rows: provider.counts_rows(),
+            counts_rows: provider.counts_rows,
             tables: provider.tables.clone(),
             num_records_before_stop: provider.num_records_before_stop,
             records_emitted: Arc::new(AtomicU64::new(0)),
@@ -716,8 +715,9 @@ impl FileSourceExec {
                 let plan = ContinuousPlan {
                     partition,
                     // Roughly `target_partitions` files are read at once, however
-                    // many partitions share them. A table needs them in order.
-                    round_size: if self.feeds_table {
+                    // many partitions share them. A table needs them in order, and
+                    // rows are counted in one file.
+                    round_size: if self.feeds_table || self.counts_rows {
                         1
                     } else {
                         (context.session_config().target_partitions() / partitions).max(1)

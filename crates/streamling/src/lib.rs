@@ -98,7 +98,7 @@ use streamling_core::telemetry::startup::{self, ProcessStartup};
 use streamling_state::{
     StateBackendFactories, StateKey, StateOperatorBackend, StateOperatorBackendFactory,
 };
-use table_definition::{sources_of_tables, table_definition};
+use table_definition::{sources_of_aggregates, sources_of_tables, table_definition};
 
 /// The one setting of `table.backends.in_memory`.
 fn in_memory_max_dead_ratio(config: &TableConfig) -> Result<f64> {
@@ -649,6 +649,7 @@ async fn build_source_providers(
     let mut source_names: Vec<&String> = topology.sources.keys().collect();
     source_names.sort();
 
+    let aggregate_sources = sources_of_aggregates(topology);
     let table_source = |name: &str| {
         let tables = checkpoint_control.tables()?;
         let feeds_table = table_sources.contains(name);
@@ -797,6 +798,9 @@ async fn build_source_providers(
                 let checkpoint_control = checkpoint_control.clone();
                 let feeds_table = table_sources.contains(reference_name);
                 let tables = table_source(reference_name);
+                // Tables and aggregates both add up the rows they get.
+                let counts_rows =
+                    feeds_table && tables.is_some() || aggregate_sources.contains(reference_name);
                 Box::pin(async move {
                     let mode = match &file.mode {
                         // A bounded file source is bounded work, so the drain
@@ -837,6 +841,7 @@ async fn build_source_providers(
                         file.format,
                         mode,
                         feeds_table,
+                        counts_rows,
                         tables,
                         &session_manager,
                         num_records_before_stop,
@@ -6706,6 +6711,19 @@ mod table_tests {
         .unwrap();
         assert_eq!(
             sources_of_tables(&topology),
+            HashSet::from(["src".to_string()])
+        );
+    }
+
+    #[test]
+    fn the_sources_of_aggregates_are_those_whose_rows_reach_one() {
+        let source = "{ type: kafka, topic: t, primary_key: id }";
+        let topology = PipelineTopology::load_from_string(&format!(
+            "sources:\n  src: {source}\n  other: {source}\ntransforms:\n  clean:\n    type: sql\n    primary_key: id\n    sql: SELECT id, num FROM src WHERE num > 0\nsinks:\n  out: {{ type: print, from: other }}\n  totals: {{ type: postgres_aggregate, from: clean, schema: s, landing_table: l, agg_table: a, primary_key: id, group_by: {{}}, aggregate: {{ n: {{ fn: count }} }} }}\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            sources_of_aggregates(&topology),
             HashSet::from(["src".to_string()])
         );
     }

@@ -395,7 +395,7 @@ sources:
 
 **Sources of tables.** A [`table`](#tables) keeps the version of a key that arrives last. So a source whose rows reach one reads one file at a time, in path order in bounded mode and in `(last_modified, path)` order in continuous mode, and `parallelism` defaults to 1 in both. A higher `parallelism` logs a warning: its partitions read files at the same time, so an older file can overwrite the rows of a newer one, unless each key stays in one file.
 
-With tables on a plugin backend, a checkpoint can fall within a file. It then saves how many of the file's rows the tables hold, and a restart continues after them. If the file changed in the meantime, the restart reads it again from its start and logs a warning, so don't rewrite files in place.
+With tables on a plugin backend, or a [`postgres_aggregate`](#postgres-aggregation-sink) sink, a checkpoint can fall within a file. It then saves how many of the file's rows were sent before it, and a restart continues after them. If the file changed in the meantime, the restart reads it again from its start and logs a warning, so don't rewrite files in place.
 
 **Discovery semantics & caveats (continuous mode).** Discovery is **polling-based** and tracked with a **scalar `last_modified` watermark** plus a small set of paths already ingested at that exact timestamp. Understand these limits before relying on it:
 
@@ -707,6 +707,7 @@ The landing table uses append-only mode with a composite primary key (`primary_k
 - **ClickHouse sources**, also those of a hybrid source, read their unfinished page again. The aggregates stay exact if the sink takes a page within two checkpoints. The default page is 10 million rows, so set `STREAMLING__CLICKHOUSE_SOURCE__PAGE_SIZE` lower or `STREAMLING__CHECKPOINT_INTERVAL_SEC` higher for a big backfill.
 - **Rows of an earlier run** stay until the replay writes them again. Those that no replay reaches, about three checkpoints' worth per hard kill, are deleted once the new run has been up for 24 hours.
 - `_gs_checkpoint_epoch` holds the time at which the row's checkpoint epoch began, in Unix nanoseconds. Earlier versions wrote the epoch's number; their rows are treated as rows of an earlier run.
+- **Files.** A file source that feeds this sink saves how many rows of a file it sent, so a restart continues within the file. For that it reads one file at a time per partition and doesn't skip Parquet row groups by the pipeline's filters. If the file changed in the meantime, the restart reads it again from its start, and its rows that left the landing table count twice.
 
 A row that arrives again after the landing table let go of it counts again: a new application ID or a deleted state backend that starts the source over, a producer that sends an old row again, or a state backend that couldn't save positions for more than two checkpoints before a crash. To start over, drop both tables.
 
