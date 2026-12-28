@@ -1235,3 +1235,88 @@ sinks:
         );
     }
 }
+
+/// 128-bit and 256-bit integer keys order rows by value. Arrow carries them as
+/// little-endian bytes, which put 256 before 1 and negatives after positives.
+#[tokio::test]
+async fn test_clickhouse_source_orders_wide_integer_sorting_keys_by_value() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    let clickhouse = ctx.clickhouse.as_ref().expect("ClickHouse not initialized");
+
+    for (key_type, older, newer) in [
+        ("UInt128", "1", "256"),
+        ("UInt256", "1", "256"),
+        ("Int128", "-1", "0"),
+        ("Int256", "-256", "-1"),
+        ("Int256", "255", "256"),
+    ] {
+        let table = format!(
+            "wide_{}_{}",
+            key_type.to_lowercase(),
+            newer.replace('-', "m")
+        );
+        clickhouse
+            .execute(&format!(
+                "CREATE TABLE {table} (block_number UInt64, n {key_type}, id String, newest UInt64)
+                 ENGINE = MergeTree() ORDER BY (block_number, n)"
+            ))
+            .await
+            .expect("Failed to create source table");
+        clickhouse
+            .execute(&format!("SYSTEM STOP MERGES {table}"))
+            .await
+            .expect("Failed to stop merges");
+        for (n, newest) in [(newer, 1), (older, 0)] {
+            clickhouse
+                .execute(&format!(
+                    "INSERT INTO {table}
+                     SELECT 100, to{key_type}('{n}'), toString(number), {newest} FROM numbers(100)"
+                ))
+                .await
+                .expect("Failed to insert source data");
+        }
+
+        let pipeline = format!(
+            r#"
+sources:
+  ch_source:
+    type: clickhouse
+    table_name: {table}
+    columns: id,block_number,newest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  ch_sink:
+    type: clickhouse
+    from: ch_source
+    table: {table}_latest
+    primary_key: id
+"#
+        );
+        let status = ctx
+            .run_pipeline_with_opts(
+                &pipeline,
+                PipelineOpts::new()
+                    .record_limit(200)
+                    .timeout(std::time::Duration::from_secs(120)),
+            )
+            .await
+            .expect("Streamling execution failed");
+        assert!(
+            status.success(),
+            "{table}: pipeline should exit successfully"
+        );
+
+        let newest = clickhouse
+            .count(&format!("SELECT sum(newest) FROM {table}_latest FINAL"))
+            .await
+            .expect("count query failed");
+        assert_eq!(newest, 100, "{table}: {newer} must win over {older}");
+    }
+}

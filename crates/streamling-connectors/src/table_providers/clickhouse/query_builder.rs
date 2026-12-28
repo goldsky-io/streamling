@@ -7,13 +7,14 @@ pub struct ClickHousePaginationConfig {
 }
 
 /// A sorting key fetched only to order a page: it is not among the selected
-/// columns, so it is read under `alias` and never emitted.
+/// columns, or Arrow misorders it, so it is read under `alias` and never emitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HiddenSortColumn {
     pub key: String,
+    /// What is read for `key`: the key, or a form of it that sorts correctly in
+    /// Arrow.
+    pub expression: String,
     pub alias: String,
-    /// Read the key through `toString`, for types Arrow output does not support.
-    pub as_text: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -142,14 +143,12 @@ impl ClickHouseQueryBuilder {
         // Build the CTE with SELECT * FROM table WHERE ... (no ORDER BY; see below)
         // Hidden sorting keys are computed here, against the table itself: `*`
         // leaves out MATERIALIZED columns, and an alias in the outer SELECT
-        // could shadow a column the key refers to.
+        // could shadow a column the key refers to. A projection must contain
+        // these keys to serve the scan.
         let hidden: String = self
             .hidden_sort_columns
             .iter()
-            .map(|c| {
-                let function = if c.as_text { "toString" } else { "" };
-                format!(", {}({}) AS {}", function, c.key, c.alias)
-            })
+            .map(|c| format!(", ({}) AS {}", c.expression, c.alias))
             .collect();
         let mut cte_query = format!("SELECT *{} FROM {}", hidden, self.table_name);
 
@@ -273,8 +272,8 @@ mod tests {
             )
             .set_hidden_sort_columns(vec![HiddenSortColumn {
                 key: "toStartOfDay(ts)".to_string(),
+                expression: "toStartOfDay(ts)".to_string(),
                 alias: "__k".to_string(),
-                as_text: false,
             }])
             .get_query()
             .to_string()

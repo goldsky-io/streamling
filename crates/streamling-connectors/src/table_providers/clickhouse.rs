@@ -252,46 +252,67 @@ fn project_out_columns(
     RecordBatch::try_new(target_schema, kept).map_err(Into::into)
 }
 
-/// Sorting keys the scan does not carry as plain columns, each with the alias
-/// it is fetched under: keys the configured columns omit (a hybrid source
-/// selects only the Kafka schema's columns), expression keys such as
-/// `toStartOfDay(ts)`, and `MATERIALIZED` columns, which `*` leaves out.
+/// Sorting keys to read under an alias, only to order the page. `key_types` holds
+/// the ClickHouse type of each sorting key.
+///
+/// These are the keys the scan does not carry as plain columns: keys the
+/// configured columns omit (a hybrid source selects only the Kafka schema's
+/// columns), expression keys such as `toStartOfDay(ts)`, and `MATERIALIZED`
+/// columns, which `*` leaves out. Keys whose Arrow form does not sort by value
+/// are included even when selected.
 fn hidden_sort_columns(
     sorting_keys: &[String],
+    key_types: &[String],
     scan_columns: &[String],
     scan_schema: &Schema,
 ) -> Vec<HiddenSortColumn> {
     let star_select = scan_columns.iter().any(|c| c == "*");
     sorting_keys
         .iter()
+        .zip(key_types)
         .enumerate()
-        .filter(|(_, key)| {
-            let selected = star_select || scan_columns.iter().any(|c| c.trim() == key.as_str());
-            !(selected && scan_schema.field_with_name(key).is_ok())
-        })
-        .map(|(i, key)| HiddenSortColumn {
-            key: key.clone(),
-            as_text: false,
-            alias: format!("__streamling_sort_key_{i}"),
+        .filter_map(|(i, (key, key_type))| {
+            let comparable = comparable_key_expression(key, key_type);
+            let selected = (star_select || scan_columns.iter().any(|c| c.trim() == key.as_str()))
+                && scan_schema.field_with_name(key).is_ok();
+            if selected && comparable.is_none() {
+                return None;
+            }
+            Some(HiddenSortColumn {
+                key: key.clone(),
+                expression: comparable.unwrap_or_else(|| key.clone()),
+                alias: format!("__streamling_sort_key_{i}"),
+            })
         })
         .collect()
 }
 
-/// ClickHouse cannot send some types, such as `UUID`, in Arrow format. Switch the
-/// key that `error` reports as such to its text form: the order stays fixed, and
-/// these types carry no numeric order to lose. Any other error returns `false`,
-/// because reading a number as text would order `10` before `9`.
-fn read_unsupported_key_as_text(columns: &mut [HiddenSortColumn], error: &str) -> bool {
-    for column in columns.iter_mut().filter(|c| !c.as_text) {
-        if error.contains(&format!(
-            "of a column '{}' is not supported for conversion into Arrow",
-            column.alias
-        )) {
-            column.as_text = true;
-            return true;
-        }
+/// An expression that sorts like `key` once it is in Arrow, or `None` when the
+/// key itself does.
+fn comparable_key_expression(key: &str, key_type: &str) -> Option<String> {
+    let mut base = key_type;
+    while let Some(inner) = ["Nullable(", "LowCardinality("]
+        .iter()
+        .find_map(|wrapper| base.strip_prefix(wrapper)?.strip_suffix(')'))
+    {
+        base = inner;
     }
-    false
+    let big_endian = |value: &str| format!("reverse(reinterpretAsFixedString({value}))");
+    match base {
+        // Arrow output has them as little-endian bytes, which compare 256
+        // before 1. Signed values also need the sign bit flipped.
+        "UInt128" | "UInt256" => Some(big_endian(key)),
+        "Int128" | "Int256" => {
+            let bits = &base["Int".len()..];
+            Some(big_endian(&format!(
+                "bitXor(reinterpretAsUInt{bits}({key}), \
+                 bitShiftLeft(toUInt{bits}(1), {bits} - 1))"
+            )))
+        }
+        // Arrow output does not support it. Text gives a fixed order.
+        "UUID" => Some(format!("toString({key})")),
+        _ => None,
+    }
 }
 
 /// A fully read page, emitted in the order of the table's sorting keys.
@@ -917,31 +938,36 @@ impl ClickHouseTableProvider {
 
         // Pages are emitted in sorting-key order, so the scan must carry every
         // key. Fetch the ones the configured columns lack under an alias.
-        let mut hidden_sort_columns =
-            hidden_sort_columns(&sorting_keys, &scan_columns, &scan_schema);
+        let key_types = client.fetch_key_types(table_name, &sorting_keys)?;
+        let hidden_sort_columns =
+            hidden_sort_columns(&sorting_keys, &key_types, &scan_columns, &scan_schema);
         let scan_schema = if hidden_sort_columns.is_empty() {
             scan_schema
         } else {
-            loop {
-                let error = match client.fetch_schema(
+            // A projection that lacks one of these keys cannot serve the scan,
+            // so name them for whoever traces a slow backfill.
+            info!(
+                "[{}] reading sorting keys {:?} only to order rows",
+                reference_name,
+                hidden_sort_columns
+                    .iter()
+                    .map(|c| &c.key)
+                    .collect::<Vec<_>>()
+            );
+            client
+                .fetch_schema(
                     table_name,
                     Some(scan_columns.clone()),
                     inferred_is_deleted_column.clone(),
                     hidden_sort_columns.clone(),
-                ) {
-                    Ok(schema) => break schema,
-                    Err(e) => e,
-                };
-                if !read_unsupported_key_as_text(&mut hidden_sort_columns, &error.to_string()) {
-                    return Err(error
-                        .context(format!(
-                            "failed to read the sorting keys of ClickHouse table {}.{}, \
-                             which are needed to emit its rows in order",
-                            database_name, table_name
-                        ))
-                        .into());
-                }
-            }
+                )
+                .streamling_with_context(|| {
+                    format!(
+                        "failed to read the sorting keys of ClickHouse table {}.{}, \
+                         which are needed to emit its rows in order",
+                        database_name, table_name
+                    )
+                })?
         };
         let page_sort_columns: Vec<String> = sorting_keys
             .iter()
@@ -3054,6 +3080,45 @@ impl ClickHouseClient {
             .collect())
     }
 
+    /// The ClickHouse type of each sorting key, which may be an expression.
+    fn fetch_key_types(
+        &self,
+        table_name: &str,
+        sorting_keys: &[String],
+    ) -> streamling_core::error::Result<Vec<String>> {
+        let keys: Vec<String> = sorting_keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| format!("({key}) AS __streamling_sort_key_{i}"))
+            .collect();
+        let query = format!(
+            "DESCRIBE (SELECT {} FROM {}) FORMAT TabSeparatedRaw",
+            keys.join(", "),
+            table_name
+        );
+        let bytes = block_on(async {
+            let response_result = self.send_query(reqwest::Method::GET, &query).await;
+            self.process_http_response(response_result, &query, "sorting key types")
+                .await
+        })?;
+        let body = String::from_utf8_lossy(&bytes);
+        let types: Vec<String> = body
+            .lines()
+            .filter(|line| line.starts_with("__streamling_sort_key_"))
+            .filter_map(|line| line.split('\t').nth(1))
+            .map(str::to_string)
+            .collect();
+        if types.len() != sorting_keys.len() {
+            return Err(streamling_err!(
+                "could not read the types of sorting keys {:?} of ClickHouse table '{}': {}",
+                sorting_keys,
+                table_name,
+                body.lines().next().unwrap_or_default()
+            ));
+        }
+        Ok(types)
+    }
+
     pub fn fetch_schema(
         &self,
         table_name: &str,
@@ -4616,10 +4681,15 @@ mod tests {
         ]);
         let strings = |v: &[&str]| v.iter().map(|k| k.to_string()).collect::<Vec<_>>();
         let hidden = |keys: &[&str], columns: &[&str]| {
-            hidden_sort_columns(&strings(keys), &strings(columns), &schema)
-                .into_iter()
-                .map(|c| (c.key, c.alias))
-                .collect::<Vec<_>>()
+            hidden_sort_columns(
+                &strings(keys),
+                &vec!["String".to_string(); keys.len()],
+                &strings(columns),
+                &schema,
+            )
+            .into_iter()
+            .map(|c| (c.key, c.alias))
+            .collect::<Vec<_>>()
         };
         let keys = ["block_number", "log_index", "toStartOfDay(ts)", "id"];
         let expected = vec![
@@ -4645,25 +4715,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_key_arrow_cannot_carry_is_read_as_text() {
-        let column = |i: usize| HiddenSortColumn {
-            key: format!("k{i}"),
-            alias: format!("__streamling_sort_key_{i}"),
-            as_text: false,
-        };
-        let mut columns = [column(1), column(2)];
-        assert!(!read_unsupported_key_as_text(
-            &mut columns,
-            "connection reset"
-        ));
-        let error = "Code: 50. DB::Exception: The type 'UUID' of a column \
-                     '__streamling_sort_key_2' is not supported for conversion into Arrow data format.";
-        assert!(read_unsupported_key_as_text(&mut columns, error));
-        assert_eq!(columns.each_ref().map(|c| c.as_text), [false, true]);
-        assert!(
-            !read_unsupported_key_as_text(&mut columns, error),
-            "the same error twice must not retry forever"
+    fn keys_that_arrow_misorders_are_hidden_even_when_selected() {
+        let schema = Schema::new(vec![
+            Field::new("n", DataType::FixedSizeBinary(32), false),
+            Field::new("s", DataType::FixedSizeBinary(32), false),
+        ]);
+        let strings = |v: &[&str]| v.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let hidden = hidden_sort_columns(
+            &strings(&["n", "s"]),
+            &strings(&["Nullable(UInt256)", "FixedString(32)"]),
+            &strings(&["*"]),
+            &schema,
         );
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(hidden[0].key, "n");
+        assert_eq!(hidden[0].expression, "reverse(reinterpretAsFixedString(n))");
     }
 
     #[test]
