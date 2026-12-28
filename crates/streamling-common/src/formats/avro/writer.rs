@@ -266,6 +266,16 @@ fn arrow_to_avro(
                 "items": field_to_avro(place.item(t.name()), t, names)?,
             }));
         }
+        // The keys of an Avro map are strings.
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(entry) if entry[0].data_type().is_string() => {
+                return Ok(json!({
+                    "type": "map",
+                    "values": field_to_avro(place.field(entry[1].name()), &entry[1], names)?,
+                }));
+            }
+            _ => return Err(dt.clone()),
+        },
         DataType::Struct(fields) => {
             // Build the nested record JSON directly — NOT via canonical_form,
             // which strips nested logicalType (decimal/date/timestamp) and breaks
@@ -588,6 +598,32 @@ fn serialize_column<T: SerializeTarget>(
                     Ok::<_, StreamlingError>(Value::Array(v))
                 });
                 put!(i, items.transpose()?);
+            }
+        }
+
+        DataType::Map(entries, _) => {
+            let (Schema::Map(map_schema), DataType::Struct(entry)) = (schema, entries.data_type())
+            else {
+                return Err(crate::streamling_err!(
+                    "map column '{name}' has the Avro type {schema:?}"
+                ));
+            };
+
+            let map = column.as_map();
+            for i in 0..map.len() {
+                if !values.is_some(i) {
+                    continue;
+                }
+                let entries = map.is_valid(i).then(|| {
+                    let entries = map.value(i);
+                    let keys = cast(entries.column(0), &DataType::Utf8)?;
+                    let mut v = vec![];
+                    let column = entries.column(1);
+                    serialize_column(&map_schema.types, &mut v, "", column, Some(&entry[1]))?;
+                    let keys = keys.as_string::<i32>().iter().flatten().map(str::to_string);
+                    Ok::<_, StreamlingError>(Value::Map(keys.zip(v).collect()))
+                });
+                put!(i, entries.transpose()?);
             }
         }
 
