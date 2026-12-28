@@ -720,17 +720,18 @@ pub async fn create_schema_and_table_if_needed(
     Ok(())
 }
 
-/// The last digits of a stamp in a landing table say which run wrote the row.
+/// The last digits of a stamp in a landing table say which sink of which run wrote
+/// the row.
 pub const STAMP_RUNS: u64 = 1_000_000;
 
-/// The rows of a landing table that a run can delete, by their stamp.
+/// The rows of a landing table that a sink can delete, by their stamp.
 #[derive(Debug)]
 pub struct FinalizedStamps {
-    /// The rows of this run from before this stamp.
+    /// The sink's own rows from before this stamp.
     pub before: u64,
-    /// What this run's stamps are modulo [`STAMP_RUNS`].
+    /// What its stamps are modulo [`STAMP_RUNS`].
     pub run: u64,
-    /// Also those of any other run from before this one.
+    /// Also the rows of any sink and run from before this one.
     pub of_any_run_before: u64,
 }
 

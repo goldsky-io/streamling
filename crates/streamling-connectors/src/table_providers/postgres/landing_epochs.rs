@@ -1,4 +1,3 @@
-use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use streamling_core::utils::pg::{FinalizedStamps, STAMP_RUNS};
 
@@ -6,10 +5,6 @@ use streamling_core::utils::pg::{FinalizedStamps, STAMP_RUNS};
 /// update replaces, leaves rows that the next one reads again. Those are deleted
 /// like its own once it wrote them; this is for the rest.
 const OTHER_RUNS_KEPT_FOR: Duration = Duration::from_secs(10 * 60);
-
-/// One start for the whole process, because two sinks can write to the same
-/// landing table and must not take each other's rows for those of another run.
-static RUN_STARTED: LazyLock<u64> = LazyLock::new(unix_nanos);
 
 fn unix_nanos() -> u64 {
     SystemTime::now()
@@ -21,10 +16,14 @@ fn unix_nanos() -> u64 {
 ///
 /// Epochs start at 1 again in every run, so a row is stamped with the time at
 /// which its epoch began instead, in Unix nanoseconds. That time is only exact to
-/// the millisecond, and the digits after it are those of the run's start. So a
-/// run can tell its rows from those of another one, which it may have to read
-/// again and must not count twice.
-#[derive(Debug)]
+/// the millisecond, and the digits after it are those of the time at which the
+/// sink was created. So a sink can tell its rows from those of another run, which
+/// it may have to read again and must not count twice, and from those of another
+/// sink of its own run, whose source saves its position at another time.
+///
+/// A sink creates one, and each of its write streams starts with a clone: they
+/// all get a finalizer once every partition of the source saved its position.
+#[derive(Clone, Debug)]
 pub struct LandingEpochs {
     /// (epoch, stamp) of the rows not deleted yet, oldest first and never empty.
     /// Epoch 0 holds the rows before any marker.
@@ -34,12 +33,12 @@ pub struct LandingEpochs {
 
 impl LandingEpochs {
     pub fn new() -> Self {
-        Self::of_run(*RUN_STARTED)
+        Self::created_at(unix_nanos())
     }
 
-    fn of_run(started: u64) -> Self {
+    fn created_at(created_at: u64) -> Self {
         Self {
-            epochs: vec![(0, started)],
+            epochs: vec![(0, created_at)],
             first_rows: None,
         }
     }
@@ -59,8 +58,8 @@ impl LandingEpochs {
 
     /// The rows written from now on come after the marker of `epoch`.
     ///
-    /// The stamp comes from the marker, so it is the same in every write
-    /// stream and sink that the marker reaches.
+    /// The stamp comes from the marker, so it is the same in every write stream
+    /// that the marker reaches.
     pub fn marker(&mut self, epoch: u64, created_at_ms: u64) {
         let (newest, stamp) = self.newest();
         if epoch > newest {
@@ -117,20 +116,23 @@ mod tests {
     }
 
     #[test]
-    fn two_sinks_of_one_run_give_an_epoch_the_same_stamp() {
-        let mut sinks = [LandingEpochs::new(), LandingEpochs::new()];
-        let now_ms = *RUN_STARTED / STAMP_RUNS;
+    fn only_the_write_streams_of_one_sink_give_an_epoch_the_same_stamp() {
+        let sink = LandingEpochs::new();
+        let mut streams = [sink.clone(), sink, LandingEpochs::new()];
+        let now_ms = unix_nanos() / STAMP_RUNS;
         for epoch in 1..=2 {
-            for sink in &mut sinks {
-                sink.marker(epoch, now_ms + epoch);
+            for stream in &mut streams {
+                stream.marker(epoch, now_ms + epoch);
             }
-            assert_eq!(sinks[0].stamp(), sinks[1].stamp());
+            assert_eq!(streams[0].stamp(), streams[1].stamp());
+            let [run, _, other] = streams.each_mut().map(|s| s.finalized(epoch).run);
+            assert_ne!(run, other);
         }
     }
 
     #[test]
-    fn a_stamp_tells_the_time_and_the_run() {
-        let mut landing = LandingEpochs::of_run(5_000_123);
+    fn a_stamp_tells_the_time_and_the_sink() {
+        let mut landing = LandingEpochs::created_at(5_000_123);
         for (epoch, created_at_ms, stamp) in [(1, 7, 7_000_123), (2, 6, 8_000_123)] {
             landing.marker(epoch, created_at_ms);
             assert_eq!(landing.stamp(), stamp);
@@ -153,7 +155,7 @@ mod tests {
         assert!((earliest..=unix_nanos() - kept_for).contains(&deleted));
 
         // Its own rows stay until their epoch is finalized.
-        let mut slow = LandingEpochs::of_run(123);
+        let mut slow = LandingEpochs::created_at(123);
         slow.first_rows = landing.first_rows;
         assert_eq!(slow.finalized(1).of_any_run_before, 123);
     }
