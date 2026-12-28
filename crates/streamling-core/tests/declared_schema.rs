@@ -20,7 +20,7 @@ use datafusion::{
     logical_expr::{Extension, LogicalPlan, LogicalPlanBuilder, dml::InsertOp},
     prelude::SessionContext,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 use streamling_common::{
     formats::avro::{serialize, to_avro},
     types::decimal_arb::{DecimalArbArrayBuilder, DecimalArbType, DecimalArbValue, NativeIntKind},
@@ -844,6 +844,21 @@ async fn a_transform_declares_what_it_produces() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn a_long_sum_plans_as_fast_as_a_short_one() {
+    for term in ["nvl(v, 0)", "CASE WHEN b THEN v ELSE w END"] {
+        // One that takes twice as long with every term fails before the long one hangs.
+        for terms in [14, 30] {
+            let p = Pipeline::over(wide_source());
+            let sum = query(&vec![term; terms].join(" + "));
+            let start = Instant::now();
+            p.transform("up", &sum).await.unwrap();
+            let took = start.elapsed();
+            assert!(took.as_secs() < 5, "{terms} times {term}: {took:?}");
+        }
+    }
 }
 
 /// The row of a NULL struct still has values in its fields: what the source left there, or the
