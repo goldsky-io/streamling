@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 use streamling_config::{SqliteStateBackendConfig, StateBackendConfig, StateBackendType};
 use streamling_connectors::table_providers::memory::get_memory_sink_results;
@@ -386,8 +387,12 @@ fn child() {
     }
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
-        let run = pipeline.start();
-        let control = async {
+        // Not in the pipeline's task: `start` blocks the thread that polls it, which
+        // can lose the wakeups of whatever else that thread waits for.
+        let stopped = (Arc::clone(&database), dir.clone());
+        #[allow(clippy::disallowed_methods)]
+        let control = tokio::spawn(async move {
+            let (database, dir) = stopped;
             match stop {
                 Some((stop, second_epoch_at)) => {
                     stop_at(stop, second_epoch_at, &database, &dir).await;
@@ -401,11 +406,11 @@ fn child() {
                     streamling_core::shutdown::request_shutdown();
                 }
             }
-            std::future::pending().await
-        };
+            std::future::pending::<()>().await
+        });
         tokio::select! {
-            result = run => result.unwrap(),
-            () = control => {}
+            result = pipeline.start() => result.unwrap(),
+            result = control => result.unwrap(),
             () = tokio::time::sleep(Duration::from_secs(60)) => panic!(
                 "still running, the sink has {} rows and the tables epoch {}",
                 sink_rows().len(),
