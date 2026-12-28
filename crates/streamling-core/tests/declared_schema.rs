@@ -726,6 +726,10 @@ WITH q AS (SELECT id, make_array(w) AS y FROM t) SELECT id, y[1] AS x FROM q => 
 SELECT id, y[1] + 1 AS x FROM (SELECT id, make_array(v) AS y FROM t) q => arb(79, 0) => 6 NULL 8
 SELECT id, array_concat(y, y) AS x FROM (SELECT id, make_array(v) AS y FROM t) q => List(arb(78, 0)) => [5, 5] [NULL, NULL] [7, 7]
 SELECT id, array_has(y, 5) AS x FROM (SELECT id, make_array(v) AS y FROM t) q => Boolean => true false false
+SELECT id, v AS x FROM t WHERE array_has(l, nvl(v, 0)) => arb(78, 0) => 5 7
+array_position(l, nvl(v, 0)) + 1 => Decimal128(21, 0) => 2 NULL 2
+array_append(l, nvl(v, 0))[1] => arb(78, 0) => 5 0 7
+array_length(array_remove(l, nvl(v, 0))) => UInt64 => 1 NULL 0
 SELECT id, y['v'] + 1 AS x FROM (SELECT id, named_struct('v', v) AS y FROM t) q => arb(79, 0) => 6 NULL 8
 SELECT id, y['v'] < 6 AS x FROM (SELECT id, named_struct('v', v) AS y FROM t) q => Boolean => true NULL false
 SELECT id, y['l'][1] * y['w'] AS x FROM (SELECT id, named_struct('l', make_array(v), 'w', w) AS y FROM t) q => arb(119, 3) => 25.625 NULL 52.500
@@ -895,6 +899,9 @@ async fn containers_of_different_decimals_do_not_mix() {
         "nvl(make_array(v), make_array(w))",
         "nvl(l, make_array(0))",
         "array_concat(l, make_array(0))",
+        "array_has(make_array(5, 6), v)",
+        "SELECT id, v AS x FROM t WHERE array_has(make_array(5, 6), v)",
+        "array_append(make_array(5, 6), v)",
     ] {
         match check_column(sql).await {
             Err(e) if e.contains("cast what") => {}

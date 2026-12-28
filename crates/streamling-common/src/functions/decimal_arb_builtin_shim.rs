@@ -206,12 +206,25 @@ impl ScalarUDFImpl for DecimalArbBuiltinShim {
         if let Some(field) = decimal {
             let element = Field::new("item", DataType::LargeBinary, true)
                 .with_metadata(field.metadata().clone());
-            // `make_array` builds a list of its arguments; everything else
-            // shimmed returns a value of the argument's kind.
-            let data_type = if self.name() == "make_array" {
-                DataType::List(Arc::new(element))
-            } else {
-                DataType::LargeBinary
+            // `make_array` builds a list of its arguments, and what reads or
+            // changes a list has a type of its own; everything else shimmed
+            // returns a value of the argument's kind.
+            let list = arg_types
+                .iter()
+                .find(|dt| dt.is_list() && involves_large_binary(dt));
+            let data_type = match (self.name(), list) {
+                ("make_array" | "array_repeat", _) => DataType::List(Arc::new(element)),
+                (
+                    "array_has" | "array_has_all" | "array_has_any" | "array_position"
+                    | "array_positions",
+                    Some(_),
+                ) => self.return_type(&arg_types)?,
+                (name, Some(list)) if name.starts_with("array_") => list.clone(),
+                // The list decides whether the rewrite takes the call.
+                (name, None) if name.starts_with("array_") => {
+                    return Err(no_common_type(name, refused));
+                }
+                _ => DataType::LargeBinary,
             };
             return Ok(Arc::new(
                 Field::new(self.name(), data_type, true).with_metadata(field.metadata().clone()),
