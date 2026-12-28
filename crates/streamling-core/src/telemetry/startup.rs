@@ -20,8 +20,6 @@ pub const KAFKA_ASSIGNMENT: &str = "kafka_assignment";
 pub const KAFKA_ASSIGNMENT_WAIT: &str = "kafka_assignment_wait";
 /// A Kafka source instance: reading its offsets from the state backend.
 pub const KAFKA_STATE_READ: &str = "kafka_state_read";
-/// A Kafka source instance: seeking its assignment to its starting offsets.
-pub const KAFKA_SEEK: &str = "kafka_seek";
 /// A source stream: its start to its first batch with rows.
 pub const FIRST_BATCH: &str = "first_batch";
 

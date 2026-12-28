@@ -67,9 +67,6 @@ pub(super) struct InstanceReads {
 #[derive(Debug, Default)]
 struct Reads {
     starts: BTreeMap<i32, Start>,
-    /// Startup polls to get an assignment and drops the row that comes with it,
-    /// so the consumer's position counts only from the startup seek on.
-    started: bool,
     marked: u64,
 }
 
@@ -96,7 +93,7 @@ impl InstanceReads {
             let read_up_to = position
                 .find_partition(element.topic(), partition)
                 .map(|element| element.offset())
-                .filter(|offset| reads.started && matches!(offset, Offset::Offset(_)));
+                .filter(|offset| matches!(offset, Offset::Offset(_)));
             let Some(offset) = read_up_to.or(start.map(|start| start.offset)) else {
                 continue;
             };
@@ -113,7 +110,8 @@ impl InstanceReads {
     }
 
     /// Has the partitions `assigned` in the group's `generation` start where an
-    /// instance of this process stopped, and returns how many do.
+    /// instance of this process stopped, and returns how many do. The others
+    /// start at the offset they have in `assigned`.
     pub(super) fn take(
         &self,
         assigned: &TopicPartitionList,
@@ -130,8 +128,13 @@ impl InstanceReads {
                     reads.starts.insert(partition, start);
                     taken += 1;
                 }
-                None => {
+                // At the offset that the group committed.
+                None if element.offset() == Offset::Invalid => {
                     reads.starts.remove(&partition);
+                }
+                None => {
+                    let offset = element.offset();
+                    reads.starts.insert(partition, Start { offset, marked: 0 });
                 }
             }
         }
@@ -143,23 +146,6 @@ impl InstanceReads {
             }
             !partition.awaited.is_empty()
         });
-        Ok(taken)
-    }
-
-    /// Reading starts at `starts`, except in the partitions that this instance
-    /// took over: it sets their offsets there, and returns how many they are.
-    pub(super) fn start(&self, starts: &TopicPartitionList) -> KafkaResult<usize> {
-        let mut reads = lock(&self.reads);
-        let taken = reads.starts.len();
-        for mut element in starts.elements() {
-            let offset = element.offset();
-            let start = reads
-                .starts
-                .entry(element.partition())
-                .or_insert(Start { offset, marked: 0 });
-            element.set_offset(start.offset)?;
-        }
-        reads.started = true;
         Ok(taken)
     }
 
@@ -222,9 +208,8 @@ mod tests {
     /// An instance that reads `partitions` from offset 0 on, in generation 1.
     fn reading(handover: &Handover, instance: usize, assigned: &[i32]) -> InstanceReads {
         let reads = handover.instance(instance);
-        reads.take(&partitions(assigned), 1).unwrap();
         let start: Vec<_> = assigned.iter().map(|p| (*p, Offset::Offset(0))).collect();
-        reads.start(&list(&start)).unwrap();
+        reads.take(&list(&start), 1).unwrap();
         reads
     }
 
@@ -254,11 +239,10 @@ mod tests {
         assert_eq!(taken(&first, 2, &[0]), [(0, Offset::Offset(7))], "kept");
         // The second instance is still starting: a saved offset is older.
         let second = handover.instance(1);
-        second.take(&partitions(&[1, 2]), 2).unwrap();
-        let seek = list(&[(1, Offset::Offset(3)), (2, Offset::Beginning)]);
-        second.start(&seek).unwrap();
+        let first_ones = list(&[(1, Offset::Offset(3)), (2, Offset::Beginning)]);
+        second.take(&first_ones, 2).unwrap();
         let expected = [(1, Offset::Offset(9)), (2, Offset::Offset(0))];
-        assert_eq!(offsets(&seek), expected);
+        assert_eq!(offsets(&first_ones), expected);
         let idle = [(1, Offset::Invalid), (2, Offset::Invalid)];
         assert_eq!(to_save(&second, &idle), expected, "saved without a new row");
     }
@@ -285,17 +269,6 @@ mod tests {
             to_save(&first, &[(0, Offset::Offset(8))]),
             [(0, Offset::Offset(8))]
         );
-    }
-
-    #[test]
-    fn the_row_that_startup_drops_is_not_read() {
-        let handover = Handover::new(2);
-        let first = handover.instance(0);
-        first.take(&partitions(&[0]), 1).unwrap();
-        let position = list(&[(0, Offset::Offset(1))]);
-        first.release(&partitions(&[0]), Some(&position), 1);
-        let second = handover.instance(1);
-        assert_eq!(taken(&second, 2, &[0]), [(0, Offset::Invalid)]);
     }
 
     #[test]
