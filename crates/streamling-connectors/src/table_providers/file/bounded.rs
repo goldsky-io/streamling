@@ -665,6 +665,7 @@ mod tests {
     /// While another source reads, the last files are in the next periodic
     /// checkpoint. The one in flight at the end saves what it covers.
     #[tokio::test]
+    #[serial_test::serial]
     async fn an_ended_source_beside_a_live_one_saves_progress_with_periodic_checkpoints() {
         const CHANNEL: &str = "file_source_ended_beside_live_test";
         const FILES: usize = 60;

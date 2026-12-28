@@ -1706,7 +1706,16 @@ impl ExecutionPlan for ClickHouseSourceExec {
         let checkpoint_control = self.provider.checkpoint_control.clone();
         let live = LivePartition::of(&context);
         let tables = self.provider.tables.clone();
+        // The tables need the position of a source at every marker.
+        let before_the_first_row = match &tables {
+            None => positions.before_the_first_row(&checkpoint_receiver, &empty_batch_schema),
+            Some(_) => None,
+        };
         builder.spawn(async move {
+            if let Some(batch) = before_the_first_row {
+                // The scan notices a receiver that is gone.
+                let _ = task_wait.send(tx.send(Ok(batch))).await;
+            }
             let checkpointing_task = scope_for_checkpointing.spawn({
                 let reference_name = reference_name.clone();
                 let positions = positions.clone();
@@ -6243,9 +6252,66 @@ mod tests {
         // No marker comes after a terminal one.
         while messages.try_recv().is_ok() {}
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        let next = messages.try_recv();
-        assert!(matches!(next, Ok(CheckpointMessage::Marker { .. })));
+        // Sinks of other tests ack on this channel too.
+        let is_marker = |message| matches!(message, CheckpointMessage::Marker { .. });
+        assert!(messages.try_iter().any(is_marker));
         coordinator.stop().await;
+    }
+
+    /// A phase of a hybrid source starts with the marker in flight, which the
+    /// phase before it may have sent. The position saved for it must not be one
+    /// of this phase.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn the_marker_in_flight_comes_before_the_first_row_and_saves_no_position() {
+        use streamling_core::checkpoints::checkpoint_management::{
+            CheckpointCoordinator, send_checkpoint_ack,
+        };
+        const SINK: &str = "ch_late_sink";
+        let messages =
+            streamling_core::checkpoints::channels::subscribe(CHECKPOINT_COORDINATOR_CHANNEL);
+        let mut coordinator = CheckpointCoordinator::with_timeout(300);
+        coordinator.start(1, vec![SINK.to_string()]);
+        let control = coordinator.control();
+        let _live = control.source_scan(1);
+        let in_flight = loop {
+            let message = messages.recv_timeout(Duration::from_secs(10)).unwrap();
+            if matches!(message, CheckpointMessage::Marker { .. }) {
+                break message;
+            }
+        };
+        let mut server = mockito::Server::new_async().await;
+        let (plan, _, state) = terminal_checkpoint_source(&mut server, control).await;
+        let mut stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+
+        // The next marker waits for this one, so the scan ends before it comes.
+        let mut sent = Vec::new();
+        while let Ok(Some(batch)) =
+            tokio::time::timeout(Duration::from_millis(500), stream.next()).await
+        {
+            let batch = batch.unwrap();
+            let messages = extract_checkpoint_messages(batch.schema().metadata());
+            sent.push((batch.num_rows(), format!("{messages:?}")));
+        }
+        let marker = format!("{:?}", [&in_flight]);
+        assert_eq!(sent, [(0, marker), (1, "[]".to_string())]);
+
+        let CheckpointMessage::Marker { epoch, .. } = in_flight else {
+            panic!("{in_flight:?}");
+        };
+        send_checkpoint_ack(epoch, SINK);
+        while let Some(batch) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("the stream must end with a periodic checkpoint")
+        {
+            for message in extract_checkpoint_messages(batch.unwrap().schema().metadata()) {
+                if let CheckpointMessage::Marker { epoch, .. } = message {
+                    send_checkpoint_ack(epoch, SINK);
+                }
+            }
+        }
+        coordinator.stop().await;
+        assert_eq!(state.puts(), 1, "only the end of the scan");
     }
 
     #[tokio::test]

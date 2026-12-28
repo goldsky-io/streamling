@@ -3,6 +3,7 @@
 use crate::checkpoints::checkpoint_management::{
     CheckpointMessage, enrich_batch_metadata_with_checkpoints,
 };
+use crossbeam::channel::Receiver;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use parking_lot::Mutex;
@@ -18,7 +19,8 @@ pub struct SourcePositions<V>(Arc<Mutex<Recorded<V>>>);
 #[derive(Debug)]
 struct Recorded<V> {
     markers: BTreeMap<u64, V>,
-    finalized: u64,
+    /// The epochs up to this one have no position, or none any more.
+    closed: u64,
     end: Option<V>,
 }
 
@@ -32,7 +34,7 @@ impl<V> Default for SourcePositions<V> {
     fn default() -> Self {
         Self(Arc::new(Mutex::new(Recorded {
             markers: BTreeMap::new(),
-            finalized: 0,
+            closed: 0,
             end: None,
         })))
     }
@@ -59,6 +61,25 @@ impl<V: Clone> SourcePositions<V> {
         }
     }
 
+    /// The messages that wait in `receiver` for a source which starts now, for it
+    /// to send before its first row. Their markers get no position, also not that
+    /// of the end: they may be ones that the phase before this one in a hybrid
+    /// source sent, with a position of its own.
+    pub fn before_the_first_row(
+        &self,
+        receiver: &Receiver<CheckpointMessage>,
+        schema: &SchemaRef,
+    ) -> Option<RecordBatch> {
+        let mut messages: Vec<_> = receiver.try_iter().collect();
+        for message in &messages {
+            if let CheckpointMessage::Marker { epoch, .. } = message {
+                let closed = &mut self.0.lock().closed;
+                *closed = epoch.0.max(*closed);
+            }
+        }
+        checkpoint_batch(&mut messages, schema)
+    }
+
     /// The source sent its last row: `position` holds at every marker it did
     /// not record. Call it before the stream ends.
     pub fn finish(&self, position: V) {
@@ -76,10 +97,10 @@ impl<V: Clone> SourcePositions<V> {
     /// source may finish between two calls for one epoch.
     pub fn finalized(&self, epoch: u64) -> Option<V> {
         let mut recorded = self.0.lock();
-        if epoch <= recorded.finalized {
+        if epoch <= recorded.closed {
             return None;
         }
-        recorded.finalized = epoch;
+        recorded.closed = epoch;
         let position = recorded.at(epoch);
         recorded.markers.retain(|marker, _| *marker > epoch);
         position
@@ -151,6 +172,27 @@ mod tests {
         let positions = SourcePositions::default();
         positions.record(&[marker(1)], &100);
         assert_eq!(positions.finalized(1), Some(100));
+        positions.finish(150);
+        assert_eq!(positions.finalized(1), None);
+        assert_eq!(positions.finalized(2), Some(150));
+    }
+
+    /// The end of a short second phase must not be saved for a marker that the
+    /// first phase sent.
+    #[test]
+    fn a_marker_before_the_first_row_does_not_get_the_last_position() {
+        let positions = SourcePositions::default();
+        let (sender, receiver) = crossbeam::channel::unbounded();
+        let schema = Arc::new(Schema::empty());
+        assert!(positions.before_the_first_row(&receiver, &schema).is_none());
+        sender.send(marker(1)).unwrap();
+        let batch = positions.before_the_first_row(&receiver, &schema).unwrap();
+        assert_eq!(batch.num_rows(), 0);
+        assert_eq!(
+            extract_checkpoint_messages(batch.schema().metadata()).len(),
+            1
+        );
+
         positions.finish(150);
         assert_eq!(positions.finalized(1), None);
         assert_eq!(positions.finalized(2), Some(150));

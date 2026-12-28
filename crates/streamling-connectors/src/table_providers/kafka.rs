@@ -2762,6 +2762,14 @@ impl ExecutionPlan for KafkaSourceExec {
             let mut graceful_exit = false;
             let mut partitions_checked_at = Instant::now();
 
+            // The tables need the position of a source at every marker.
+            if tables.is_none()
+                && let Some(batch) = positions.before_the_first_row(&receiver, &full_schema)
+            {
+                // The loop notices a receiver that is gone.
+                let _ = task_wait.send(tx.send(Ok(batch))).await;
+            }
+
             'outer: loop {
                 // A shutdown requested before this iteration started (e.g.
                 // before the first poll, or while sending the previous batch)
