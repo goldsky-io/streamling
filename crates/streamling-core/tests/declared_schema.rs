@@ -747,7 +747,7 @@ async fn containers_of_different_decimals_do_not_mix() {
 /// The Arrow types that the Avro writer has no type for.
 fn in_avro(data_type: &DataType) -> bool {
     match data_type {
-        DataType::Dictionary(..) | DataType::BinaryView | DataType::Date32 => false,
+        DataType::Dictionary(..) | DataType::BinaryView => false,
         DataType::List(item) => in_avro(item.data_type()),
         DataType::Struct(fields) => fields.iter().all(|field| in_avro(field.data_type())),
         _ => true,

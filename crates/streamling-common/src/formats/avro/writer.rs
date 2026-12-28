@@ -6,8 +6,8 @@ use apache_avro::types::{Record, Value};
 use arrow_schema::{DataType, Field, Fields, TimeUnit};
 use datafusion::arrow::array::cast::AsArray;
 use datafusion::arrow::array::types::{
-    Date64Type, Decimal128Type, Float16Type, Float32Type, Float64Type, Int8Type, Int32Type,
-    Int64Type, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
+    Date32Type, Date64Type, Decimal128Type, Float16Type, Float32Type, Float64Type, Int8Type,
+    Int32Type, Int64Type, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
     Time64NanosecondType, TimestampMicrosecondType, TimestampMillisecondType,
     TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt32Type, UInt64Type,
 };
@@ -429,7 +429,7 @@ fn serialize_column<T: SerializeTarget>(
         ),
 
         DataType::Date32 => {
-            write_arrow_value!(ArrayRef::as_primitive::<Int32Type>, Value::Date, |v| v)
+            write_arrow_value!(ArrayRef::as_primitive::<Date32Type>, Value::Date, |v| v)
         }
         DataType::Date64 => write_values!(ArrayRef::as_primitive::<Date64Type>, |v: i64| {
             i32::try_from(v.div_euclid(86_400_000))
@@ -957,7 +957,7 @@ mod tests {
     fn test_pre_1970_timestamps_and_dates() {
         use apache_avro::types::Value::*;
         use datafusion::arrow::array::{
-            Date64Array, TimestampMicrosecondArray, TimestampMillisecondArray,
+            Date32Array, Date64Array, TimestampMicrosecondArray, TimestampMillisecondArray,
             TimestampNanosecondArray, TimestampSecondArray,
         };
         const S_1900: i64 = -2_208_988_800;
@@ -976,6 +976,7 @@ mod tests {
             ),
             Field::new("ns", DataType::Timestamp(TimeUnit::Nanosecond, None), false),
             Field::new("d", DataType::Date64, false),
+            Field::new("d32", DataType::Date32, false),
         ]));
         let batch = RecordBatch::try_new(
             arrow_schema.clone(),
@@ -997,6 +998,7 @@ mod tests {
                     -500_000_000,
                 ])),
                 Arc::new(Date64Array::from(vec![-1, S_1900 * 1_000, -86_400_001])),
+                Arc::new(Date32Array::from(vec![-1, -25_567, -2])),
             ],
         )
         .unwrap();
@@ -1011,6 +1013,7 @@ mod tests {
                 ("us".to_string(), TimestampMicros(us)),
                 ("ns".to_string(), TimestampMicros(ns)),
                 ("d".to_string(), Date(d)),
+                ("d32".to_string(), Date(d)),
             ])
         };
         assert_eq!(
