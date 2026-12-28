@@ -693,6 +693,22 @@ array_resize(l, 3) => List(arb(78, 0)) => [5, NULL, NULL] NULL [7, NULL, NULL]
 array_resize(make_array(w), 2, v) => List(arb(40, 3)) => [5.125, 5.000] [NULL, NULL] [7.500, 7.000]
 arrays_zip(make_array(k), make_array(v))[1]['2'] => arb(78, 0) => 5 NULL 7
 map_entries(map(make_array(s), make_array(v))) => List(Struct(key Utf8, value arb(78, 0))) => [{x, 5}] [{y, NULL}] [{z, 7}]
+CAST(make_array(v) AS VARCHAR[]) => List(Utf8View) => [5] [NULL] [7]
+CAST(l AS VARCHAR) => Utf8View => [5, ] NULL [7]
+TRY_CAST(make_array(w) AS VARCHAR[]) => List(Utf8View) => [5.125] [NULL] [7.500]
+arrow_cast(v, 'Utf8') => Utf8 => 5 NULL 7
+arrow_cast(v, 'Int64') => Int64 => 5 NULL 7
+arrow_try_cast(w, 'Utf8') => Utf8 => 5.125 NULL 7.500
+cast_to_type(l, make_array(s)) => List(Utf8) => [5, NULL] NULL [7]
+arrow_cast(l, 'List(Utf8)') => List(Utf8) => [5, NULL] NULL [7]
+array_to_string(l, ',', '-') => Utf8 => 5,- NULL 7
+array_to_string(make_array(make_array(v, w)), ' ') => Utf8 => 5.000 5.125  7.000 7.500
+nvl(make_array(v), make_array(nvl(v, 0))) => List(arb(78, 0)) => [5] [NULL] [7]
+nvl(l, make_array(v))[1] + 1 => arb(79, 0) => 6 NULL 8
+ifnull(CASE WHEN b THEN l END, make_array(nvl(v, 0))) => List(arb(78, 0)) => [5, NULL] [0] [7]
+nvl(l, 'none') => Utf8 => [5, ] none [7]
+nvl(v, f) => Utf8 => 5 NULL 7
+nvl(f, v) => Utf8 => 1.5 NULL 2.0
 SELECT id, y[1] AS x FROM (SELECT id, make_array(v) AS y FROM t) q => arb(78, 0) => 5 NULL 7
 WITH q AS (SELECT id, make_array(w) AS y FROM t) SELECT id, y[1] AS x FROM q => arb(40, 3) => 5.125 NULL 7.500
 SELECT id, y[1] + 1 AS x FROM (SELECT id, make_array(v) AS y FROM t) q => arb(79, 0) => 6 NULL 8
@@ -827,6 +843,8 @@ async fn containers_of_different_decimals_do_not_mix() {
         "SELECT id, make_array(v) AS x FROM t UNION ALL SELECT id, make_array(lb) AS x FROM t",
         "CASE WHEN b THEN make_array(v) ELSE make_array(s) END",
         "array_append(make_array(make_array(v)), make_array(w))",
+        "nvl(make_array(v), make_array(w))",
+        "nvl(l, make_array(0))",
     ] {
         match check_column(sql).await {
             Err(e) if e.contains("cast what") => {}

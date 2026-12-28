@@ -59,7 +59,7 @@ Registered by `CommonFunctions::functions()` in `crates/streamling-common/src/fu
 | [`reverse_bytes32`](#udf-reverse-bytes32) | `reverse_bytes32(bytes)` | `(FixedSizeBinary(32))` | `FixedSizeBinary(32)` |
 | [`_gs_map_to_array_struct`](#udf-gs-map-to-array-struct) | `_gs_map_to_array_struct(map)` | `Map<Utf8, Utf8> (exact Arrow entry field layout)` | `List<Struct<key: Utf8, value: Utf8>>` |
 | [`uuid7`](#udf-uuid7) | `uuid7()` | `()` | `Utf8` |
-| [`decimal_arb_to_string`](#udf-decimal-arb-to-string) | `decimal_arb_to_string(value)` | `decimal_arb (LargeBinary with extension metadata)` | `Utf8` |
+| [`decimal_arb_to_string`](#udf-decimal-arb-to-string) | `decimal_arb_to_string(value)` | `decimal_arb, or a list, struct or map of them` | `Utf8, or the container with Utf8 in it` |
 | [`decimal_arb_rescale`](#udf-decimal-arb-rescale) | `decimal_arb_rescale(value, precision, scale)` | `decimal_arb or list of decimal_arb, Int64 literal, Int64 literal` | `decimal_arb or same list kind` |
 | [`decimal_arb_restamp`](#udf-decimal-arb-restamp) | `decimal_arb_restamp(value, template)` | `two Arrow values (matching metadata template shape)` | `same type as value, with restored metadata` |
 | [`decimal_arb_greatest`](#udf-decimal-arb-greatest) | `decimal_arb_greatest(value[, next, ...])` | `one or more decimal_arb values` | `decimal_arb` |
@@ -455,11 +455,11 @@ Source: [`uuid7.rs`](../crates/streamling-common/src/functions/uuid7.rs) (`Uuid7
 
 ### `decimal_arb_to_string`
 
-**Signature:** `decimal_arb_to_string(value)` → `Utf8`. **DataFusion signature:** `(LargeBinary)`.
+**Signature:** `decimal_arb_to_string(value)` → `Utf8, or the container with Utf8 in it`. **DataFusion signature:** `(Any)`.
 
-**Rust doc summary:** Convert a `streamling.decimal_arb` column to a `Utf8` column of canonical decimal strings.
+**Rust doc summary:** Convert a `streamling.decimal_arb` column to a `Utf8` column of canonical decimal strings. A list, struct or map of them keeps its shape.
 
-Render a decimal_arb value as canonical decimal text; NULL remains NULL.
+Render a decimal_arb value, or those in a list, struct or map, as canonical decimal text; NULL remains NULL.
 
 ```sql
 SELECT decimal_arb_to_string(amount) FROM events;

@@ -70,6 +70,8 @@
 //! [`DecimalArbAnalyzer`](super::decimal_arb_analyzer::DecimalArbAnalyzer), has
 //! rewritten its children.
 
+use crate::formats::decimal_arb_text::{field_contains_decimal_arb, type_contains_decimal_arb};
+use crate::functions::decimal_arb_builtin_shim::{chosen_container, no_common_type};
 use crate::functions::decimal_arb_ops::{
     DecimalArbAbsFunc, DecimalArbArrayExtremeFunc, DecimalArbArraySortFunc, DecimalArbCastFunc,
     DecimalArbEqFunc, DecimalArbExtremeFunc, DecimalArbGtFunc, DecimalArbGteFunc, DecimalArbLtFunc,
@@ -78,7 +80,9 @@ use crate::functions::decimal_arb_ops::{
     DecimalArbToStringFunc, DecimalArbWithMetaFunc, ToDecimalArbFromDecimal128Func,
     ToDecimalArbFromDecimal256Func, ToDecimalArbFromIntFunc, ToDecimalArbFromStringFunc,
 };
-use crate::functions::decimal_arb_ops::{agreed_native_int_kind, common_precision_scale};
+use crate::functions::decimal_arb_ops::{
+    agreed_native_int_kind, common_precision_scale, container_fields,
+};
 use crate::types::decimal_arb::{DecimalArbType, DecimalArbValue, NativeIntKind};
 use arrow_schema::{DataType, Field, FieldRef};
 use datafusion::common::config::ConfigOptions;
@@ -91,7 +95,9 @@ use datafusion::logical_expr::expr::{
 };
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
-use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable, Operator, ScalarUDF, cast, lit};
+use datafusion::logical_expr::{
+    BinaryExpr, Expr, ExprSchemable, Operator, ScalarUDF, cast, lit, try_cast,
+};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -148,19 +154,15 @@ fn list_element(data_type: &DataType) -> Option<&FieldRef> {
     }
 }
 
-/// Does `data_type` carry decimal_arb metadata on any field below it?
-fn type_contains_decimal_arb(data_type: &DataType) -> bool {
-    let field_has = |f: &FieldRef| {
-        DecimalArbType::is_decimal_arb_field(f) || type_contains_decimal_arb(f.data_type())
-    };
-    match data_type {
-        DataType::Struct(children) => children.iter().any(field_has),
-        DataType::List(f)
-        | DataType::LargeList(f)
-        | DataType::FixedSizeList(f, _)
-        | DataType::Map(f, _) => field_has(f),
-        _ => false,
+/// Does reading `from` as `to` make text of a decimal_arb in it?
+fn reads_as_text(from: &Field, to: &DataType) -> bool {
+    if is_text_type(to) {
+        return field_contains_decimal_arb(from);
     }
+    container_fields(from.data_type())
+        .iter()
+        .zip(container_fields(to))
+        .any(|(from, to)| reads_as_text(from, to.data_type()))
 }
 
 /// One branch of a value-returning node after coercion.
@@ -314,7 +316,7 @@ impl DecimalArbExprRewrite {
     }
 
     /// `decimal_arb_to_string(expr)` — the canonical decimal text of a
-    /// decimal_arb value.
+    /// decimal_arb value, or of those in a container.
     fn to_text(&self, expr: Expr) -> Expr {
         Self::call(&self.to_string, vec![expr])
     }
@@ -689,12 +691,6 @@ impl DecimalArbExprRewrite {
         if name.starts_with("decimal_arb_") || name.starts_with("to_decimal_arb") {
             return Ok(Transformed::no(Expr::ScalarFunction(sf)));
         }
-        let arb: Vec<usize> = (0..sf.args.len())
-            .filter(|&i| self.is_decimal_arb(&sf.args[i], schema))
-            .collect();
-        if arb.is_empty() {
-            return Ok(Transformed::no(Expr::ScalarFunction(sf)));
-        }
         let Ok(fields) = sf
             .args
             .iter()
@@ -703,33 +699,32 @@ impl DecimalArbExprRewrite {
         else {
             return Ok(Transformed::no(Expr::ScalarFunction(sf)));
         };
+        if !fields.iter().any(|f| field_contains_decimal_arb(f)) {
+            return Ok(Transformed::no(Expr::ScalarFunction(sf)));
+        }
         let Ok(coerced) = fields_with_udf(&fields, sf.func.as_ref()) else {
             // DataFusion will refuse these arguments itself.
             return Ok(Transformed::no(Expr::ScalarFunction(sf)));
         };
-        let convert: Vec<usize> = arb
-            .into_iter()
-            .filter(|&i| coerced.get(i).is_some_and(|f| is_text_type(f.data_type())))
-            .collect();
-        if convert.is_empty() {
-            return Ok(Transformed::no(Expr::ScalarFunction(sf)));
-        }
+        let mut changed = false;
         let args = sf
             .args
             .into_iter()
             .enumerate()
-            .map(|(i, a)| {
-                if convert.contains(&i) {
-                    self.to_text(a)
+            .map(|(i, arg)| {
+                if reads_as_text(&fields[i], coerced[i].data_type()) {
+                    changed = true;
+                    self.to_text(arg)
                 } else {
-                    a
+                    arg
                 }
             })
             .collect();
-        Ok(Transformed::yes(Expr::ScalarFunction(ScalarFunction {
+        let call = Expr::ScalarFunction(ScalarFunction {
             func: sf.func,
             args,
-        })))
+        });
+        Ok(Transformed::new_transformed(call, changed))
     }
 
     /// The decimal_arb UDF implementing `op`, or `None` if `op` isn't an
@@ -1124,6 +1119,18 @@ impl DecimalArbExprRewrite {
                     sf.args,
                 ))))
             }
+            // list, separator → text.
+            "array_to_string" | "list_to_string" | "array_join" | "list_join" => {
+                let Some(list) = Self::field_of(&sf.args[0], schema) else {
+                    return Ok(None);
+                };
+                if !field_contains_decimal_arb(&list) {
+                    return Ok(None);
+                }
+                let mut args = sf.args.clone();
+                args[0] = self.to_text(args[0].clone());
+                Ok(Some(Transformed::yes(rebuilt(args))))
+            }
             // What these build of their arguments takes the bare data types.
             "map" | "map_keys" | "map_values" | "map_entries" | "map_extract" | "arrays_zip"
             | "list_zip" | "array_repeat" | "list_repeat" => {
@@ -1371,7 +1378,20 @@ impl DecimalArbExprRewrite {
                         s,
                         hint,
                     ))),
-                    None => Ok(Transformed::no(Expr::ScalarFunction(sf))),
+                    // NVL and IFNULL make text of containers too.
+                    None if sf.func.name() != "coalesce" => {
+                        let fields: Option<Vec<_>> =
+                            sf.args.iter().map(|a| Self::field_of(a, schema)).collect();
+                        let fields = fields.unwrap_or_default();
+                        let types: Vec<_> = fields.iter().map(|f| f.data_type().clone()).collect();
+                        if chosen_container(&types).is_none() {
+                            return self.textualize_args(sf, schema);
+                        }
+                        fields_with_udf(&fields, self.coalesce.as_ref())
+                            .map_err(|e| no_common_type(sf.func.name(), e))?;
+                        Ok(Transformed::yes(Self::call(&self.coalesce, sf.args)))
+                    }
+                    None => self.textualize_args(sf, schema),
                 }
             }
             // `nvl2(test, a, b)` returns `a` or `b`: unify those two.
@@ -1575,10 +1595,12 @@ impl DecimalArbExprRewrite {
                     None => Ok(Transformed::no(expr)),
                 }
             }
-            // `CAST(x AS VARCHAR)` on decimal_arb hands Arrow the canonical
-            // bytes, which render as control characters rather than the number.
+            // `CAST(x AS VARCHAR)` on decimal_arb, or on a list or struct of
+            // them, hands Arrow the canonical bytes, which render as control
+            // characters rather than the number.
             Expr::Cast(Cast { expr: inner, field })
-                if is_text_type(field.data_type()) && self.is_decimal_arb(&inner, schema) =>
+                if Self::field_of(&inner, schema)
+                    .is_some_and(|from| reads_as_text(&from, field.data_type())) =>
             {
                 // Keep the cast so the column still has exactly the type the
                 // query asked for (VARCHAR plans as LargeUtf8 here).
@@ -1588,12 +1610,38 @@ impl DecimalArbExprRewrite {
                 })))
             }
             Expr::TryCast(TryCast { expr: inner, field })
-                if is_text_type(field.data_type()) && self.is_decimal_arb(&inner, schema) =>
+                if Self::field_of(&inner, schema)
+                    .is_some_and(|from| reads_as_text(&from, field.data_type())) =>
             {
                 Ok(Transformed::yes(Expr::TryCast(TryCast {
                     expr: Box::new(self.to_text(*inner)),
                     field,
                 })))
+            }
+            // DataFusion's optimizer makes the cast of it, too late for us.
+            Expr::ScalarFunction(sf)
+                if matches!(
+                    sf.func.name(),
+                    "arrow_cast" | "cast_to_type" | "arrow_try_cast" | "try_cast_to_type"
+                ) && sf.args.len() == 2
+                    && Self::field_of(&sf.args[0], schema)
+                        .is_some_and(|f| field_contains_decimal_arb(&f)) =>
+            {
+                let Some(target) = Self::field_of(&Expr::ScalarFunction(sf.clone()), schema) else {
+                    return Ok(Transformed::no(Expr::ScalarFunction(sf)));
+                };
+                let make = if sf.func.name().contains("try") {
+                    try_cast
+                } else {
+                    cast
+                };
+                let cast = make(sf.args[0].clone(), target.data_type().clone());
+                let rewritten = self.rewrite_expr(cast, schema)?;
+                Ok(if rewritten.transformed {
+                    rewritten
+                } else {
+                    Transformed::no(Expr::ScalarFunction(sf))
+                })
             }
             // A bare `NUMERIC` / `DECIMAL(p > 76, s)` cast the preprocessor
             // could not decide: the operand's type picks the branch.

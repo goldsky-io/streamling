@@ -18,11 +18,12 @@
 //! again ([`DecimalArbBuiltinShim::check`]). Should a mixed call still reach
 //! execution, the shim fails loudly rather than letting the builtin read bytes.
 
-use super::decimal_arb_ops::text_of_decimal_arb;
+use super::decimal_arb_ops::{container_fields, text_of_decimal_arb};
+use crate::formats::decimal_arb_text::type_contains_decimal_arb;
 use crate::streamling_user_err;
 use crate::types::decimal_arb::DecimalArbType;
-use arrow_schema::{DataType, FieldRef};
-use datafusion::common::Result;
+use arrow_schema::{DataType, Field, FieldRef};
+use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{
     ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
@@ -33,6 +34,24 @@ use std::sync::Arc;
 /// Does `field` carry the metadata of a decimal_arb?
 fn with_decimal_arb_metadata(field: &FieldRef) -> bool {
     DecimalArbType::is_decimal_arb_field(field) || text_of_decimal_arb(field)
+}
+
+/// The first of the `types` with a decimal_arb in it, if they all are containers. `nvl` returns
+/// it, where DataFusion's makes text of the containers.
+pub(super) fn chosen_container(types: &[DataType]) -> Option<&DataType> {
+    let mut containers = types.iter().filter(|dt| !dt.is_null());
+    if containers.clone().any(|dt| container_fields(dt).is_empty()) {
+        return None;
+    }
+    containers.find(|dt| type_contains_decimal_arb(dt))
+}
+
+/// DataFusion's error for arguments next to a container of decimal_arb, with what to do.
+pub(super) fn no_common_type(function: &str, refused: DataFusionError) -> DataFusionError {
+    refused.context(format!(
+        "decimal_arb: the arguments of `{function}` have no common type; cast what they hold to \
+         one DECIMAL(p, s)"
+    ))
 }
 
 /// Is `dt` decimal_arb storage, or a list of it?
@@ -81,7 +100,7 @@ impl DecimalArbBuiltinShim {
     fn inner_coerce(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         let fields: Vec<FieldRef> = arg_types
             .iter()
-            .map(|dt| Arc::new(arrow_schema::Field::new("arg", dt.clone(), true)))
+            .map(|dt| Arc::new(Field::new("arg", dt.clone(), true)))
             .collect();
         let coerced = datafusion::logical_expr::type_coercion::functions::fields_with_udf(
             &fields,
@@ -98,7 +117,13 @@ impl DecimalArbBuiltinShim {
             && !args.iter().any(with_decimal_arb_metadata)
         {
             let types: Vec<_> = args.iter().map(|arg| arg.data_type().clone()).collect();
-            shim.inner_coerce(&types)?;
+            shim.inner_coerce(&types).map_err(|refused| {
+                if types.iter().any(type_contains_decimal_arb) {
+                    no_common_type(shim.name(), refused)
+                } else {
+                    refused
+                }
+            })?;
         }
         Ok(())
     }
@@ -115,6 +140,9 @@ impl ScalarUDFImpl for DecimalArbBuiltinShim {
         &self.signature
     }
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        if self.name() == "nvl" && chosen_container(arg_types).is_some() {
+            return Ok(arg_types.to_vec());
+        }
         match self.inner_coerce(arg_types) {
             Ok(types) => Ok(types),
             // decimal_arb may be among the arguments: leave the types alone and
@@ -149,6 +177,11 @@ impl ScalarUDFImpl for DecimalArbBuiltinShim {
             .arg_fields
             .iter()
             .find(|f| with_decimal_arb_metadata(f));
+        if self.name() == "nvl"
+            && let Some(container) = chosen_container(&arg_types)
+        {
+            return Ok(Arc::new(Field::new("nvl", container.clone(), true)));
+        }
         let refused = match self.inner_coerce(&arg_types) {
             Ok(_) => {
                 let field = self.inner.return_field_from_args(args)?;
@@ -171,7 +204,7 @@ impl ScalarUDFImpl for DecimalArbBuiltinShim {
         // the operand is visibly decimal_arb — and is replaced when the
         // analyzer rewrite substitutes the exact node.
         if let Some(field) = decimal {
-            let element = arrow_schema::Field::new("item", DataType::LargeBinary, true)
+            let element = Field::new("item", DataType::LargeBinary, true)
                 .with_metadata(field.metadata().clone());
             // `make_array` builds a list of its arguments; everything else
             // shimmed returns a value of the argument's kind.
@@ -181,14 +214,13 @@ impl ScalarUDFImpl for DecimalArbBuiltinShim {
                 DataType::LargeBinary
             };
             return Ok(Arc::new(
-                arrow_schema::Field::new(self.name(), data_type, true)
-                    .with_metadata(field.metadata().clone()),
+                Field::new(self.name(), data_type, true).with_metadata(field.metadata().clone()),
             ));
         }
         if !arg_types.iter().any(involves_large_binary) {
             return Err(refused);
         }
-        Ok(Arc::new(arrow_schema::Field::new(
+        Ok(Arc::new(Field::new(
             self.name(),
             self.return_type(&arg_types)?,
             true,
@@ -201,14 +233,12 @@ impl ScalarUDFImpl for DecimalArbBuiltinShim {
             .map(|f| f.data_type().clone())
             .collect();
         if self.inner_coerce(&arg_types).is_err() {
-            return Err(datafusion::error::DataFusionError::from(
-                streamling_user_err!(
-                    "{}: argument types {:?} were admitted for a decimal_arb rewrite that did not \
+            return Err(DataFusionError::from(streamling_user_err!(
+                "{}: argument types {:?} were admitted for a decimal_arb rewrite that did not \
                  happen; refusing to evaluate the builtin on raw decimal_arb bytes",
-                    self.name(),
-                    arg_types,
-                ),
-            ));
+                self.name(),
+                arg_types,
+            )));
         }
         self.inner.invoke_with_args(args)
     }
@@ -242,8 +272,8 @@ mod tests {
     #[test]
     fn a_bare_large_binary_is_refused_after_the_rewrite_not_on_the_first_batch() {
         let coalesce = DecimalArbBuiltinShim::wrap(datafusion::functions::core::coalesce());
-        let bytea: FieldRef = Arc::new(arrow_schema::Field::new("b", DataType::LargeBinary, true));
-        let int: FieldRef = Arc::new(arrow_schema::Field::new("i", DataType::Int64, true));
+        let bytea: FieldRef = Arc::new(Field::new("b", DataType::LargeBinary, true));
+        let int: FieldRef = Arc::new(Field::new("i", DataType::Int64, true));
         let field_of = |fields: &[FieldRef]| {
             coalesce.return_field_from_args(ReturnFieldArgs {
                 arg_fields: fields,

@@ -12,6 +12,9 @@
 //!   to project decimal_arb to a bind-friendly form before the per-row
 //!   binding path (which has no Field-metadata access).
 
+use crate::formats::decimal_arb_text::{
+    decimal_arb_leaves_as_text_field, decimal_arb_leaves_to_text, type_contains_decimal_arb,
+};
 use crate::types::decimal_arb::{
     DecimalArbArrayBuilder, DecimalArbType, DecimalArbValue, MAX_PRECISION,
 };
@@ -762,7 +765,7 @@ decimal_arb_cmp_op!(DecimalArbGteFunc, "decimal_arb_gte", |o: Ordering| o
     != Ordering::Less);
 
 /// Convert a `streamling.decimal_arb` column to a `Utf8` column of canonical
-/// decimal strings.
+/// decimal strings. A list, struct or map of them keeps its shape.
 ///
 /// The function reads the column's declared `scale` from the input Field's
 /// extension metadata. Without
@@ -782,12 +785,9 @@ impl Default for DecimalArbToStringFunc {
 impl DecimalArbToStringFunc {
     pub fn new() -> Self {
         Self {
-            // Accept LargeBinary; the field-metadata check happens in
-            // invoke_with_args because Signature can't introspect metadata.
-            signature: Signature::one_of(
-                vec![TypeSignature::Exact(vec![DataType::LargeBinary])],
-                Volatility::Immutable,
-            ),
+            // The field-metadata check happens in invoke_with_args because
+            // Signature can't introspect metadata.
+            signature: Signature::any(1, Volatility::Immutable),
         }
     }
 
@@ -870,11 +870,27 @@ impl ScalarUDFImpl for DecimalArbToStringFunc {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        DecimalArbToStringFunc::utf8_field(self.name(), args)
+        match args.arg_fields {
+            [field] if type_contains_decimal_arb(field.data_type()) => Ok(Arc::new(
+                decimal_arb_leaves_as_text_field(field).with_name(self.name()),
+            )),
+            _ => DecimalArbToStringFunc::utf8_field(self.name(), args),
+        }
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        DecimalArbToStringFunc::render_utf8(self.name(), args, DecimalArbValue::to_canonical_string)
+        match (args.arg_fields.as_slice(), args.args.as_slice()) {
+            ([field], [value]) if type_contains_decimal_arb(field.data_type()) => {
+                let array = value.to_array(args.number_rows)?;
+                let (_, text) = decimal_arb_leaves_to_text(field, &array, false)?;
+                Ok(ColumnarValue::Array(text))
+            }
+            _ => DecimalArbToStringFunc::render_utf8(
+                self.name(),
+                args,
+                DecimalArbValue::to_canonical_string,
+            ),
+        }
     }
 }
 
