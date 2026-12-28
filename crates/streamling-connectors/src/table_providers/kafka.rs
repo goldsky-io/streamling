@@ -70,6 +70,7 @@ use datafusion::physical_plan::metrics::MetricsSet;
 use futures::StreamExt;
 use once_cell::sync::OnceCell;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+use rdkafka::bindings;
 use rdkafka::consumer::{
     BaseConsumer, CommitMode, Consumer, ConsumerContext, DefaultConsumerContext, Rebalance,
     StreamConsumer,
@@ -331,12 +332,30 @@ impl AssignmentTrackingContext {
         }
         self.assignments.set(self.instance, partitions);
     }
+
+    /// The generation of the consumer group: in a rebalance callback, the one
+    /// that has the partitions of the callback. Negative if there is none.
+    fn generation(consumer: &impl Consumer<Self>) -> i32 {
+        // SAFETY: `consumer` keeps its client alive. The metadata is this
+        // function's own, and used only before it is destroyed.
+        unsafe {
+            let metadata =
+                bindings::rd_kafka_consumer_group_metadata(consumer.client().native_ptr());
+            if metadata.is_null() {
+                return -1;
+            }
+            let generation = bindings::rd_kafka_consumer_group_metadata_generation_id(metadata);
+            bindings::rd_kafka_consumer_group_metadata_destroy(metadata);
+            generation
+        }
+    }
 }
 
 impl ClientContext for AssignmentTrackingContext {}
 
 impl ConsumerContext for AssignmentTrackingContext {
     fn pre_rebalance(&self, base_consumer: &BaseConsumer<Self>, rebalance: &Rebalance<'_>) {
+        let generation = Self::generation(base_consumer);
         match rebalance {
             Rebalance::Revoke(revoked) => {
                 let position = if base_consumer.assignment_lost() {
@@ -352,10 +371,10 @@ impl ConsumerContext for AssignmentTrackingContext {
                         })
                         .ok()
                 };
-                self.reads.release(revoked, position.as_ref());
+                self.reads.release(revoked, position.as_ref(), generation);
             }
             // The default `rebalance` then assigns this list with its offsets.
-            Rebalance::Assign(assigned) => match self.reads.take(assigned) {
+            Rebalance::Assign(assigned) => match self.reads.take(assigned, generation) {
                 Ok(0) => {}
                 Ok(taken) => info!(
                     "Reading on in {} of {} partitions of topic '{}' after a rebalance",
@@ -5496,6 +5515,7 @@ mod tests {
             task_wait: &TaskWaitMeter::claim(&TaskContext::default()),
         };
         startup.in_group(&first_assigned_at).await.expect("startup");
+        assert!(AssignmentTrackingContext::generation(&consumer) > 0);
         loop {
             let row = consumer.recv().await.expect("row");
             let mut rows = rows.lock().unwrap();
