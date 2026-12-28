@@ -74,7 +74,7 @@ fn assert_avro_decimal_value(output: &RecordBatch, text: &str) {
     let mut expected_columns = output.columns().to_vec();
     expected_columns[output.schema().index_of("amount").unwrap()] = Arc::new(raw);
     let expected = RecordBatch::try_new(output.schema(), expected_columns).unwrap();
-    let schema = to_avro("Test", output.schema().fields());
+    let schema = to_avro("Test", output.schema().fields()).unwrap();
     assert_eq!(
         serialize(&schema, output).unwrap(),
         serialize(&schema, &expected).unwrap()

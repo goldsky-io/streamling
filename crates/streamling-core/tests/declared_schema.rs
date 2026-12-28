@@ -774,7 +774,7 @@ async fn the_columns_of_a_transform_fit_its_avro_schema() {
         if let Err(e) = concat_batches(&batches[0].schema(), &batches) {
             wrong.push(format!("{expression}: {e}"));
         }
-        let schema = to_avro("rows", declared.fields());
+        let schema = to_avro("rows", declared.fields()).unwrap();
         for row in batches.iter().flat_map(|b| serialize(&schema, b).unwrap()) {
             // A value without the index of its union still validates.
             let read = to_avro_datum(&schema, row.clone())

@@ -599,6 +599,61 @@ sinks:
     );
 }
 
+/// The sink used to panic on such a column while it started, after it had made the topic.
+#[tokio::test]
+async fn test_kafka_avro_sink_with_a_column_without_an_avro_type_fails_validation() {
+    init_tracing();
+
+    let ctx = TestContext::new()
+        .await
+        .expect("Failed to create test context");
+    ctx.kafka
+        .register_schema(TEST_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+
+    let pipeline = format!(
+        r#"
+sources:
+  input:
+    type: kafka
+    topic: {input_topic}
+    primary_key: id
+
+transforms:
+  waits:
+    type: sql
+    primary_key: id
+    sql: SELECT id, arrow_cast(block, 'Duration(Second)') AS wait FROM input
+
+sinks:
+  out:
+    type: kafka
+    from: waits
+    topic: {input_topic}_out
+    data_format: avro
+"#,
+        input_topic = ctx.kafka_topic,
+    );
+    let output = ctx
+        .run_pipeline_raw(&pipeline, PipelineOpts::new().arg("--validate"))
+        .await
+        .expect("Failed to run pipeline");
+
+    let validation: ValidationOutput = serde_json::from_str(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "Failed to parse validation JSON from stdout: {e}\nstdout was:\n{}\nstderr was:\n{}",
+            output.stdout, output.stderr
+        )
+    });
+    assert!(!validation.is_valid, "{validation:?}");
+    let errors = validation.errors.join("\n");
+    assert!(
+        errors.contains("sink 'out': column 'wait' cannot be written as Avro"),
+        "{errors}"
+    );
+}
+
 // ============================================================================
 // Unknown plugin reference must be a validation error, not a panic
 // ============================================================================

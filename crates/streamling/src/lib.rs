@@ -3314,16 +3314,22 @@ impl Streamling {
                         _ => streamling_common::types::decimal_arb_capability::ConnectorKind::KafkaJson,
                     };
                     validate_sink_decimal_arb(&source_schema, kafka_kind, None, &reference_name)?;
-                    if kafka_sink.compact_decimals
-                        && matches!(
-                            kafka_kind,
-                            streamling_common::types::decimal_arb_capability::ConnectorKind::KafkaAvro { .. }
-                        )
-                    {
-                        streamling_user_bail!(
-                            "sink '{}': compact_decimals applies to data_format json only; an Avro decimal keeps the scale declared in its schema",
-                            reference_name
-                        );
+                    if matches!(
+                        kafka_kind,
+                        streamling_common::types::decimal_arb_capability::ConnectorKind::KafkaAvro { .. }
+                    ) {
+                        if kafka_sink.compact_decimals {
+                            streamling_user_bail!(
+                                "sink '{}': compact_decimals applies to data_format json only; an Avro decimal keeps the scale declared in its schema",
+                                reference_name
+                            );
+                        }
+                        if let Err(e) = streamling_common::formats::avro::to_avro(
+                            topic,
+                            source_schema.fields(),
+                        ) {
+                            streamling_user_bail!("sink '{}': {}", reference_name, e);
+                        }
                     }
 
                     let kafka_sink_provider = Arc::new(KafkaSinkTableProvider::new(

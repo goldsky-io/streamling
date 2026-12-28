@@ -16,7 +16,7 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{Decimal256Type, i256};
 use num_bigint::{BigInt, Sign};
 use regex::Regex;
-use serde_json::json;
+use serde_json::{Value as Json, json};
 
 use crate::error::{Result, StreamlingError};
 use std::sync::OnceLock;
@@ -56,8 +56,7 @@ impl SerializeTarget for Vec<Value> {
 /// struct schema through it silently demotes nested decimals to plain `bytes`
 /// (the F7 cause — the value encoder then emits `Decimal` against a `Bytes`
 /// schema and fails).
-fn record_schema_json(name: &str, fields: &Fields) -> serde_json::value::Value {
-    let avro_fields: Vec<_> = fields.iter().map(|f| field_to_avro(name, f)).collect();
+fn record_schema_json(name: &str, avro_fields: Vec<Json>) -> Json {
     json!({
         "type": "record",
         "name": name,
@@ -65,13 +64,26 @@ fn record_schema_json(name: &str, fields: &Fields) -> serde_json::value::Value {
     })
 }
 
-/// Computes an avro schema from an arrow schema
-pub fn to_avro(name: &str, fields: &Fields) -> Schema {
-    // TODO: make it a Result
-    Schema::parse_str(&record_schema_json(name, fields).to_string()).unwrap()
+/// Computes an avro schema from an arrow schema. A column that Avro has no type for is a user
+/// error that names it.
+pub fn to_avro(name: &str, fields: &Fields) -> Result<Schema> {
+    let avro_fields = fields
+        .iter()
+        .map(|field| {
+            field_to_avro(name, field).map_err(|unsupported| {
+                crate::streamling_user_err!(
+                    "column '{}' cannot be written as Avro, which has no type for {unsupported}",
+                    field.name()
+                )
+            })
+        })
+        .collect::<Result<_>>()?;
+    Schema::parse_str(&record_schema_json(name, avro_fields).to_string())
+        .map_err(|e| crate::streamling_user_err!("the columns do not make an Avro record: {e}"))
 }
 
-fn field_to_avro(name: &str, field: &Field) -> serde_json::value::Value {
+/// The Avro field for `field`, or the type in it that Avro doesn't have.
+fn field_to_avro(name: &str, field: &Field) -> std::result::Result<Json, DataType> {
     let next_name = format!("{}_{}", name, &field.name());
     // decimal_arb fields are LargeBinary at the DataType level but
     // carry extension metadata that promotes them to Avro's `decimal`
@@ -88,7 +100,7 @@ fn field_to_avro(name: &str, field: &Field) -> serde_json::value::Value {
             "precision": precision,
         })
     } else {
-        arrow_to_avro(&next_name, field.data_type())
+        arrow_to_avro(&next_name, field.data_type())?
     };
 
     if field.is_nullable() {
@@ -97,10 +109,10 @@ fn field_to_avro(name: &str, field: &Field) -> serde_json::value::Value {
         })
     }
 
-    json!({
+    Ok(json!({
         "name": sanitize_field(field.name()),
         "type": schema
-    })
+    }))
 }
 
 /// The plain type that `data_type` stands for, if it only stores the same values another way.
@@ -119,7 +131,7 @@ fn plain_type(data_type: &DataType) -> Option<DataType> {
     })
 }
 
-fn arrow_to_avro(name: &str, dt: &DataType) -> serde_json::value::Value {
+fn arrow_to_avro(name: &str, dt: &DataType) -> std::result::Result<Json, DataType> {
     let typ = match dt {
         DataType::Boolean => "boolean",
         DataType::Int8 | DataType::Int32 | DataType::UInt8 => "int",
@@ -134,68 +146,76 @@ fn arrow_to_avro(name: &str, dt: &DataType) -> serde_json::value::Value {
                 TimeUnit::Millisecond | TimeUnit::Second => "timestamp-millis",
             };
 
-            return json!({
+            return Ok(json!({
                 "type": "long",
                 "logicalType": logical
-            });
+            }));
         }
         DataType::Date32 | DataType::Date64 => {
-            return json!({
+            return Ok(json!({
                 "type": "int",
                 "logicalType": "date"
-            });
+            }));
         }
         DataType::Time32(_) => {
-            return json!({
+            return Ok(json!({
                 "type": "int",
                 "logicalType": "time-millis"
-            });
+            }));
         }
         DataType::Time64(_) => {
-            return json!({
+            return Ok(json!({
                 "type": "long",
                 "logicalType": "time-micros"
-            });
+            }));
         }
         DataType::Binary | DataType::FixedSizeBinary(_) | DataType::LargeBinary => "bytes",
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "string",
         DataType::List(t) => {
-            return json!({
+            return Ok(json!({
                 "type": "array",
-                "items": field_to_avro("item", t),
-            });
+                "items": field_to_avro("item", t)?,
+            }));
         }
         DataType::Struct(fields) => {
             // Build the nested record JSON directly — NOT via canonical_form,
             // which strips nested logicalType (decimal/date/timestamp) and breaks
             // nested decimal encoding (F7).
-            return record_schema_json(name, fields);
+            let avro_fields = fields.iter().map(|f| field_to_avro(name, f));
+            return Ok(record_schema_json(
+                name,
+                avro_fields.collect::<std::result::Result<_, _>>()?,
+            ));
+        }
+        // An Avro decimal has no negative scale.
+        DataType::Decimal128(_, scale) | DataType::Decimal256(_, scale) if *scale < 0 => {
+            return Err(dt.clone());
         }
         DataType::Decimal128(precision, scale) => {
-            return json!({
+            return Ok(json!({
                 "type": "bytes",
                 "logicalType": "decimal",
                 "scale": scale,
                 "precision": precision,
-            });
+            }));
         }
         DataType::Decimal256(precision, scale) => {
-            return json!({
+            return Ok(json!({
                 "type": "bytes",
                 "logicalType": "decimal",
                 "scale": scale,
                 "precision": precision,
-            });
+            }));
         }
         other => match plain_type(other) {
             Some(plain) => return arrow_to_avro(name, &plain),
-            None => unimplemented!("{other} is not supported"),
+            None => return Err(other.clone()),
         },
     };
 
-    json!({
+    Ok(json!({
         "type": typ
-    })
+    }))
 }
 
 /// The Avro type of the values of a column, and whether its schema has null too: a value of such a
@@ -596,7 +616,7 @@ mod tests {
             Field::new("inner", DataType::Struct(inner.into()), false),
         ]);
 
-        let avro = to_avro("R", &arrow_schema.fields);
+        let avro = to_avro("R", &arrow_schema.fields).unwrap();
         let json = serde_json::to_string(&avro).unwrap();
 
         // Both nested decimals must surface their decimal logicalType, not bytes.
@@ -726,7 +746,7 @@ mod tests {
         numbers.append_null();
         numbers.append_value([Some(4), Some(5)]);
 
-        let avro_schema = to_avro("User", &arrow_schema.fields);
+        let avro_schema = to_avro("User", &arrow_schema.fields).unwrap();
 
         let batch = RecordBatch::try_new(
             arrow_schema,
@@ -874,7 +894,7 @@ mod tests {
         let batch =
             RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(builder.finish())]).unwrap();
 
-        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
@@ -911,7 +931,7 @@ mod tests {
         )
         .unwrap();
 
-        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         let row = |s, ms, us, ns: Value| {
@@ -955,7 +975,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = serialize(&to_avro("Test", &arrow_schema.fields), &batch).unwrap_err();
+        let err = serialize(&to_avro("Test", &arrow_schema.fields).unwrap(), &batch).unwrap_err();
         assert!(
             err.to_string().contains(
                 "column 't': Time32(s) value 2147483647 does not fit the Avro time-millis type"
@@ -1014,7 +1034,7 @@ mod tests {
         )
         .unwrap();
 
-        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         let row = |s, ms, us, ns, d| {
@@ -1076,7 +1096,7 @@ mod tests {
             let name = field.name().clone();
             let arrow_schema = Arc::new(Schema::new(vec![field]));
             let batch = RecordBatch::try_new(arrow_schema.clone(), vec![array]).unwrap();
-            let avro_schema = to_avro("Test", &arrow_schema.fields);
+            let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
             let err = serialize(&avro_schema, &batch).unwrap_err().to_string();
             assert!(
                 err.contains(&format!("'{name}'")) && err.contains(raw),
@@ -1105,7 +1125,7 @@ mod tests {
         let batch =
             RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(builder.finish())]).unwrap();
 
-        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         // Seconds are converted to millis for Avro's timestamp-millis logical type
@@ -1127,6 +1147,7 @@ mod tests {
                 "t",
                 &vec![Field::new("x", DataType::Int64, nullable)].into(),
             )
+            .unwrap()
         };
         let batch = |values: Vec<Option<i64>>| {
             let column: ArrayRef = Arc::new(Int64Array::from(values));
@@ -1182,7 +1203,7 @@ mod tests {
                 ])
                 .unwrap();
 
-                let schema = to_avro("Test", batch.schema().fields());
+                let schema = to_avro("Test", batch.schema().fields()).unwrap();
                 for value in serialize(&schema, &batch).unwrap() {
                     assert!(value.validate(&schema), "{data_type}: {value:?}");
                 }
@@ -1222,7 +1243,7 @@ mod tests {
                 ("nested", Arc::new(nested)),
             ])
             .unwrap();
-            let schema = to_avro("rows", batch.schema().fields());
+            let schema = to_avro("rows", batch.schema().fields()).unwrap();
             let rows = serialize(&schema, &batch).unwrap();
             (schema, rows)
         };
@@ -1262,6 +1283,33 @@ mod tests {
         }
     }
 
+    /// Without a schema for one column there is none to register for the others.
+    #[test]
+    fn a_column_without_an_avro_type_is_an_error_that_names_it() {
+        let duration = DataType::Duration(TimeUnit::Second);
+        let nested = |data_type| Arc::new(Field::new("nested", data_type, true));
+        for data_type in [
+            duration.clone(),
+            DataType::Null,
+            DataType::Interval(arrow_schema::IntervalUnit::MonthDayNano),
+            DataType::Decimal128(10, -2),
+            DataType::List(nested(duration.clone())),
+            DataType::Struct(vec![nested(duration)].into()),
+        ] {
+            let fields = vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("bad", data_type.clone(), true),
+            ];
+            let error = to_avro("rows", &fields.into()).unwrap_err().to_string();
+            assert!(error.contains("column 'bad'"), "{data_type}: {error}");
+        }
+
+        // Avro names have neither a dash nor a dot.
+        let fields = ["a-b", "a_b"].map(|name| Field::new(name, DataType::Int64, true));
+        let error = to_avro("rows", &fields.to_vec().into()).unwrap_err();
+        assert!(error.to_string().contains("a_b"), "{error}");
+    }
+
     #[test]
     fn test_timestamp_microsecond_serialization() {
         use apache_avro::types::Value::*;
@@ -1282,7 +1330,7 @@ mod tests {
         let batch =
             RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(builder.finish())]).unwrap();
 
-        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
@@ -1326,7 +1374,7 @@ mod tests {
         )
         .unwrap();
 
-        let avro_schema = to_avro("StellarLedger", &arrow_schema.fields);
+        let avro_schema = to_avro("StellarLedger", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
@@ -1435,7 +1483,7 @@ mod tests {
         let outer_array: ArrayRef = Arc::new(outer_list_builder.finish());
         let arrow_schema = Arc::new(Schema::new(root_fields));
 
-        let avro_schema = to_avro("Outer", &arrow_schema.fields);
+        let avro_schema = to_avro("Outer", &arrow_schema.fields).unwrap();
         println!("Avro schema: {}", avro_schema.canonical_form());
 
         let batch = RecordBatch::try_new(arrow_schema, vec![outer_array]).unwrap();
@@ -1512,7 +1560,7 @@ mod tests {
         let array = FixedSizeBinaryArray::try_from_iter(vec![row0, row1].into_iter()).unwrap();
 
         let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(array)]).unwrap();
-        let avro_schema = to_avro("U256Record", &arrow_schema.fields);
+        let avro_schema = to_avro("U256Record", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
@@ -1542,7 +1590,7 @@ mod tests {
         .unwrap();
 
         let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(array)]).unwrap();
-        let avro_schema = to_avro("MaybeHash", &arrow_schema.fields);
+        let avro_schema = to_avro("MaybeHash", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
@@ -1576,7 +1624,7 @@ mod tests {
             LargeBinaryArray::from(vec![Some(b"hello".as_ref()), None, Some(b"world".as_ref())]);
 
         let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(array)]).unwrap();
-        let avro_schema = to_avro("Payload", &arrow_schema.fields);
+        let avro_schema = to_avro("Payload", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
@@ -1614,7 +1662,7 @@ mod tests {
         let array = LargeStringArray::from(vec!["0xdeadbeef", ""]);
 
         let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(array)]).unwrap();
-        let avro_schema = to_avro("LogData", &arrow_schema.fields);
+        let avro_schema = to_avro("LogData", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
@@ -1640,7 +1688,7 @@ mod tests {
         let array = LargeStringArray::from(vec![Some("0x00"), None, Some("0xffff")]);
 
         let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(array)]).unwrap();
-        let avro_schema = to_avro("TxInput", &arrow_schema.fields);
+        let avro_schema = to_avro("TxInput", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
@@ -1669,7 +1717,7 @@ mod tests {
         // "bytes") would have lost numeric semantics on the consumer side.
         let field =
             crate::types::decimal_arb::DecimalArbType::field("amount", 100, 18, false).unwrap();
-        let avro_field = field_to_avro("payload", &field);
+        let avro_field = field_to_avro("payload", &field).unwrap();
         // The schema is: { "name": "amount", "type": { ... decimal logical ... } }
         let type_field = avro_field.get("type").unwrap();
         assert_eq!(type_field.get("type").unwrap(), "bytes");
@@ -1687,7 +1735,7 @@ mod tests {
         // key).
         let field =
             crate::types::decimal_arb::DecimalArbType::field("amount", 80, 30, true).unwrap();
-        let avro_field = field_to_avro("payload", &field);
+        let avro_field = field_to_avro("payload", &field).unwrap();
         let nested_type = avro_field.get("type").unwrap();
         // {"type": ["null", { ... decimal ... }]}
         let outer = nested_type.get("type").unwrap();
@@ -1706,7 +1754,7 @@ mod tests {
         // {"type": "bytes"} (the avro schema for primitive types is itself
         // wrapped in an object by arrow_to_avro).
         let field = Field::new("blob", DataType::LargeBinary, false);
-        let avro_field = field_to_avro("payload", &field);
+        let avro_field = field_to_avro("payload", &field).unwrap();
         let nested_type = avro_field.get("type").unwrap();
         // No logicalType key — stays as plain bytes.
         assert!(nested_type.get("logicalType").is_none());
@@ -1767,7 +1815,7 @@ mod tests {
         // precision/scale chosen to exercise the > Decimal256 (76) regime.
         let (arrow_schema, batch) = build_decimal_arb_batch(80, 4, false, &[Some("123.4500")]);
 
-        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         let Value::Record(fields) = &result[0] else {
@@ -1790,7 +1838,7 @@ mod tests {
     fn decimal_arb_round_trips_negative_value() {
         let (arrow_schema, batch) = build_decimal_arb_batch(80, 6, false, &[Some("-0.000123")]);
 
-        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         let Value::Record(fields) = &result[0] else {
@@ -1812,7 +1860,7 @@ mod tests {
         let (arrow_schema, batch) =
             build_decimal_arb_batch(80, 4, true, &[Some("1.0000"), None, Some("-2.5000")]);
 
-        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         // Row 0: positive
@@ -1856,7 +1904,7 @@ mod tests {
         let big = "1".to_string() + &"0".repeat(99); // 1e99 (100-digit integer)
         let (arrow_schema, batch) = build_decimal_arb_batch(120, 0, false, &[Some(&big)]);
 
-        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         let Value::Record(fields) = &result[0] else {

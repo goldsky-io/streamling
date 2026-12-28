@@ -339,7 +339,7 @@ fn writer_schema_drift_is_detected_or_preserves_number() {
     let target = arb_batch(100, 0, &["1"]);
     let input = arb_batch(100, 2, &["1"]);
     let converter = FromArrowToAvroConverter::new(target.schema(), "BoundV3".into());
-    let schema = to_avro("BoundV3", &target.schema().fields);
+    let schema = to_avro("BoundV3", &target.schema().fields).unwrap();
     let encoded = converter.convert_from_batch(&input).unwrap();
     let wire = to_avro_datum(&schema, encoded[0].clone()).unwrap();
     let decoded = from_avro_datum(&schema, &mut wire.as_slice(), None).unwrap();
@@ -373,7 +373,7 @@ fn native_negative_scale_avro_diagnostic() {
             vec![Arc::new(arr)],
         )
         .unwrap();
-        let a = to_avro("NativeScaleV3", &b.schema().fields);
+        let a = to_avro("NativeScaleV3", &b.schema().fields).unwrap();
         let results = serialize(&a, &b)
             .unwrap()
             .into_iter()
