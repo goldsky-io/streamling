@@ -2,6 +2,7 @@
 //! https://github.com/ArroyoSystems/arroyo/blob/master/crates/arroyo-formats/src/avro/ser.rs
 
 use apache_avro::Schema;
+use apache_avro::schema::Name;
 use apache_avro::types::{Record, Value};
 use arrow_schema::{DataType, Field, Fields, TimeUnit};
 use datafusion::arrow::array::cast::AsArray;
@@ -59,8 +60,26 @@ impl SerializeTarget for Vec<Value> {
 fn record_schema_json(name: &str, avro_fields: Vec<Json>) -> Json {
     json!({
         "type": "record",
-        "name": name,
+        "name": record_name(name).fullname(None),
         "fields": avro_fields,
+    })
+}
+
+/// The Avro name for `name`, which comes from a topic and its columns: they can have dashes, or parts
+/// that start with a digit.
+fn record_name(name: &str) -> Name {
+    Name::new(name).unwrap_or_else(|_| {
+        let mut parts: Vec<_> = name.split('.').map(sanitize_field).collect();
+        for part in &mut parts {
+            if !part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                part.insert(0, '_');
+            }
+        }
+        let name = parts.pop().unwrap_or_default();
+        Name {
+            name,
+            namespace: (!parts.is_empty()).then(|| parts.join(".")),
+        }
     })
 }
 
@@ -1280,6 +1299,46 @@ mod tests {
                 rows(column, &plain),
                 "{data_type}"
             );
+        }
+    }
+
+    fn structure(fields: Vec<Field>) -> DataType {
+        DataType::Struct(fields.into())
+    }
+
+    /// The full names of the records of a topic, in the order of its schema.
+    fn record_names(topic: &str, fields: &[Field]) -> Vec<String> {
+        fn visit(schema: &apache_avro::Schema, names: &mut Vec<String>) {
+            match schema {
+                apache_avro::Schema::Record(record) => {
+                    names.push(record.name.fullname(None));
+                    record.fields.iter().for_each(|f| visit(&f.schema, names));
+                }
+                apache_avro::Schema::Union(union) => {
+                    union.variants().iter().for_each(|s| visit(s, names));
+                }
+                apache_avro::Schema::Array(array) => visit(&array.items, names),
+                _ => {}
+            }
+        }
+        let schema = to_avro(topic, &fields.to_vec().into()).unwrap();
+        let mut names = vec![];
+        visit(&schema, &mut names);
+        names
+    }
+
+    #[test]
+    fn a_topic_and_a_column_can_have_a_name_that_avro_does_not_allow() {
+        let record = structure(vec![Field::new("z", DataType::Int64, true)]);
+        for (topic, column, names) in [
+            // The names that topics have.
+            ("a.b_c", "x", ["a.b_c", "a.b_c_x"]),
+            ("t", "x.y", ["t", "t_x.y"]),
+            ("a-b.7c", "x", ["a_b._7c", "a_b._7c_x"]),
+            ("t", "x-y", ["t", "t_x_y"]),
+        ] {
+            let fields = [Field::new(column, record.clone(), true)];
+            assert_eq!(record_names(topic, &fields), names);
         }
     }
 
