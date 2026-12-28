@@ -57,7 +57,7 @@ DECIMAL_DECLARATION = (
 )
 
 DETAILS.update({
-    "decimal_arb_to_string": ("value", "Utf8", "Render a decimal_arb value as canonical decimal text; NULL remains NULL.", "SELECT decimal_arb_to_string(amount) FROM events;"),
+    "decimal_arb_to_string": ("value", "Utf8, or the container with Utf8 in it", "Render a decimal_arb value, or those in a list, struct or map, as canonical decimal text; NULL remains NULL.", "SELECT decimal_arb_to_string(amount) FROM events;"),
     "decimal_arb_rescale": ("value, precision, scale", "decimal_arb or same list kind", "Losslessly re-encode a decimal_arb value or List/LargeList/FixedSizeList of decimal_arb at a new precision and scale; excess significant fractional digits are rejected, not rounded. " + DECIMAL_DECLARATION, "SELECT decimal_arb_rescale(amount, 100, 4) FROM events;"),
     "decimal_arb_restamp": ("value, template", "same type as value, with restored metadata", "Pass value buffers through unchanged, restoring decimal_arb metadata from template at matching leaf positions in scalars, structs, lists and maps. Does not rescale or validate the numeric bytes; intended for planner-generated expressions.", "SELECT decimal_arb_restamp(amount, amount) FROM events;"),
     "decimal_arb_to_sort_key": ("value", "LargeBinary", "Encode a numeric-order sort key for a decimal_arb value; NULL remains NULL. Used by the ORDER BY rewrite, not a decimal_arb result.", "SELECT decimal_arb_to_sort_key(amount) FROM events;"),
@@ -152,6 +152,7 @@ RUNTIME_TYPES.update({
     {"add", "sub", "mul", "div", "mod", "eq", "neq", "lt", "lte", "gt", "gte"}
 })
 RUNTIME_TYPES.update({
+    "decimal_arb_to_string": "decimal_arb, or a list, struct or map of them",
     "decimal_arb_rescale": "decimal_arb or list of decimal_arb, Int64 literal, Int64 literal",
     "decimal_arb_restamp": "two Arrow values (matching metadata template shape)",
     "decimal_arb_greatest": "one or more decimal_arb values",

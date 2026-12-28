@@ -12,6 +12,9 @@
 //!   to project decimal_arb to a bind-friendly form before the per-row
 //!   binding path (which has no Field-metadata access).
 
+use crate::formats::decimal_arb_text::{
+    decimal_arb_leaves_as_text_field, decimal_arb_leaves_to_text, type_contains_decimal_arb,
+};
 use crate::types::decimal_arb::{
     DecimalArbArrayBuilder, DecimalArbType, DecimalArbValue, MAX_PRECISION,
 };
@@ -96,6 +99,62 @@ fn require_decimal_arb_field(field: &arrow_schema::Field, op_name: &str) -> Resu
             field.name(),
         ))
     })
+}
+
+/// Is `field` a `LargeBinary` that does not say what it holds: bytes, or a
+/// decimal_arb that lost its metadata, or the scale in it (a `UNION` keeps what
+/// its branches agree on)?
+pub(super) fn bare_large_binary(field: &arrow_schema::Field) -> bool {
+    field.data_type() == &DataType::LargeBinary
+        && if DecimalArbType::is_decimal_arb_field(field) {
+            DecimalArbType::precision_scale_from_field(field).is_none()
+        } else {
+            field.extension_type_name().is_none()
+        }
+}
+
+/// Is `field` text with the metadata of a decimal_arb? `nvl` coerces one to
+/// text, and `DecimalArbBuiltinShim` keeps the metadata: the analyzer makes the
+/// call return the decimal_arb.
+pub(super) fn text_of_decimal_arb(field: &arrow_schema::Field) -> bool {
+    matches!(
+        field.data_type(),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    ) && DecimalArbType::is_decimal_arb_field(&field.clone().with_data_type(DataType::LargeBinary))
+}
+
+/// May `field` turn out to be decimal_arb once the analyzer has settled what
+/// is below it? While SQL is planned, `CASE`, a subscript or a derived table
+/// of them declare the bare storage.
+pub(super) fn undeclared_decimal_arb(field: &arrow_schema::Field) -> bool {
+    bare_large_binary(field) || text_of_decimal_arb(field)
+}
+
+/// The functions behind the operators of SQL. The planner calls them on a
+/// [`bare_large_binary`] too, which they accept until the analyzer knows what
+/// it is; see [`check_operands`].
+const OPERATORS: [&str; 11] = [
+    "decimal_arb_add",
+    "decimal_arb_sub",
+    "decimal_arb_mul",
+    "decimal_arb_div",
+    "decimal_arb_mod",
+    "decimal_arb_eq",
+    "decimal_arb_neq",
+    "decimal_arb_lt",
+    "decimal_arb_lte",
+    "decimal_arb_gt",
+    "decimal_arb_gte",
+];
+
+/// Refuse to call an operator on bytes.
+pub(super) fn check_operands(function: &str, operands: &[FieldRef]) -> Result<()> {
+    if OPERATORS.contains(&function) {
+        for operand in operands {
+            require_decimal_arb_field(operand, function)?;
+        }
+    }
+    Ok(())
 }
 
 /// Decode a `LargeBinaryArray` value at the given `scale`. Returns `None`
@@ -389,6 +448,13 @@ macro_rules! decimal_arb_binary_op {
                 Ok(DataType::LargeBinary)
             }
             fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+                if args.arg_fields.iter().any(|f| bare_large_binary(f)) {
+                    return Ok(Arc::new(arrow_schema::Field::new(
+                        self.name(),
+                        DataType::LargeBinary,
+                        true,
+                    )));
+                }
                 let (p1, s1) = require_decimal_arb_field(args.arg_fields[0].as_ref(), $sql_name)?;
                 let (p2, s2) = require_decimal_arb_field(args.arg_fields[1].as_ref(), $sql_name)?;
                 let (p_out, s_out) = output_precision_scale($kind, p1, s1, p2, s2);
@@ -669,8 +735,9 @@ macro_rules! decimal_arb_cmp_op {
             fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
                 // Both inputs must be decimal_arb (validated lazily here so
                 // mis-routed calls fail at planning time with a clear error).
-                require_decimal_arb_field(args.arg_fields[0].as_ref(), $sql_name)?;
-                require_decimal_arb_field(args.arg_fields[1].as_ref(), $sql_name)?;
+                for field in args.arg_fields.iter().filter(|f| !bare_large_binary(f)) {
+                    require_decimal_arb_field(field, $sql_name)?;
+                }
                 Ok(Arc::new(arrow_schema::Field::new(
                     self.name(),
                     DataType::Boolean,
@@ -698,7 +765,7 @@ decimal_arb_cmp_op!(DecimalArbGteFunc, "decimal_arb_gte", |o: Ordering| o
     != Ordering::Less);
 
 /// Convert a `streamling.decimal_arb` column to a `Utf8` column of canonical
-/// decimal strings.
+/// decimal strings. A list, struct or map of them keeps its shape.
 ///
 /// The function reads the column's declared `scale` from the input Field's
 /// extension metadata. Without
@@ -718,12 +785,9 @@ impl Default for DecimalArbToStringFunc {
 impl DecimalArbToStringFunc {
     pub fn new() -> Self {
         Self {
-            // Accept LargeBinary; the field-metadata check happens in
-            // invoke_with_args because Signature can't introspect metadata.
-            signature: Signature::one_of(
-                vec![TypeSignature::Exact(vec![DataType::LargeBinary])],
-                Volatility::Immutable,
-            ),
+            // The field-metadata check happens in invoke_with_args because
+            // Signature can't introspect metadata.
+            signature: Signature::any(1, Volatility::Immutable),
         }
     }
 
@@ -806,11 +870,27 @@ impl ScalarUDFImpl for DecimalArbToStringFunc {
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        DecimalArbToStringFunc::utf8_field(self.name(), args)
+        match args.arg_fields {
+            [field] if type_contains_decimal_arb(field.data_type()) => Ok(Arc::new(
+                decimal_arb_leaves_as_text_field(field).with_name(self.name()),
+            )),
+            _ => DecimalArbToStringFunc::utf8_field(self.name(), args),
+        }
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        DecimalArbToStringFunc::render_utf8(self.name(), args, DecimalArbValue::to_canonical_string)
+        match (args.arg_fields.as_slice(), args.args.as_slice()) {
+            ([field], [value]) if type_contains_decimal_arb(field.data_type()) => {
+                let array = value.to_array(args.number_rows)?;
+                let (_, text) = decimal_arb_leaves_to_text(field, &array, false)?;
+                Ok(ColumnarValue::Array(text))
+            }
+            _ => DecimalArbToStringFunc::render_utf8(
+                self.name(),
+                args,
+                DecimalArbValue::to_canonical_string,
+            ),
+        }
     }
 }
 
@@ -4012,22 +4092,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn comparison_rejects_non_decimal_arb_input_field() {
-        let lhs_field = Field::new("x", DataType::LargeBinary, true);
-        let rhs_field = DecimalArbType::field("y", 10, 0, true).unwrap();
-        let arg_fields = vec![Arc::new(lhs_field), Arc::new(rhs_field)];
-        let ret_args = ReturnFieldArgs {
-            arg_fields: &arg_fields,
-            scalar_arguments: &[None, None],
-        };
-        assert!(
-            DecimalArbEqFunc::new()
-                .return_field_from_args(ret_args)
-                .is_err()
-        );
-    }
-
     // ------- cast UDFs (minimal slice) -------
 
     #[test]
@@ -4448,21 +4512,29 @@ mod tests {
     }
 
     #[test]
-    fn binary_op_rejects_non_decimal_arb_input_field() {
-        // Arrays themselves don't matter for this test — only the field
-        // metadata; constructing them keeps the helper signature parallel
-        // to other tests.
-        let _lhs = LargeBinaryArray::from_iter_values([&[0x00u8, 0x01u8] as &[u8]]);
-        let _rhs = build_decimal_arb_array(10, 0, &[Some("1")]);
-        let lhs_field = Field::new("x", DataType::LargeBinary, true); // no metadata
-        let rhs_field = DecimalArbType::field("y", 10, 0, true).unwrap();
-        let arg_fields = vec![Arc::new(lhs_field), Arc::new(rhs_field)];
-        let func = DecimalArbAddFunc::new();
-        let ret_args = ReturnFieldArgs {
-            arg_fields: &arg_fields,
-            scalar_arguments: &[None, None],
-        };
-        assert!(func.return_field_from_args(ret_args).is_err());
+    fn operators_reject_bare_large_binary_after_planning() {
+        let bytes = Arc::new(Field::new("x", DataType::LargeBinary, true));
+        let decimal = Arc::new(DecimalArbType::field("y", 10, 0, true).unwrap());
+        let operands = [bytes, decimal.clone()];
+        for (function, planned) in [
+            (
+                &DecimalArbAddFunc::new() as &dyn ScalarUDFImpl,
+                DataType::LargeBinary,
+            ),
+            (&DecimalArbEqFunc::new(), DataType::Boolean),
+        ] {
+            // The planner may not know yet that the bytes are a decimal_arb.
+            let field = function
+                .return_field_from_args(ReturnFieldArgs {
+                    arg_fields: &operands,
+                    scalar_arguments: &[None, None],
+                })
+                .unwrap();
+            assert_eq!(field.data_type(), &planned);
+            assert!(!DecimalArbType::is_decimal_arb_field(&field));
+            check_operands(function.name(), &operands).unwrap_err();
+            check_operands(function.name(), &[decimal.clone(), decimal.clone()]).unwrap();
+        }
     }
 
     // ------- native_int_kind hint propagation through ops -------

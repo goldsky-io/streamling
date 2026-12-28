@@ -26,22 +26,27 @@
 //! - `decimal_arb × Float*`: floats are rejected — float ↔
 //!   decimal is lossy and requires an explicit cast at the call site.
 //!   The expression is left as-is.
+//! - An operand that may be a decimal_arb although it does not say so yet
+//!   ([`undeclared_decimal_arb`]) is planned as one if DataFusion has no type
+//!   for the operator, and checked by the analyzer
+//!   ([`super::decimal_arb_analyzer`]).
 
 use crate::functions::decimal_arb_builtin_shim::DecimalArbBuiltinShim;
 use crate::functions::decimal_arb_ops::{
     DecimalArbAddFunc, DecimalArbDivFunc, DecimalArbEqFunc, DecimalArbGtFunc, DecimalArbGteFunc,
     DecimalArbLtFunc, DecimalArbLteFunc, DecimalArbModFunc, DecimalArbMulFunc, DecimalArbNeqFunc,
     DecimalArbSubFunc, ToDecimalArbFromDecimal128Func, ToDecimalArbFromDecimal256Func,
-    ToDecimalArbFromIntFunc, ToDecimalArbFromStringFunc,
+    ToDecimalArbFromIntFunc, ToDecimalArbFromStringFunc, undeclared_decimal_arb,
 };
 use crate::functions::decimal_arb_predicate_optimizer::{exact_precision_scale, text_literal};
 use crate::types::decimal_arb::{DecimalArbType, DecimalArbValue};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, Field};
 use datafusion::common::{DFSchema, DataFusionError, Result as DFResult};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::sqlparser::ast::BinaryOperator;
-use datafusion::logical_expr::{Expr, ExprSchemable, ScalarUDF, lit};
+use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
+use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable, Operator, ScalarUDF, cast, lit};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -103,28 +108,9 @@ impl DecimalArbExprPlanner {
         }
     }
 
-    /// Whether `dtype` (the non-decimal_arb operand) can be auto-coerced to
-    /// decimal_arb. Decimal128/256 and the integer types are coercible; floats
-    /// are not (float ↔ decimal is lossy — see module docs).
-    fn is_coercible(dtype: &DataType) -> bool {
-        matches!(
-            dtype,
-            DataType::Decimal128(_, _)
-                | DataType::Decimal256(_, _)
-                | DataType::Int8
-                | DataType::Int16
-                | DataType::Int32
-                | DataType::Int64
-                | DataType::UInt8
-                | DataType::UInt16
-                | DataType::UInt32
-                | DataType::UInt64
-        )
-    }
-
     /// Wrap `operand` (of type `dtype`) in the cast UDF that widens it to
-    /// decimal_arb, or `None` for types we don't auto-coerce. Mirrors
-    /// [`Self::is_coercible`].
+    /// decimal_arb, or `None` for types we don't auto-coerce: floats (float ↔
+    /// decimal is lossy — see module docs), strings, …
     fn coerce_to_decimal_arb(&self, operand: Expr, dtype: &DataType) -> Option<Expr> {
         let call = |func: Arc<ScalarUDF>, args: Vec<Expr>| {
             Expr::ScalarFunction(ScalarFunction { func, args })
@@ -153,22 +139,22 @@ impl DecimalArbExprPlanner {
         }
     }
 
-    /// Map a SQL `BinaryOperator` to the matching `decimal_arb_<op>` UDF.
-    /// Returns `None` for operators we don't (yet) override (bitwise,
-    /// string concat, etc.).
-    fn udf_for(&self, op: &BinaryOperator) -> Option<&Arc<ScalarUDF>> {
+    /// Map a SQL `BinaryOperator` to the matching `decimal_arb_<op>` UDF, and
+    /// to the operator DataFusion has for it. Returns `None` for operators we
+    /// don't (yet) override (bitwise, string concat, etc.).
+    fn udf_for(&self, op: &BinaryOperator) -> Option<(&Arc<ScalarUDF>, Operator)> {
         match op {
-            BinaryOperator::Plus => Some(&self.add),
-            BinaryOperator::Minus => Some(&self.sub),
-            BinaryOperator::Multiply => Some(&self.mul),
-            BinaryOperator::Divide => Some(&self.div),
-            BinaryOperator::Modulo => Some(&self.rem),
-            BinaryOperator::Eq => Some(&self.eq),
-            BinaryOperator::NotEq => Some(&self.neq),
-            BinaryOperator::Lt => Some(&self.lt),
-            BinaryOperator::LtEq => Some(&self.lte),
-            BinaryOperator::Gt => Some(&self.gt),
-            BinaryOperator::GtEq => Some(&self.gte),
+            BinaryOperator::Plus => Some((&self.add, Operator::Plus)),
+            BinaryOperator::Minus => Some((&self.sub, Operator::Minus)),
+            BinaryOperator::Multiply => Some((&self.mul, Operator::Multiply)),
+            BinaryOperator::Divide => Some((&self.div, Operator::Divide)),
+            BinaryOperator::Modulo => Some((&self.rem, Operator::Modulo)),
+            BinaryOperator::Eq => Some((&self.eq, Operator::Eq)),
+            BinaryOperator::NotEq => Some((&self.neq, Operator::NotEq)),
+            BinaryOperator::Lt => Some((&self.lt, Operator::Lt)),
+            BinaryOperator::LtEq => Some((&self.lte, Operator::LtEq)),
+            BinaryOperator::Gt => Some((&self.gt, Operator::Gt)),
+            BinaryOperator::GtEq => Some((&self.gte, Operator::GtEq)),
             _ => None,
         }
     }
@@ -217,77 +203,73 @@ impl ExprPlanner for DecimalArbExprPlanner {
             return Ok(PlannerResult::Original(expr));
         };
 
-        let left_is_arb = DecimalArbType::is_decimal_arb_field(left_field.as_ref());
-        let right_is_arb = DecimalArbType::is_decimal_arb_field(right_field.as_ref());
-
-        // No decimal_arb on either side — let DataFusion plan as usual.
-        if !left_is_arb && !right_is_arb {
-            return Ok(PlannerResult::Original(expr));
-        }
-
-        let Some(udf) = self.udf_for(&expr.op) else {
+        let Some((udf, op)) = self.udf_for(&expr.op) else {
             return Ok(PlannerResult::Original(expr));
         };
 
-        // Both operands are decimal_arb: dispatch directly.
-        if left_is_arb && right_is_arb {
-            let call = Expr::ScalarFunction(ScalarFunction {
-                func: udf.clone(),
-                args: vec![expr.left, expr.right],
-            });
-            return Ok(PlannerResult::Planned(call));
+        // Where DataFusion has no type for the operator, an operand that may
+        // turn out to be decimal_arb is taken for one; the analyzer checks it.
+        let late = (undeclared_decimal_arb(&left_field) || undeclared_decimal_arb(&right_field))
+            && BinaryTypeCoercer::new(left_field.data_type(), &op, right_field.data_type())
+                .get_input_types()
+                .is_err();
+        let is_arb = |field: &Field| {
+            DecimalArbType::is_decimal_arb_field(field) || (late && undeclared_decimal_arb(field))
+        };
+
+        // No decimal_arb on either side — let DataFusion plan as usual.
+        if !is_arb(&left_field) && !is_arb(&right_field) {
+            return Ok(PlannerResult::Original(expr));
         }
 
         // Mixed-operand path: exactly one side is decimal_arb. Decide whether
         // we can auto-coerce the narrow side BEFORE consuming `expr` — if not
         // (e.g. a float), fall back to `Original` so DataFusion's default
         // planner surfaces a clear type-mismatch error.
-        let narrow_dtype = if left_is_arb {
-            right_field.data_type()
-        } else {
-            left_field.data_type()
-        };
-        let narrow_expr = if left_is_arb { &expr.right } else { &expr.left };
-        // A string literal carries its digits exactly (`amount * '1.5'`; the
-        // SQL preprocessor quotes a wide or fractional numeric literal for the
-        // same reason), so it joins the coercible set — parsed here, at its
-        // own exact `(precision, scale)`.
-        let text_literal = text_literal(narrow_expr).map(str::to_owned);
-        if !Self::is_coercible(narrow_dtype) && text_literal.is_none() {
-            return Ok(PlannerResult::Original(expr));
-        }
-
-        let RawBinaryExpr { op: _, left, right } = expr;
-        let coerce = |operand: Expr| -> DFResult<Expr> {
-            if let Some(text) = &text_literal {
+        let coerce = |operand: Expr, field: &Field| -> DFResult<Option<Expr>> {
+            if is_arb(field) {
+                // The text that `nvl` declares becomes bytes, as it is.
+                return Ok(Some(match field.data_type() {
+                    DataType::LargeBinary => operand,
+                    _ => cast(operand, DataType::LargeBinary),
+                }));
+            }
+            // A string literal carries its digits exactly (`amount * '1.5'`; the
+            // SQL preprocessor quotes a wide or fractional numeric literal for the
+            // same reason), so it joins the coercible set — parsed here, at its
+            // own exact `(precision, scale)`.
+            if let Some(text) = text_literal(&operand) {
                 let value = DecimalArbValue::from_str(text).map_err(|e| {
                     DataFusionError::Plan(format!(
                         "decimal_arb: string literal '{text}' is not a decimal number: {e}"
                     ))
                 })?;
                 let (p, s) = exact_precision_scale(&value);
-                return Ok(Expr::ScalarFunction(ScalarFunction {
+                return Ok(Some(Expr::ScalarFunction(ScalarFunction {
                     func: self.cast_from_string.clone(),
                     args: vec![operand, lit(p as i64), lit(s as i64)],
-                }));
+                })));
             }
-            Ok(self
-                .coerce_to_decimal_arb(operand, narrow_dtype)
-                .expect("is_coercible checked narrow_dtype"))
+            Ok(self.coerce_to_decimal_arb(operand, field.data_type()))
         };
-        let (coerced_left, coerced_right) = if left_is_arb {
-            let coerced = coerce(right)?;
-            (left, coerced)
-        } else {
-            let coerced = coerce(left)?;
-            (coerced, right)
+        let (Some(left), Some(right)) = (
+            coerce(expr.left.clone(), &left_field)?,
+            coerce(expr.right.clone(), &right_field)?,
+        ) else {
+            return Ok(PlannerResult::Original(expr));
         };
 
         let call = Expr::ScalarFunction(ScalarFunction {
             func: udf.clone(),
-            args: vec![coerced_left, coerced_right],
+            args: vec![left, right],
         });
-        Ok(PlannerResult::Planned(call))
+        if !late {
+            return Ok(PlannerResult::Planned(call));
+        }
+        // The name that the column has where DataFusion types the operator.
+        let sql = BinaryExpr::new(Box::new(expr.left), op, Box::new(expr.right));
+        let name = Expr::BinaryExpr(sql).schema_name().to_string();
+        Ok(PlannerResult::Planned(call.alias(name)))
     }
 }
 

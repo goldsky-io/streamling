@@ -564,26 +564,19 @@ async fn wide_decimal_targets_round_like_narrow_ones() {
     assert!(v[1].as_deref().unwrap().starts_with("-0.5000"));
 }
 
-/// Known limitation, not specific to casts: a `CASE` over decimal_arb only
-/// gets its metadata back in the analyzer, and an `unnest` of decimal_arb
-/// elements not at all, so read through a CTE or derived table (or unnested)
-/// the column is raw `LargeBinary` and does not cast. Comparisons and
-/// arithmetic fail on it the same way. A `CASE` written inline casts (see
-/// `casts_nested_in_case_coalesce_and_subqueries`).
+/// A derived table and an unnested list hand their decimal_arb on.
 #[tokio::test]
-async fn cast_of_a_derived_case_or_unnest_column_is_not_supported_yet() {
-    for sql in [
-        "SELECT id FROM (SELECT id, CASE WHEN id > 1 THEN ts ELSE gas END AS x FROM t) s \
-         WHERE CAST(x AS BIGINT) > 100000",
-        "SELECT id, CAST(unnest(make_array(gas, ts)) AS BIGINT) AS v FROM t",
-        "SELECT id, CAST(unnest(make_array(gas, ts)) AS NUMERIC) AS v FROM t",
-    ] {
-        let err = run(sql).await.expect_err(sql);
-        assert!(
-            err.contains("Unsupported CAST from LargeBinary to Int64")
-                || err.contains("Unsupported CAST from LargeBinary to Decimal128(38, 10)"),
-            "{sql}: {err}"
+async fn a_derived_case_and_an_unnested_element_cast() {
+    let sql = "SELECT id FROM (SELECT id, CASE WHEN id > 1 THEN ts ELSE gas END AS x FROM t) s \
+               WHERE CAST(x AS BIGINT) > 100000";
+    assert_eq!(column_of(sql, "id").await, some(&["2", "3"]));
+    for target in ["BIGINT", "NUMERIC"] {
+        let sql = format!(
+            "SELECT id, CAST(unnest(make_array(gas, ts)) AS {target}) AS v FROM t WHERE id = 1"
         );
+        let mut values = column_of(&sql, "v").await;
+        values.sort();
+        assert_eq!(values, some(&["1700000000", "21000"]), "{sql}");
     }
 }
 

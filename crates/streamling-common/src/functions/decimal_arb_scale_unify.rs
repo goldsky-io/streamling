@@ -21,31 +21,26 @@
 //!   everything). `ON a.v = b.v` was already correct: that is a `BinaryExpr`,
 //!   which the planner routes to `decimal_arb_eq`.
 //!
-//! - **`UNNEST`.** The unnested column is rebuilt from the element's data type
-//!   alone, so it lost the decimal_arb metadata; it is restored here.
-//! - **Comparisons over derived tables.** The analyzer rewrite sees each
-//!   node's planner-time schema, so `v < c` above `SELECT CASE … AS v` was
-//!   left as a byte comparison; with schemas recomputed it is routed here.
-//!
 //! Each affected union input / join key is wrapped in
 //! `decimal_arb_rescale(expr, p, s)` at the widest scale present, which is
-//! exact. Runs after DataFusion's own optimizer rules (it is appended), so the
-//! decorrelated joins already exist when it looks.
+//! exact. The rule does the joins, and runs after DataFusion's own optimizer
+//! rules (it is appended), so the decorrelated ones already exist when it
+//! looks. What reads a union has to know its scale before that, so
+//! [`super::decimal_arb_analyzer`] does the unions, and `UNNEST`, whose column
+//! is rebuilt from the element's data type alone and loses the metadata.
 
 use crate::functions::decimal_arb_ops::{
-    DecimalArbRescaleFunc, DecimalArbRestampFunc, common_precision_scale,
+    DecimalArbRescaleFunc, DecimalArbRestampFunc, bare_large_binary, common_precision_scale,
 };
-use crate::functions::decimal_arb_predicate_optimizer::DecimalArbExprRewrite;
 use crate::types::decimal_arb::DecimalArbType;
 use arrow_schema::{DataType, Field};
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::metadata::FieldMetadata;
-use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{Column, DFSchema, DataFusionError, ScalarValue};
+use datafusion::common::tree_node::Transformed;
+use datafusion::common::{Column, DataFusionError, ScalarValue};
 use datafusion::error::Result;
 use datafusion::logical_expr::expr::ScalarFunction;
-use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::simplify::SimplifyContext;
-use datafusion::logical_expr::utils::merge_schema;
 use datafusion::logical_expr::{
     Expr, ExprSchemable, Join, LogicalPlan, Projection, ScalarUDF, Union, Unnest, lit,
 };
@@ -62,25 +57,12 @@ pub struct DecimalArbScaleUnifyRule {
     inputs_of: InputsOf,
     rescale: Arc<ScalarUDF>,
     restamp: Arc<ScalarUDF>,
-    /// Comparison rewrite re-applied once schemas are recomputed; see
-    /// [`DecimalArbExprRewrite::rewrite_comparison`].
-    comparisons: DecimalArbExprRewrite,
 }
 
 impl Default for DecimalArbScaleUnifyRule {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// A `LargeBinary` that carries no extension type at all: a decimal_arb that
-/// lost its metadata somewhere upstream. Its bytes sit at an unknown scale,
-/// so nothing can rescale them — the only honest outcome is a plan error.
-fn bare_large_binary(field: &arrow_schema::Field) -> bool {
-    matches!(field.data_type(), arrow_schema::DataType::LargeBinary)
-        && !field
-            .metadata()
-            .contains_key(arrow_schema::extension::EXTENSION_TYPE_NAME_KEY)
 }
 
 /// `expr` without the aliases and casts around it, which keep a NULL.
@@ -143,7 +125,6 @@ impl DecimalArbScaleUnifyRule {
             inputs_of: LogicalPlan::inputs,
             rescale: Arc::new(ScalarUDF::from(DecimalArbRescaleFunc::new())),
             restamp: Arc::new(ScalarUDF::from(DecimalArbRestampFunc::new())),
-            comparisons: DecimalArbExprRewrite::new(),
         }
     }
 
@@ -158,7 +139,7 @@ impl DecimalArbScaleUnifyRule {
     /// `SELECT NULL` next to a decimal_arb (a UNION branch, a `NOT IN (SELECT
     /// NULL …)` subquery) into `CAST(NULL AS LargeBinary)`: a bare LargeBinary
     /// with no bytes at any scale, not a column that lost its metadata.
-    fn projects_null(&self, plan: &LogicalPlan, name: &str, config: &dyn OptimizerConfig) -> bool {
+    fn projects_null(&self, plan: &LogicalPlan, name: &str, config: &ConfigOptions) -> bool {
         let fields = plan.schema().fields();
         let Some(column) = fields.iter().position(|field| field.name() == name) else {
             return false;
@@ -180,8 +161,7 @@ impl DecimalArbScaleUnifyRule {
             expr => {
                 let context = SimplifyContext::builder()
                     .with_schema(Arc::clone(input.schema()))
-                    .with_config_options(config.options())
-                    .with_query_execution_start_time(config.query_execution_start_time())
+                    .with_config_options(Arc::new(config.clone()))
                     .build();
                 let simplifier = ExprSimplifier::new(context);
                 simplifier
@@ -194,33 +174,17 @@ impl DecimalArbScaleUnifyRule {
         }
     }
 
-    /// Route comparisons whose decimal_arb operand only became visible after
-    /// the analyzer ran (a derived table's `CASE … AS v`, a CTE) to the
-    /// decimal_arb UDFs. The analyzer pass saw the planner's schema for such
-    /// inputs — bare `LargeBinary` — and left `v < c` to compare bytes.
-    fn late_comparisons(&self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-        let schema = merge_schema(&plan.inputs());
-        // Output column names are part of the schema an optimizer rule must
-        // preserve; `v < c` keeps its name over `decimal_arb_lt(v, c)`.
-        let names = NamePreserver::new(&plan);
-        let rewritten = plan.map_expressions(|expr| {
-            let original = names.save(&expr);
-            Ok(expr
-                .transform_up(|e| self.comparisons.rewrite_comparison(e, &schema))?
-                .update_data(|e| original.restore(e)))
-        })?;
-        if rewritten.transformed {
-            rewritten.map_data(|plan| plan.recompute_schema())
-        } else {
-            Ok(rewritten)
-        }
-    }
-
     fn rescale(&self, expr: Expr, precision: u32, scale: u32) -> Expr {
         Expr::ScalarFunction(ScalarFunction {
             func: self.rescale.clone(),
             args: vec![expr, lit(precision as i64), lit(scale as i64)],
         })
+    }
+
+    /// `expr`, whose bytes lost their decimal_arb `metadata`, with it.
+    fn restamp(&self, expr: Expr, metadata: FieldMetadata) -> Expr {
+        let template = Expr::Literal(ScalarValue::LargeBinary(None), Some(metadata));
+        self.restamp.call(vec![expr, template])
     }
 
     /// The target of column `i` of `union`, if its branches don't all produce the
@@ -229,7 +193,7 @@ impl DecimalArbScaleUnifyRule {
         &self,
         union: &Union,
         i: usize,
-        config: &dyn OptimizerConfig,
+        config: &ConfigOptions,
     ) -> Result<Option<UnionTarget>> {
         let mut decimals = vec![];
         let mut metadata = None;
@@ -282,11 +246,15 @@ impl DecimalArbScaleUnifyRule {
         }))
     }
 
-    fn unify_union(
+    /// Bring the decimal_arb columns of a union to one scale.
+    pub(super) fn unify_union(
         &self,
-        union: Union,
-        config: &dyn OptimizerConfig,
+        plan: LogicalPlan,
+        config: &ConfigOptions,
     ) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::Union(union) = plan else {
+            return Ok(Transformed::no(plan));
+        };
         let targets = (0..union.schema.fields().len())
             .map(|i| self.union_target(&union, i, config))
             .collect::<Result<Vec<_>>>()?;
@@ -297,13 +265,7 @@ impl DecimalArbScaleUnifyRule {
         let unify = |i: usize, field: &Field, column: Expr| {
             let target = targets[i].as_ref()?;
             match DecimalArbType::precision_scale_from_field(field) {
-                None => {
-                    let template = Expr::Literal(
-                        ScalarValue::LargeBinary(None),
-                        Some(target.metadata.clone()),
-                    );
-                    Some(self.restamp.call(vec![column, template]))
-                }
+                None => Some(self.restamp(column, target.metadata.clone())),
                 Some(have) if have != (target.precision, target.scale) => {
                     Some(self.rescale(column, target.precision, target.scale))
                 }
@@ -315,11 +277,7 @@ impl DecimalArbScaleUnifyRule {
         )?)))
     }
 
-    fn unify_join(
-        &self,
-        join: Join,
-        config: &dyn OptimizerConfig,
-    ) -> Result<Transformed<LogicalPlan>> {
+    fn unify_join(&self, join: Join, config: &ConfigOptions) -> Result<Transformed<LogicalPlan>> {
         let Join {
             left,
             right,
@@ -397,82 +355,72 @@ impl DecimalArbScaleUnifyRule {
 }
 
 impl DecimalArbScaleUnifyRule {
-    /// Restore decimal_arb metadata on `UNNEST` output columns.
+    /// Restore decimal_arb metadata on `UNNEST` output columns, in a projection
+    /// over it.
     ///
     /// DataFusion derives the unnested field from the element / child *data
     /// type* alone, so a `List<decimal_arb>` unnested to rows, or a struct
     /// with a decimal_arb member flattened to columns, came out as bare
     /// `LargeBinary`: the JSON writer printed hex, and a comparison on the
     /// unnested value compared bytes. The element field itself still carries
-    /// the metadata, so copy it onto the output schema (the physical operator
-    /// takes its schema from here).
-    fn restamp_unnest(&self, unnest: Unnest) -> Result<Transformed<LogicalPlan>> {
+    /// the metadata.
+    pub(super) fn restamp_unnest(&self, unnest: Unnest) -> Result<Transformed<LogicalPlan>> {
         let input_schema = unnest.input.schema();
-        let mut changed = false;
-        let mut fields = Vec::with_capacity(unnest.schema.fields().len());
-        for (i, (qualifier, field)) in unnest.schema.iter().enumerate() {
-            let Some(&dep) = unnest.dependency_indices.get(i) else {
-                fields.push((qualifier.cloned(), Arc::clone(field)));
-                continue;
-            };
+        let element_of = |i: usize, field: &Field| {
+            let dep = *unnest.dependency_indices.get(i)?;
             let input_field = input_schema.field(dep);
-            let source: Option<&Arc<Field>> = if unnest.struct_type_columns.contains(&dep) {
-                match input_field.data_type() {
-                    DataType::Struct(children) => children
-                        .iter()
-                        .find(|c| format!("{}.{}", input_field.name(), c.name()) == *field.name()),
-                    _ => None,
-                }
-            } else {
-                unnest
-                    .list_type_columns
+            if unnest.struct_type_columns.contains(&dep) {
+                let DataType::Struct(children) = input_field.data_type() else {
+                    return None;
+                };
+                return children
                     .iter()
-                    .find(|(idx, col)| *idx == dep && col.output_column.name == *field.name())
-                    .and_then(|(_, col)| {
-                        let mut element: Option<&Arc<Field>> = None;
-                        let mut current = input_field.data_type();
-                        for _ in 0..col.depth {
-                            match current {
-                                DataType::List(e)
-                                | DataType::LargeList(e)
-                                | DataType::FixedSizeList(e, _)
-                                | DataType::ListView(e)
-                                | DataType::LargeListView(e) => {
-                                    element = Some(e);
-                                    current = e.data_type();
-                                }
-                                _ => return None,
-                            }
-                        }
-                        element
-                    })
-            };
-            match source {
-                Some(source)
-                    if source.data_type() == field.data_type()
-                        && source.metadata() != field.metadata()
-                        && !source.metadata().is_empty() =>
-                {
-                    let mut metadata = field.metadata().clone();
-                    metadata.extend(source.metadata().clone());
-                    fields.push((
-                        qualifier.cloned(),
-                        Arc::new(field.as_ref().clone().with_metadata(metadata)),
-                    ));
-                    changed = true;
-                }
-                _ => fields.push((qualifier.cloned(), Arc::clone(field))),
+                    .find(|c| format!("{}.{}", input_field.name(), c.name()) == *field.name());
             }
+            let (_, col) = unnest
+                .list_type_columns
+                .iter()
+                .find(|(idx, col)| *idx == dep && col.output_column.name == *field.name())?;
+            let mut element: Option<&Arc<Field>> = None;
+            let mut current = input_field.data_type();
+            for _ in 0..col.depth {
+                match current {
+                    DataType::List(e)
+                    | DataType::LargeList(e)
+                    | DataType::FixedSizeList(e, _)
+                    | DataType::ListView(e)
+                    | DataType::LargeListView(e) => {
+                        element = Some(e);
+                        current = e.data_type();
+                    }
+                    _ => return None,
+                }
+            }
+            element
+        };
+        let mut changed = false;
+        let mut columns = Vec::with_capacity(unnest.schema.fields().len());
+        for (i, (qualifier, field)) in unnest.schema.iter().enumerate() {
+            let column = Expr::Column(Column::from((qualifier, field.as_ref())));
+            let element = element_of(i, field).filter(|e| DecimalArbType::is_decimal_arb_field(e));
+            columns.push(match element {
+                Some(element) => {
+                    changed = true;
+                    self.restamp(column, FieldMetadata::from(element.metadata()))
+                        .alias_qualified(qualifier.cloned(), field.name())
+                }
+                None => column,
+            });
         }
-        if !changed {
-            return Ok(Transformed::no(LogicalPlan::Unnest(unnest)));
-        }
-        let schema = DFSchema::new_with_metadata(fields, unnest.schema.metadata().clone())?
-            .with_functional_dependencies(unnest.schema.functional_dependencies().clone())?;
-        Ok(Transformed::yes(LogicalPlan::Unnest(Unnest {
-            schema: Arc::new(schema),
-            ..unnest
-        })))
+        let plan = LogicalPlan::Unnest(unnest);
+        Ok(if changed {
+            Transformed::yes(LogicalPlan::Projection(Projection::try_new(
+                columns,
+                Arc::new(plan),
+            )?))
+        } else {
+            Transformed::no(plan)
+        })
     }
 }
 
@@ -495,19 +443,17 @@ impl OptimizerRule for DecimalArbScaleUnifyRule {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        let plan = match plan {
-            LogicalPlan::Union(union) => self.unify_union(union, config)?,
-            LogicalPlan::Join(join) => self.unify_join(join, config)?,
-            LogicalPlan::Unnest(unnest) => self.restamp_unnest(unnest)?,
-            other => Transformed::no(other),
-        };
-        plan.transform_data(|plan| self.late_comparisons(plan))
+        match plan {
+            LogicalPlan::Join(join) => self.unify_join(join, &config.options()),
+            other => Ok(Transformed::no(other)),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::functions::decimal_arb_analyzer::DecimalArbAnalyzer;
     use arrow_schema::{DataType, Field, Schema};
     use datafusion::datasource::MemTable;
     use datafusion::execution::SessionStateBuilder;
@@ -519,6 +465,9 @@ mod tests {
     fn session() -> SessionContext {
         let state = SessionStateBuilder::new()
             .with_default_features()
+            .with_analyzer_rules(
+                DecimalArbAnalyzer::new(DecimalArbScaleUnifyRule::new()).ahead_of_default(),
+            )
             .with_optimizer_rule(Arc::new(DecimalArbScaleUnifyRule::new()))
             .build();
         let ctx = SessionContext::new_with_state(state);

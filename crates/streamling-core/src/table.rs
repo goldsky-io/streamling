@@ -502,6 +502,8 @@ mod tests {
     use super::*;
     use crate::checkpoints::checkpoint_management::CheckpointEpoch;
     use crate::data::COLUMN_NAME_OP;
+    use crate::dynamic_table::DynamicTableRegistry;
+    use crate::session::SessionManager;
     use arrow::array::{
         AsArray, Int32Array, Int64Array, LargeBinaryArray, StringArray, StringViewArray,
         TimestampNanosecondArray,
@@ -510,7 +512,7 @@ mod tests {
     use async_trait::async_trait;
     use datafusion::prelude::SessionContext;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
-    use streamling_common::types::decimal_arb::DecimalArbType;
+    use streamling_common::types::decimal_arb::{DecimalArbArrayBuilder, DecimalArbType};
     use streamling_plugin::api::table::{
         NamespaceSpec, NamespaceStats, ScanCursor, StoredState, TableTransaction, Version,
     };
@@ -1160,6 +1162,50 @@ mod tests {
             names(&[None, Some("new"), None, Some("new"), None])
         );
         assert_eq!(table.table_stats().await.live_rows, 2);
+    }
+
+    #[tokio::test]
+    async fn window_over_a_decimal_arb_compares_the_number() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            DecimalArbType::field("amount", 78, 0, true).unwrap(),
+            Field::new(COLUMN_NAME_OP, DataType::Utf8, true),
+        ]));
+        let mut amounts = DecimalArbArrayBuilder::with_capacity(4, "amount", 78, 0).unwrap();
+        for amount in ["5", "-7", "1000", "-3"] {
+            amounts.append_str(amount).unwrap();
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(amounts.finish().into_inner().0),
+                Arc::new(StringArray::from(vec!["i"; 4])),
+            ],
+        )
+        .unwrap();
+        let session = SessionManager::new(100, 10, DynamicTableRegistry::new(), 1).unwrap();
+        for (predicate, live_rows) in [("amount > 0", 2), ("abs(amount) < 6", 2)] {
+            let table = store(
+                TABLE,
+                &schema,
+                &["id"],
+                Some(WindowConfig {
+                    predicate,
+                    session_state: &session.session_context().state(),
+                    gc_interval: GC_INTERVAL,
+                }),
+                VersionRetention::Journal,
+            )
+            .unwrap();
+            apply(&table, &batch).await;
+            evict_outside(&table, &schema).await;
+            assert_eq!(
+                table.table_stats().await.live_rows,
+                live_rows,
+                "{predicate}"
+            );
+        }
     }
 
     #[tokio::test]

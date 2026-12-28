@@ -9,6 +9,7 @@
 use apache_avro::{from_avro_datum, to_avro_datum};
 use arrow::{
     array::*,
+    buffer::OffsetBuffer,
     compute::concat_batches,
     datatypes::{DataType, Field, Int32Type, Schema, TimeUnit},
     record_batch::RecordBatch,
@@ -357,6 +358,35 @@ fn wide_source() -> MemTable {
     let decimals = Decimal128Array::from(vec![Some(1500), None, Some(2000)])
         .with_precision_and_scale(20, 3)
         .unwrap();
+    let (item, items) = arb("item", 78, 0, [Some("5"), None, Some("7")]);
+    let list = ListArray::new(
+        Arc::new(item),
+        OffsetBuffer::from_lengths([2, 0, 1]),
+        items,
+        Some(vec![true, false, true].into()),
+    );
+    // The second struct is NULL, and so is the inner one of the third. Both hold values.
+    let (inner, nested) = arb("w", 40, 3, [Some("5.125"), Some("6"), Some("8")]);
+    let nested = StructArray::new(
+        vec![inner].into(),
+        vec![nested],
+        Some(vec![true, true, false].into()),
+    );
+    let (field, numbers) = arb("v", 78, 0, [Some("5"), Some("6"), Some("7")]);
+    let structs = StructArray::new(
+        vec![
+            Field::new("k", DataType::Int64, false),
+            field,
+            Field::new("n", nested.data_type().clone(), true),
+        ]
+        .into(),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            numbers,
+            Arc::new(nested),
+        ],
+        Some(vec![true, false, true].into()),
+    );
     let nanos = TimestampNanosecondArray::from(vec![Some(1_000_000_000), None, Some(0)]);
     let dictionary: DictionaryArray<Int32Type> = [Some("p"), None, Some("q")].into_iter().collect();
     let (fields, columns): (Vec<Field>, Vec<ArrayRef>) = [
@@ -372,6 +402,8 @@ fn wide_source() -> MemTable {
         column("s", Arc::new(StringArray::from(vec!["x", "y", "z"]))),
         arb("v", 78, 0, [Some("5"), None, Some("7")]),
         arb("w", 40, 3, [Some("5.125"), None, Some("7.5")]),
+        column("l", Arc::new(list)),
+        column("st", Arc::new(structs)),
         column("d", Arc::new(decimals)),
         column(
             "f",
@@ -433,6 +465,12 @@ fn type_name(field: &Field) -> String {
     match field.data_type() {
         DataType::List(item) => format!("List({})", type_name(item)),
         DataType::Struct(children) => format!("Struct({})", fields(children)),
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(entry) => {
+                format!("Map({}, {})", type_name(&entry[0]), type_name(&entry[1]))
+            }
+            other => other.to_string(),
+        },
         DataType::Timestamp(TimeUnit::Millisecond, zone) => format!("Timestamp(ms, {zone:?})"),
         other => other.to_string(),
     }
@@ -463,6 +501,15 @@ fn value(field: &Field, array: &ArrayRef, row: usize) -> String {
                 .collect();
             format!("{{{}}}", values.join(", "))
         }
+        DataType::Map(..) => {
+            let entries = array.as_map().value(row);
+            let (fields, columns) = (entries.fields(), entries.columns());
+            let part = |i: usize, entry| value(&fields[i], &columns[i], entry);
+            let entries: Vec<String> = (0..entries.len())
+                .map(|entry| format!("{}: {}", part(0, entry), part(1, entry)))
+                .collect();
+            format!("{{{}}}", entries.join(", "))
+        }
         _ => array_value_to_string(array, row).unwrap(),
     }
 }
@@ -472,13 +519,21 @@ const COLUMNS: &str = r#"
 nvl(v, 0) => arb(78, 0) => 5 0 7
 nvl(0, v) => arb(78, 0) => 0 0 0
 nvl(v, 1.5) => arb(79, 1) => 5.0 1.5 7.0
+coalesce(nvl(v, 0), nullif(v, f)) => arb(78, 0) => 5 0 7
 ifnull(v, 0) => arb(78, 0) => 5 0 7
 ifnull(w, v) => arb(81, 3) => 5.125 NULL 7.500
 nvl(w, d) => arb(40, 3) => 5.125 NULL 7.500
 nvl2(v, v, 0) => arb(78, 0) => 5 0 7
+nvl2(k, v, NULL) => arb(78, 0) => 5 NULL 7
+nvl2(nullif(k, 3), v, w) => arb(81, 3) => 5.000 NULL 7.500
 coalesce(v, 0) => arb(78, 0) => 5 0 7
 coalesce(0, v) => arb(78, 0) => 0 0 0
 coalesce(v, w) => arb(81, 3) => 5.000 NULL 7.000
+coalesce(coalesce(v, w), 0) => arb(81, 3) => 5.000 0 7.000
+coalesce(coalesce(v, NULL), 0) => arb(78, 0) => 5 0 7
+coalesce(NULL, w) => arb(40, 3) => 5.125 NULL 7.500
+nvl(v, NULL) => arb(78, 0) => 5 NULL 7
+nvl(NULL, w) => arb(40, 3) => 5.125 NULL 7.500
 nullif(v, 5) => arb(78, 0) => NULL NULL 7
 nullif(5, v) => arb(78, 0) => NULL 5 5
 greatest(v, 6) => arb(78, 0) => 6 6 7
@@ -530,6 +585,8 @@ unnest(make_array(v)) => arb(78, 0) => 5 NULL 7
 unnest(make_array(v, 0)) => arb(78, 0) => 5 0 NULL 0 7 0
 unnest(make_array(0, v)) => arb(78, 0) => 0 5 0 NULL 0 7
 unnest(make_array(v, w)) => arb(81, 3) => 5.000 5.125 NULL NULL 7.000 7.500
+unnest(l) => arb(78, 0) => 5 NULL 7
+unnest(l) + 1 => arb(79, 0) => 6 NULL 8
 unnest(make_array(k)) => Int64 => 1 NULL 3
 unnest(make_array(make_array(v))) => List(arb(78, 0)) => [5] [NULL] [7]
 unnest(make_array(named_struct('a', v))) => Struct(a arb(78, 0)) => {5} {NULL} {7}
@@ -618,6 +675,11 @@ coalesce(CASE WHEN b THEN make_array(named_struct('v', v)) END, make_array(named
 make_array(named_struct('v', v), named_struct('v', nvl(v, 0))) => List(Struct(v arb(78, 0))) => [{5}, {5}] [{NULL}, {0}] [{7}, {7}]
 array_append(make_array(make_array(v)), make_array(NULL)) => List(List(arb(78, 0))) => [[5], [NULL]] [[NULL], [NULL]] [[7], [NULL]]
 array_concat(make_array(named_struct('v', v)), make_array(named_struct('v', nvl(v, 0)))) => List(Struct(v arb(78, 0))) => [{5}, {5}] [{NULL}, {0}] [{7}, {7}]
+array_concat(make_array(make_array(v)), make_array(make_array(nvl(v, 0)))) => List(List(arb(78, 0))) => [[5], [5]] [[NULL], [0]] [[7], [7]]
+array_concat(l, make_array(nvl(v, 0))) => List(arb(78, 0)) => [5, NULL, 5] [0] [7, 7]
+array_union(l, make_array(nvl(v, 0))) => List(arb(78, 0)) => [5, NULL] NULL [7]
+array_intersect(l, make_array(nvl(v, 0))) => List(arb(78, 0)) => [5] NULL [7]
+array_except(l, make_array(nvl(v, 0))) => List(arb(78, 0)) => [NULL] NULL []
 SELECT id, named_struct('v', v) AS x FROM t UNION ALL SELECT id, named_struct('v', v) AS x FROM t => Struct(v arb(78, 0)) => {5} {NULL} {7} {5} {NULL} {7}
 SELECT id, named_struct('v', nvl(v, 0)) AS x FROM t UNION ALL SELECT id, named_struct('v', v) AS x FROM t => Struct(v arb(78, 0)) => {5} {0} {7} {5} {NULL} {7}
 SELECT id, named_struct('v', v, 'w', w) AS x FROM t UNION ALL SELECT id, named_struct('w', w, 'v', v) AS x FROM t => Struct(v arb(78, 0), w arb(40, 3)) => {5, 5.125} {NULL, NULL} {7, 7.500} {5, 5.125} {NULL, NULL} {7, 7.500}
@@ -635,6 +697,71 @@ SELECT id, x FROM (SELECT id, nvl(v, 0) AS x FROM t) q WHERE id > 1 => arb(78, 0
 SELECT id, x FROM (SELECT id, unnest(make_array(v, 0)) AS x FROM t) q => arb(78, 0) => 5 0 NULL 0 7 0
 SELECT id, v AS x FROM t WHERE nvl(v, 0) > 1 => arb(78, 0) => 5 7
 SELECT *, nvl(v, 0) AS x FROM t => arb(78, 0) => 5 0 7
+flatten(l) => List(arb(78, 0)) => [5, NULL] NULL [7]
+array_compact(l) => List(arb(78, 0)) => [5] NULL [7]
+array_any_value(l) => arb(78, 0) => 5 NULL 7
+array_repeat(v, 2) => List(arb(78, 0)) => [5, 5] [NULL, NULL] [7, 7]
+array_resize(l, 3) => List(arb(78, 0)) => [5, NULL, NULL] NULL [7, NULL, NULL]
+array_resize(make_array(w), 2, v) => List(arb(40, 3)) => [5.125, 5.000] [NULL, NULL] [7.500, 7.000]
+arrays_zip(make_array(k), make_array(v))[1]['2'] => arb(78, 0) => 5 NULL 7
+map_entries(map(make_array(s), make_array(v))) => List(Struct(key Utf8, value arb(78, 0))) => [{x, 5}] [{y, NULL}] [{z, 7}]
+CAST(make_array(v) AS VARCHAR[]) => List(Utf8View) => [5] [NULL] [7]
+CAST(l AS VARCHAR) => Utf8View => [5, ] NULL [7]
+TRY_CAST(make_array(w) AS VARCHAR[]) => List(Utf8View) => [5.125] [NULL] [7.500]
+arrow_cast(v, 'Utf8') => Utf8 => 5 NULL 7
+arrow_cast(v, 'Int64') => Int64 => 5 NULL 7
+arrow_try_cast(w, 'Utf8') => Utf8 => 5.125 NULL 7.500
+cast_to_type(l, make_array(s)) => List(Utf8) => [5, NULL] NULL [7]
+arrow_cast(l, 'List(Utf8)') => List(Utf8) => [5, NULL] NULL [7]
+array_to_string(l, ',', '-') => Utf8 => 5,- NULL 7
+array_to_string(make_array(make_array(v, w)), ' ') => Utf8 => 5.000 5.125  7.000 7.500
+nvl(make_array(v), make_array(nvl(v, 0))) => List(arb(78, 0)) => [5] [NULL] [7]
+nvl(l, make_array(v))[1] + 1 => arb(79, 0) => 6 NULL 8
+ifnull(CASE WHEN b THEN l END, make_array(nvl(v, 0))) => List(arb(78, 0)) => [5, NULL] [0] [7]
+nvl(l, 'none') => Utf8 => [5, ] none [7]
+nvl(v, f) => Utf8 => 5 NULL 7
+nvl(f, v) => Utf8 => 1.5 NULL 2.0
+SELECT id, y[1] AS x FROM (SELECT id, make_array(v) AS y FROM t) q => arb(78, 0) => 5 NULL 7
+WITH q AS (SELECT id, make_array(w) AS y FROM t) SELECT id, y[1] AS x FROM q => arb(40, 3) => 5.125 NULL 7.500
+SELECT id, y[1] + 1 AS x FROM (SELECT id, make_array(v) AS y FROM t) q => arb(79, 0) => 6 NULL 8
+SELECT id, array_concat(y, y) AS x FROM (SELECT id, make_array(v) AS y FROM t) q => List(arb(78, 0)) => [5, 5] [NULL, NULL] [7, 7]
+SELECT id, array_has(y, 5) AS x FROM (SELECT id, make_array(v) AS y FROM t) q => Boolean => true false false
+SELECT id, v AS x FROM t WHERE array_has(l, nvl(v, 0)) => arb(78, 0) => 5 7
+array_position(l, nvl(v, 0)) + 1 => Decimal128(21, 0) => 2 NULL 2
+array_append(l, nvl(v, 0))[1] => arb(78, 0) => 5 0 7
+array_length(array_remove(l, nvl(v, 0))) => UInt64 => 1 NULL 0
+SELECT id, y['v'] + 1 AS x FROM (SELECT id, named_struct('v', v) AS y FROM t) q => arb(79, 0) => 6 NULL 8
+SELECT id, y['v'] < 6 AS x FROM (SELECT id, named_struct('v', v) AS y FROM t) q => Boolean => true NULL false
+SELECT id, y['l'][1] * y['w'] AS x FROM (SELECT id, named_struct('l', make_array(v), 'w', w) AS y FROM t) q => arb(119, 3) => 25.625 NULL 52.500
+SELECT id, y + 1 AS x FROM (SELECT id, CASE WHEN b THEN w ELSE v END AS y FROM t) q => arb(82, 3) => 6.125 NULL 8.000
+SELECT id, y * '1.5' AS x FROM (SELECT id, nvl(v, 0) AS y FROM t) q => arb(81, 1) => 7.5 0 10.5
+SELECT id, -y AS x FROM (SELECT id, CASE WHEN b THEN 0 ELSE v END AS y FROM t) q => arb(78, 0) => 0 NULL -7
+SELECT id, y BETWEEN 6 AND 8 AS x FROM (SELECT id, CASE WHEN b THEN v ELSE v END AS y FROM t) q => Boolean => false NULL true
+SELECT id, y IN (5, 6) AS x FROM (SELECT id, CASE WHEN b THEN v ELSE v END AS y FROM t) q => Boolean => true NULL false
+SELECT id, CAST(y AS VARCHAR) AS x FROM (SELECT id, CASE WHEN b THEN w ELSE v END AS y FROM t) q => Utf8View => 5.125 NULL 7.000
+SELECT id, CAST(y AS BIGINT) AS x FROM (SELECT id, CASE WHEN b THEN w ELSE v END AS y FROM t) q => Int64 => 5 NULL 7
+SELECT id, greatest(y, 6) AS x FROM (SELECT id, CASE WHEN b THEN w ELSE v END AS y FROM t) q => arb(81, 3) => 6.000 6.000 7.000
+SELECT id, coalesce(y, 0) AS x FROM (SELECT id, CASE WHEN b THEN w ELSE v END AS y FROM t) q => arb(81, 3) => 5.125 0 7.000
+SELECT id, make_array(y, 0) AS x FROM (SELECT id, CASE WHEN b THEN w ELSE v END AS y FROM t) q => List(arb(81, 3)) => [5.125, 0] [NULL, 0] [7.000, 0]
+SELECT id, named_struct('a', y) AS x FROM (SELECT id, CASE WHEN b THEN w ELSE v END AS y FROM t) q => Struct(a arb(81, 3)) => {5.125} {NULL} {7.000}
+SELECT id, z['a'] + 1 AS x FROM (SELECT id, named_struct('a', y) AS z FROM (SELECT id, make_array(v)[1] AS y FROM t) q) r => arb(79, 0) => 6 NULL 8
+SELECT id, y AS x FROM (SELECT id, CASE WHEN b THEN w ELSE v END AS y FROM t) q WHERE y > 6 => arb(81, 3) => 7.000
+SELECT id, y + 1 AS x FROM (SELECT id, v AS y FROM t UNION ALL SELECT id, w AS y FROM t) q => arb(82, 3) => 6.000 NULL 8.000 6.125 NULL 8.500
+SELECT id, make_array(y) AS x FROM (SELECT id, v AS y FROM t UNION ALL SELECT id, w AS y FROM t) q => List(arb(81, 3)) => [5.000] [NULL] [7.000] [5.125] [NULL] [7.500]
+SELECT id, unnest(make_array(v, 0)) + 1 AS x FROM t => arb(79, 0) => 6 1 NULL 1 8 1
+SELECT id, y + 1 AS x FROM (SELECT id, unnest(make_array(v, 0)) AS y FROM t) q => arb(79, 0) => 6 1 NULL 1 8 1
+CASE WHEN b THEN w ELSE v END + 1 => arb(82, 3) => 6.125 NULL 8.000
+nvl(v, 0) + 1 => arb(79, 0) => 6 1 8
+abs(nvl(v, 0)) => arb(78, 0) => 5 0 7
+named_struct('v', v)['v'] + 1 => arb(79, 0) => 6 NULL 8
+st['v'] => arb(78, 0) => 5 NULL 7
+st['n']['w'] + 1 => arb(41, 3) => 6.125 NULL NULL
+coalesce(st['v'], 0) => arb(78, 0) => 5 0 7
+map(make_array(s), make_array(v)) => Map(Utf8, arb(78, 0)) => {x: 5} {y: NULL} {z: 7}
+MAP {s: v}['x'] => arb(78, 0) => 5 NULL NULL
+map_values(map(make_array(s), make_array(v))) => List(arb(78, 0)) => [5] [NULL] [7]
+map_extract(map(make_array(s), make_array(v)), 'x') => List(arb(78, 0)) => [5] [NULL] [NULL]
+SELECT id, y['x'] + 1 AS x FROM (SELECT id, map(make_array(s), make_array(v)) AS y FROM t) q => arb(79, 0) => 6 NULL NULL
 "#;
 
 fn query(expression: &str) -> String {
@@ -706,6 +833,40 @@ async fn a_transform_declares_what_it_produces() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The row of a NULL struct still has values in its fields: what the source left there, or the
+/// struct that a `CASE` did not take.
+#[tokio::test]
+async fn a_field_of_a_null_struct_is_null() {
+    let mut wrong = vec![];
+    for (structs, field, expected) in [
+        ("st", "y['k']", "1 NULL 3"),
+        ("st", "y['v']", "5 NULL 7"),
+        ("st", "y['n']['w']", "5.125 NULL NULL"),
+        ("st", "get_field(y, 'n', 'w')", "5.125 NULL NULL"),
+        ("st", "y['n']['w'] IS NULL", "false true true"),
+        ("CASE WHEN id = 1 THEN st END", "y['v']", "5 NULL NULL"),
+        ("CASE WHEN id = 1 THEN a END", "y['id']", "1 NULL NULL"),
+        ("CASE WHEN id = 1 THEN m END", "y['id']", "1 NULL NULL"),
+    ] {
+        let p = Pipeline::over(wide_source());
+        let columns = "SELECT id, st, named_struct('id', id) AS a, \
+                       MAP {replace(s, s, 'id'): id} AS m FROM t";
+        p.transform("columns", columns).await.unwrap();
+        let structs_above = format!("SELECT id, {structs} AS z FROM columns");
+        p.transform("structs", &structs_above).await.unwrap();
+        for (transform, from, structs) in [("one", "columns", structs), ("two", "structs", "z")] {
+            let field = field.replace('y', &format!("({structs})"));
+            let sql = format!("SELECT id, {field} AS x FROM {from}");
+            p.transform(transform, &sql).await.unwrap();
+            match written(&p, transform).await {
+                Ok((_, rows)) if rows == expected => {}
+                other => wrong.push(format!("{sql}: {other:?}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A cast from one container to the other would read the bytes of its decimals as they are.
 #[tokio::test]
 async fn containers_of_different_decimals_do_not_mix() {
@@ -735,6 +896,12 @@ async fn containers_of_different_decimals_do_not_mix() {
         "SELECT id, make_array(v) AS x FROM t UNION ALL SELECT id, make_array(lb) AS x FROM t",
         "CASE WHEN b THEN make_array(v) ELSE make_array(s) END",
         "array_append(make_array(make_array(v)), make_array(w))",
+        "nvl(make_array(v), make_array(w))",
+        "nvl(l, make_array(0))",
+        "array_concat(l, make_array(0))",
+        "array_has(make_array(5, 6), v)",
+        "SELECT id, v AS x FROM t WHERE array_has(make_array(5, 6), v)",
+        "array_append(make_array(5, 6), v)",
     ] {
         match check_column(sql).await {
             Err(e) if e.contains("cast what") => {}
@@ -747,7 +914,9 @@ async fn containers_of_different_decimals_do_not_mix() {
 /// The Arrow types that the Avro writer has no type for.
 fn in_avro(data_type: &DataType) -> bool {
     match data_type {
-        DataType::Dictionary(..) | DataType::BinaryView | DataType::Date32 => false,
+        DataType::Dictionary(..) | DataType::BinaryView | DataType::Date32 | DataType::Map(..) => {
+            false
+        }
         DataType::List(item) => in_avro(item.data_type()),
         DataType::Struct(fields) => fields.iter().all(|field| in_avro(field.data_type())),
         _ => true,
