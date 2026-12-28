@@ -338,6 +338,14 @@ impl ExecutionPlan for PluginSourceExec {
                     let dispatcher_exited = instance_exit.has_exited();
                     let stopping =
                         drain_remaining.is_none() && terminal.is_none() && *shutdown_rx.borrow();
+                    let unfinishable = terminal.is_some()
+                        && checkpoint_control
+                            .as_ref()
+                            .is_some_and(CheckpointControl::is_stuck)
+                        && checkpoint_receiver.is_empty();
+                    let given_up = |t: &TerminalCheckpoint| {
+                        !t.committed && unfinishable || tokio::time::Instant::now() >= t.deadline
+                    };
                     let closed = tables
                         .as_ref()
                         .is_some_and(|tables| tables.source.checkpoints().is_closed());
@@ -352,10 +360,7 @@ impl ExecutionPlan for PluginSourceExec {
                         && positions.is_none()
                         && match &terminal {
                             None => stopping && (checkpoint_control.is_none() || closed),
-                            Some(t) => {
-                                !t.committed
-                                    && (closed || tokio::time::Instant::now() >= t.deadline)
-                            }
+                            Some(t) => !t.committed && (closed || given_up(t)),
                         }
                     {
                         let last = tables.source.checkpoints().close().await?;
@@ -426,10 +431,17 @@ impl ExecutionPlan for PluginSourceExec {
                         if tx.is_closed() {
                             break 'outer;
                         }
-                        if tokio::time::Instant::now() >= t.deadline {
+                        if given_up(t) {
                             warn!(
-                                "PluginSourceExec: terminal checkpoint epoch {} for plugin {} did not complete within {:?} (marker sent downstream: {}); ending stream, the tail replays on restart",
-                                t.epoch, plugin_label, terminal_timeout, t.marker_sent
+                                "PluginSourceExec: terminal checkpoint epoch {} for plugin {} did not complete {} (marker sent downstream: {}); ending stream, the tail replays on restart",
+                                t.epoch,
+                                plugin_label,
+                                if unfinishable {
+                                    "because a sink failed".to_string()
+                                } else {
+                                    format!("within {terminal_timeout:?}")
+                                },
+                                t.marker_sent
                             );
                             break 'outer;
                         }
@@ -1759,6 +1771,33 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         plugin.join().expect("test plugin thread panicked");
+    }
+
+    /// The terminal epoch cannot finalize without the failed sink.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn a_failed_sink_ends_the_stream_before_the_terminal_deadline() {
+        let channels = test_channels();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (plugin, _) = spawn_fake_source_plugin(channels.clone(), true, stop.clone());
+        let mut coordinator =
+            crate::checkpoints::checkpoint_management::CheckpointCoordinator::new();
+        coordinator.start(3600, vec!["good".to_string(), "bad".to_string()]);
+        let control = coordinator.control();
+        let timeout = Duration::from_secs(60);
+        let (exec, _execution) =
+            shut_down_source("failed_sink_source", &channels, control.clone(), timeout);
+        let stream = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .expect("execute");
+        control.sink_failed("bad");
+        tokio::time::timeout(Duration::from_secs(5), stream.collect::<Vec<_>>())
+            .await
+            .expect("the stream must not wait for the terminal checkpoint");
+
+        stop.store(true, Ordering::SeqCst);
+        plugin.join().expect("test plugin thread panicked");
+        coordinator.stop().await;
     }
 
     /// A source that stops without a terminal checkpoint must leave its plugin

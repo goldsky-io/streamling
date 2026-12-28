@@ -228,6 +228,8 @@ impl LastCheckpoint {
         let changed = Arc::clone(&self.control.changed);
         loop {
             let changed = changed.notified();
+            // Read before the messages, which hold what finalized until now.
+            let stuck = self.control.is_stuck();
             if self.terminal.is_none() && self.control.is_terminal_due() {
                 self.terminal = Some(self.control.begin_terminal_checkpoint().0);
             }
@@ -241,7 +243,7 @@ impl LastCheckpoint {
                     created_at_ms: now_ms(),
                 });
             }
-            if self.is_lost().await {
+            if self.is_lost(stuck).await {
                 return None;
             }
             tokio::select! {
@@ -283,11 +285,12 @@ impl LastCheckpoint {
         self.terminal.or(self.first)
     }
 
-    /// Whether no finalizer will come: a sink never confirmed its writes, or the
-    /// tables stopped before.
-    async fn is_lost(&mut self) -> bool {
+    /// Whether no finalizer will come: a sink failed (`stuck`) or never confirmed
+    /// its writes, or the tables stopped before.
+    async fn is_lost(&mut self, stuck: bool) -> bool {
         let awaited = self.awaited();
         let lost = match self.control.tables() {
+            _ if stuck => true,
             Some(tables) if tables.epoch().is_err() => true,
             Some(tables) if tables.is_closed() => {
                 match tokio::time::timeout(POLL, tables.close()).await {
@@ -546,6 +549,29 @@ mod tests {
         pipeline.ack("kafka", 2);
         assert_eq!(finalizer(file.next().await), Some(2));
         assert_eq!(file.finalized.await.unwrap(), Some(2));
+        pipeline.coordinator.stop().await;
+    }
+
+    /// The failed sink acked the epoch in flight, so that one still finalizes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_failed_sink_ends_the_wait_for_epochs_it_did_not_ack() {
+        let mut pipeline = Pipeline::start(1, &["good", "bad"]);
+        let _kafka = pipeline.source();
+        let (mut file, _stream) = pipeline.source().end();
+        assert_eq!(pipeline.next_marker().await, Some(1));
+        assert_eq!(marker(file.next().await), Some(1));
+        pipeline.ack("bad", 1);
+        let _terminal = pipeline.control.begin_terminal_checkpoint();
+        assert_eq!(marker(file.next().await), Some(2));
+
+        pipeline.control.sink_failed("bad");
+        assert!(file.next().await.is_none());
+        assert!(!file.finalized.is_finished(), "the good sink may ack 1");
+        pipeline.ack("good", 1);
+        assert_eq!(finalizer(file.next().await), Some(1));
+        let ended = tokio::time::timeout(Duration::from_secs(2), file.finalized).await;
+        assert_eq!(ended.expect("nothing will finalize").unwrap(), None);
         pipeline.coordinator.stop().await;
     }
 

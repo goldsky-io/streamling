@@ -3734,11 +3734,15 @@ impl Streamling {
                         // Removing it would let those epochs (including
                         // the terminal one) finalize as if the data had
                         // been written. The pipeline is failing anyway —
-                        // let the epochs stall and the error propagate.
+                        // let the epochs stall and the error propagate. The
+                        // sources must not wait for them, though.
                         error!(
                             "Sink future [{}] completed with error: {}",
                             future_name, err
                         );
+                        for sink_name in &sink_names {
+                            checkpoint_control.sink_failed(sink_name);
+                        }
                     }
                 }
                 result.map(|_batches| ())

@@ -85,10 +85,13 @@ async fn drive(
         Ok(()) => checkpoint_control.sink_completed(table_name),
         // Same rationale as a failed sink: staying registered keeps the epochs
         // it touched from finalizing as if their data were durable.
-        Err(err) => error!(
-            "Table driver [{}] completed with error: {}",
-            table_name, err
-        ),
+        Err(err) => {
+            error!(
+                "Table driver [{}] completed with error: {}",
+                table_name, err
+            );
+            checkpoint_control.sink_failed(table_name);
+        }
     }
     result
 }
