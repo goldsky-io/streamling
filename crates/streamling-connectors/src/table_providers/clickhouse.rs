@@ -291,7 +291,7 @@ fn hidden_sort_columns(
 }
 
 /// Decode DESCRIBE metadata before interpreting SQL identifiers within a type.
-/// JSONEachRow preserves multiline types and escaped identifier characters.
+/// JSON preserves multiline types and escaped identifier characters.
 fn parse_key_types(described: &str) -> streamling_core::error::Result<Vec<String>> {
     #[derive(Deserialize)]
     struct DescribedKey {
@@ -300,13 +300,15 @@ fn parse_key_types(described: &str) -> streamling_core::error::Result<Vec<String
         key_type: String,
     }
 
-    let keys = described
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(serde_json::from_str::<DescribedKey>)
-        .collect::<std::result::Result<Vec<_>, _>>()
+    #[derive(Deserialize)]
+    struct Description {
+        data: Vec<DescribedKey>,
+    }
+
+    let description: Description = serde_json::from_str(described)
         .streamling_context("failed to decode ClickHouse sorting key types")?;
-    Ok(keys
+    Ok(description
+        .data
         .into_iter()
         .filter(|key| key.name.starts_with("__streamling_sort_key_"))
         .map(|key| key.key_type)
@@ -3144,7 +3146,7 @@ impl ClickHouseClient {
             .map(|(i, key)| format!("({key}) AS __streamling_sort_key_{i}"))
             .collect();
         let query = format!(
-            "DESCRIBE (SELECT {} FROM {}) FORMAT JSONEachRow",
+            "DESCRIBE (SELECT {} FROM {}) FORMAT JSON",
             keys.join(", "),
             table_name
         );
@@ -4788,10 +4790,14 @@ mod tests {
             "Tuple(\n    `a\\`b` UInt256,\n    `c d` UInt64)",
         ] {
             let response = serde_json::json!({
-                "name": "__streamling_sort_key_1",
-                "type": key_type,
-                "default_type": "",
-                "default_expression": "",
+                "meta": [{"name": "name", "type": "String"}],
+                "data": [{
+                    "name": "__streamling_sort_key_1",
+                    "type": key_type,
+                    "default_type": "",
+                    "default_expression": "",
+                }],
+                "rows": 1,
             })
             .to_string();
             let types = parse_key_types(&response).expect("decoded metadata");
