@@ -12,6 +12,7 @@ use datafusion::arrow::array::types::{
     TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt32Type, UInt64Type,
 };
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch};
+use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{Decimal256Type, i256};
 use num_bigint::{BigInt, Sign};
 use regex::Regex;
@@ -102,13 +103,26 @@ fn field_to_avro(name: &str, field: &Field) -> serde_json::value::Value {
     })
 }
 
+/// The plain type that `data_type` stands for, if it only stores the same values another way.
+fn plain_type(data_type: &DataType) -> Option<DataType> {
+    Some(match data_type {
+        DataType::Int16 | DataType::UInt16 => DataType::Int32,
+        DataType::BinaryView => DataType::LargeBinary,
+        DataType::Dictionary(_, value) => value.as_ref().clone(),
+        DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+            DataType::List(item.clone())
+        }
+        DataType::Decimal32(precision, scale) | DataType::Decimal64(precision, scale) => {
+            DataType::Decimal128(*precision, *scale)
+        }
+        _ => return None,
+    })
+}
+
 fn arrow_to_avro(name: &str, dt: &DataType) -> serde_json::value::Value {
     let typ = match dt {
-        DataType::Null => unreachable!("null fields are not supported"),
         DataType::Boolean => "boolean",
-        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::UInt8 | DataType::UInt16 => {
-            "int"
-        }
+        DataType::Int8 | DataType::Int32 | DataType::UInt8 => "int",
         // TODO: not all values of u64 can be represented as a long in avro
         DataType::Int64 | DataType::UInt32 | DataType::UInt64 => "long",
         DataType::Float16 | DataType::Float32 => "float",
@@ -143,11 +157,9 @@ fn arrow_to_avro(name: &str, dt: &DataType) -> serde_json::value::Value {
                 "logicalType": "time-micros"
             });
         }
-        DataType::Duration(_) => todo!("duration is not supported"),
-        DataType::Interval(_) => todo!("interval is not supported"),
         DataType::Binary | DataType::FixedSizeBinary(_) | DataType::LargeBinary => "bytes",
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "string",
-        DataType::List(t) | DataType::FixedSizeList(t, _) | DataType::LargeList(t) => {
+        DataType::List(t) => {
             return json!({
                 "type": "array",
                 "items": field_to_avro("item", t),
@@ -159,11 +171,7 @@ fn arrow_to_avro(name: &str, dt: &DataType) -> serde_json::value::Value {
             // nested decimal encoding (F7).
             return record_schema_json(name, fields);
         }
-        DataType::Union(_, _) => unimplemented!("unions are not supported"),
-        DataType::Dictionary(_, _) => unimplemented!("dictionaries are not supported"),
-        DataType::Decimal32(precision, scale)
-        | DataType::Decimal64(precision, scale)
-        | DataType::Decimal128(precision, scale) => {
+        DataType::Decimal128(precision, scale) => {
             return json!({
                 "type": "bytes",
                 "logicalType": "decimal",
@@ -179,12 +187,10 @@ fn arrow_to_avro(name: &str, dt: &DataType) -> serde_json::value::Value {
                 "precision": precision,
             });
         }
-        DataType::Map(_, _) => unimplemented!("maps are not supported"),
-        DataType::RunEndEncoded(_, _) => unimplemented!("run end encoded is not supported"),
-        DataType::BinaryView => unimplemented!("binary view is not supported"),
-        // Utf8View handled above alongside Utf8/LargeUtf8
-        DataType::ListView(_) => unimplemented!("list view is not supported"),
-        DataType::LargeListView(_) => unimplemented!("large list view is not suported"),
+        other => match plain_type(other) {
+            Some(plain) => return arrow_to_avro(name, &plain),
+            None => unimplemented!("{other} is not supported"),
+        },
     };
 
     json!({
@@ -249,6 +255,11 @@ fn serialize_column<T: SerializeTarget>(
     column: &ArrayRef,
     field: Option<&Field>,
 ) -> Result<()> {
+    if let Some(plain) = plain_type(column.data_type()) {
+        let column = cast(column, &plain)?;
+        return serialize_column(schema, values, name, &column, field);
+    }
+
     // Not the nullability of `field`: that of a batch can differ from the schema's.
     let Some((schema, nullable)) = value_schema(schema, name) else {
         return Ok(());
@@ -1176,6 +1187,78 @@ mod tests {
                     assert!(value.validate(&schema), "{data_type}: {value:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_column_is_written_like_the_plain_type_it_stands_for() {
+        use datafusion::arrow::{
+            array::{BinaryArray, Int64Array, ListArray, StringArray, StructArray},
+            buffer::OffsetBuffer,
+        };
+
+        let numbers: ArrayRef = Arc::new(Int64Array::from(vec![Some(7), None, Some(300)]));
+        let text: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None, Some("a")]));
+        let bytes: ArrayRef = Arc::new(BinaryArray::from(vec![
+            Some(b"a".as_ref()),
+            None,
+            Some(b"\xff"),
+        ]));
+        let item = || Arc::new(Field::new("item", DataType::Int64, true));
+        let dictionary = |value| DataType::Dictionary(Box::new(DataType::Int32), Box::new(value));
+        let rows = |column: &ArrayRef, data_type: &DataType| {
+            let column = cast(column, data_type).unwrap();
+            let item = Arc::new(Field::new("item", data_type.clone(), true));
+            let list = ListArray::new(
+                item.clone(),
+                OffsetBuffer::from_lengths([2, 0, 1]),
+                column.clone(),
+                None,
+            );
+            let nested = StructArray::from(vec![(item, column.clone())]);
+            let batch = RecordBatch::try_from_iter([
+                ("plain", column),
+                ("list", Arc::new(list) as ArrayRef),
+                ("nested", Arc::new(nested)),
+            ])
+            .unwrap();
+            let schema = to_avro("rows", batch.schema().fields());
+            let rows = serialize(&schema, &batch).unwrap();
+            (schema, rows)
+        };
+
+        for (column, data_type, plain) in [
+            (&numbers, DataType::Int16, DataType::Int32),
+            (&numbers, DataType::UInt16, DataType::Int32),
+            (&bytes, DataType::BinaryView, DataType::Binary),
+            (&text, dictionary(DataType::Utf8), DataType::Utf8),
+            (&numbers, dictionary(DataType::Int64), DataType::Int64),
+            (
+                &numbers,
+                DataType::Decimal32(9, 2),
+                DataType::Decimal128(9, 2),
+            ),
+            (
+                &numbers,
+                DataType::Decimal64(18, 2),
+                DataType::Decimal128(18, 2),
+            ),
+            (
+                &numbers,
+                DataType::LargeList(item()),
+                DataType::List(item()),
+            ),
+            (
+                &numbers,
+                DataType::FixedSizeList(item(), 1),
+                DataType::List(item()),
+            ),
+        ] {
+            assert_eq!(
+                rows(column, &data_type),
+                rows(column, &plain),
+                "{data_type}"
+            );
         }
     }
 

@@ -744,16 +744,6 @@ async fn containers_of_different_decimals_do_not_mix() {
     assert!(taken.is_empty(), "{}", taken.join("\n"));
 }
 
-/// The Arrow types that the Avro writer has no type for.
-fn in_avro(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Dictionary(..) | DataType::BinaryView => false,
-        DataType::List(item) => in_avro(item.data_type()),
-        DataType::Struct(fields) => fields.iter().all(|field| in_avro(field.data_type())),
-        _ => true,
-    }
-}
-
 /// A Kafka sink registers the Avro schema of the declared columns and encodes what comes, and a
 /// sink merges the batches that come.
 #[tokio::test]
@@ -762,6 +752,9 @@ async fn the_columns_of_a_transform_fit_its_avro_schema() {
         "CASE WHEN b THEN to_timestamp(k) ELSE now() END",
         "make_array(CASE WHEN b THEN tn ELSE now() END)",
         "make_array(named_struct('a', s, 'b', k))",
+        "arrow_cast(k, 'Int16')",
+        "make_array(arrow_cast(k, 'UInt16'))",
+        "make_array(named_struct('a', dict, 'b', bv))",
         "SELECT id, tn AS x FROM t UNION ALL SELECT id, now() AS x FROM t",
         "SELECT id, now() AS x FROM t UNION ALL SELECT id, ts AS x FROM t",
         "SELECT id, 0 AS x FROM t UNION ALL SELECT id, k AS x FROM t",
@@ -777,9 +770,6 @@ async fn the_columns_of_a_transform_fit_its_avro_schema() {
     for expression in columns.chain(more) {
         let p = Pipeline::over(wide_source());
         let declared = p.transform("up", &query(expression)).await.unwrap();
-        if !declared.fields().iter().all(|f| in_avro(f.data_type())) {
-            continue;
-        }
         let batches = p.drain("up").await.unwrap();
         if let Err(e) = concat_batches(&batches[0].schema(), &batches) {
             wrong.push(format!("{expression}: {e}"));
