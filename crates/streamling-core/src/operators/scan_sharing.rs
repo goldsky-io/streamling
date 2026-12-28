@@ -6,15 +6,22 @@ use crate::operators::broadcast::broadcast_stream::{BroadcastConsumer, Broadcast
 use crate::operators::wrapping::{WrappingExec, WrappingRole};
 use crate::optimizer::attribute_scan_shared_producer_base_exec;
 use arrow_schema::SchemaRef;
-use datafusion::common::internal_err;
+use async_trait::async_trait;
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::{DFSchemaRef, internal_err};
 use datafusion::error::Result;
-use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
+use datafusion::logical_expr::{
+    Expr, Extension, LogicalPlan, UserDefinedLogicalNode, UserDefinedLogicalNodeCore,
+};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
 };
+use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -148,6 +155,10 @@ impl SharedSourceRegistry {
 /// Adds the readers of each node in `plan` to `readers`. What a node reads
 /// counts once, however many read the node.
 fn count_readers(plan: &Arc<dyn ExecutionPlan>, readers: &mut HashMap<String, usize>) {
+    // Its subqueries have scans of their own, see [`UnsharedPlan`].
+    if let Some(exec) = plan.downcast_ref::<ScalarSubqueryExec>() {
+        return count_readers(exec.input(), readers);
+    }
     if let Some(shared) = plan.downcast_ref::<BroadcastingExec>() {
         return count_readers(&shared.handle.base_exec, readers);
     }
@@ -168,6 +179,79 @@ fn count_readers(plan: &Arc<dyn ExecutionPlan>, readers: &mut HashMap<String, us
         }
     }
     count_readers(node.inner(), readers);
+}
+
+/// A subquery whose plan shares no scan with the rest of the pipeline. The
+/// input of a transform is not read before its subqueries have their value, and
+/// a shared scan waits until all its readers read.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd)]
+struct UnsharedPlan(Arc<LogicalPlan>);
+
+/// `plan` with a scan of its own for each of its subqueries.
+pub(crate) fn unshare_subqueries(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_down(|plan| {
+        plan.map_expressions(|expr| {
+            expr.transform_down(|expr| match expr {
+                Expr::ScalarSubquery(subquery) => {
+                    let node = Arc::new(UnsharedPlan(Arc::clone(&subquery.subquery)));
+                    let plan = LogicalPlan::Extension(Extension { node });
+                    let subquery = subquery.with_plan(Arc::new(plan));
+                    Ok(Transformed::yes(Expr::ScalarSubquery(subquery)))
+                }
+                expr => Ok(Transformed::no(expr)),
+            })
+        })
+    })
+    .data()
+}
+
+impl UserDefinedLogicalNodeCore for UnsharedPlan {
+    fn name(&self) -> &str {
+        "UnsharedPlan"
+    }
+
+    fn inputs(&self) -> Vec<&LogicalPlan> {
+        vec![]
+    }
+
+    fn schema(&self) -> &DFSchemaRef {
+        self.0.schema()
+    }
+
+    fn expressions(&self) -> Vec<Expr> {
+        vec![]
+    }
+
+    fn fmt_for_explain(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "UnsharedPlan")
+    }
+
+    fn with_exprs_and_inputs(&self, _: Vec<Expr>, _: Vec<LogicalPlan>) -> Result<Self> {
+        Ok(self.clone())
+    }
+}
+
+pub struct UnsharedPlanner {}
+
+#[async_trait]
+impl ExtensionPlanner for UnsharedPlanner {
+    async fn plan_extension(
+        &self,
+        planner: &dyn PhysicalPlanner,
+        node: &dyn UserDefinedLogicalNode,
+        _logical_inputs: &[&LogicalPlan],
+        _physical_inputs: &[Arc<dyn ExecutionPlan>],
+        session_state: &SessionState,
+    ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let Some(UnsharedPlan(plan)) = node.as_any().downcast_ref() else {
+            return Ok(None);
+        };
+        let mut state = session_state.clone();
+        state
+            .config_mut()
+            .set_extension(Arc::new(SharedSourceRegistry::default()));
+        planner.create_physical_plan(plan, &state).await.map(Some)
+    }
 }
 
 /// Broadcast state for one partition of the shared base plan.

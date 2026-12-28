@@ -6,7 +6,7 @@ use crate::checkpoints::sources::SourceScan;
 use crate::operators::filter::StreamingFilterExec;
 use crate::operators::inspect::LiveDataInspect;
 use crate::operators::projection::StreamingProjectionExec;
-use crate::operators::scan_sharing::{BroadcastingExec, SharedSourceRegistry};
+use crate::operators::scan_sharing::{BroadcastingExec, SharedSourceRegistry, unshare_subqueries};
 use crate::session::{get_streamling_config, get_streamling_config_from_session};
 use crate::side_output::{
     SideOutputPlacement, SourceSideOutput, SupportsSideOutputs, with_metadata,
@@ -509,7 +509,11 @@ impl TableProvider for WrappingSourceTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let sharing = self.scan_sharing_registry.as_ref();
+        // Of the state, not the own one: a subquery is planned with another.
+        let sharing = self
+            .scan_sharing_registry
+            .as_ref()
+            .and_then(|_| state.config().get_extension::<SharedSourceRegistry>());
         if let Some(registry) = sharing.filter(|registry| registry.is_shared(&self.reference_name))
         {
             let handle = match registry.handle(&self.reference_name) {
@@ -1787,6 +1791,7 @@ impl ExtensionPlanner for WrappingExtensionPlanner {
                 }
 
                 let input = optimize_node_input(session_state, &wrapping_node.input)?;
+                let input = unshare_subqueries(input)?;
                 let input_physical = planner.create_physical_plan(&input, session_state).await?;
                 check_schema(wrapping_node, &input_physical.schema())?;
 

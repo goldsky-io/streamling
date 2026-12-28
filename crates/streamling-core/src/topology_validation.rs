@@ -6,7 +6,7 @@
 //! Post-deserialization: validates configuration constraints (e.g. job_mode requires
 //! hybrid sources).
 
-use crate::sql_parse::extract_table_references_from_sql;
+use crate::sql_parse::{extract_table_references_from_sql, referenced_tables};
 use crate::streamling_user_err;
 use crate::topology::{FileSourceMode, PipelineTopology, Source};
 use std::collections::HashMap;
@@ -83,15 +83,19 @@ pub fn validate_no_orphan_nodes(config: &str) -> crate::error::Result<()> {
             None => continue,
         };
         if let Some(sql) = mapping.get("sql").and_then(|v| v.as_str()) {
-            match extract_table_references_from_sql(sql) {
-                Ok(table_names) => {
+            // Only the latter finds the tables of subqueries.
+            let table_names = extract_table_references_from_sql(sql)
+                .ok()
+                .and_then(|_| referenced_tables(sql, false).ok());
+            match table_names {
+                Some(table_names) => {
                     for name in table_names {
                         if let Some(count) = node_consumers.get_mut(&name.to_lowercase()) {
                             *count += 1;
                         }
                     }
                 }
-                Err(_) => {
+                None => {
                     // SQL parser can't handle this query (recursive CTEs, JOINs, etc.).
                     // Skip validation entirely — false positives would block valid pipelines.
                     return Ok(());
@@ -220,6 +224,12 @@ sinks:
             );
             validate_no_orphan_nodes(&config).expect(table);
         }
+    }
+
+    #[test]
+    fn a_source_that_only_a_subquery_reads_is_used() {
+        let config = "sources:\n  a: { type: kafka, topic: t }\n  b: { type: kafka, topic: t }\ntransforms:\n  tx: { type: sql, primary_key: id, sql: 'SELECT id, (SELECT x FROM b LIMIT 1) AS x FROM a' }\nsinks:\n  out: { type: print, from: tx }\n";
+        validate_no_orphan_nodes(config).unwrap();
     }
 
     #[test]

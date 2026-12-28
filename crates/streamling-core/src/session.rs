@@ -244,6 +244,8 @@ impl SessionManager {
                 "datafusion.execution.listing_table_ignore_subdirectory",
                 false,
             )
+            // The optimizer rules that would choose how to partition a join don't run.
+            .set_bool("datafusion.optimizer.repartition_joins", false)
             .with_option_extension(StreamlingConfig::new(internal_buffer_size as usize))
             .with_extension(Arc::new(SharedSourceRegistry::default()));
 
@@ -765,9 +767,11 @@ mod tests {
 
     mod plan_pipeline {
         use super::*;
-        use crate::operators::wrapping::WrappingSourceTableProvider;
-        use arrow::array::ArrayRef;
+        use crate::operators::wrapping::{WrappingNode, WrappingSourceTableProvider};
+        use arrow::array::{ArrayRef, AsArray};
+        use arrow::datatypes::Int64Type;
         use datafusion::datasource::MemTable;
+        use datafusion::logical_expr::Extension;
         use datafusion::physical_plan::{collect, displayable};
         use futures::future::try_join_all;
         use std::time::Duration;
@@ -844,6 +848,68 @@ mod tests {
                 let plans = plans(session, &[query]).await;
                 assert_eq!(shared_scans(&plans[0].0), usize::from(rows > 0));
                 assert_eq!(rows_of(plans).await, [rows]);
+            }
+        }
+
+        /// Runs the transform `sql` beside another reader of `src`.
+        async fn transform(sql: &str) -> Result<Vec<RecordBatch>> {
+            let session = session(true);
+            let (plan, _) = session.create_supported_logical_plan(sql.into()).await?;
+            let node = WrappingNode::new(plan, "app::t".to_string(), None);
+            let node = LogicalPlan::Extension(Extension {
+                node: Arc::new(node),
+            });
+            let other = session.create_logical_plan("SELECT id FROM src".into());
+            let queries = [("t".to_string(), node), ("other".to_string(), other.await?)];
+            let plans = session.plan_pipeline(&queries).await?;
+            let runs = plans
+                .into_iter()
+                .map(|(plan, context)| collect(plan, context));
+            let run = tokio::time::timeout(Duration::from_secs(10), try_join_all(runs));
+            Ok(run.await.expect("the pipeline must end")?.remove(0))
+        }
+
+        /// The transform reads `src` once it has the value of the subquery, so
+        /// the two cannot share a scan.
+        #[tokio::test]
+        async fn a_subquery_that_ends_early_runs_over_a_source_with_other_readers() {
+            for subquery in [
+                "SELECT max(num) FROM (SELECT num FROM src LIMIT 3)",
+                "SELECT num FROM src WHERE num = 3 LIMIT 1",
+                "SELECT unnest(make_array(num + v.x)) FROM (VALUES (2)) v(x), src LIMIT 1",
+                "SELECT max(x) FROM (VALUES (1), (3)) v(x)",
+                "SELECT max(x) FROM (VALUES (1), (3), (4)) v(x) WHERE x IN (SELECT 3)",
+                "SELECT max(value) FROM generate_series(1, 3)",
+            ] {
+                let sql = format!("SELECT id, CAST(({subquery}) AS BIGINT) AS top FROM src");
+                let batches = transform(&sql).await.expect(subquery);
+                let top = batches[0].column(1).as_primitive::<Int64Type>();
+                assert_eq!(top.values(), &[3, 3, 3], "{subquery}");
+            }
+            let folded = "SELECT id FROM src WHERE false AND id IN (SELECT num FROM src)";
+            assert!(transform(folded).await.unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_query_that_waits_for_the_end_of_a_stream_is_refused() {
+            for sql in [
+                "SELECT id FROM src WHERE id IN (SELECT num FROM src)",
+                "SELECT id FROM src WHERE id IN (SELECT 3)",
+                "SELECT id FROM src WHERE id NOT IN (SELECT num FROM src LIMIT 1)",
+                "SELECT id FROM src WHERE EXISTS (SELECT 1 FROM src b WHERE b.num = src.id)",
+                "SELECT id, (SELECT max(num) FROM src) AS top FROM src",
+                "SELECT id, (SELECT num FROM src ORDER BY num LIMIT 1) AS top FROM src",
+                "SELECT id, (SELECT sum(num) OVER () FROM src LIMIT 1) AS top FROM src",
+                "SELECT id, (SELECT max(b.num) FROM src b WHERE b.id = src.id) AS top FROM src",
+                "SELECT id, (SELECT v.x FROM (VALUES (1)) v(x), src WHERE num = v.x LIMIT 1) AS top FROM src",
+                "SELECT id, (SELECT v.x FROM (VALUES (1)) v(x), src WHERE num > v.x LIMIT 1) AS top FROM src",
+                "SELECT id, (SELECT v.x FROM (VALUES (1)) v(x) WHERE EXISTS (SELECT 1 FROM src) LIMIT 1) AS top FROM src",
+                "SELECT id FROM src UNION ALL SELECT id FROM src WHERE id IN (SELECT 3)",
+                "SELECT id FROM src UNION ALL SELECT max(id) AS id FROM src",
+                "SELECT id, id IN (SELECT num FROM src) AS known FROM src",
+            ] {
+                let err = transform(sql).await.expect_err(sql).to_string();
+                assert!(err.contains("`dynamic_table_check`"), "{sql}: {err}");
             }
         }
 

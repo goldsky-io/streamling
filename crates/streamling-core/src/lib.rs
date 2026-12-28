@@ -31,6 +31,7 @@ pub mod session;
 pub mod shutdown;
 pub mod side_output;
 pub mod sql_parse;
+mod subqueries;
 pub mod table;
 pub mod telemetry;
 pub mod topology;
