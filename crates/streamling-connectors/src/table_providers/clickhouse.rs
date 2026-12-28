@@ -80,7 +80,7 @@ static CLICKHOUSE_ERROR_RE: Lazy<Regex> =
 
 mod query_builder;
 mod range_controller;
-use query_builder::{ClickHousePaginationConfig, ClickHouseQueryBuilder};
+use query_builder::{ClickHousePaginationConfig, ClickHouseQueryBuilder, HiddenSortColumn};
 use range_controller::RangeController;
 
 fn scalar_to_i128(value: &ScalarValue) -> Option<i128> {
@@ -231,23 +231,281 @@ impl MarkerSplits {
     }
 }
 
-/// Drop the column at `drop_idx` and re-tag the batch with `target_schema`.
-/// Strips a dedup-only version column (force-included because the configured
-/// columns omit it) before emission, so the external schema is unchanged.
-fn project_out_column(
+/// Drop the columns at `drop` and re-tag the batch with `target_schema`.
+/// Strips scan-only columns (a version column or sorting keys the configured
+/// columns omit) before emission, so the external schema is unchanged.
+fn project_out_columns(
     batch: RecordBatch,
-    drop_idx: usize,
+    drop: &[usize],
     target_schema: SchemaRef,
 ) -> Result<RecordBatch, DataFusionError> {
+    if drop.is_empty() {
+        return Ok(batch);
+    }
     let kept: Vec<ArrayRef> = batch
         .columns()
         .iter()
         .enumerate()
-        .filter(|(i, _)| *i != drop_idx)
+        .filter(|(i, _)| !drop.contains(i))
         .map(|(_, c)| Arc::clone(c))
         .collect();
     RecordBatch::try_new(target_schema, kept).map_err(Into::into)
 }
+
+/// Sorting keys to read under an alias, only to order the page. `key_types` holds
+/// the ClickHouse type of each sorting key.
+///
+/// These are the keys the scan does not carry as plain columns: keys the
+/// configured columns omit (a hybrid source selects only the Kafka schema's
+/// columns), expression keys such as `toStartOfDay(ts)`, and `MATERIALIZED`
+/// columns, which `*` leaves out. Keys whose Arrow form does not sort by value
+/// are included even when selected.
+fn hidden_sort_columns(
+    sorting_keys: &[String],
+    key_types: &[String],
+    scan_columns: &[String],
+    scan_schema: &Schema,
+) -> streamling_core::error::Result<Vec<HiddenSortColumn>> {
+    let star_select = scan_columns.iter().any(|c| c == "*");
+    sorting_keys
+        .iter()
+        .zip(key_types)
+        .enumerate()
+        .filter_map(|(i, (key, key_type))| {
+            let comparable = match comparable_key_expression(key, key_type) {
+                Ok(comparable) => comparable,
+                Err(e) => return Some(Err(e)),
+            };
+            let selected = (star_select || scan_columns.iter().any(|c| c.trim() == key.as_str()))
+                && scan_schema.field_with_name(key).is_ok();
+            if selected && comparable.is_none() {
+                return None;
+            }
+            Some(Ok(HiddenSortColumn {
+                key: key.clone(),
+                expression: comparable.unwrap_or_else(|| key.clone()),
+                alias: format!("__streamling_sort_key_{i}"),
+            }))
+        })
+        .collect()
+}
+
+/// Decode DESCRIBE metadata before interpreting SQL identifiers within a type.
+/// JSON preserves multiline types and escaped identifier characters.
+fn parse_key_types(described: &str) -> streamling_core::error::Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct DescribedKey {
+        name: String,
+        #[serde(rename = "type")]
+        key_type: String,
+    }
+
+    #[derive(Deserialize)]
+    struct Description {
+        data: Vec<DescribedKey>,
+    }
+
+    let description: Description = serde_json::from_str(described)
+        .streamling_context("failed to decode ClickHouse sorting key types")?;
+    Ok(description
+        .data
+        .into_iter()
+        .filter(|key| key.name.starts_with("__streamling_sort_key_"))
+        .map(|key| key.key_type)
+        .collect())
+}
+
+/// An expression that sorts like `key` once it is in Arrow, or `None` when the
+/// key itself does. Fails for a type whose order would be wrong.
+fn comparable_key_expression(
+    key: &str,
+    key_type: &str,
+) -> streamling_core::error::Result<Option<String>> {
+    let mut base = key_type;
+    while let Some(inner) = ["Nullable(", "LowCardinality("]
+        .iter()
+        .find_map(|wrapper| base.strip_prefix(wrapper)?.strip_suffix(')'))
+    {
+        base = inner;
+    }
+    let big_endian = |value: &str| format!("reverse(reinterpretAsFixedString({value}))");
+    Ok(match base {
+        // Arrow output has them as little-endian bytes, which compare 256
+        // before 1. Signed values also need the sign bit flipped.
+        "UInt128" | "UInt256" => Some(big_endian(key)),
+        "Int128" | "Int256" => {
+            let bits = &base["Int".len()..];
+            Some(big_endian(&format!(
+                "bitXor(reinterpretAsUInt{bits}({key}), \
+                 bitShiftLeft(toUInt{bits}(1), {bits} - 1))"
+            )))
+        }
+        // Arrow output does not support it. Text gives a fixed order.
+        "UUID" => Some(format!("toString({key})")),
+        // Nested in a Tuple or Array, their bytes would misorder rows. This also
+        // matches the unsigned types.
+        _ if contains_nested_wide_integer(base) => {
+            return Err(streamling_err!(
+                "ClickHouse source cannot order rows by sorting key '{}' of type {}: \
+                 128-bit and 256-bit integers are not supported inside another type",
+                key,
+                key_type
+            ));
+        }
+        _ => None,
+    })
+}
+
+/// Match type tokens, not named tuple members or quoted enum values.
+fn contains_nested_wide_integer(key_type: &str) -> bool {
+    static QUOTED: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r#"(?s)'(?:\\.|''|[^'])*'|"(?:\\.|""|[^"])*"|`(?:\\.|``|[^`])*`"#)
+            .expect("valid quoted type token regex")
+    });
+    static WIDE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"\bU?Int(?:128|256)\s*[,)]").expect("valid wide integer type regex")
+    });
+    let unquoted = QUOTED.replace_all(key_type, "");
+    WIDE.is_match(&unquoted.replace("\\n", " "))
+}
+
+/// A fully read page, emitted in the order of the table's sorting keys.
+///
+/// The page query has no `ORDER BY` (see `ClickHouseQueryBuilder`), so
+/// ClickHouse returns rows in arbitrary order, while the sink's keep-last
+/// dedup and its insert order treat stream order as version order.
+struct OrderedPage {
+    batches: Vec<RecordBatch>,
+    /// `None` when the rows already arrived in order.
+    order: Option<RowOrder>,
+}
+
+struct RowOrder {
+    /// Page-wide row numbers, in emission order.
+    rows: arrow::array::UInt32Array,
+    /// Page-wide number of each batch's first row.
+    batch_starts: Vec<usize>,
+}
+
+impl OrderedPage {
+    fn new(
+        batches: Vec<RecordBatch>,
+        sorting_keys: &[String],
+    ) -> streamling_core::error::Result<Self> {
+        let order = Self::row_order(&batches, sorting_keys)
+            .streamling_context("failed to order ClickHouse page by its sorting keys")?;
+        Ok(Self { batches, order })
+    }
+
+    fn row_order(
+        batches: &[RecordBatch],
+        sorting_keys: &[String],
+    ) -> arrow::error::Result<Option<RowOrder>> {
+        // ClickHouse sorts NULLs last.
+        let options = arrow::compute::SortOptions {
+            descending: false,
+            nulls_first: false,
+        };
+        let Some(first) = batches.first() else {
+            return Ok(None);
+        };
+        let keys = sorting_keys
+            .iter()
+            .map(|key| first.schema().index_of(key))
+            .collect::<arrow::error::Result<Vec<_>>>()?;
+
+        if Self::is_sorted(batches, &keys, options)? {
+            return Ok(None);
+        }
+
+        // Only the key columns are copied; `chunk` gathers the rest.
+        let sort_columns = keys
+            .iter()
+            .map(|&key| {
+                let parts: Vec<&dyn arrow::array::Array> =
+                    batches.iter().map(|b| b.column(key).as_ref()).collect();
+                Ok(arrow::compute::SortColumn {
+                    values: arrow::compute::concat(&parts)?,
+                    options: Some(options),
+                })
+            })
+            .collect::<arrow::error::Result<Vec<_>>>()?;
+        let batch_starts = batches
+            .iter()
+            .scan(0, |next, batch| {
+                let start = *next;
+                *next += batch.num_rows();
+                Some(start)
+            })
+            .collect();
+        Ok(Some(RowOrder {
+            rows: arrow::compute::lexsort_to_indices(&sort_columns, None)?,
+            batch_starts,
+        }))
+    }
+
+    fn is_sorted(
+        batches: &[RecordBatch],
+        keys: &[usize],
+        options: arrow::compute::SortOptions,
+    ) -> arrow::error::Result<bool> {
+        let comparators = |left: &RecordBatch, right: &RecordBatch| {
+            keys.iter()
+                .map(|&k| arrow::array::make_comparator(left.column(k), right.column(k), options))
+                .collect::<arrow::error::Result<Vec<_>>>()
+        };
+        let in_order = |cmps: &[arrow::array::DynComparator], i: usize, j: usize| {
+            cmps.iter()
+                .map(|cmp| cmp(i, j))
+                .find(|o| o.is_ne())
+                .is_none_or(|o| o.is_lt())
+        };
+
+        let mut previous: Option<&RecordBatch> = None;
+        for batch in batches.iter().filter(|b| b.num_rows() > 0) {
+            if let Some(previous) = previous
+                && !in_order(&comparators(previous, batch)?, previous.num_rows() - 1, 0)
+            {
+                return Ok(false);
+            }
+            let within = comparators(batch, batch)?;
+            if !(1..batch.num_rows()).all(|row| in_order(&within, row - 1, row)) {
+                return Ok(false);
+            }
+            previous = Some(batch);
+        }
+        Ok(true)
+    }
+
+    fn num_chunks(&self, max_rows: usize) -> usize {
+        match &self.order {
+            None => self.batches.len(),
+            Some(order) => order.rows.len().div_ceil(max_rows.max(1)),
+        }
+    }
+
+    /// The `index`th piece of the page. An already ordered page yields its
+    /// batches as they are; otherwise at most `max_rows` rows are gathered per
+    /// call, so the page is never held in memory twice.
+    fn chunk(&self, index: usize, max_rows: usize) -> arrow::error::Result<RecordBatch> {
+        let Some(order) = &self.order else {
+            return Ok(self.batches[index].clone());
+        };
+        let start = index * max_rows.max(1);
+        let end = (start + max_rows.max(1)).min(order.rows.len());
+        let positions: Vec<(usize, usize)> = order.rows.values()[start..end]
+            .iter()
+            .map(|&row| {
+                let row = row as usize;
+                let batch = order.batch_starts.partition_point(|&s| s <= row) - 1;
+                (batch, row - order.batch_starts[batch])
+            })
+            .collect();
+        let batches: Vec<&RecordBatch> = self.batches.iter().collect();
+        arrow::compute::interleave_record_batch(&batches, &positions)
+    }
+}
+
 /// Version / is_deleted columns inferred from a ReplacingMergeTree-family
 /// `engine_full` string. Either may be `None` (e.g. plain `ReplacingMergeTree()`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,6 +564,7 @@ fn tokenize_engine_args(args: &str) -> Vec<String> {
     let mut current = String::new();
     let mut chars = args.chars().peekable();
     let mut in_quote = false;
+    let mut depth = 0usize;
     while let Some(c) = chars.next() {
         if in_quote {
             current.push(c);
@@ -322,7 +581,15 @@ fn tokenize_engine_args(args: &str) -> Vec<String> {
                     in_quote = true;
                     current.push(c);
                 }
-                ',' => {
+                '(' => {
+                    depth += 1;
+                    current.push(c);
+                }
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    current.push(c);
+                }
+                ',' if depth == 0 => {
                     tokens.push(current.trim().to_string());
                     current = String::new();
                 }
@@ -409,10 +676,13 @@ struct SourceParams {
     /// Inferred ReplacingMergeTree version column. When `Some`, each fully-read
     /// page is coalesced and deduplicated by max version before emission.
     dedup_version_column: Option<String>,
-    /// Index of the dedup-only version column within the scan batch, when it
-    /// was force-included (not part of the configured columns). Such a column
-    /// is projected back out before emission so the external schema is unchanged.
-    project_out_version_index: Option<usize>,
+    /// Scan batch columns that carry `sorting_keys`, in the same order: the key
+    /// itself when selected, else its [`HiddenSortColumn`] alias.
+    page_sort_columns: Vec<String>,
+    /// Indices of the scan-only columns within the scan batch: a version column
+    /// or sorting keys the configured columns omit. They are projected back out
+    /// before emission so the external schema is unchanged.
+    project_out: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -666,6 +936,7 @@ impl ClickHouseTableProvider {
                 table_name,
                 Some(scan_columns.clone()),
                 inferred_is_deleted_column.clone(),
+                Vec::new(),
             ) {
                 Ok(s) => {
                     let dvc = inferred_version_column
@@ -691,6 +962,7 @@ impl ClickHouseTableProvider {
                             table_name,
                             Some(fallback.clone()),
                             inferred_is_deleted_column.clone(),
+                            Vec::new(),
                         )
                         .streamling_with_context(|| {
                             format!(
@@ -717,6 +989,59 @@ impl ClickHouseTableProvider {
             )
             .into());
         }
+
+        // Pages are emitted in sorting-key order, so the scan must carry every
+        // key. Fetch the ones the configured columns lack under an alias.
+        let key_types = client.fetch_key_types(table_name, &sorting_keys)?;
+        let hidden_sort_columns =
+            hidden_sort_columns(&sorting_keys, &key_types, &scan_columns, &scan_schema)?;
+        let scan_schema = if hidden_sort_columns.is_empty() {
+            scan_schema
+        } else {
+            // A projection that lacks one of these keys cannot serve the scan,
+            // so name them for whoever traces a slow backfill.
+            info!(
+                "[{}] reading sorting keys {:?} only to order rows",
+                reference_name,
+                hidden_sort_columns
+                    .iter()
+                    .map(|c| &c.key)
+                    .collect::<Vec<_>>()
+            );
+            client
+                .fetch_schema(
+                    table_name,
+                    Some(scan_columns.clone()),
+                    inferred_is_deleted_column.clone(),
+                    hidden_sort_columns.clone(),
+                )
+                .streamling_with_context(|| {
+                    format!(
+                        "failed to read the sorting keys of ClickHouse table {}.{}, \
+                         which are needed to emit its rows in order",
+                        database_name, table_name
+                    )
+                })?
+        };
+        let page_sort_columns: Vec<String> = sorting_keys
+            .iter()
+            .map(|key| {
+                hidden_sort_columns
+                    .iter()
+                    .find(|c| c.key == *key)
+                    .map_or(key, |c| &c.alias)
+                    .clone()
+            })
+            .collect();
+        let project_out = project_out_version_index
+            .into_iter()
+            .map(Ok)
+            .chain(
+                hidden_sort_columns
+                    .iter()
+                    .map(|c| scan_schema.index_of(&c.alias)),
+            )
+            .collect::<std::result::Result<Vec<usize>, ArrowError>>()?;
 
         let pagination_config = ClickHousePaginationConfig {
             sorting_keys: sorting_keys.clone(),
@@ -763,6 +1088,7 @@ impl ClickHouseTableProvider {
             Some(pagination_config),
         );
         query_builder.set_is_deleted_column(inferred_is_deleted_column.clone());
+        query_builder.set_hidden_sort_columns(hidden_sort_columns);
         let state_store = Arc::new(ClickHouseSourceStateStore {
             reference_name: reference_name.clone(),
             state_backend,
@@ -798,25 +1124,23 @@ impl ClickHouseTableProvider {
             }
         };
 
-        // Provider schema exposed downstream: the scan schema with a
-        // dedup-only version column (force-included because the configured
-        // columns omit it) projected back out, so the external contract — e.g.
-        // a hybrid source's Kafka-matching schema — is unchanged.
-        let schema: SchemaRef = match project_out_version_index {
-            Some(idx) => {
-                let fields: Vec<arrow_schema::Field> = scan_schema
-                    .fields()
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| *i != idx)
-                    .map(|(_, f)| f.as_ref().clone())
-                    .collect();
-                Arc::new(arrow_schema::Schema::new_with_metadata(
-                    fields,
-                    scan_schema.metadata().clone(),
-                ))
-            }
-            None => scan_schema.clone(),
+        // Provider schema exposed downstream: the scan schema with the scan-only
+        // columns projected back out, so the external contract — e.g. a hybrid
+        // source's Kafka-matching schema — is unchanged.
+        let schema: SchemaRef = if project_out.is_empty() {
+            scan_schema.clone()
+        } else {
+            let fields: Vec<FieldRef> = scan_schema
+                .fields()
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !project_out.contains(i))
+                .map(|(_, f)| Arc::clone(f))
+                .collect();
+            Arc::new(Schema::new_with_metadata(
+                fields,
+                scan_schema.metadata().clone(),
+            ))
         };
 
         match &dedup_version_column {
@@ -843,7 +1167,8 @@ impl ClickHouseTableProvider {
             table_name: table_name.to_string(),
             has_persisted_split,
             dedup_version_column,
-            project_out_version_index,
+            page_sort_columns,
+            project_out,
         };
         Ok(ClickHouseTableProvider {
             reference_name: reference_name.clone(),
@@ -1724,8 +2049,8 @@ impl ExecutionPlan for ClickHouseSourceExec {
         // dedup key is the table's full ORDER BY, so all duplicate versions of a
         // key share a `block_number` and land in the same page.
         let dedup_version_column = source_params.dedup_version_column.clone();
-        let dedup_key = source_params.sorting_keys.join(",");
-        let project_out_version_index = source_params.project_out_version_index;
+        let page_sort_columns = source_params.page_sort_columns.clone();
+        let project_out = source_params.project_out.clone();
         let empty_batch_schema = schema.clone();
 
         // Shared checkpoint buffer for metadata propagation
@@ -2126,46 +2451,40 @@ impl ExecutionPlan for ClickHouseSourceExec {
                             // across the page's IPC blocks, so per-batch dedup
                             // would miss them. Keys whose winner is a tombstone
                             // (_gs_op='d') are dropped (ReplacingMergeTree FINAL).
-                            let (mut emit_batches, deduped_to_empty): (Vec<RecordBatch>, bool) =
-                                match &dedup_version_column {
-                                    Some(version_col) => {
-                                        let dedup_key_owned = dedup_key.clone();
-                                        let version_col_owned = version_col.clone();
-                                        match run_blocking(move || {
-                                            deduplicate_record_batches_by_version(
-                                                &batches,
-                                                &dedup_key_owned,
-                                                &version_col_owned,
-                                                Some(&TombstoneRule {
-                                                    column: "_gs_op".to_string(),
-                                                    value: "d".to_string(),
-                                                }),
-                                            )
-                                        })
-                                        .await
-                                        {
-                                            Ok(deduped) if deduped.num_rows() == 0 => {
-                                                (Vec::new(), true)
-                                            }
-                                            Ok(deduped) => (vec![deduped], false),
-                                            Err(e) => {
-                                                let _ = task_wait.send(tx
-                                                    .send(Err(DataFusionError::from(
-                                                        streamling_err!(
-                                                            "ClickHouse source dedup failed: {}",
-                                                            e
-                                                        ),
-                                                    ))))
-                                                    .await;
-                                                scan_failed = true;
-                                                break;
-                                            }
-                                        }
+                            let dedup_version_column = dedup_version_column.clone();
+                            let page_sort_columns = page_sort_columns.clone();
+                            let page = run_blocking(move || {
+                                let batches = match dedup_version_column {
+                                    Some(version_column) => {
+                                        let deduped = deduplicate_record_batches_by_version(
+                                            &batches,
+                                            &page_sort_columns.join(","),
+                                            &version_column,
+                                            Some(&TombstoneRule {
+                                                column: "_gs_op".to_string(),
+                                                value: "d".to_string(),
+                                            }),
+                                        )
+                                        .map_err(|e| {
+                                            streamling_err!("ClickHouse source dedup failed: {}", e)
+                                        })?;
+                                        vec![deduped]
                                     }
-                                    None => (batches, false),
+                                    None => batches,
                                 };
+                                OrderedPage::new(batches, &page_sort_columns)
+                            })
+                            .await;
+                            let page = match page {
+                                Ok(page) => page,
+                                Err(e) => {
+                                    let _ = task_wait.send(tx.send(Err(e.into()))).await;
+                                    scan_failed = true;
+                                    break;
+                                }
+                            };
 
-                            if deduped_to_empty {
+                            if page.batches.iter().all(|b| b.num_rows() == 0) {
                                 // Every key in this page was tombstoned. Emit one
                                 // empty provider_schema batch so any buffered
                                 // checkpoint messages still flow.
@@ -2176,40 +2495,47 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                     receiver_dropped = true;
                                 }
                             } else {
-                                // Strip the dedup-only version column (if it was
-                                // force-included) so the emitted batches match
-                                // the external schema. Projection is total — a
-                                // failure here is unrecoverable for the scan.
-                                if let Some(drop_idx) = project_out_version_index {
-                                    match emit_batches
-                                        .into_iter()
-                                        .map(|b| {
-                                            project_out_column(b, drop_idx, schema.clone())
-                                        })
-                                        .collect::<Result<Vec<_>>>()
+                                let page = Arc::new(page);
+                                let mut emission = Ok(PageEmission::Complete);
+                                for index in 0..page.num_chunks(record_batch_size) {
+                                    let page = Arc::clone(&page);
+                                    let project_out = project_out.clone();
+                                    let schema = schema.clone();
+                                    // A failure here is unrecoverable for the scan.
+                                    emission = match run_blocking(move || {
+                                        project_out_columns(
+                                            page.chunk(index, record_batch_size)?,
+                                            &project_out,
+                                            schema,
+                                        )
+                                    })
+                                    .await
                                     {
-                                        Ok(p) => emit_batches = p,
-                                        Err(e) => {
-                                            let _ = task_wait.send(tx.send(Err(e))).await;
-                                            scan_failed = true;
-                                            break;
-                                        }
+                                        Ok(batch) => Ok(emit_page(
+                                            vec![batch],
+                                            record_batch_size,
+                                            &tx,
+                                            &task_wait,
+                                            &shutdown,
+                                            &attach_checkpoints,
+                                        )
+                                        .await),
+                                        Err(e) => Err(e),
+                                    };
+                                    if !matches!(emission, Ok(PageEmission::Complete)) {
+                                        break;
                                     }
                                 }
-                                match emit_page(
-                                    emit_batches,
-                                    record_batch_size,
-                                    &tx,
-                                    &task_wait,
-                                    &shutdown,
-                                    &attach_checkpoints,
-                                )
-                                .await
-                                {
-                                    PageEmission::Complete => {}
-                                    PageEmission::ReceiverDropped => receiver_dropped = true,
-                                    PageEmission::ShutdownRequested => {
+                                match emission {
+                                    Ok(PageEmission::Complete) => {}
+                                    Ok(PageEmission::ReceiverDropped) => receiver_dropped = true,
+                                    Ok(PageEmission::ShutdownRequested) => {
                                         shutdown_mid_page = true;
+                                    }
+                                    Err(e) => {
+                                        let _ = task_wait.send(tx.send(Err(e))).await;
+                                        scan_failed = true;
+                                        break;
                                     }
                                 }
                             }
@@ -2808,11 +3134,46 @@ impl ClickHouseClient {
             .collect())
     }
 
+    /// The ClickHouse type of each sorting key, which may be an expression.
+    fn fetch_key_types(
+        &self,
+        table_name: &str,
+        sorting_keys: &[String],
+    ) -> streamling_core::error::Result<Vec<String>> {
+        let keys: Vec<String> = sorting_keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| format!("({key}) AS __streamling_sort_key_{i}"))
+            .collect();
+        let query = format!(
+            "DESCRIBE (SELECT {} FROM {}) FORMAT JSON",
+            keys.join(", "),
+            table_name
+        );
+        let bytes = block_on(async {
+            let response_result = self.send_query(reqwest::Method::GET, &query).await;
+            self.process_http_response(response_result, &query, "sorting key types")
+                .await
+        })?;
+        let body = String::from_utf8_lossy(&bytes);
+        let types = parse_key_types(&body)?;
+        if types.len() != sorting_keys.len() {
+            return Err(streamling_err!(
+                "could not read the types of sorting keys {:?} of ClickHouse table '{}': {}",
+                sorting_keys,
+                table_name,
+                body.lines().next().unwrap_or_default()
+            ));
+        }
+        Ok(types)
+    }
+
     pub fn fetch_schema(
         &self,
         table_name: &str,
         columns: Option<Vec<String>>,
         is_deleted_column: Option<String>,
+        hidden_sort_columns: Vec<HiddenSortColumn>,
     ) -> streamling_core::error::Result<SchemaRef> {
         let mut query_builder = ClickHouseQueryBuilder::of(
             table_name.to_string(),
@@ -2821,6 +3182,7 @@ impl ClickHouseClient {
             None,
         );
         query_builder.set_is_deleted_column(is_deleted_column);
+        query_builder.set_hidden_sort_columns(hidden_sort_columns);
 
         let query = format!("{} LIMIT 1 FORMAT Arrow", query_builder.get_query());
         let response_bytes = block_on(async {
@@ -2859,13 +3221,7 @@ impl ClickHouseClient {
             .ok_or_else(|| streamling_err!("no rows returned for sorting keys query"))??;
         let sorting_keys = ScalarValue::try_from_array(&batch.column(0), 0)
             .streamling_context("failed to extract sorting keys from query result")?;
-        let sorting_keys = sorting_keys
-            .to_string()
-            .split(",")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<String>>();
-        Ok(sorting_keys)
+        Ok(tokenize_engine_args(&sorting_keys.to_string()))
     }
     /// Fetch the full engine declaration string (e.g.
     /// `SharedReplacingMergeTree('...', '{replica}', insert_timestamp, is_deleted)`)
@@ -4233,6 +4589,251 @@ mod tests {
         assert_eq!(
             initial_range_width(None, Some(10), 1_000_000, 10_000_000),
             (1_000_000_f64 * RangeController::grow_ceiling()) as i128
+        );
+    }
+
+    /// Regression: the page query has no `ORDER BY` (650ee65), so ClickHouse
+    /// returns a page's rows in arbitrary order. Two rows that share the sink's
+    /// primary key but differ in `block_number` are distinct ORDER BY keys, so
+    /// the source keeps both. The sink's keep-last dedup then picked whichever
+    /// arrived last, letting an older block overwrite a newer one.
+    #[test]
+    fn ordered_page_emits_sorting_key_order_so_latest_block_wins_at_sink() {
+        use arrow::array::{StringArray, UInt64Array};
+        use streamling_core::utils::dedup::deduplicate_record_batch;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("block_number", DataType::UInt64, false),
+            Field::new("amount", DataType::UInt64, false),
+            Field::new("insert_timestamp", DataType::UInt64, false),
+        ]));
+        let id =
+            "0x781c870be75e9b7c77017cfebf8f79ef2ac9e64f_0x5fc5360d0400a0fd4f2af552add042d716f1d168";
+        let row = |block: u64, amount: u64, inserted: u64| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(vec![id])),
+                    Arc::new(UInt64Array::from(vec![block])),
+                    Arc::new(UInt64Array::from(vec![amount])),
+                    Arc::new(UInt64Array::from(vec![inserted])),
+                ],
+            )
+            .expect("valid batch")
+        };
+        // ClickHouse delivered the newer block first.
+        let page = [
+            row(45_875_305, 0, 1_787_675_648),
+            row(45_873_617, 980_000, 1_787_675_475),
+        ];
+        let sorting_keys = vec!["block_number".to_string(), "id".to_string()];
+
+        let page = OrderedPage::new(page.to_vec(), &sorting_keys).expect("page orders");
+        let emitted: Vec<RecordBatch> = (0..page.num_chunks(1000))
+            .map(|i| page.chunk(i, 1000).expect("chunk gathers"))
+            .collect();
+        assert_eq!(emitted.len(), 1);
+        let at_sink = deduplicate_record_batch(&emitted[0], "id").expect("sink dedup");
+
+        assert_eq!(at_sink.num_rows(), 1);
+        let block = at_sink
+            .column_by_name("block_number")
+            .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+            .expect("block_number column")
+            .value(0);
+        assert_eq!(block, 45_875_305, "older block won at the sink");
+    }
+
+    /// `block_number` then `log_index`, one inner slice per batch.
+    fn block_log_page(batches: &[&[(u64, Option<u32>)]]) -> OrderedPage {
+        use arrow::array::{UInt32Array, UInt64Array};
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("block_number", DataType::UInt64, false),
+            Field::new("log_index", DataType::UInt32, true),
+        ]));
+        let batches = batches
+            .iter()
+            .map(|rows| {
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(UInt64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                        Arc::new(rows.iter().map(|r| r.1).collect::<UInt32Array>()),
+                    ],
+                )
+                .expect("valid batch")
+            })
+            .collect();
+        OrderedPage::new(
+            batches,
+            &["block_number".to_string(), "log_index".to_string()],
+        )
+        .expect("page orders")
+    }
+
+    fn emitted_rows(page: &OrderedPage, max_rows: usize) -> Vec<Vec<(u64, Option<u32>)>> {
+        use arrow::array::{Array, AsArray};
+        use arrow::datatypes::{UInt32Type, UInt64Type};
+        (0..page.num_chunks(max_rows))
+            .map(|i| {
+                let chunk = page.chunk(i, max_rows).expect("chunk gathers");
+                let blocks = chunk.column(0).as_primitive::<UInt64Type>();
+                let logs = chunk.column(1).as_primitive::<UInt32Type>();
+                (0..chunk.num_rows())
+                    .map(|r| (blocks.value(r), logs.is_valid(r).then(|| logs.value(r))))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ordered_page_breaks_ties_on_later_keys_across_batches_and_chunks() {
+        // Includes an empty batch, and NULLs, which ClickHouse sorts last.
+        let page = block_log_page(&[
+            &[(7, Some(2)), (7, None)],
+            &[],
+            &[(7, Some(1)), (5, Some(9)), (8, Some(0))],
+        ]);
+        assert_eq!(
+            emitted_rows(&page, 2),
+            vec![
+                vec![(5, Some(9)), (7, Some(1))],
+                vec![(7, Some(2)), (7, None)],
+                vec![(8, Some(0))],
+            ]
+        );
+    }
+
+    #[test]
+    fn ordered_page_detects_disorder_only_between_batches() {
+        let page = block_log_page(&[&[(5, Some(0)), (7, Some(1))], &[(7, Some(0))]]);
+        assert_eq!(
+            emitted_rows(&page, 10),
+            vec![vec![(5, Some(0)), (7, Some(0)), (7, Some(1))]]
+        );
+    }
+
+    #[test]
+    fn ordered_page_passes_sorted_batches_through_without_copying() {
+        let page = block_log_page(&[&[(5, Some(0)), (5, Some(0))], &[], &[(5, Some(1))]]);
+        assert!(page.order.is_none());
+        let first = page.chunk(0, 1).expect("chunk");
+        assert!(Arc::ptr_eq(first.column(0), page.batches[0].column(0)));
+    }
+
+    #[test]
+    fn hidden_sort_columns_cover_omitted_and_expression_keys() {
+        let schema = Schema::new(vec![
+            Field::new("block_number", DataType::UInt64, false),
+            Field::new("id", DataType::Utf8, false),
+        ]);
+        let strings = |v: &[&str]| v.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let hidden = |keys: &[&str], columns: &[&str]| {
+            hidden_sort_columns(
+                &strings(keys),
+                &vec!["String".to_string(); keys.len()],
+                &strings(columns),
+                &schema,
+            )
+            .expect("supported keys")
+            .into_iter()
+            .map(|c| (c.key, c.alias))
+            .collect::<Vec<_>>()
+        };
+        let keys = ["block_number", "log_index", "toStartOfDay(ts)", "id"];
+        let expected = vec![
+            (
+                "log_index".to_string(),
+                "__streamling_sort_key_1".to_string(),
+            ),
+            (
+                "toStartOfDay(ts)".to_string(),
+                "__streamling_sort_key_2".to_string(),
+            ),
+        ];
+        assert_eq!(hidden(&keys, &["block_number", " id"]), expected);
+        assert_eq!(hidden(&keys, &["*"]), expected);
+        // `id` here is the alias of another expression, not the sorting key.
+        assert_eq!(
+            hidden(
+                &["block_number", "id"],
+                &["block_number", "lower(id) AS id"]
+            ),
+            vec![("id".to_string(), "__streamling_sort_key_1".to_string())]
+        );
+    }
+
+    #[test]
+    fn keys_that_arrow_misorders_are_hidden_even_when_selected() {
+        let schema = Schema::new(vec![
+            Field::new("n", DataType::FixedSizeBinary(32), false),
+            Field::new("s", DataType::FixedSizeBinary(32), false),
+        ]);
+        let strings = |v: &[&str]| v.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let hidden = hidden_sort_columns(
+            &strings(&["n", "s"]),
+            &strings(&["Nullable(UInt256)", "FixedString(32)"]),
+            &strings(&["*"]),
+            &schema,
+        )
+        .expect("supported keys");
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(hidden[0].key, "n");
+        assert_eq!(hidden[0].expression, "reverse(reinterpretAsFixedString(n))");
+    }
+
+    #[test]
+    fn a_wide_integer_in_a_named_tuple_is_found_in_a_describe_response() {
+        for key_type in [
+            "Tuple(\n    a UInt256)",
+            "Tuple(\n    `a\\`b` UInt256,\n    `c d` UInt64)",
+        ] {
+            let response = serde_json::json!({
+                "meta": [{"name": "name", "type": "String"}],
+                "data": [{
+                    "name": "__streamling_sort_key_1",
+                    "type": key_type,
+                    "default_type": "",
+                    "default_expression": "",
+                }],
+                "rows": 1,
+            })
+            .to_string();
+            let types = parse_key_types(&response).expect("decoded metadata");
+            assert_eq!(types, [key_type]);
+            assert!(comparable_key_expression("t", &types[0]).is_err());
+        }
+    }
+
+    #[test]
+    fn wide_integers_nested_in_a_key_are_rejected() {
+        for key_type in ["Tuple(a UInt256)", "Array(Nullable(Int128))"] {
+            let error = comparable_key_expression("t", key_type)
+                .expect_err("bytes would misorder rows")
+                .to_string();
+            assert!(error.contains("'t'") && error.contains(key_type), "{error}");
+        }
+        for key_type in [
+            "Tuple(a UInt64, b String)",
+            "Tuple(amount_UInt256 UInt64)",
+            "Tuple(UInt256 UInt64)",
+            "Tuple(`Int128` UInt64)",
+            "Tuple(e Enum8('Int256)' = 1))",
+        ] {
+            assert_eq!(
+                comparable_key_expression("t", key_type).expect("supported"),
+                None,
+                "{key_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn tokenize_keeps_commas_inside_function_calls() {
+        assert_eq!(
+            tokenize_engine_args("block_number, cityHash64(a, lower(b)), id"),
+            vec!["block_number", "cityHash64(a, lower(b))", "id"]
         );
     }
 
@@ -6065,6 +6666,7 @@ mod tests {
             source_params: Some(SourceParams {
                 query_builder,
                 sorting_keys: vec!["block_number".to_string(), "id".to_string()],
+                page_sort_columns: vec!["block_number".to_string(), "id".to_string()],
                 initial_split_args: initial_split_args.clone(),
                 state_store,
                 datafusion_buffer_size: 16,
@@ -6073,7 +6675,7 @@ mod tests {
                 table_name: "test_table".to_string(),
                 has_persisted_split: false,
                 dedup_version_column: None,
-                project_out_version_index: None,
+                project_out: vec![],
             }),
             sink_params: None,
             metric_metadata_id: "test_metric".to_string(),
@@ -6136,6 +6738,7 @@ mod tests {
                     }),
                 ),
                 sorting_keys: vec!["id".to_string()],
+                page_sort_columns: vec!["id".to_string()],
                 initial_split_args: vec![],
                 state_store: state_store.clone(),
                 datafusion_buffer_size: 16,
@@ -6144,7 +6747,7 @@ mod tests {
                 table_name: "test_table".to_string(),
                 has_persisted_split: false,
                 dedup_version_column: None,
-                project_out_version_index: None,
+                project_out: vec![],
             }),
             sink_params: None,
             metric_metadata_id: "terminal_metric".to_string(),

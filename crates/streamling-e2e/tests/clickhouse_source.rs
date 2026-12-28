@@ -992,3 +992,401 @@ sinks:
         "tied live+delete rows must both be dropped (delete wins the tie)"
     );
 }
+
+/// Regression for 650ee65 (adaptive sort-key-range pagination), which dropped
+/// the `ORDER BY` from the ClickHouse source page query. ClickHouse then
+/// returns a page's rows in arbitrary (parallel part read) order, but the
+/// ClickHouse sink's keep-last primary-key dedup — and ReplacingMergeTree's
+/// insert order — must see a key's rows in sort-key order. Otherwise an OLDER
+/// `block_number` row for an `id` that arrives after the newer one wins and
+/// the sink keeps stale state.
+///
+/// Every id has an OLD row at block 45873617 and a NEW row at block 45875305;
+/// all land in one page. The NEW rows are inserted first and the OLD rows
+/// last, in separate parts (merges stopped), so an unordered scan emits OLD
+/// rows after NEW ones. The sink (primary key `id`) must keep only NEW rows.
+#[tokio::test]
+async fn test_clickhouse_source_to_sink_latest_block_wins_per_key() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    let clickhouse = ctx.clickhouse.as_ref().expect("ClickHouse not initialized");
+
+    clickhouse
+        .execute(
+            "CREATE TABLE erc20_approvals (
+                id String,
+                block_number UInt64,
+                block_timestamp DateTime,
+                amount UInt64,
+                insert_timestamp DateTime,
+                is_deleted UInt8
+            ) ENGINE = ReplacingMergeTree(insert_timestamp, is_deleted)
+            ORDER BY (block_number, id)",
+        )
+        .await
+        .expect("Failed to create source table");
+
+    // Keep every INSERT as its own part: a background merge would rewrite
+    // them into one part sorted by (block_number, id), hiding the bug.
+    clickhouse
+        .execute("SYSTEM STOP MERGES erc20_approvals")
+        .await
+        .expect("Failed to stop merges");
+
+    const OLD_BLOCK: u64 = 45_873_617;
+    const NEW_BLOCK: u64 = 45_875_305;
+    const IDS_PER_INSERT: u64 = 1_000;
+    const INSERTS: u64 = 4;
+    let total_ids = IDS_PER_INSERT * INSERTS;
+
+    // (block, block_timestamp, amount, insert_timestamp); NEW rows first.
+    let versions = [
+        (NEW_BLOCK, "2026-08-25 16:34:02", "0", "2026-08-25 16:34:05"),
+        (
+            OLD_BLOCK,
+            "2026-08-25 16:31:12",
+            "980000 + number",
+            "2026-08-25 16:31:15",
+        ),
+    ];
+    for (block, block_ts, amount, insert_ts) in versions {
+        for chunk in 0..INSERTS {
+            clickhouse
+                .execute(&format!(
+                    "INSERT INTO erc20_approvals
+                     SELECT
+                         concat('0x', leftPad(lower(hex(number)), 40, '0'),
+                                '_0x5fc58f2ff3bc5bd77bc75ec3fa1ec5ec06b9d8a6') AS id,
+                         {block} AS block_number,
+                         toDateTime('{block_ts}') AS block_timestamp,
+                         {amount} AS amount,
+                         toDateTime('{insert_ts}') AS insert_timestamp,
+                         0 AS is_deleted
+                     FROM numbers({start}, {IDS_PER_INSERT})",
+                    start = chunk * IDS_PER_INSERT,
+                ))
+                .await
+                .expect("Failed to insert source data");
+        }
+    }
+
+    let pipeline = r#"
+sources:
+  ch_source:
+    type: clickhouse
+    table_name: erc20_approvals
+    primary_key: id
+
+transforms:
+  approvals:
+    type: sql
+    primary_key: id
+    sql: SELECT * FROM ch_source
+
+sinks:
+  ch_sink:
+    type: clickhouse
+    from: approvals
+    table: erc20_approvals_latest
+    primary_key: id
+"#;
+
+    let status = ctx
+        .run_pipeline_with_opts(
+            pipeline,
+            // Exercise metadata discovery with non-default JSON output framing.
+            // Bounded source completes naturally; the limit is a safety net.
+            PipelineOpts::new()
+                .env("STREAMLING__CLICKHOUSE_SOURCE__URL", {
+                    let mut url =
+                        url::Url::parse(&ctx.config.clickhouse_url).expect("ClickHouse URL");
+                    url.query_pairs_mut()
+                        .append_pair("output_format_json_array_of_rows", "1");
+                    url.to_string()
+                })
+                .record_limit(total_ids * 2)
+                .timeout(std::time::Duration::from_secs(120)),
+        )
+        .await
+        .expect("Streamling execution failed");
+    assert!(status.success(), "pipeline should exit successfully");
+
+    let total = clickhouse
+        .count("SELECT count() FROM erc20_approvals_latest FINAL")
+        .await
+        .expect("count query failed");
+    assert_eq!(total, total_ids, "one sink row per id");
+
+    let stale = clickhouse
+        .count(&format!(
+            "SELECT countIf(block_number != {NEW_BLOCK} OR amount != 0) \
+             FROM erc20_approvals_latest FINAL"
+        ))
+        .await
+        .expect("stale count query failed");
+    assert_eq!(
+        stale, 0,
+        "every id must keep its NEW block {NEW_BLOCK} row (amount 0); \
+         {stale} of {total_ids} ids kept the OLDER block {OLD_BLOCK} row"
+    );
+}
+
+/// Sorting keys the pipeline does not select still decide which row wins, and
+/// never reach the sink. Covers an omitted column, an expression with a comma,
+/// a MATERIALIZED column, and a UUID, which ClickHouse cannot send as Arrow.
+#[tokio::test]
+async fn test_clickhouse_source_orders_by_unselected_sorting_keys() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    let clickhouse = ctx.clickhouse.as_ref().expect("ClickHouse not initialized");
+
+    const IDS: u64 = 1_000;
+    // Both engines: with and without the source's version-aware dedup.
+    for (name, engine) in [
+        ("plain", "MergeTree()"),
+        ("replacing", "ReplacingMergeTree(insert_timestamp)"),
+    ] {
+        clickhouse
+            .execute(&format!(
+                "CREATE TABLE logs_{name} (
+                    id String,
+                    block_number UInt64,
+                    log_index UInt32,
+                    amount UInt64,
+                    insert_timestamp DateTime,
+                    trace UUID,
+                    id_length UInt64 MATERIALIZED length(id),
+                    readable Tuple(amount_UInt256 UInt64) MATERIALIZED tuple(amount)
+                ) ENGINE = {engine}
+                ORDER BY (block_number, log_index, cityHash64(id, amount), id_length, trace, readable)"
+            ))
+            .await
+            .expect("Failed to create source table");
+        clickhouse
+            .execute(&format!("SYSTEM STOP MERGES logs_{name}"))
+            .await
+            .expect("Failed to stop merges");
+        // Same block for both rows; log_index 10 is newer than 9 (as text it
+        // would not be). The newer rows are inserted first.
+        for log_index in [10, 9] {
+            clickhouse
+                .execute(&format!(
+                    "INSERT INTO logs_{name}
+                     SELECT toString(number), 100, {log_index}, {log_index},
+                            toDateTime('2026-08-25 16:34:02'), generateUUIDv4()
+                     FROM numbers({IDS})"
+                ))
+                .await
+                .expect("Failed to insert source data");
+        }
+
+        let pipeline = format!(
+            r#"
+sources:
+  ch_source:
+    type: clickhouse
+    table_name: logs_{name}
+    columns: id,block_number,amount
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  ch_sink:
+    type: clickhouse
+    from: ch_source
+    table: latest_{name}
+    primary_key: id
+"#
+        );
+        let status = ctx
+            .run_pipeline_with_opts(
+                &pipeline,
+                PipelineOpts::new()
+                    .record_limit(IDS * 2)
+                    .timeout(std::time::Duration::from_secs(120)),
+            )
+            .await
+            .expect("Streamling execution failed");
+        assert!(
+            status.success(),
+            "{name}: pipeline should exit successfully"
+        );
+
+        let newest = clickhouse
+            .count(&format!(
+                "SELECT countIf(amount = 10) FROM latest_{name} FINAL"
+            ))
+            .await
+            .expect("count query failed");
+        assert_eq!(
+            newest, IDS,
+            "{name}: every id must keep its log_index 10 row"
+        );
+
+        let hidden = clickhouse
+            .count(&format!(
+                "SELECT count() FROM system.columns
+                 WHERE database = currentDatabase() AND table = 'latest_{name}'
+                   AND name NOT IN ('id', 'block_number', 'amount', 'is_deleted', 'insert_time')"
+            ))
+            .await
+            .expect("columns query failed");
+        assert_eq!(
+            hidden, 0,
+            "{name}: scan-only columns must not reach the sink"
+        );
+    }
+}
+
+/// 128-bit and 256-bit integer keys order rows by value. Arrow carries them as
+/// little-endian bytes, which put 256 before 1 and negatives after positives.
+#[tokio::test]
+async fn test_clickhouse_source_orders_wide_integer_sorting_keys_by_value() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    let clickhouse = ctx.clickhouse.as_ref().expect("ClickHouse not initialized");
+
+    for (key_type, older, newer) in [
+        ("UInt128", "1", "256"),
+        ("UInt256", "1", "256"),
+        ("Int128", "-1", "0"),
+        ("Int256", "-256", "-1"),
+        ("Int256", "255", "256"),
+    ] {
+        let table = format!(
+            "wide_{}_{}",
+            key_type.to_lowercase(),
+            newer.replace('-', "m")
+        );
+        clickhouse
+            .execute(&format!(
+                "CREATE TABLE {table} (block_number UInt64, n {key_type}, id String, newest UInt64)
+                 ENGINE = MergeTree() ORDER BY (block_number, n)"
+            ))
+            .await
+            .expect("Failed to create source table");
+        clickhouse
+            .execute(&format!("SYSTEM STOP MERGES {table}"))
+            .await
+            .expect("Failed to stop merges");
+        for (n, newest) in [(newer, 1), (older, 0)] {
+            clickhouse
+                .execute(&format!(
+                    "INSERT INTO {table}
+                     SELECT 100, to{key_type}('{n}'), toString(number), {newest} FROM numbers(100)"
+                ))
+                .await
+                .expect("Failed to insert source data");
+        }
+
+        let pipeline = format!(
+            r#"
+sources:
+  ch_source:
+    type: clickhouse
+    table_name: {table}
+    columns: id,block_number,newest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  ch_sink:
+    type: clickhouse
+    from: ch_source
+    table: {table}_latest
+    primary_key: id
+"#
+        );
+        let status = ctx
+            .run_pipeline_with_opts(
+                &pipeline,
+                PipelineOpts::new()
+                    .record_limit(200)
+                    .timeout(std::time::Duration::from_secs(120)),
+            )
+            .await
+            .expect("Streamling execution failed");
+        assert!(
+            status.success(),
+            "{table}: pipeline should exit successfully"
+        );
+
+        let newest = clickhouse
+            .count(&format!("SELECT sum(newest) FROM {table}_latest FINAL"))
+            .await
+            .expect("count query failed");
+        assert_eq!(newest, 100, "{table}: {newer} must win over {older}");
+    }
+}
+
+/// The source cannot order a wide integer inside a tuple, so it must not start.
+/// The tuple is named because ClickHouse describes that type over several lines.
+#[tokio::test]
+async fn test_clickhouse_source_rejects_wide_integer_nested_in_sorting_key() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    let clickhouse = ctx.clickhouse.as_ref().expect("ClickHouse not initialized");
+    clickhouse
+        .execute(
+            "CREATE TABLE nested_key (block_number UInt64, t Tuple(`a\\`b` UInt256, `c d` UInt64), id String)
+             ENGINE = MergeTree() ORDER BY (block_number, t)",
+        )
+        .await
+        .expect("Failed to create source table");
+    clickhouse
+        .execute("INSERT INTO nested_key VALUES (100, tuple(1, 0), 'a')")
+        .await
+        .expect("Failed to insert source data");
+
+    let pipeline = r#"
+sources:
+  ch_source:
+    type: clickhouse
+    table_name: nested_key
+    columns: id,block_number
+    primary_key: id
+
+transforms: {}
+
+sinks:
+  ch_sink:
+    type: clickhouse
+    from: ch_source
+    table: nested_key_latest
+    primary_key: id
+"#;
+    let output = ctx
+        .run_pipeline_raw(
+            pipeline,
+            PipelineOpts::new()
+                .record_limit(1)
+                .timeout(std::time::Duration::from_secs(120)),
+        )
+        .await
+        .expect("pipeline output");
+    assert!(!output.status.success(), "the source must refuse to start");
+    assert!(
+        output
+            .stderr
+            .contains("cannot order rows by sorting key 't'")
+            && output
+                .stderr
+                .contains("128-bit and 256-bit integers are not supported inside another type"),
+        "expected the nested key error: {}",
+        output.stderr
+    );
+}

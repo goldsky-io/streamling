@@ -6,6 +6,17 @@ pub struct ClickHousePaginationConfig {
     pub page_size: usize,
 }
 
+/// A sorting key fetched only to order a page: it is not among the selected
+/// columns, or Arrow misorders it, so it is read under `alias` and never emitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenSortColumn {
+    pub key: String,
+    /// What is read for `key`: the key, or a form of it that sorts correctly in
+    /// Arrow.
+    pub expression: String,
+    pub alias: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ClickHouseQueryBuilder {
     query: String,
@@ -20,6 +31,7 @@ pub struct ClickHouseQueryBuilder {
     /// flag works); when `None` there is no engine-level deletion concept and
     /// every row is classified 'i'. See `gs_op_field`.
     is_deleted_column: Option<String>,
+    hidden_sort_columns: Vec<HiddenSortColumn>,
 }
 
 impl ClickHouseQueryBuilder {
@@ -87,6 +99,7 @@ impl ClickHouseQueryBuilder {
             current_keyset: None,
             sort_key_range_upper_bound: None,
             is_deleted_column: None,
+            hidden_sort_columns: Vec::new(),
         }
     }
 
@@ -108,6 +121,11 @@ impl ClickHouseQueryBuilder {
         self
     }
 
+    pub fn set_hidden_sort_columns(&mut self, columns: Vec<HiddenSortColumn>) -> &mut Self {
+        self.hidden_sort_columns = columns;
+        self
+    }
+
     /// The virtual `_gs_op` column: 'i' for a live row, 'd' for a tombstone.
     /// For a ReplacingMergeTree with an `is_deleted` flag, derive it from that
     /// flag using the column name parsed from `engine_full` (not a hardcode, so a
@@ -123,7 +141,16 @@ impl ClickHouseQueryBuilder {
     // Rebuild the query with current pagination state
     fn rebuild_query(&mut self) {
         // Build the CTE with SELECT * FROM table WHERE ... (no ORDER BY; see below)
-        let mut cte_query = format!("SELECT * FROM {}", self.table_name);
+        // Hidden sorting keys are computed here, against the table itself: `*`
+        // leaves out MATERIALIZED columns, and an alias in the outer SELECT
+        // could shadow a column the key refers to. A projection must contain
+        // these keys to serve the scan.
+        let hidden: String = self
+            .hidden_sort_columns
+            .iter()
+            .map(|c| format!(", ({}) AS {}", c.expression, c.alias))
+            .collect();
+        let mut cte_query = format!("SELECT *{} FROM {}", hidden, self.table_name);
 
         // Add original where clause if it exists
         // put in parentheses to ensure proper precedence
@@ -173,12 +200,16 @@ impl ClickHouseQueryBuilder {
 
         // Build the final SELECT statement that selects columns from the CTE
         // Remove _gs_op if present since we create our own virtual column
-        let select_columns: Vec<String> = self
+        let mut select_columns: Vec<&str> = self
             .columns
             .iter()
+            .map(String::as_str)
             .filter(|col| *col != "_gs_op")
-            .cloned()
             .collect();
+        // `*` already carries them out of the CTE.
+        if !select_columns.contains(&"*") {
+            select_columns.extend(self.hidden_sort_columns.iter().map(|c| c.alias.as_str()));
+        }
 
         let final_select = format!(
             "SELECT {},\n{}",
@@ -228,6 +259,34 @@ mod tests {
         assert!(query.contains("SELECT * FROM test_table"));
         assert!(query.contains("id"));
         assert!(query.contains("name"));
+    }
+
+    #[test]
+    fn hidden_sort_columns_are_selected_once() {
+        let query = |columns: &[&str]| {
+            ClickHouseQueryBuilder::of(
+                "test_table".to_string(),
+                columns.iter().map(|c| c.to_string()).collect(),
+                None,
+                None,
+            )
+            .set_hidden_sort_columns(vec![HiddenSortColumn {
+                key: "toStartOfDay(ts)".to_string(),
+                expression: "toStartOfDay(ts)".to_string(),
+                alias: "__k".to_string(),
+            }])
+            .get_query()
+            .to_string()
+        };
+        let cte = "SELECT *, (toStartOfDay(ts)) AS __k FROM test_table";
+        for (columns, outer) in [
+            (&["id"][..], "SELECT id,\n__k,\n'i' AS _gs_op FROM t"),
+            (&["*"][..], "SELECT *,\n'i' AS _gs_op FROM t"),
+        ] {
+            let query = query(columns);
+            assert!(query.contains(cte), "{query}");
+            assert!(query.ends_with(outer), "{query}");
+        }
     }
 
     #[test]

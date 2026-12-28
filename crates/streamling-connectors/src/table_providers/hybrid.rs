@@ -1997,7 +1997,7 @@ impl ClickHouseSchemaAdapter {
     ) -> Result<Vec<String>, DataFusionError> {
         let table_schema = self
             .client
-            .fetch_schema(table_name, None, None)
+            .fetch_schema(table_name, None, None, Vec::new())
             .map_err(|e| {
                 streamling_err!(
                     "failed to fetch schema from ClickHouse for table '{}': {}",
