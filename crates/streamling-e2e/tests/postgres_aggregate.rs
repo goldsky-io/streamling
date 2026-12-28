@@ -644,6 +644,7 @@ sinks:
 // ============================================================================
 
 /// A pipeline that lands transfers and sums them per account.
+#[cfg(unix)]
 fn balances_pipeline(topic: &str, name: &str, batch_flush_interval: &str) -> String {
     format!(
         r#"
@@ -680,6 +681,7 @@ sinks:
 /// In a rolling update, a partition comes from a process that landed rows which
 /// no checkpoint covers yet. The new one reads them again, some checkpoints
 /// later, and they count once.
+#[cfg(unix)]
 #[tokio::test]
 async fn test_rows_that_another_process_landed_count_once() {
     init_tracing();
@@ -748,6 +750,7 @@ async fn test_rows_that_another_process_landed_count_once() {
 
 /// The rows that the last marker flushes are finalized with it. No replay would
 /// reach them, so a later insert of their keys would not count if they stayed.
+#[cfg(unix)]
 #[tokio::test]
 async fn test_a_clean_stop_leaves_no_landed_row() {
     init_tracing();
