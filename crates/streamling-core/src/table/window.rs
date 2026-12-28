@@ -25,6 +25,7 @@ use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContex
 use datafusion::physical_expr::PhysicalExpr;
 use std::sync::Arc;
 use std::time::Duration;
+use streamling_common::functions::decimal_arb_predicate_optimizer::DecimalArbExprRewrite;
 use tracing::warn;
 
 /// The column a window reads for the wall-clock time a row was applied.
@@ -109,6 +110,8 @@ impl Window {
         session_state.register_udf(Arc::new(ScalarUDF::from(WatermarkFunc::new(Arc::clone(
             &watermarks,
         )))))?;
+        // The analyzer, which rewrites decimal_arb, sees plans only.
+        session_state.register_function_rewrite(Arc::new(DecimalArbExprRewrite::new()))?;
         let predicate = session_state
             .create_logical_expr(config.predicate, &with_wall_clock)
             .map_err(invalid)?;

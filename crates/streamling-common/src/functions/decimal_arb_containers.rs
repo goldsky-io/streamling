@@ -1,4 +1,4 @@
-//! `AnalyzerRule` that keeps the scale of the decimal_arb values inside lists, structs and maps
+//! Keeps the scale of the decimal_arb values inside lists, structs and maps
 //! where several of those become one: the branches of a `UNION`, the values of a `CASE`, the
 //! arguments of `coalesce` or `make_array`.
 //!
@@ -7,33 +7,23 @@
 //! a sink wrote raw bytes. Or it takes the type of one of them. A cast relabels what a container
 //! holds without rescaling it, so `5` next to a column of scale 3 came out as `0.005`.
 //!
-//! Runs right after type coercion (it is appended), while the casts are where coercion put them:
-//! the optimizer folds, merges and moves them. Decimals that are columns themselves are unified
-//! by [`super::decimal_arb_scale_unify`].
+//! Part of [`super::decimal_arb_analyzer`], which coerces an expression right before, so the casts
+//! are where coercion put them. Decimals that are columns themselves are unified by
+//! [`super::decimal_arb_scale_unify`].
 
 use super::decimal_arb_ops::{DecimalArbRestampFunc, common_precision_scale, container_fields};
 use super::decimal_arb_scale_unify::replace_columns;
 use crate::types::decimal_arb::DecimalArbType;
 use arrow_schema::{DataType, Field, FieldRef};
-use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, DataFusionError, ScalarValue};
 use datafusion::error::Result;
-use datafusion::logical_expr::expr_rewriter::NamePreserver;
-use datafusion::logical_expr::utils::merge_schema;
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, ScalarUDF, Union};
-use datafusion::optimizer::AnalyzerRule;
+use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, ScalarUDF};
 use std::sync::Arc;
 
 #[derive(Debug)]
-pub struct DecimalArbContainers {
+pub(super) struct DecimalArbContainers {
     restamp: ScalarUDF,
-}
-
-impl Default for DecimalArbContainers {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 fn field_of(expr: &Expr, schema: &DFSchema) -> Option<FieldRef> {
@@ -194,13 +184,19 @@ fn template_of(
 }
 
 impl DecimalArbContainers {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             restamp: ScalarUDF::from(DecimalArbRestampFunc::new()),
         }
     }
 
-    fn unify_values(&self, mut expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    /// Give the containers that `expr`, after type coercion, makes one of the type that keeps the
+    /// scales in them.
+    pub(super) fn unify_values(
+        &self,
+        mut expr: Expr,
+        schema: &DFSchema,
+    ) -> Result<Transformed<Expr>> {
         if let Some(lists) = merged_lists(&expr, schema) {
             let Some(list) = field_of(&expr, schema) else {
                 return Ok(Transformed::no(expr));
@@ -231,7 +227,11 @@ impl DecimalArbContainers {
         Ok(Transformed::yes(expr))
     }
 
-    fn unify_union(&self, union: Union) -> Result<Transformed<LogicalPlan>> {
+    /// The same for the columns of a coerced union.
+    pub(super) fn unify_union(&self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::Union(union) = plan else {
+            return Ok(Transformed::no(plan));
+        };
         let mut templates = Vec::with_capacity(union.schema.fields().len());
         for (i, field) in union.schema.fields().iter().enumerate() {
             let branches = union.inputs.iter();
@@ -259,50 +259,5 @@ impl DecimalArbContainers {
         };
         let union = replace_columns(union, restamp)?;
         Ok(Transformed::yes(LogicalPlan::Union(union)))
-    }
-
-    fn unify(&self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-        if let LogicalPlan::Union(union) = plan {
-            return self.unify_union(union);
-        }
-        let schema = merge_schema(&plan.inputs());
-        // The names of the output columns stay.
-        let names = NamePreserver::new(&plan);
-        plan.map_expressions(|expr| {
-            let name = names.save(&expr);
-            Ok(expr
-                .transform_up(|expr| self.unify_values(expr, &schema))?
-                .update_data(|expr| name.restore(expr)))
-        })
-    }
-}
-
-impl AnalyzerRule for DecimalArbContainers {
-    fn name(&self) -> &str {
-        "decimal_arb_containers"
-    }
-
-    fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
-        let mut changed = false;
-        let plan = plan.transform_up_with_subqueries(|plan| {
-            // What reads a changed plan sees its new types.
-            let plan = if changed {
-                plan.recompute_schema()?
-            } else {
-                plan
-            };
-            let plan = self.unify(plan)?;
-            changed |= plan.transformed;
-            if plan.transformed {
-                plan.map_data(LogicalPlan::recompute_schema)
-            } else {
-                Ok(Transformed::new(
-                    plan.data,
-                    changed,
-                    TreeNodeRecursion::Continue,
-                ))
-            }
-        })?;
-        Ok(plan.data)
     }
 }

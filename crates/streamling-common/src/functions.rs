@@ -49,6 +49,7 @@ pub mod conv_base;
 pub mod current_date;
 pub mod current_time;
 pub mod decimal_arb_aggregates;
+pub mod decimal_arb_analyzer;
 pub mod decimal_arb_builtin_shim;
 pub mod decimal_arb_coercion;
 pub mod decimal_arb_containers;

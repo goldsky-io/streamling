@@ -22,7 +22,7 @@ use datafusion::datasource::provider_as_source;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionStateDefaults;
 use datafusion::execution::runtime_env::RuntimeEnv;
-use datafusion::execution::{FunctionRegistry, SessionState, SessionStateBuilder, TaskContext};
+use datafusion::execution::{SessionState, SessionStateBuilder, TaskContext};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::lit;
 use datafusion::logical_expr::planner::ExprPlanner;
@@ -38,9 +38,8 @@ use std::sync::Arc;
 use streamling_common::functions::decimal_arb_aggregates::{
     DecimalArbArrayAggUdaf, DecimalArbAvgUdaf, DecimalArbExtremeUdaf, DecimalArbSumUdaf,
 };
+use streamling_common::functions::decimal_arb_analyzer::DecimalArbAnalyzer;
 use streamling_common::functions::decimal_arb_coercion::DecimalArbExprPlanner;
-use streamling_common::functions::decimal_arb_containers::DecimalArbContainers;
-use streamling_common::functions::decimal_arb_predicate_optimizer::DecimalArbExprRewrite;
 use streamling_common::functions::decimal_arb_scale_unify::DecimalArbScaleUnifyRule;
 use streamling_common::functions::decimal_arb_sort_optimizer::DecimalArbSortRewriteRule;
 use streamling_flink_compat::{register_json_functions, register_string_aliases};
@@ -248,6 +247,7 @@ impl SessionManager {
             .with_extension(Arc::new(SharedSourceRegistry::default()));
 
         let runtime = Arc::new(RuntimeEnv::default());
+        let scales = || DecimalArbScaleUnifyRule::new().with_inputs(inputs_through_nodes);
 
         let state = SessionStateBuilder::new()
             .with_default_features()
@@ -261,23 +261,21 @@ impl SessionManager {
             // an operand is decimal_arb.
             .with_expr_planners(decimal_arb_expr_planners())
             .with_physical_optimizer_rules(StreamlingPhysicalOptimizerRules::rules())
-            // Keep the scale of the decimals inside lists, structs and maps
-            // where type coercion casts those to one type.
-            .with_analyzer_rule(Arc::new(DecimalArbContainers::new()))
+            // Settle what is decimal_arb, ahead of type coercion, which would
+            // fail to reconcile its LargeBinary with other numbers.
+            .with_analyzer_rules(DecimalArbAnalyzer::new(scales()).ahead_of_default())
             // Rewrite ORDER BY decimal_arb_col -> ORDER BY
             // decimal_arb_to_sort_key(...) so DataFusion's bytewise
             // sort over the canonical encoding produces correct
             // numeric ordering across signs.
             .with_optimizer_rule(Arc::new(DecimalArbSortRewriteRule::new()))
             // Bring decimal_arb columns to one scale where DataFusion matches
-            // rows on raw bytes: UNION branches and JOIN keys (incl. the
-            // semi/anti joins `IN (SELECT …)` decorrelates into).
-            .with_optimizer_rule(Arc::new(
-                DecimalArbScaleUnifyRule::new().with_inputs(inputs_through_nodes),
-            ))
+            // rows on raw bytes: JOIN keys (incl. the semi/anti joins
+            // `IN (SELECT …)` decorrelates into).
+            .with_optimizer_rule(Arc::new(scales()))
             .build();
 
-        let mut ctx = SessionContext::new_with_state(state);
+        let ctx = SessionContext::new_with_state(state);
 
         register_json_functions(&ctx)?;
         register_string_aliases(&ctx)?;
@@ -298,13 +296,6 @@ impl SessionManager {
         // array_agg keeps the built-in's collection but declares the element
         // metadata, so the list is a list of decimals rather than of bytes.
         ctx.register_udaf(DecimalArbArrayAggUdaf::into_udaf());
-        // Rewrite `BETWEEN` / `IN` over decimal_arb into the decimal_arb
-        // comparison UDFs (F1b). Registered as a FunctionRewrite so it runs in
-        // the analyzer *before* TypeCoercion — which would otherwise fail to
-        // reconcile LargeBinary against the Int64 bounds before any optimizer
-        // rule could rewrite the Between/InList node.
-        ctx.register_function_rewrite(Arc::new(DecimalArbExprRewrite::new()))?;
-
         if include_plugin_udfs {
             crate::plugin::udf::register_plugin_udfs(&ctx);
         }

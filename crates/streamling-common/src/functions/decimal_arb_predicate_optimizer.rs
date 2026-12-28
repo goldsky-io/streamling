@@ -1,7 +1,6 @@
 //! A [`FunctionRewrite`] that handles `decimal_arb` inside expression nodes the
 //! binary-op `DecimalArbExprPlanner` (`decimal_arb_coercion.rs`) can't reach,
-//! because they aren't `BinaryExpr` — or because the operand only becomes
-//! decimal_arb after this rewrite has run on a sub-expression.
+//! because they aren't `BinaryExpr`.
 //!
 //! `decimal_arb` is `LargeBinary` underneath and its scale lives only in field
 //! metadata, so everything DataFusion does natively on the storage type is
@@ -10,11 +9,10 @@
 //! (constructors, accessors, aggregates), after which every downstream consumer
 //! reads the column as opaque bytes. Every arm below fixes one of those two.
 //!
-//! **Comparisons.** `BETWEEN` / `IN` / late-bound `BinaryExpr` comparisons are
-//! routed to the `decimal_arb_*` comparison UDFs; the other operand is coerced
-//! the way the binary-op planner does (integer → scale-0 cast, Decimal128/256 →
-//! widening cast, quoted number → exact parse). A NULL `BETWEEN` bound stays
-//! UNKNOWN on that side. `IS [NOT] DISTINCT FROM`, `NULLIF` and a *simple*
+//! **Comparisons.** `BETWEEN` / `IN` are routed to the `decimal_arb_*`
+//! comparison UDFs; the other operand is coerced the way the binary-op planner
+//! does (integer → scale-0 cast, Decimal128/256 → widening cast, quoted number
+//! → exact parse). A NULL `BETWEEN` bound stays UNKNOWN on that side. `IS [NOT] DISTINCT FROM`, `NULLIF` and a *simple*
 //! `CASE x WHEN …` are equality tests DataFusion evaluates natively and
 //! correctly on bytes — once both operands sit at the same scale. They are
 //! therefore kept native with the operands re-encoded to a common scale by
@@ -68,12 +66,9 @@
 //! **Unary minus / `abs()`** are numeric-only in DataFusion and route to
 //! `decimal_arb_neg` / `decimal_arb_abs`.
 //!
-//! **Why a `FunctionRewrite` and not an `OptimizerRule`:** `TypeCoercion` is an
-//! *analyzer* pass that runs before any optimizer rule, and it fails on the
-//! un-rewritten `BETWEEN`/`IN`. `FunctionRewrite`s run via `ApplyFunctionRewrites`
-//! ahead of `TypeCoercion`, so we transform these nodes before coercion sees them.
-//! (Recursion into sub-expressions is handled by the analyzer; `rewrite` only
-//! inspects the top node, whose children have already been rewritten.)
+//! `rewrite` only inspects the top node: the caller,
+//! [`DecimalArbAnalyzer`](super::decimal_arb_analyzer::DecimalArbAnalyzer), has
+//! rewritten its children.
 
 use crate::functions::decimal_arb_ops::{
     DecimalArbAbsFunc, DecimalArbArrayExtremeFunc, DecimalArbArraySortFunc, DecimalArbCastFunc,
@@ -96,7 +91,7 @@ use datafusion::logical_expr::expr::{
 };
 use datafusion::logical_expr::expr_rewriter::FunctionRewrite;
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
-use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable, Operator, ScalarUDF, lit};
+use datafusion::logical_expr::{BinaryExpr, Expr, ExprSchemable, Operator, ScalarUDF, cast, lit};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -945,7 +940,8 @@ impl DecimalArbExprRewrite {
         };
         match name {
             // list[i]: the element keeps the list's metadata.
-            "array_element" | "array_extract" | "list_element" | "list_extract" => {
+            "array_element" | "array_extract" | "list_element" | "list_extract"
+            | "array_any_value" | "list_any_value" => {
                 let Some((p, s)) = list_meta(0) else {
                     return Ok(None);
                 };
@@ -1068,7 +1064,7 @@ impl DecimalArbExprRewrite {
             // list[, …] → same list: only the label is lost.
             "array_distinct" | "list_distinct" | "array_slice" | "list_slice"
             | "array_pop_front" | "list_pop_front" | "array_pop_back" | "list_pop_back"
-            | "array_reverse" | "list_reverse" => {
+            | "array_reverse" | "list_reverse" | "array_compact" | "list_compact" | "flatten" => {
                 let Some((p, s)) = list_meta(0) else {
                     return Ok(None);
                 };
@@ -1076,6 +1072,18 @@ impl DecimalArbExprRewrite {
                 Ok(Some(
                     self.restamp_container(Expr::ScalarFunction(sf), &template)?,
                 ))
+            }
+            // list, n[, fill] → list at the list's scale.
+            "array_resize" | "list_resize" => {
+                let Some(lm) = list_meta(0) else {
+                    return Ok(None);
+                };
+                let mut args = sf.args.clone();
+                if let Some((x, xm)) = scalar(2)? {
+                    args[2] = self.at_scale(x, xm, lm);
+                }
+                let template = Self::list_template(lm.0, lm.1)?;
+                Ok(Some(self.restamp_container(rebuilt(args), &template)?))
             }
             // list, list[, …] → list: elements meet, so unify the lists.
             "array_union" | "list_union" | "array_intersect" | "list_intersect"
@@ -1116,31 +1124,62 @@ impl DecimalArbExprRewrite {
                     sf.args,
                 ))))
             }
-            _ => Ok(None),
-        }
-    }
-
-    /// Comparison nodes only (`BinaryExpr` comparisons, `BETWEEN`, `IN`), for
-    /// the optimizer-time pass in `DecimalArbScaleUnifyRule`.
-    ///
-    /// The analyzer rewrites a plan bottom-up but keeps each node's schema as
-    /// the SQL planner computed it, so a projection whose `CASE`/`COALESCE`
-    /// became decimal_arb here still advertises bare `LargeBinary` to the
-    /// query above it — `SELECT v < c FROM (SELECT CASE … AS v, c …)` was left
-    /// as a byte comparison. Schemas are recomputed by the time the optimizer
-    /// runs, so the same comparison rewrite is applied once more there.
-    /// Everything else (value nodes, containers, casts) was handled by the
-    /// analyzer pass and is not touched again.
-    pub fn rewrite_comparison(&self, expr: Expr, schema: &DFSchema) -> DFResult<Transformed<Expr>> {
-        match &expr {
-            Expr::BinaryExpr(BinaryExpr { op, .. })
-                if self.cmp_udf(*op).is_some()
-                    || matches!(op, Operator::IsDistinctFrom | Operator::IsNotDistinctFrom) =>
-            {
-                self.rewrite_expr(expr, schema)
+            // What these build of their arguments takes the bare data types.
+            "map" | "map_keys" | "map_values" | "map_entries" | "map_extract" | "arrays_zip"
+            | "list_zip" | "array_repeat" | "list_repeat" => {
+                let fields: Vec<_> = sf
+                    .args
+                    .iter()
+                    .filter_map(|a| Self::field_of(a, schema))
+                    .collect();
+                let elements: Vec<_> = fields
+                    .iter()
+                    .filter_map(|f| list_element(f.data_type()).cloned())
+                    .collect();
+                let mut args = sf.args.clone();
+                let template = match (name, fields.as_slice()) {
+                    ("array_repeat" | "list_repeat", [value, ..]) => {
+                        DataType::List(Arc::clone(value))
+                    }
+                    ("map", [_, _]) if elements.len() == 2 => {
+                        let entry = DataType::Struct(elements.into());
+                        DataType::Map(Arc::new(Field::new("entries", entry, false)), false)
+                    }
+                    ("arrays_zip" | "list_zip", _) if elements.len() == args.len() => {
+                        let entry = DataType::Struct(elements.into());
+                        DataType::List(Arc::new(Field::new("item", entry, true)))
+                    }
+                    (_, [map, ..]) => {
+                        let DataType::Map(entries, sorted) = map.data_type() else {
+                            return Ok(None);
+                        };
+                        let DataType::Struct(entry) = entries.data_type() else {
+                            return Ok(None);
+                        };
+                        DataType::List(Arc::clone(match name {
+                            "map_entries" => {
+                                // It panics on a map whose fields have metadata.
+                                let bare = entry.iter().map(|field| {
+                                    field.as_ref().clone().with_metadata(Default::default())
+                                });
+                                let bare = DataType::Struct(bare.collect());
+                                let bare = Field::new(entries.name(), bare, false);
+                                args[0] =
+                                    cast(args[0].clone(), DataType::Map(Arc::new(bare), *sorted));
+                                entries
+                            }
+                            "map_keys" => &entry[0],
+                            _ => &entry[1],
+                        }))
+                    }
+                    _ => return Ok(None),
+                };
+                if !type_contains_decimal_arb(&template) {
+                    return Ok(None);
+                }
+                Ok(Some(self.restamp_container(rebuilt(args), &template)?))
             }
-            Expr::Between(_) | Expr::InList(_) => self.rewrite_expr(expr, schema),
-            _ => Ok(Transformed::no(expr)),
+            _ => Ok(None),
         }
     }
 
@@ -1496,8 +1535,7 @@ impl DecimalArbExprRewrite {
                                 let r = pair.pop().expect("two");
                                 let l = pair.pop().expect("two");
                                 if l == *left && r == *right {
-                                    // Already at one scale (the optimizer pass
-                                    // revisits this node): nothing to change.
+                                    // Already at one scale: nothing to change.
                                     return untouched(left, right);
                                 }
                                 Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
