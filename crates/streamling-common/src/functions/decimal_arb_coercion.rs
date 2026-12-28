@@ -266,6 +266,9 @@ impl ExprPlanner for DecimalArbExprPlanner {
         if !late {
             return Ok(PlannerResult::Planned(call));
         }
+        // DataFusion types what is below an alias twice, so the aliases of the operators
+        // in the operands would double that with each one.
+        let call = call.unalias_nested().data;
         // The name that the column has where DataFusion types the operator.
         let sql = BinaryExpr::new(Box::new(expr.left), op, Box::new(expr.right));
         let name = Expr::BinaryExpr(sql).schema_name().to_string();

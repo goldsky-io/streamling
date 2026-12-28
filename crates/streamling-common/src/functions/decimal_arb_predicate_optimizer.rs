@@ -502,6 +502,23 @@ impl DecimalArbExprRewrite {
         })
     }
 
+    /// Cast again what the operator planner cast by the type that it had while SQL was
+    /// planned: a `CASE` has the type of its first branch there, and by now that of them all.
+    fn refit_cast(&self, sf: ScalarFunction, schema: &DFSchema) -> DFResult<Transformed<Expr>> {
+        let operand = match sf.args.as_slice() {
+            [operand] => operand,
+            // One with another precision or scale is written in the SQL, and stays.
+            [operand, p, s] if *p == lit(INT_COERCE_PRECISION) && *s == lit(0_i64) => operand,
+            _ => return Ok(Transformed::no(Expr::ScalarFunction(sf))),
+        };
+        let refitted = self.coerce(operand.clone(), schema)?;
+        let cast = Expr::ScalarFunction(sf);
+        Ok(match refitted {
+            Some(refitted) if refitted != cast => Transformed::yes(refitted),
+            _ => Transformed::no(cast),
+        })
+    }
+
     /// Coerce every operand, or `None` if any cannot be.
     fn coerce_all(&self, operands: &[Expr], schema: &DFSchema) -> DFResult<Option<Vec<Expr>>> {
         let mut out = Vec::with_capacity(operands.len());
@@ -1368,6 +1385,16 @@ impl DecimalArbExprRewrite {
                     None if changed => Ok(Transformed::yes(Expr::Case(case))),
                     None => Ok(Transformed::no(Expr::Case(case))),
                 }
+            }
+            Expr::ScalarFunction(sf)
+                if matches!(
+                    sf.func.name(),
+                    "to_decimal_arb_from_int"
+                        | "to_decimal_arb_from_decimal128"
+                        | "to_decimal_arb_from_decimal256"
+                ) =>
+            {
+                self.refit_cast(sf, schema)
             }
             // COALESCE and its NVL/IFNULL aliases over decimal_arb args. NVL and
             // IFNULL coerce LargeBinary to text in DataFusion, so they become

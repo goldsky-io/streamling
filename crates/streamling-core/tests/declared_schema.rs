@@ -20,7 +20,7 @@ use datafusion::{
     logical_expr::{Extension, LogicalPlan, LogicalPlanBuilder, dml::InsertOp},
     prelude::SessionContext,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 use streamling_common::{
     formats::avro::{serialize, to_avro},
     types::decimal_arb::{DecimalArbArrayBuilder, DecimalArbType, DecimalArbValue, NativeIntKind},
@@ -751,6 +751,19 @@ SELECT id, make_array(y) AS x FROM (SELECT id, v AS y FROM t UNION ALL SELECT id
 SELECT id, unnest(make_array(v, 0)) + 1 AS x FROM t => arb(79, 0) => 6 1 NULL 1 8 1
 SELECT id, y + 1 AS x FROM (SELECT id, unnest(make_array(v, 0)) AS y FROM t) q => arb(79, 0) => 6 1 NULL 1 8 1
 CASE WHEN b THEN w ELSE v END + 1 => arb(82, 3) => 6.125 NULL 8.000
+CASE WHEN b THEN 0 ELSE v END < CASE WHEN b THEN v ELSE 9000 END => Boolean => true NULL true
+CASE WHEN b THEN 0 ELSE v END < v => Boolean => true NULL false
+CASE WHEN b THEN 0 ELSE v END = l[1] => Boolean => false NULL true
+l[1] >= CASE WHEN b THEN 1 ELSE l[1] END => Boolean => true NULL true
+named_struct('v', v, 'w', w)['v'] = CASE WHEN b THEN st['k'] ELSE v END => Boolean => false NULL true
+coalesce(CASE WHEN b THEN 0 ELSE v END, 1) + l[1] => arb(79, 0) => 5 NULL 14
+nvl(CASE WHEN b THEN 0 ELSE v END, 1) + v => arb(79, 0) => 5 NULL 14
+abs(CASE WHEN b THEN 0 ELSE v END) = l[1] => Boolean => false NULL true
+-CASE WHEN b THEN 0 ELSE v END < l[1] => Boolean => true NULL true
+v + CASE WHEN b THEN d ELSE w END => arb(82, 3) => 6.500 NULL 14.500
+CASE WHEN b THEN 0 ELSE d END + v => arb(82, 3) => 5.000 NULL 9.000
+CASE WHEN b THEN d ELSE CAST(d AS DECIMAL(60, 5)) END < l[1] => Boolean => true NULL true
+SELECT id, v AS x FROM t WHERE CASE WHEN b THEN 0 ELSE v END < CASE WHEN b THEN v ELSE 9000 END => arb(78, 0) => 5 7
 nvl(v, 0) + 1 => arb(79, 0) => 6 1 8
 abs(nvl(v, 0)) => arb(78, 0) => 5 0 7
 named_struct('v', v)['v'] + 1 => arb(79, 0) => 6 NULL 8
@@ -831,6 +844,38 @@ async fn a_transform_declares_what_it_produces() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn a_long_sum_plans_as_fast_as_a_short_one() {
+    for term in ["nvl(v, 0)", "CASE WHEN b THEN v ELSE w END"] {
+        // One that takes twice as long with every term fails before the long one hangs.
+        for terms in [14, 30] {
+            let p = Pipeline::over(wide_source());
+            let sum = query(&vec![term; terms].join(" + "));
+            let start = Instant::now();
+            p.transform("up", &sum).await.unwrap();
+            let took = start.elapsed();
+            assert!(took.as_secs() < 5, "{terms} times {term}: {took:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_union_of_many_branches_is_planned() {
+    let p = Pipeline::over(wide_source());
+    let branches = (0..100).map(|k| format!("SELECT id, v AS x FROM t WHERE k = {k}"));
+    let union = branches.collect::<Vec<_>>().join(" UNION ALL ");
+    p.transform("up", &union).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_long_chain_of_ctes_is_planned() {
+    let p = Pipeline::over(wide_source());
+    let ctes = (1..200).map(|i| format!("c{i} AS (SELECT id, x FROM c{})", i - 1));
+    let ctes = ctes.collect::<Vec<_>>().join(", ");
+    let chain = format!("WITH c0 AS (SELECT id, v AS x FROM t), {ctes} SELECT id, x FROM c199");
+    p.transform("up", &chain).await.unwrap();
 }
 
 /// The row of a NULL struct still has values in its fields: what the source left there, or the

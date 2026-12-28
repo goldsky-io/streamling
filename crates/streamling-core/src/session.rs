@@ -495,6 +495,8 @@ impl SessionManager {
     /// omit `_gs_op` while the child still has it, append it. For unions, ensure
     /// all inputs carry `_gs_op` consistently by projecting it into inputs that
     /// dropped it.
+    // A chain of CTEs and a union are as deep as they are long, so this grows the stack.
+    #[recursive::recursive]
     fn append_gs_op_to_projection_if_missing(plan: LogicalPlan) -> LogicalPlan {
         match plan {
             LogicalPlan::Projection(proj) => {
