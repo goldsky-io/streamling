@@ -25,6 +25,7 @@ use crate::table_providers::kafka::schema_registry::{
     retry_registry_call,
 };
 use apache_avro::Schema as AvroSchema;
+use apache_avro::schema::ResolvedSchema;
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
 use datafusion::arrow::array::{RecordBatch, StringArray};
@@ -833,6 +834,25 @@ fn json_payload_to_string(
 /// difference this check exists to see.
 fn avro_schemas_differ(a: &AvroSchema, b: &AvroSchema) -> bool {
     serde_json::to_value(a).ok() != serde_json::to_value(b).ok()
+}
+
+/// Why the registry can refuse the schema of a sink, and what to do about it. `registered` is the
+/// latest schema of the subject and its id.
+fn refused_schema_hint(registered: Option<&(AvroSchema, u32)>) -> String {
+    if let Some((schema, id)) = registered
+        && let Err(error) = ResolvedSchema::try_from(schema)
+    {
+        return format!(
+            "An earlier version of this sink gave two structs the same name in the subject's \
+             latest schema (id {id}), so no record can be written with it. Delete the latest \
+             version of the subject and start the pipeline again. The schema's error: {error}"
+        );
+    }
+    "A schema already registered for this subject must be compatible with the one this sink \
+     writes under the subject's compatibility level. Wide integers are now written as `bytes` \
+     with a `decimal` logicalType. The structs of lists are named by the order of their columns: \
+     keep that order, and add new ones after them"
+        .to_string()
 }
 
 struct KafkaCommon {}
@@ -4129,10 +4149,9 @@ impl KafkaSink {
             let avro_schema =
                 post_process_avro_schema_for_writing(avro_schema, self.primary_key.clone());
 
-            if let Ok((existing, existing_id)) =
-                KafkaCommon::fetch_avro_schema(&self.config, &self.topic)
-            {
-                if !avro_schemas_differ(&existing, &avro_schema) {
+            let registered = KafkaCommon::fetch_avro_schema(&self.config, &self.topic).ok();
+            if let Some((existing, existing_id)) = &registered {
+                if !avro_schemas_differ(existing, &avro_schema) {
                     debug!(
                         "Schema already registered for topic {} (id {}); nothing to register",
                         self.topic, existing_id
@@ -4166,11 +4185,10 @@ impl KafkaSink {
 
             let registered_schema = registered_schema.streamling_with_context(|| {
                 format!(
-                    "failed to register schema with Schema Registry (topic: {}, subject: {}). \
-                     A schema already registered for this subject must be compatible with the \
-                     one this sink writes under the subject's compatibility level — wide \
-                     integers are now written as `bytes` with a `decimal` logicalType",
-                    self.topic, subject
+                    "failed to register schema with Schema Registry (topic: {}, subject: {}). {}",
+                    self.topic,
+                    subject,
+                    refused_schema_hint(registered.as_ref())
                 )
             })?;
 
@@ -5531,6 +5549,68 @@ mod tests {
             .flat_map(|partition| (0..5).map(move |offset| (partition, offset)))
             .collect();
         assert_eq!(rows, each_once);
+    }
+
+    /// The registry holds a schema of an earlier version of this sink, and
+    /// refuses the one that the sink has for the same columns now.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_schema_names_the_likely_cause() {
+        let topic = StartsFixture::new("refused-topic", 1).await;
+        let structs = |name: &str| {
+            let item = DataType::Struct(vec![Field::new("k", DataType::Utf8, false)].into());
+            Field::new_list(name, Field::new("item", item, false), false)
+        };
+        let schema = Arc::new(Schema::new(vec![structs("a"), structs("b")]));
+
+        for (names, cause) in [
+            (["same", "same"], "two structs the same name"),
+            (["one", "other"], "add new ones after them"),
+        ] {
+            let fields = ["a", "b"].iter().zip(names).map(|(column, name)| {
+                let record = serde_json::json!({"type": "record", "name": name, "fields": []});
+                serde_json::json!({"name": column, "type": {"type": "array", "items": record}})
+            });
+            let fields: Vec<_> = fields.collect();
+            let registered = serde_json::json!({"type": "record", "name": "r", "fields": fields});
+            let latest = serde_json::json!({
+                "subject": "refused-topic-value", "id": 7, "version": 1,
+                "schema": registered.to_string(),
+            });
+            let mut registry = mockito::Server::new_async().await;
+            let versions = "/subjects/refused-topic-value/versions";
+            registry
+                .mock("GET", format!("{versions}/latest").as_str())
+                .with_body(latest.to_string())
+                .create_async()
+                .await;
+            let refusal = registry
+                .mock("POST", versions)
+                .with_status(409)
+                .with_body(r#"{"error_code": 409, "message": "incompatible"}"#)
+                .create_async()
+                .await;
+            let mut config = topic.config.clone();
+            config.schema_registry_url = Some(registry.url());
+            let sink = KafkaSink::new(
+                "sink".to_string(),
+                Arc::clone(&schema),
+                config,
+                topic.topic.to_string(),
+                None,
+                KafkaFormat::Avro,
+                None,
+                None,
+                None,
+                None,
+                None,
+                KafkaCompression::None,
+                false,
+            );
+
+            let error = sink.ensure_topic_and_schema_exist().await.unwrap_err();
+            refusal.assert_async().await;
+            assert!(error.to_string().contains(cause), "{error}");
+        }
     }
 
     /// The seek retry runs after the startup wait has seen the assignment, so
