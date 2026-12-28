@@ -1,0 +1,19 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  release:
+    uses: OWNER/streamling/.github/workflows/plugin-release.yml@RELEASE_TAG
+    with:
+      streamling-repository: OWNER/streamling
+      streamling-version: RELEASE_TAG
+      npm-package: "@acme/streamling-plugin-template"
+    secrets:
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}

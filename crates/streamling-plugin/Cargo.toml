@@ -1,6 +1,6 @@
 [package]
 name = "streamling-plugin"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.90.0"
 description = "Plugin SDK and FFI for extending Streamling."
@@ -23,9 +23,10 @@ datafusion.workspace = true
 async-trait.workspace = true
 crossbeam-channel.workspace = true
 
-tokio.workspace = true
+tokio = { workspace = true, features = ["net"] }
 futures.workspace = true
 tokio-util.workspace = true
+reqwest.workspace = true
 
 serde.workspace = true
 serde_json.workspace = true
@@ -36,3 +37,6 @@ async-ffi.workspace = true
 
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }

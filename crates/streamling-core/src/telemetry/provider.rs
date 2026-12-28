@@ -411,7 +411,7 @@ pub fn get_reference_name_from_metric_key(metric_key: &str) -> String {
 /// app id. (Assumes `app_id` itself contains no `::`; otherwise a multi-segment
 /// app id with a node named `unbounded` is not distinguishable from a hybrid
 /// phase key.)
-fn strip_hybrid_phase_suffix(metric_key: &str) -> &str {
+pub(crate) fn strip_hybrid_phase_suffix(metric_key: &str) -> &str {
     if let Some(base) = metric_key.strip_suffix("::unbounded") {
         // Phase suffix only when the base is still `<app_id>::<node>`; else this
         // is a regular node literally named `unbounded`.

@@ -1125,3 +1125,113 @@ sinks:
          {stale} of {total_ids} ids kept the OLDER block {OLD_BLOCK} row"
     );
 }
+
+/// Sorting keys the pipeline does not select still decide which row wins, and
+/// never reach the sink. Covers an omitted column, an expression with a comma,
+/// a MATERIALIZED column, and a UUID, which ClickHouse cannot send as Arrow.
+#[tokio::test]
+async fn test_clickhouse_source_orders_by_unselected_sorting_keys() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    let clickhouse = ctx.clickhouse.as_ref().expect("ClickHouse not initialized");
+
+    const IDS: u64 = 1_000;
+    // Both engines: with and without the source's version-aware dedup.
+    for (name, engine) in [
+        ("plain", "MergeTree()"),
+        ("replacing", "ReplacingMergeTree(insert_timestamp)"),
+    ] {
+        clickhouse
+            .execute(&format!(
+                "CREATE TABLE logs_{name} (
+                    id String,
+                    block_number UInt64,
+                    log_index UInt32,
+                    amount UInt64,
+                    insert_timestamp DateTime,
+                    trace UUID,
+                    id_length UInt64 MATERIALIZED length(id)
+                ) ENGINE = {engine}
+                ORDER BY (block_number, log_index, cityHash64(id, amount), id_length, trace)"
+            ))
+            .await
+            .expect("Failed to create source table");
+        clickhouse
+            .execute(&format!("SYSTEM STOP MERGES logs_{name}"))
+            .await
+            .expect("Failed to stop merges");
+        // Same block for both rows; log_index 10 is newer than 9 (as text it
+        // would not be). The newer rows are inserted first.
+        for log_index in [10, 9] {
+            clickhouse
+                .execute(&format!(
+                    "INSERT INTO logs_{name}
+                     SELECT toString(number), 100, {log_index}, {log_index},
+                            toDateTime('2026-08-25 16:34:02'), generateUUIDv4()
+                     FROM numbers({IDS})"
+                ))
+                .await
+                .expect("Failed to insert source data");
+        }
+
+        let pipeline = format!(
+            r#"
+sources:
+  ch_source:
+    type: clickhouse
+    table_name: logs_{name}
+    columns: id,block_number,amount
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  ch_sink:
+    type: clickhouse
+    from: ch_source
+    table: latest_{name}
+    primary_key: id
+"#
+        );
+        let status = ctx
+            .run_pipeline_with_opts(
+                &pipeline,
+                PipelineOpts::new()
+                    .record_limit(IDS * 2)
+                    .timeout(std::time::Duration::from_secs(120)),
+            )
+            .await
+            .expect("Streamling execution failed");
+        assert!(
+            status.success(),
+            "{name}: pipeline should exit successfully"
+        );
+
+        let newest = clickhouse
+            .count(&format!(
+                "SELECT countIf(amount = 10) FROM latest_{name} FINAL"
+            ))
+            .await
+            .expect("count query failed");
+        assert_eq!(
+            newest, IDS,
+            "{name}: every id must keep its log_index 10 row"
+        );
+
+        let hidden = clickhouse
+            .count(&format!(
+                "SELECT count() FROM system.columns
+                 WHERE database = currentDatabase() AND table = 'latest_{name}'
+                   AND name NOT IN ('id', 'block_number', 'amount', 'is_deleted', 'insert_time')"
+            ))
+            .await
+            .expect("columns query failed");
+        assert_eq!(
+            hidden, 0,
+            "{name}: scan-only columns must not reach the sink"
+        );
+    }
+}

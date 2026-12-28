@@ -7,11 +7,13 @@ use crate::r#async::PluginAsyncRuntimeObj;
 use crate::ffi::SafeArrowArray;
 use crate::{PluginChannels, PluginError, PluginMsg, SinkPlugin};
 use abi_stable::derive_macro_reexports::NonExhaustive;
+use abi_stable::external_types::parking_lot::mutex::RMutex;
 use abi_stable::std_types::RString;
 use arrow::array::RecordBatch;
 use async_ffi::FutureExt;
 use crossbeam_channel::TryRecvError;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tracing::{error, warn};
 
@@ -175,6 +177,7 @@ async fn handle_control_messages(
     channels: &PluginChannels,
     source_plugin: &Arc<dyn SourcePlugin>,
     runtime: &PluginAsyncRuntimeObj,
+    host_terminated: &AtomicBool,
 ) -> Result<(), PluginError> {
     while !channels.input.receiver.is_empty() {
         match channels.input.receiver.recv().map(|m| m.into_enum()) {
@@ -196,6 +199,7 @@ async fn handle_control_messages(
                 handle_checkpoint_finalizer(channels, epoch, runtime).await?;
             }
             Ok(Ok(PluginMsg::Terminate)) => {
+                host_terminated.store(true, Ordering::SeqCst);
                 source_plugin.terminate().await?;
                 // Bounded wait for tasks spawned via `shutdown::spawn` so
                 // buffered work they hold is flushed before the library goes
@@ -330,6 +334,8 @@ impl SourcePluginDispatcher {
         }
         self.source_plugin.initialize().await?;
         let mut beacon = LivenessBeacon::new(&self.channels);
+        let host_terminated = Arc::new(AtomicBool::new(false));
+        let control_failure: Arc<RMutex<Option<PluginError>>> = Arc::new(RMutex::new(None));
 
         loop {
             beacon.beat();
@@ -347,6 +353,8 @@ impl SourcePluginDispatcher {
             let runtime_clone = runtime.clone();
             let channels_clone = self.channels.clone();
             let source_plugin_clone = self.source_plugin.clone();
+            let host_terminated_clone = host_terminated.clone();
+            let control_failure_clone = control_failure.clone();
             let generate_batch_future = async move {
                 match source_plugin.generate_batch().await {
                     Ok(batch) => {
@@ -354,9 +362,16 @@ impl SourcePluginDispatcher {
                             let channels = channels_clone.clone();
                             let source_plugin = source_plugin_clone.clone();
                             let runtime = runtime_clone.clone();
+                            let host_terminated = host_terminated_clone.clone();
+                            let control_failure = control_failure_clone.clone();
                             Box::pin(async move {
                                 // Handle control messages in case the output channel is full
-                                let _ = handle_control_messages(&channels, &source_plugin, &runtime).await;
+                                if let Err(e) = handle_control_messages(&channels, &source_plugin, &runtime, &host_terminated).await {
+                                    // The control message is already consumed, so the error is the
+                                    // only trace of it; stop sending and let the loop fail.
+                                    *control_failure.lock() = Some(e);
+                                    return false;
+                                }
                                 // Check if plugin is still running
                                 source_plugin.is_running()
                             })
@@ -373,7 +388,7 @@ impl SourcePluginDispatcher {
                             Duration::from_millis(50),
                         )
                         .await;
-                        // Ignore errors - source plugin doesn't propagate them
+                        // Send errors are dropped; a control-message failure is in `control_failure`.
                     }
                     Err(e) => {
                         error!("Error generating batch: {:?}", e);
@@ -388,9 +403,25 @@ impl SourcePluginDispatcher {
             // input channel behind it — the host-side control writer would
             // stay blocked and the drain would wedge (same rationale as the
             // sink/transform hook paths above).
-            if let Err(e) =
-                handle_control_messages(&self.channels, &self.source_plugin, &runtime).await
-            {
+            let failure = control_failure.lock().take();
+            let result = match failure {
+                Some(e) => Err(e),
+                None => {
+                    handle_control_messages(
+                        &self.channels,
+                        &self.source_plugin,
+                        &runtime,
+                        &host_terminated,
+                    )
+                    .await
+                }
+            };
+            if let Err(e) = result {
+                // The host's only Terminate is already consumed; draining would
+                // wait for another that never comes.
+                if host_terminated.load(Ordering::SeqCst) {
+                    return Err(e);
+                }
                 return drain_discard_after_failure(
                     &self.channels,
                     &runtime,
@@ -401,15 +432,21 @@ impl SourcePluginDispatcher {
             }
         }
 
+        // Terminate during process shutdown: the host stopped reading output
+        // at the signal, so the send can only block on a full channel until
+        // the drain deadline. Outside shutdown the host still reads and uses
+        // this message to tell a clean exit from an unexpected one.
+        if host_terminated.load(Ordering::SeqCst) && crate::shutdown::is_shutting_down() {
+            return Ok(());
+        }
+
         // The source stopped on its own (`is_running()` went false — bounded
-        // work complete, or a Terminate was processed). Tell the host so it
-        // can end this source's record-batch stream: without the signal a
-        // bounded job's sinks never see end-of-stream and the pipeline cannot
-        // complete. Output-direction Terminate is the completion signal (see
-        // its doc on `PluginMsg` for why no new variant can be added). Best
-        // effort — on the host-initiated Terminate path the stream is already
-        // being torn down and the message is redundant; a host predating this
-        // meaning ignores it.
+        // work complete). Tell the host so it can end this source's
+        // record-batch stream: without the signal a bounded job's sinks never
+        // see end-of-stream and the pipeline cannot complete. Output-direction
+        // Terminate is the completion signal (see its doc on `PluginMsg` for
+        // why no new variant can be added). A host predating this meaning
+        // ignores it.
         if let Err(e) = self
             .channels
             .output
@@ -632,6 +669,7 @@ impl SinkPluginDispatcher {
                 Ok(Ok(PluginMsg::NextBatch { data })) => {
                     let batch: RecordBatch = data.into();
                     let num_rows = batch.num_rows();
+                    let batch_bytes = crate::arrow_bytes::batch_data_bytes(&batch);
                     let plugin_process_batch = std::time::Instant::now();
                     let result = self.sink_plugin.process_batch(batch).await;
                     let duration = plugin_process_batch.elapsed();
@@ -639,6 +677,14 @@ impl SinkPluginDispatcher {
                         Ok(()) => {
                             self.plugin_metrics_recorder
                                 .record_count("output_rows", num_rows as u64);
+                            match batch_bytes {
+                                Ok(bytes) => self
+                                    .plugin_metrics_recorder
+                                    .record_count("output_bytes_delta", bytes as u64),
+                                Err(e) => {
+                                    warn!("Skipping output_bytes_delta: cannot size the batch: {e}")
+                                }
+                            }
                             self.plugin_metrics_recorder
                                 .record_latency("elapsed_compute", duration);
                         }
@@ -1159,6 +1205,253 @@ mod tests {
             1,
             "terminate() must be called exactly once on Terminate-before-Init"
         );
+    }
+
+    /// Bounded source that finishes on its own after one batch.
+    struct SelfCompletingSource {
+        running: AtomicBool,
+    }
+
+    #[async_trait]
+    impl SupportsGracefulShutdown for SelfCompletingSource {
+        fn is_running(&self) -> bool {
+            self.running.load(Ordering::SeqCst)
+        }
+        async fn terminate(&self) -> Result<(), PluginError> {
+            self.running.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl SourcePlugin for SelfCompletingSource {
+        async fn initialize(&self) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn output_schema(&self) -> Result<SchemaRef, PluginError> {
+            Ok(empty_schema())
+        }
+        async fn generate_batch(&self) -> Result<RecordBatch, PluginError> {
+            self.running.store(false, Ordering::SeqCst);
+            Ok(RecordBatch::new_empty(empty_schema()))
+        }
+        async fn process_checkpoint_marker(
+            &self,
+            _epoch: crate::api::CheckpointEpoch,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+        async fn process_checkpoint_finalizer(
+            &self,
+            _epoch: crate::api::CheckpointEpoch,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn self_completing_source_still_sends_completion() {
+        let channels = make_channels();
+        let plugin: Arc<dyn SourcePlugin> = Arc::new(SelfCompletingSource {
+            running: AtomicBool::new(true),
+        });
+        channels
+            .input
+            .sender
+            .send(NonExhaustive::new(PluginMsg::Init))
+            .unwrap();
+
+        let runtime = DirectTokioProxy::new().into_async_runtime_obj();
+        SourcePluginDispatcher::new(channels.clone(), plugin)
+            .start(runtime)
+            .await
+            .unwrap();
+
+        let mut last = None;
+        while let Ok(m) = channels.output.receiver.try_recv() {
+            last = Some(m.into_enum());
+        }
+        assert!(
+            matches!(last, Some(Ok(PluginMsg::Terminate))),
+            "bounded source must signal completion with output Terminate, got {last:?}"
+        );
+    }
+
+    /// Endless source whose checkpoint finalizer (and optionally terminate)
+    /// fails, recording whether the output channel was full when a failing
+    /// hook ran.
+    struct FailingHooksSource {
+        running: AtomicBool,
+        fail_terminate: bool,
+        output: PluginChannel,
+        failed_on_full_output: AtomicBool,
+        failed: tokio::sync::Notify,
+    }
+
+    impl FailingHooksSource {
+        fn new(output: PluginChannel, fail_terminate: bool) -> Self {
+            Self {
+                running: AtomicBool::new(true),
+                fail_terminate,
+                output,
+                failed_on_full_output: AtomicBool::new(false),
+                failed: tokio::sync::Notify::new(),
+            }
+        }
+
+        fn fail(&self, message: &str) -> Result<(), PluginError> {
+            self.failed_on_full_output
+                .store(self.output.sender.is_full(), Ordering::SeqCst);
+            self.failed.notify_one();
+            Err(PluginError::Execution(message.to_string()))
+        }
+
+        /// Waits for a failing hook, then asserts it ran while output was
+        /// full. The host has not read output, so only the batch send's retry
+        /// callback can have run it.
+        async fn assert_failed_on_full_output(&self) {
+            tokio::time::timeout(Duration::from_secs(5), self.failed.notified())
+                .await
+                .expect("the dispatcher must run the failing hook");
+            assert!(
+                self.failed_on_full_output.load(Ordering::SeqCst),
+                "the hook must run from the full-output retry callback"
+            );
+        }
+    }
+
+    fn fill_output(channels: &PluginChannels) {
+        while channels
+            .output
+            .sender
+            .try_send(NonExhaustive::new(PluginMsg::CheckpointMarker {
+                epoch: crate::ffi::PluginCheckpointEpoch(0),
+            }))
+            .is_ok()
+        {}
+    }
+
+    #[async_trait]
+    impl SupportsGracefulShutdown for FailingHooksSource {
+        fn is_running(&self) -> bool {
+            self.running.load(Ordering::SeqCst)
+        }
+        async fn terminate(&self) -> Result<(), PluginError> {
+            self.running.store(false, Ordering::SeqCst);
+            if self.fail_terminate {
+                return self.fail("cleanup failed");
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl SourcePlugin for FailingHooksSource {
+        async fn initialize(&self) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn output_schema(&self) -> Result<SchemaRef, PluginError> {
+            Ok(empty_schema())
+        }
+        async fn generate_batch(&self) -> Result<RecordBatch, PluginError> {
+            Ok(RecordBatch::new_empty(empty_schema()))
+        }
+        async fn process_checkpoint_marker(
+            &self,
+            _epoch: crate::api::CheckpointEpoch,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+        async fn process_checkpoint_finalizer(
+            &self,
+            _epoch: crate::api::CheckpointEpoch,
+        ) -> Result<(), PluginError> {
+            self.fail("offset commit failed")
+        }
+    }
+
+    /// A finalizer consumed while the batch send waits on a full output
+    /// channel must still fail the source, even when no later control message
+    /// arrives: the host must get `PluginMsg::Error` once it drains, never the
+    /// finalizer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn source_finalizer_failure_on_full_output_is_reported() {
+        let channels = make_channels();
+        fill_output(&channels);
+        for msg in [
+            PluginMsg::Init,
+            PluginMsg::CheckpointFinalizer {
+                epoch: crate::ffi::PluginCheckpointEpoch(1),
+            },
+        ] {
+            channels.input.sender.send(NonExhaustive::new(msg)).unwrap();
+        }
+        let source = Arc::new(FailingHooksSource::new(channels.output.clone(), false));
+        let plugin: Arc<dyn SourcePlugin> = source.clone();
+        let dispatcher = SourcePluginDispatcher::new(channels.clone(), plugin);
+        let runtime = DirectTokioProxy::new().into_async_runtime_obj();
+        let running = tokio::spawn(async move { dispatcher.start(runtime).await });
+
+        source.assert_failed_on_full_output().await;
+
+        let message = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match channels.output.receiver.try_recv().map(|m| m.into_enum()) {
+                    Ok(Ok(PluginMsg::Error { message })) => break message,
+                    Ok(Ok(PluginMsg::CheckpointFinalizer { .. })) => {
+                        panic!("a failed finalizer must not be forwarded")
+                    }
+                    Ok(Ok(PluginMsg::NextBatch { .. })) => {
+                        panic!("the pending batch must not be sent after the finalizer failed")
+                    }
+                    Ok(_) => {}
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("the finalizer failure must be reported once the host drains");
+        assert!(
+            message.as_str().contains("offset commit failed"),
+            "{message}"
+        );
+
+        channels
+            .input
+            .sender
+            .send(NonExhaustive::new(PluginMsg::Terminate))
+            .unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("the dispatcher must exit on Terminate")
+            .unwrap()
+            .expect_err("the finalizer error must surface at exit");
+        assert!(err.to_string().contains("offset commit failed"), "{err}");
+    }
+
+    /// The host sends Terminate once. If the full-output retry callback
+    /// consumes it and cleanup fails, the dispatcher must return the error
+    /// instead of draining for a second Terminate.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn source_terminate_failure_on_full_output_returns_error() {
+        let channels = make_channels();
+        fill_output(&channels);
+        for msg in [PluginMsg::Init, PluginMsg::Terminate] {
+            channels.input.sender.send(NonExhaustive::new(msg)).unwrap();
+        }
+        let source = Arc::new(FailingHooksSource::new(channels.output.clone(), true));
+        let plugin: Arc<dyn SourcePlugin> = source.clone();
+        let dispatcher = SourcePluginDispatcher::new(channels.clone(), plugin);
+        let runtime = DirectTokioProxy::new().into_async_runtime_obj();
+        let running = tokio::spawn(async move { dispatcher.start(runtime).await });
+
+        source.assert_failed_on_full_output().await;
+        let err = tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("the dispatcher must not wait for a second Terminate")
+            .unwrap()
+            .expect_err("the cleanup error must surface");
+        assert!(err.to_string().contains("cleanup failed"), "{err}");
     }
 
     #[tokio::test]

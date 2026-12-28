@@ -2,20 +2,30 @@ use crate::dynamic_table::DynamicTableRegistry;
 use crate::functions::StreamlingFunctions;
 use crate::operators::planner::StreamlingQueryPlanner;
 use crate::optimizer::StreamlingPhysicalOptimizerRules;
-use crate::types::bigint_sql_preprocessor::preprocess_bigint_sql;
+use crate::types::bigint_sql_preprocessor::{preprocess_bigint_predicate, preprocess_bigint_sql};
+use crate::utils::batch_accumulator::DEFAULT_MAX_BATCH_BYTES;
 use crate::{streamling_err, streamling_user_err};
+use arrow::datatypes::SchemaRef;
+use datafusion::catalog::empty::EmptyTable;
 use datafusion::catalog::memory::MemorySchemaProvider;
 use datafusion::catalog::{SchemaProvider, Session, TableProvider};
-use datafusion::common::{Column, config::ConfigExtension, extensions_options};
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{Column, DFSchema, config::ConfigExtension, extensions_options};
+use datafusion::datasource::provider_as_source;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionStateDefaults;
 use datafusion::execution::runtime_env::RuntimeEnv;
-use datafusion::execution::{FunctionRegistry, SessionState, SessionStateBuilder};
+use datafusion::execution::{FunctionRegistry, SessionState, SessionStateBuilder, TaskContext};
+use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::lit;
 use datafusion::logical_expr::planner::ExprPlanner;
+use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, ScalarUDF, col};
+use datafusion::physical_expr::{PhysicalExpr, create_physical_expr};
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use datafusion::scalar::ScalarValue;
+use datafusion::sql::sqlparser::ast::ExprWithAlias as SQLExprWithAlias;
+use std::collections::HashSet;
 use std::sync::Arc;
 use streamling_common::functions::decimal_arb_aggregates::{
     DecimalArbArrayAggUdaf, DecimalArbAvgUdaf, DecimalArbExtremeUdaf, DecimalArbSumUdaf,
@@ -58,6 +68,7 @@ pub enum SubqueryHandling {
 extensions_options! {
     pub struct StreamlingConfig {
         pub internal_buffer_size: usize, default = 10
+        pub max_batch_bytes: usize, default = DEFAULT_MAX_BATCH_BYTES
     }
 }
 
@@ -65,6 +76,7 @@ impl StreamlingConfig {
     pub fn new(internal_buffer_size: usize) -> Self {
         Self {
             internal_buffer_size,
+            ..Self::default()
         }
     }
 }
@@ -96,12 +108,54 @@ pub fn get_streamling_config_from_session(session: &dyn Session) -> Result<&Stre
     get_streamling_config(session_state)
 }
 
+/// Byte limit for rebatched batches in this task's session.
+pub fn max_batch_bytes(context: &TaskContext) -> usize {
+    context
+        .session_config()
+        .options()
+        .extensions
+        .get::<StreamlingConfig>()
+        .map_or(DEFAULT_MAX_BATCH_BYTES, |config| config.max_batch_bytes)
+}
+
 impl SessionManager {
+    /// Sets the byte limit every rebatch in this session applies to a batch.
+    pub fn with_max_batch_bytes(self, max_batch_bytes: usize) -> Self {
+        if let Some(config) = self
+            .ctx
+            .state_ref()
+            .write()
+            .config_mut()
+            .options_mut()
+            .extensions
+            .get_mut::<StreamlingConfig>()
+        {
+            config.max_batch_bytes = max_batch_bytes;
+        }
+        self
+    }
+
     pub fn new(
         batch_size: u64,
         internal_buffer_size: u32,
         dynamic_table_registry: DynamicTableRegistry,
         max_declared_parallelism: usize,
+    ) -> Result<Self> {
+        Self::new_inner(
+            batch_size,
+            internal_buffer_size,
+            dynamic_table_registry,
+            max_declared_parallelism,
+            true,
+        )
+    }
+
+    fn new_inner(
+        batch_size: u64,
+        internal_buffer_size: u32,
+        dynamic_table_registry: DynamicTableRegistry,
+        max_declared_parallelism: usize,
+        include_plugin_udfs: bool,
     ) -> Result<Self> {
         // DataFusion defaults `target_partitions` to the CPU count. A pipeline
         // that declares more parallelism than that must still get the streams it
@@ -216,9 +270,44 @@ impl SessionManager {
         // rule could rewrite the Between/InList node.
         ctx.register_function_rewrite(Arc::new(DecimalArbExprRewrite::new()))?;
 
-        crate::plugin::udf::register_plugin_udfs(&ctx);
+        if include_plugin_udfs {
+            crate::plugin::udf::register_plugin_udfs(&ctx);
+        }
 
         Ok(SessionManager { ctx })
+    }
+
+    /// Returns the set of lowercased DataFusion and Streamling built-in SQL
+    /// function names and aliases (excluding plugin-registered UDFs).
+    pub(crate) fn builtin_sql_function_names() -> Result<HashSet<String>> {
+        let sm = Self::new_inner(1024, 10, DynamicTableRegistry::new(), 1, false)?;
+        let state = sm.ctx.state();
+        let mut names = HashSet::new();
+        for (name, udf) in state.scalar_functions() {
+            names.insert(name.to_ascii_lowercase());
+            for alias in udf.aliases() {
+                names.insert(alias.to_ascii_lowercase());
+            }
+        }
+        for (name, udaf) in state.aggregate_functions() {
+            names.insert(name.to_ascii_lowercase());
+            for alias in udaf.aliases() {
+                names.insert(alias.to_ascii_lowercase());
+            }
+        }
+        for (name, udwf) in state.window_functions() {
+            names.insert(name.to_ascii_lowercase());
+            for alias in udwf.aliases() {
+                names.insert(alias.to_ascii_lowercase());
+            }
+        }
+        for (name, hof) in state.higher_order_functions() {
+            names.insert(name.to_ascii_lowercase());
+            for alias in hof.aliases() {
+                names.insert(alias.to_ascii_lowercase());
+            }
+        }
+        Ok(names)
     }
 
     /// Registers a table with the given name and provider in the default catalog and the default OR custom schema.
@@ -240,13 +329,30 @@ impl SessionManager {
         &self,
         sql: String,
     ) -> Result<(LogicalPlan, String)> {
+        self.create_supported_logical_plan_with_identifier_case(sql, false)
+            .await
+    }
+
+    /// [`Self::create_supported_logical_plan`] with the SQL transform's
+    /// `preserve_identifier_case` option: when true, unquoted identifiers keep
+    /// their case and resolve case-sensitively, as in Flink SQL. Function names
+    /// are matched case-insensitively either way.
+    pub async fn create_supported_logical_plan_with_identifier_case(
+        &self,
+        sql: String,
+        preserve_identifier_case: bool,
+    ) -> Result<(LogicalPlan, String)> {
         // Pre-process SQL for bigint (casts + binary ops)
         let processed_sql_bigint = preprocess_bigint_sql(&self.ctx, &sql).await?;
-        let logical_plan = self
-            .ctx
-            .state()
-            .create_logical_plan(&processed_sql_bigint)
-            .await?;
+        let mut state = self.ctx.state();
+        if preserve_identifier_case {
+            state
+                .config_mut()
+                .options_mut()
+                .sql_parser
+                .enable_ident_normalization = false;
+        }
+        let logical_plan = state.create_logical_plan(&processed_sql_bigint).await?;
 
         // Ensure _gs_op transparently propagates through SQL projections
         let logical_plan = Self::append_gs_op_to_projection_if_missing(logical_plan);
@@ -484,11 +590,12 @@ impl SessionManager {
                             // Project all existing fields plus a default `_gs_op` column.
                             // Use a default of 'i' (Insert) to keep semantics consistent
                             // with stream ingestion defaults when op is unknown.
+                            // `col(name)` would lowercase an unquoted mixed-case name.
                             let mut exprs = input
                                 .schema()
                                 .fields()
                                 .iter()
-                                .map(|f| col(f.name()))
+                                .map(|f| Expr::Column(Column::from_name(f.name())))
                                 .collect::<Vec<_>>();
                             exprs.push(
                                 lit(ScalarValue::Utf8(Some(
@@ -545,6 +652,57 @@ impl SessionManager {
         self.ctx.clone()
     }
 
+    /// Plans a source's `filter` over the rows of `schema` with the SQL
+    /// rewrites and analyzer rules a SQL transform's `WHERE` goes through, so a
+    /// filter that plans there plans here.
+    pub fn plan_source_filter(
+        &self,
+        filter: &str,
+        schema: &SchemaRef,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        let state = self.ctx.state();
+        let predicate =
+            Self::source_filter_expr(&state, filter, schema).map_err(|e| match e.find_root() {
+                DataFusionError::SQL(..) | DataFusionError::SchemaError(..) => {
+                    streamling_user_err!("invalid source filter `{filter}`: {e}").into()
+                }
+                _ => e,
+            })?;
+
+        // Function rewrites must run before type coercion, as in the analyzer;
+        // `SessionState::create_physical_expr` runs them after.
+        let input = provider_as_source(Arc::new(EmptyTable::new(Arc::clone(schema))));
+        let plan = LogicalPlanBuilder::scan(SOURCE_FILTER_INPUT, input, None)?
+            .filter(predicate)?
+            .build()?;
+        let LogicalPlan::Filter(filter) =
+            state
+                .analyzer()
+                .execute_and_check(plan, state.config_options(), |_, _| {})?
+        else {
+            return Err(streamling_err!("analyzed source filter is not a filter plan").into());
+        };
+        let input_schema = filter.input.schema();
+        let context = SimplifyContext::builder()
+            .with_schema(Arc::clone(input_schema))
+            .with_config_options(Arc::clone(state.config_options()))
+            .with_query_execution_start_time(state.execution_props().query_execution_start_time)
+            .build();
+        let predicate = simplify_functions(filter.predicate, &context)?;
+        create_physical_expr(&predicate, input_schema, state.execution_props())
+    }
+
+    fn source_filter_expr(state: &SessionState, filter: &str, schema: &SchemaRef) -> Result<Expr> {
+        let dialect = state.config_options().sql_parser.dialect;
+        let parsed = state.sql_to_expr_with_alias(filter, &dialect)?;
+        let rewritten = SQLExprWithAlias {
+            expr: preprocess_bigint_predicate(&parsed.expr, schema)?,
+            alias: parsed.alias,
+        };
+        let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
+        state.create_logical_expr_from_sql_expr(rewritten, &df_schema)
+    }
+
     /// Registers a schema with the given name in the default catalog (or returns it if it already exists).
     fn register_or_get_schema(&self, schema_name: &str) -> Result<Arc<dyn SchemaProvider>> {
         let catalog = self.ctx.catalog(DEFAULT_CATALOG_NAME).ok_or_else(|| {
@@ -585,12 +743,404 @@ impl SessionManager {
     }
 }
 
+/// Rewrites every function call to the form its `simplify` gives. Some
+/// functions (`coalesce`, `nvl2`, `arrow_cast`) execute only in that form.
+///
+/// The full `ExprSimplifier` is not used: in DataFusion 54 it unwraps casts
+/// that round or truncate, so `CAST(amount AS DECIMAL(10, 0)) = 4` becomes
+/// `amount = 4.00` and no longer selects 3.99.
+fn simplify_functions(expr: Expr, context: &SimplifyContext) -> Result<Expr> {
+    expr.transform_up(|expr| match expr {
+        Expr::ScalarFunction(ScalarFunction { func, args }) => {
+            match func.simplify(args, context)? {
+                ExprSimplifyResult::Original(args) => {
+                    Ok(Transformed::no(Expr::ScalarFunction(ScalarFunction {
+                        func,
+                        args,
+                    })))
+                }
+                ExprSimplifyResult::Simplified(expr) => {
+                    Ok(Transformed::yes(simplify_functions(expr, context)?))
+                }
+            }
+        }
+        expr => Ok(Transformed::no(expr)),
+    })
+    .map(|transformed| transformed.data)
+}
+
+/// The table a source filter is planned against in
+/// [`SessionManager::plan_source_filter`].
+const SOURCE_FILTER_INPUT: &str = "__streamling_source_filter_input";
+
 // TODO: more test coverage
 #[cfg(test)]
 mod tests {
     use super::*;
     use arrow::array::{Float64Array, Int64Array, RecordBatch};
     use arrow::datatypes::{DataType, Field, Schema};
+
+    mod identifier_case {
+        use super::*;
+        use datafusion::datasource::MemTable;
+
+        fn session() -> SessionManager {
+            let sm = SessionManager::new(8192, 10, DynamicTableRegistry::new(), 1).unwrap();
+            let table = |fields: Vec<Field>| {
+                Arc::new(MemTable::try_new(Arc::new(Schema::new(fields)), vec![vec![]]).unwrap())
+            };
+            sm.register_table(
+                "src",
+                table(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("amount", DataType::Int64, false),
+                    Field::new("blockNumber", DataType::Int64, false),
+                    Field::new(crate::data::COLUMN_NAME_OP, DataType::Utf8, false),
+                ]),
+            )
+            .unwrap();
+            sm.register_table(
+                "no_op",
+                table(vec![Field::new("id", DataType::Int64, false)]),
+            )
+            .unwrap();
+            sm
+        }
+
+        async fn columns(sql: &str, preserve_identifier_case: bool) -> Result<Vec<String>> {
+            let (plan, _) = session()
+                .create_supported_logical_plan_with_identifier_case(
+                    sql.to_string(),
+                    preserve_identifier_case,
+                )
+                .await?;
+            Ok(plan
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect())
+        }
+
+        #[tokio::test]
+        async fn an_unquoted_alias_keeps_its_case_only_with_the_option() {
+            let sql = "SELECT id, CAST(1 AS BIGINT) AS camelCase FROM src";
+            assert_eq!(
+                columns(sql, false).await.unwrap(),
+                ["id", "camelcase", "_gs_op"]
+            );
+            assert_eq!(
+                columns(sql, true).await.unwrap(),
+                ["id", "camelCase", "_gs_op"]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_quoted_alias_keeps_its_case_either_way() {
+            let sql = r#"SELECT id AS "camelCase" FROM src"#;
+            for preserve in [false, true] {
+                assert_eq!(
+                    columns(sql, preserve).await.unwrap(),
+                    ["camelCase", "_gs_op"]
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn column_references_resolve_case_sensitively_with_the_option() {
+            // A lower-case source field resolves as written.
+            assert_eq!(
+                columns("SELECT amount FROM src", true).await.unwrap(),
+                ["amount", "_gs_op"]
+            );
+            // A mixed-case source field needs no quotes, as in Flink SQL.
+            assert_eq!(
+                columns("SELECT blockNumber FROM src", true).await.unwrap(),
+                ["blockNumber", "_gs_op"]
+            );
+            assert!(columns("SELECT blockNumber FROM src", false).await.is_err());
+            // A reference in another case no longer matches, as in Flink SQL.
+            assert_eq!(
+                columns("SELECT Amount FROM src", false).await.unwrap(),
+                ["amount", "_gs_op"]
+            );
+            assert!(columns("SELECT Amount FROM src", true).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn function_names_stay_case_insensitive_with_the_option() {
+            assert_eq!(
+                columns("SELECT UPPER(CAST(id AS VARCHAR)) AS v FROM src", true)
+                    .await
+                    .unwrap(),
+                ["v", "_gs_op"]
+            );
+        }
+
+        /// The `_gs_op` a UNION branch lacks is projected over the branch's
+        /// columns by name, which must keep a mixed-case name.
+        #[tokio::test]
+        async fn a_union_branch_without_gs_op_gets_it_beside_a_mixed_case_column() {
+            let sql = "SELECT id AS camelCase FROM src UNION ALL SELECT id AS camelCase FROM no_op";
+            assert_eq!(columns(sql, true).await.unwrap(), ["camelCase", "_gs_op"]);
+        }
+    }
+
+    mod source_filter {
+        use super::*;
+        use crate::types::decimal_arb::{DecimalArbArrayBuilder, DecimalArbType};
+        use arrow::array::{Array, BooleanArray, Decimal128Array, Int32Array, StringArray};
+        use datafusion::datasource::MemTable;
+
+        fn session() -> SessionManager {
+            SessionManager::new(8192, 10, DynamicTableRegistry::new(), 1).unwrap()
+        }
+
+        /// The token columns a subgraph entity CDC topic carries: decimal_arb
+        /// `total_supply` / `price` beside native int, string and decimal ones.
+        fn tokens() -> RecordBatch {
+            let decimal_arb = |name: &str, values: [Option<&str>; 4]| {
+                let mut builder = DecimalArbArrayBuilder::with_capacity(4, name, 100, 18).unwrap();
+                for value in values {
+                    match value {
+                        Some(value) => builder.append_str(value).unwrap(),
+                        None => builder.append_null(),
+                    }
+                }
+                Arc::new(builder.finish().into_inner().0)
+            };
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new("kind", DataType::Utf8, false),
+                Field::new("name", DataType::Utf8, true),
+                Field::new("decimals", DataType::Int32, false),
+                Field::new("amount", DataType::Decimal128(38, 2), false),
+                DecimalArbType::field("total_supply", 100, 18, false).unwrap(),
+                DecimalArbType::field("price", 100, 18, true).unwrap(),
+            ]));
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+                    Arc::new(StringArray::from(vec![
+                        "Fungible",
+                        "NonFungible",
+                        "Fungible",
+                        "Fungible",
+                    ])),
+                    Arc::new(StringArray::from(vec![
+                        Some("Alpha"),
+                        None,
+                        Some("beta"),
+                        Some("Gamma"),
+                    ])),
+                    Arc::new(Int32Array::from(vec![18, 0, 6, 8])),
+                    Arc::new(
+                        Decimal128Array::from(vec![100, 250, 0, 399])
+                            .with_precision_and_scale(38, 2)
+                            .unwrap(),
+                    ),
+                    decimal_arb(
+                        "total_supply",
+                        [Some("1000"), Some("0"), Some("1.5"), Some("2")],
+                    ),
+                    decimal_arb("price", [Some("2"), None, Some("1.5"), Some("3")]),
+                ],
+            )
+            .unwrap()
+        }
+
+        fn selected_ids(batch: &RecordBatch, predicate: &dyn PhysicalExpr) -> Result<Vec<String>> {
+            let mask = predicate.evaluate(batch)?.into_array(batch.num_rows())?;
+            let mask = mask.as_any().downcast_ref::<BooleanArray>().unwrap();
+            let ids = batch
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            Ok((0..batch.num_rows())
+                .filter(|&row| mask.is_valid(row) && mask.value(row))
+                .map(|row| ids.value(row).to_string())
+                .collect())
+        }
+
+        async fn sql_ids(batch: &RecordBatch, filter: &str) -> Vec<String> {
+            let sm = session();
+            let table = MemTable::try_new(batch.schema(), vec![vec![batch.clone()]]).unwrap();
+            sm.register_table("tokens", Arc::new(table)).unwrap();
+            let plan = sm
+                .create_logical_plan(format!("SELECT id FROM tokens WHERE {filter}"))
+                .await
+                .unwrap_or_else(|e| panic!("{filter}: {e}"));
+            let mut ids = Vec::new();
+            for batch in sm.new_df(plan).collect().await.unwrap() {
+                let column = arrow::compute::cast(batch.column(0), &DataType::Utf8).unwrap();
+                let column = column.as_any().downcast_ref::<StringArray>().unwrap();
+                ids.extend(column.iter().flatten().map(str::to_string));
+            }
+            ids.sort();
+            ids
+        }
+
+        /// Filters on decimal_arb columns that only plan after the SQL
+        /// transform rewrites select the same rows as source filters as they
+        /// do in a SQL `WHERE`.
+        #[tokio::test]
+        async fn decimal_arb_filters_select_the_rows_sql_selects() {
+            let batch = tokens();
+            let cases = [
+                (
+                    "CAST(total_supply AS DECIMAL(78, 0)) > 0",
+                    vec!["a", "c", "d"],
+                ),
+                (
+                    "TRY_CAST(decimals AS DECIMAL(80, 0)) > 0",
+                    vec!["a", "c", "d"],
+                ),
+                ("decimals::DECIMAL(78,0) > 0", vec!["a", "c", "d"]),
+                ("total_supply > 1.5", vec!["a", "d"]),
+                ("price BETWEEN 1.5 AND 2.5", vec!["a", "c"]),
+                ("total_supply IN (1.5, 2)", vec!["c", "d"]),
+                ("total_supply * 1.5 > 0", vec!["a", "c", "d"]),
+                (
+                    "CASE WHEN decimals > 6 THEN total_supply ELSE 1.5 END > 1.5",
+                    vec!["a", "d"],
+                ),
+                ("coalesce(name, 'none') = 'none'", vec!["b"]),
+                ("total_supply IN (0, 2)", vec!["b", "d"]),
+            ];
+            let mut failures = Vec::new();
+            for (filter, expected) in cases {
+                let source = session()
+                    .plan_source_filter(filter, &batch.schema())
+                    .and_then(|predicate| selected_ids(&batch, predicate.as_ref()));
+                let sql = sql_ids(&batch, filter).await;
+                match source {
+                    Ok(source) if source == expected && sql == expected => {}
+                    other => failures.push(format!(
+                        "{filter}: source {other:?}, sql {sql:?}, expected {expected:?}"
+                    )),
+                }
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+        }
+
+        /// Filters that planned before select the same rows as planning the
+        /// expression directly, and as a SQL `WHERE`.
+        #[tokio::test]
+        async fn filters_that_planned_before_are_unchanged() {
+            let batch = tokens();
+            let schema = batch.schema();
+            let state = session().session_state();
+            let df_schema = DFSchema::try_from(schema.as_ref().clone()).unwrap();
+            let filters = [
+                "decimals > 6",
+                "decimals + 1 >= 7 AND decimals % 2 = 0",
+                "kind = 'Fungible'",
+                "kind <> 'NonFungible' -- comment",
+                "id IN ('a', 'c')",
+                "decimals NOT IN (0, 6)",
+                "name IS NULL",
+                "name IS NOT NULL AND price IS NULL",
+                "name LIKE 'G%' OR name ILIKE 'b%'",
+                "NOT (decimals = 0) AND (kind = 'Fungible' OR name IS NULL)",
+                "upper(kind) = 'FUNGIBLE' AND length(id) = 1",
+                "amount > 1.5",
+                "amount BETWEEN 1 AND 3",
+                "total_supply > 0",
+                "price = 2",
+                "price IS NULL OR total_supply >= 1000",
+            ];
+            let mut failures = Vec::new();
+            for filter in filters {
+                let before = match state
+                    .create_logical_expr(filter, &df_schema)
+                    .and_then(|expr| state.create_physical_expr(expr, &df_schema))
+                {
+                    Ok(before) => before,
+                    Err(e) => {
+                        failures.push(format!("{filter} planned before: {e}"));
+                        continue;
+                    }
+                };
+                let after = session()
+                    .plan_source_filter(filter, &schema)
+                    .unwrap_or_else(|e| panic!("{filter}: {e}"));
+                let rows = (
+                    selected_ids(&batch, before.as_ref()).unwrap(),
+                    selected_ids(&batch, after.as_ref()).unwrap(),
+                );
+                let sql = sql_ids(&batch, filter).await;
+                if rows.0 != rows.1 || rows.1 != sql {
+                    failures.push(format!("{filter}: before, after {rows:?}, sql {sql:?}"));
+                }
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+        }
+
+        /// A comparison over a cast that rounds or truncates selects the rows
+        /// the cast value matches. DataFusion 54's simplifier would unwrap
+        /// `CAST(amount AS DECIMAL(10, 0)) = 4` into `amount = 4.00` and drop
+        /// 3.99.
+        #[test]
+        fn a_lossy_cast_comparison_selects_what_the_cast_matches() {
+            let batch = tokens();
+            let cases = [
+                ("CAST(amount AS DECIMAL(10, 0)) = 4", vec!["d"]),
+                ("CAST(amount AS DECIMAL(10, 1)) = 4.0", vec!["d"]),
+                ("CAST(amount AS BIGINT) = 3", vec!["d"]),
+                ("CAST(amount AS BIGINT) > 2", vec!["d"]),
+                ("CAST(amount AS INT) IN (2, 3)", vec!["b", "d"]),
+            ];
+            let mut failures = Vec::new();
+            for (filter, expected) in cases {
+                let selected = session()
+                    .plan_source_filter(filter, &batch.schema())
+                    .and_then(|predicate| selected_ids(&batch, predicate.as_ref()));
+                if !matches!(&selected, Ok(ids) if *ids == expected) {
+                    failures.push(format!("{filter}: {selected:?}, expected {expected:?}"));
+                }
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+        }
+
+        #[test]
+        fn a_filter_the_user_mistyped_is_a_user_error() {
+            for filter in ["amout > 0", "decimals >", "decimals > 0) OR (true"] {
+                let err = session()
+                    .plan_source_filter(filter, &tokens().schema())
+                    .unwrap_err();
+                let err = crate::error::StreamlingError::from(err);
+                assert!(!err.is_internal(), "{filter}: {err}");
+                assert!(err.to_string().contains(filter), "{filter}: {err}");
+            }
+        }
+
+        #[test]
+        fn an_aliased_filter_plans_its_expression() {
+            let schema = tokens().schema();
+            let predicate = session()
+                .plan_source_filter("decimals > 0 AS positive", &schema)
+                .unwrap();
+            assert_eq!(
+                selected_ids(&tokens(), predicate.as_ref()).unwrap(),
+                ["a", "c", "d"]
+            );
+        }
+
+        #[test]
+        fn unparseable_filters_fail() {
+            for filter in ["decimals >", "decimals > 0) OR (true", "EXISTS (SELECT 1)"] {
+                assert!(
+                    session()
+                        .plan_source_filter(filter, &tokens().schema())
+                        .is_err(),
+                    "{filter}"
+                );
+            }
+        }
+    }
 
     /// Build a `t(id, amt decimal_arb(100,0), alt decimal_arb(100,0), flag)`
     /// MemTable: amt = [111, 222], alt = [999, 888], flag = [1, 0].
@@ -627,6 +1177,15 @@ mod tests {
         .unwrap();
         let table = MemTable::try_new(schema, vec![vec![batch]]).unwrap();
         sm.register_table("t", Arc::new(table)).unwrap();
+    }
+
+    #[test]
+    fn max_batch_bytes_reaches_task_contexts() {
+        let sm = SessionManager::new(8192, 10, DynamicTableRegistry::new(), 1).unwrap();
+        assert_eq!(max_batch_bytes(&sm.ctx.task_ctx()), DEFAULT_MAX_BATCH_BYTES);
+
+        let sm = sm.with_max_batch_bytes(1024);
+        assert_eq!(max_batch_bytes(&sm.ctx.task_ctx()), 1024);
     }
 
     /// `CASE` over `decimal_arb` branches plans, executes, and selects the right
@@ -900,6 +1459,24 @@ mod tests {
                 formatter.value(0).to_string(),
                 expected_val,
                 "wrong result for `{sql}`"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_sql_function_names_includes_builtins_and_streamling_udfs() {
+        let names = SessionManager::builtin_sql_function_names().unwrap();
+        for expected in [
+            "lower",
+            "coalesce",
+            "sum",
+            "mean",
+            "_gs_zip_arrays",
+            "split_index",
+        ] {
+            assert!(
+                names.contains(expected),
+                "expected built-in SQL function `{expected}` to be tracked"
             );
         }
     }

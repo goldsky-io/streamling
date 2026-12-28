@@ -5,21 +5,27 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::ProjectionExec;
 use std::sync::Arc;
 use streamling_core::functions::decimal_arb_ops::{
-    DecimalArbToStringFunc, LegacyWideIntToDecimalArbFunc,
+    DecimalArbToCompactStringFunc, DecimalArbToStringFunc, LegacyWideIntToDecimalArbFunc,
 };
-use streamling_core::functions::json_string::JsonStringFunc;
+use streamling_core::functions::json_string::{JsonStringCompactDecimalsFunc, JsonStringFunc};
+use streamling_core::functions::pg_array_literal::PgArrayLiteralFunc;
 use streamling_core::types::decimal_arb::DecimalArbType;
 use streamling_core::types::decimal_arb_legacy::legacy_wide_int_kind;
+use streamling_core::utils::pg::{PgTypeOptions, native_array_type_info};
 // The retired U256/I256 imports are gone; only
 // decimal_arb and nested types need projection to Utf8 for PG insert.
 
 /// Build projection expressions to convert decimal_arb and nested types to
 /// Utf8 for PostgreSQL insertion. (The U256/I256 paths are retired.)
+/// `compact_decimals` renders decimal_arb without fractional trailing zeros;
+/// `native_arrays` renders a list of scalars as a Postgres array literal.
 pub fn build_projection_for_postgres(
     state: &dyn Session,
     input: Arc<dyn ExecutionPlan>,
     input_schema: &SchemaRef,
+    type_options: PgTypeOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    let compact_decimals = type_options.compact_decimals;
     let df_schema = input_schema.clone().to_dfschema()?;
     let mut projection_exprs: Vec<(Arc<dyn datafusion::physical_expr::PhysicalExpr>, String)> =
         Vec::new();
@@ -31,6 +37,7 @@ pub fn build_projection_for_postgres(
         // then projected to text like any decimal_arb; left alone they bound
         // their raw big-endian bytes into a BYTEA column.
         let is_legacy_wide_int = legacy_wide_int_kind(f).is_some();
+        let is_native_array = type_options.native_arrays && native_array_type_info(f).is_some();
         let is_nested_json = matches!(
             f.data_type(),
             datafusion::arrow::datatypes::DataType::Struct(_)
@@ -59,10 +66,27 @@ pub fn build_projection_for_postgres(
             };
             datafusion::logical_expr::Expr::ScalarFunction(
                 datafusion::logical_expr::expr::ScalarFunction {
-                    func: Arc::new(datafusion::logical_expr::ScalarUDF::from(
-                        DecimalArbToStringFunc::new(),
-                    )),
+                    func: Arc::new(if compact_decimals {
+                        datafusion::logical_expr::ScalarUDF::from(
+                            DecimalArbToCompactStringFunc::new(),
+                        )
+                    } else {
+                        datafusion::logical_expr::ScalarUDF::from(DecimalArbToStringFunc::new())
+                    }),
                     args: vec![decimal],
+                },
+            )
+            .alias(f.name())
+        } else if is_native_array {
+            needs_projection = true;
+            datafusion::logical_expr::Expr::ScalarFunction(
+                datafusion::logical_expr::expr::ScalarFunction {
+                    func: Arc::new(datafusion::logical_expr::ScalarUDF::from(
+                        PgArrayLiteralFunc::new(),
+                    )),
+                    args: vec![datafusion::logical_expr::Expr::Column(
+                        datafusion::common::Column::from_name(f.name()),
+                    )],
                 },
             )
             .alias(f.name())
@@ -70,9 +94,13 @@ pub fn build_projection_for_postgres(
             needs_projection = true;
             datafusion::logical_expr::Expr::ScalarFunction(
                 datafusion::logical_expr::expr::ScalarFunction {
-                    func: Arc::new(datafusion::logical_expr::ScalarUDF::from(
-                        JsonStringFunc::new(),
-                    )),
+                    func: Arc::new(if compact_decimals {
+                        datafusion::logical_expr::ScalarUDF::from(
+                            JsonStringCompactDecimalsFunc::new(),
+                        )
+                    } else {
+                        datafusion::logical_expr::ScalarUDF::from(JsonStringFunc::new())
+                    }),
                     args: vec![datafusion::logical_expr::Expr::Column(
                         datafusion::common::Column::from_name(f.name()),
                     )],

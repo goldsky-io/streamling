@@ -3,7 +3,6 @@ use crate::dynamic_table::{DynamicTableBackend, DynamicTableBackendError, extrac
 use crate::error::Result as StreamlingResult;
 use crate::error::ResultExt;
 use crate::error::StreamlingError;
-use crate::retry::{retry_forever_with_backoff_until_cancelled_returning, retry_if_retriable};
 use crate::streamling_user_err;
 use async_trait::async_trait;
 use datafusion::arrow::array::builder::{BooleanBuilder, LargeStringBuilder};
@@ -12,13 +11,17 @@ use futures::future::join_all;
 use regex::Regex;
 use sqlx::pool::PoolOptions;
 use sqlx::postgres::PgConnectOptions;
-use sqlx::{Executor, PgPool, Postgres};
+use sqlx::{Connection as _, Executor, PgPool, Postgres};
 use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use streamling_config::app_config::PostgresDynamicTableBackendConfig;
+use streamling_retry::{
+    CancelReason, CancelSignal, RetryOutcome, SignalFuture, WatchSignal,
+    retry_retriable_until_cancelled, retry_until_cancelled,
+};
 use tokio::sync::{OnceCell, RwLock};
 use tracing::{debug, error, info, trace, warn};
 
@@ -28,8 +31,84 @@ const IDENTIFIER_PATTERN: &str = r"^[A-Za-z_][A-Za-z0-9_]*$";
 const CACHE_WRITE_LOCK_QUERY: &str = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))";
 const CACHE_LOAD_CURSOR_NAME: &str = "streamling_dynamic_table_cache";
 const CACHE_LOAD_PAGE_SIZE: usize = 1_000;
-/// Statement timeout for each individual database query (30 seconds)
+/// Server-side `statement_timeout` and `idle_in_transaction_session_timeout`
+/// configured on each Postgres connection (30 seconds).
 const STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Client-side ceiling per Postgres round trip (2x `STATEMENT_TIMEOUT`).
+///
+/// Server-side `statement_timeout` cannot fire when a middlebox silently drops
+/// the TCP flow mid-query, so each round trip is additionally bounded
+/// client-side. Setting the client bound to 2x the server timeout (matching
+/// `PostgresSinkConfig::client_statement_timeout`) lets Postgres's real `57014`
+/// error arrive first whenever the server is reachable, avoiding unnecessary
+/// connection teardowns on healthy slow queries.
+const CLIENT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(STATEMENT_TIMEOUT.as_secs() * 2);
+
+/// How long one dynamic-table call keeps retrying a failing Postgres before it
+/// gives up with a retriable error. Giving up fails the pipeline, so a lasting
+/// outage shows as pod restarts instead of a pipeline that reports Running
+/// while its SQL transform is blocked and no data moves. A retry window, not a
+/// call timeout: counted from the first failed attempt and checked only after
+/// each failed attempt. An attempt is never bounded as a whole, only per round
+/// trip by the client timeout, so the last one can run past the window.
+const RETRY_BUDGET: Duration = Duration::from_secs(5 * 60);
+
+/// Retry signal for one call: stops on shutdown or once `budget` has elapsed
+/// since the first failed attempt.
+struct RetrySignal {
+    shutdown: WatchSignal,
+    budget: Duration,
+    first_failure: std::sync::LazyLock<tokio::time::Instant>,
+}
+
+fn retry_signal(shutdown: &tokio::sync::watch::Receiver<bool>, budget: Duration) -> RetrySignal {
+    RetrySignal {
+        shutdown: WatchSignal::new(shutdown.clone()),
+        budget,
+        first_failure: std::sync::LazyLock::new(tokio::time::Instant::now),
+    }
+}
+
+impl CancelSignal for RetrySignal {
+    fn is_cancelled(&self) -> bool {
+        self.shutdown.is_cancelled()
+    }
+
+    fn cancelled(&self) -> SignalFuture<'_> {
+        self.shutdown.cancelled()
+    }
+
+    // The retry loops ask for the budget only after a failed attempt, so the
+    // first call marks the first failure.
+    fn remaining_budget(&self) -> Option<Duration> {
+        Some(self.budget.saturating_sub(self.first_failure.elapsed()))
+    }
+}
+
+/// Retry `operation` with backoff until it succeeds, shutdown is requested, or
+/// `budget` runs out. Running out is a retriable `Connection` error.
+async fn retry_within_budget<Op, Fut, T>(
+    operation: Op,
+    operation_name: &str,
+    budget: Duration,
+) -> Result<T, DynamicTableBackendError>
+where
+    Op: FnMut() -> Fut,
+    Fut: Future<Output = StreamlingResult<T>>,
+{
+    let signal = retry_signal(&crate::shutdown::subscribe(), budget);
+    match retry_until_cancelled(operation, operation_name, &signal).await {
+        RetryOutcome::Completed(value) => Ok(value),
+        RetryOutcome::Cancelled(CancelReason::ShutdownRequested) => Err(
+            DynamicTableBackendError::Query(format!("{operation_name} cancelled by shutdown")),
+        ),
+        RetryOutcome::Cancelled(CancelReason::BudgetExhausted) => {
+            Err(DynamicTableBackendError::Connection(format!(
+                "{operation_name} still failing after retrying for {budget:?}"
+            )))
+        }
+    }
+}
 
 /// PostgreSQL error codes that indicate a transient infrastructure failure
 /// rather than a permanent configuration problem: connection exceptions
@@ -62,6 +141,67 @@ fn classify_sqlx_error(operation: &str, table: &str, e: &sqlx::Error) -> Dynamic
     } else {
         DynamicTableBackendError::Initialization(format!("{operation} for table {table}: {e}"))
     }
+}
+
+enum BoundedStepError {
+    Timeout(&'static str),
+    Sqlx(&'static str, sqlx::Error),
+}
+
+/// Run one Postgres round trip under a client-side deadline. Server-side
+/// `statement_timeout` cannot fire when the peer or a proxy silently drops the
+/// TCP flow mid-query, and sqlx exposes no TCP keepalive to detect it.
+async fn bounded_step<T>(
+    timeout: Duration,
+    step: &'static str,
+    fut: impl std::future::Future<Output = Result<T, sqlx::Error>>,
+) -> Result<T, BoundedStepError> {
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(e)) => Err(BoundedStepError::Sqlx(step, e)),
+        Err(_elapsed) => Err(BoundedStepError::Timeout(step)),
+    }
+}
+
+/// Complete a bounded operation on a checked-out connection: on timeout,
+/// detach and drop the connection so the dead socket is closed synchronously
+/// (releasing its pool permit immediately instead of hanging in a background
+/// rollback or return-to-pool ping) and return a retriable error.
+fn finish_bounded<T>(
+    conn: sqlx::pool::PoolConnection<Postgres>,
+    result: Result<T, BoundedStepError>,
+    timeout: Duration,
+    full_table_name: &str,
+) -> StreamlingResult<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(BoundedStepError::Timeout(step)) => {
+            drop(conn.detach());
+            Err(StreamlingError::retriable(format!(
+                "{step} for table {full_table_name} did not complete within {timeout:?}; \
+                 discarded the connection and will retry on a fresh one"
+            )))
+        }
+        Err(BoundedStepError::Sqlx(step, e)) => {
+            Err(e).streamling_with_context(|| format!("{step} for table {full_table_name}"))
+        }
+    }
+}
+
+/// Init-path counterpart of [`finish_bounded`]: detach the dead connection and
+/// return a retriable `Connection` error naming `subject`.
+fn init_timed_out(
+    conn: sqlx::pool::PoolConnection<Postgres>,
+    step: &str,
+    subject: &str,
+    timeout: Duration,
+) -> DynamicTableBackendError {
+    drop(conn.detach());
+    let err = DynamicTableBackendError::Connection(format!(
+        "{step} for {subject} did not complete within {timeout:?}; discarded the connection"
+    ));
+    error!("{}", err);
+    err
 }
 
 /// PostgreSQL factory that maintains the connection pool and schema information
@@ -106,18 +246,25 @@ impl PostgresDynamicTableBackendFactory {
     async fn initialize_schema(
         pool: Arc<PgPool>,
         dt_schema_name: &str,
+        timeout: Duration,
     ) -> Result<(), DynamicTableBackendError> {
         trace!("Initializing schema: {}", dt_schema_name);
-        let result = sqlx::query(
-            format!(
-                r#"
+        let mut conn = pool.acquire().await.map_err(|e| {
+            let err = classify_sqlx_error("Failed to initialize schema", dt_schema_name, &e);
+            error!("{}", err);
+            err
+        })?;
+        let query = format!(
+            r#"
                 CREATE SCHEMA IF NOT EXISTS "{}";
             "#,
-                dt_schema_name
-            )
-            .as_str(),
+            dt_schema_name
+        );
+        let result = bounded_step(
+            timeout,
+            "Failed to initialize schema",
+            sqlx::query(&query).execute(&mut *conn),
         )
-        .execute(pool.as_ref())
         .await;
 
         match result {
@@ -128,25 +275,32 @@ impl PostgresDynamicTableBackendFactory {
             // See `creation_race_lost`: two backends initializing the same
             // schema concurrently is normal; the loser's duplicate error means
             // the schema exists.
-            Err(e) if crate::utils::pg::creation_race_lost(&e) => {
+            Err(BoundedStepError::Sqlx(_, e)) if crate::utils::pg::creation_race_lost(&e) => {
                 trace!(
                     "Schema {} already exists (lost a concurrent creation race)",
                     dt_schema_name
                 );
                 Ok(())
             }
-            Err(e) => {
-                let err = classify_sqlx_error("Failed to initialize schema", dt_schema_name, &e);
+            Err(BoundedStepError::Timeout(step)) => Err(init_timed_out(
+                conn,
+                step,
+                &format!("schema {dt_schema_name}"),
+                timeout,
+            )),
+            Err(BoundedStepError::Sqlx(step, e)) => {
+                let err = classify_sqlx_error(step, dt_schema_name, &e);
                 error!("{}", err);
                 Err(err)
             }
         }
     }
 
-    pub async fn ensure_table_exists(
+    async fn ensure_table_exists(
         pool: Arc<PgPool>,
         full_table_name: String,
         column_name: &str,
+        timeout: Duration,
     ) -> Result<bool, DynamicTableBackendError> {
         // Try to query the column to check if table and column exist
         // We only check the value column since time_column has a default value
@@ -158,7 +312,17 @@ impl PostgresDynamicTableBackendFactory {
             "Checking table existence: {} with column: {}",
             full_table_name, column_name
         );
-        let result = sqlx::query(&check_query).execute(pool.as_ref()).await;
+        let mut conn = pool.acquire().await.map_err(|e| {
+            let err = classify_sqlx_error("Failed to check table existence", &full_table_name, &e);
+            error!("{}", err);
+            err
+        })?;
+        let result = bounded_step(
+            timeout,
+            "Failed to check table existence",
+            sqlx::query(&check_query).execute(&mut *conn),
+        )
+        .await;
 
         match result {
             Ok(_) => {
@@ -169,7 +333,13 @@ impl PostgresDynamicTableBackendFactory {
                 );
                 Ok(true)
             }
-            Err(e) => {
+            Err(BoundedStepError::Timeout(step)) => Err(init_timed_out(
+                conn,
+                step,
+                &format!("table {full_table_name}"),
+                timeout,
+            )),
+            Err(BoundedStepError::Sqlx(step, e)) => {
                 let error_msg = e.to_string().to_lowercase();
                 // Check if error is about missing column (table exists but column doesn't)
                 // PostgreSQL error: "column \"column_name\" does not exist"
@@ -194,11 +364,7 @@ impl PostgresDynamicTableBackendFactory {
                     // Other errors: transient infrastructure failures are
                     // retried by get_pool; permanent ones (permissions, etc.)
                     // fail fast.
-                    let err = classify_sqlx_error(
-                        "Failed to check table existence",
-                        &full_table_name,
-                        &e,
-                    );
+                    let err = classify_sqlx_error(step, &full_table_name, &e);
                     error!("{}", err);
                     Err(err)
                 }
@@ -312,6 +478,10 @@ pub struct PostgresDynamicTableBackend {
     created_at: Instant,
     /// Millis since `created_at` at the last freshness check.
     last_freshness_check_ms: AtomicU64,
+    /// Client-side ceiling on each individual database round trip.
+    client_statement_timeout: Duration,
+    /// How long each call retries a failing database before giving up.
+    retry_budget: Duration,
 }
 
 impl PostgresDynamicTableBackend {
@@ -350,11 +520,25 @@ impl PostgresDynamicTableBackend {
             cache_refresh_debounce_ms,
             created_at: Instant::now(),
             last_freshness_check_ms: AtomicU64::new(0),
+            client_statement_timeout: CLIENT_STATEMENT_TIMEOUT,
+            retry_budget: RETRY_BUDGET,
         }
     }
 
-    /// Retries with backoff until it succeeds or shutdown is requested (same drain
-    /// rationale as `contains_batch`).
+    #[cfg(test)]
+    fn with_client_statement_timeout(mut self, timeout: Duration) -> Self {
+        self.client_statement_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_retry_budget(mut self, budget: Duration) -> Self {
+        self.retry_budget = budget;
+        self
+    }
+
+    /// Retries with backoff until it succeeds, shutdown is requested, or the
+    /// retry budget runs out (same rationale as `contains_batch`).
     async fn latest_update(
         &self,
         pool: Arc<PgPool>,
@@ -366,33 +550,35 @@ impl PostgresDynamicTableBackend {
         .into();
         let full_table_name: Arc<str> = Arc::from(self.full_table_name.as_str());
         let operation_name = format!("DynamicTable latest_update ({})", self.full_table_name);
-        let mut shutdown = crate::shutdown::subscribe();
+        let timeout = self.client_statement_timeout;
 
-        retry_forever_with_backoff_until_cancelled_returning(
+        retry_within_budget(
             || {
                 let pool = pool.clone();
                 let query = query.clone();
                 let full_table_name = full_table_name.clone();
                 async move {
-                    sqlx::query_scalar::<_, Option<String>>(query.as_ref())
-                        .fetch_one(pool.as_ref())
-                        .await
-                        .streamling_with_context(|| {
-                            format!("failed to read latest update from table {full_table_name}")
-                        })
+                    let mut conn = pool.acquire().await.streamling_with_context(|| {
+                        format!("failed to acquire connection for table {full_table_name}")
+                    })?;
+                    let result = bounded_step(
+                        timeout,
+                        "failed to read latest update",
+                        sqlx::query_scalar::<_, Option<String>>(query.as_ref())
+                            .fetch_one(&mut *conn),
+                    )
+                    .await;
+                    finish_bounded(conn, result, timeout, full_table_name.as_ref())
                 }
             },
             &operation_name,
-            &mut shutdown,
+            self.retry_budget,
         )
         .await
-        .ok_or_else(|| {
-            DynamicTableBackendError::Query(format!("{} cancelled by shutdown", operation_name))
-        })
     }
 
-    /// Retries with backoff until it succeeds or shutdown is requested (same drain
-    /// rationale as `contains_batch`).
+    /// Retries with backoff until it succeeds, shutdown is requested, or the
+    /// retry budget runs out (same rationale as `contains_batch`).
     async fn load_cache(
         &self,
         pool: Arc<PgPool>,
@@ -432,9 +618,9 @@ impl PostgresDynamicTableBackend {
         let updated_since = updated_since.map(str::to_owned);
         let full_table_name: Arc<str> = Arc::from(self.full_table_name.as_str());
         let operation_name = format!("DynamicTable load_cache ({})", self.full_table_name);
-        let mut shutdown = crate::shutdown::subscribe();
+        let timeout = self.client_statement_timeout;
 
-        retry_forever_with_backoff_until_cancelled_returning(
+        retry_within_budget(
             || {
                 let pool = pool.clone();
                 let max_query = max_query.clone();
@@ -443,67 +629,75 @@ impl PostgresDynamicTableBackend {
                 let updated_since = updated_since.clone();
                 let full_table_name = full_table_name.clone();
                 async move {
-                    let mut transaction = pool.begin().await.streamling_with_context(|| {
-                        format!("failed to begin cache load for table {full_table_name}")
+                    let mut conn = pool.acquire().await.streamling_with_context(|| {
+                        format!("failed to acquire connection for table {full_table_name}")
                     })?;
-                    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-                        .execute(&mut *transaction)
-                        .await
-                        .streamling_with_context(|| {
-                            format!("failed to configure cache load for table {full_table_name}")
-                        })?;
+                    let result = async {
+                        let mut transaction =
+                            bounded_step(timeout, "failed to begin cache load", conn.begin())
+                                .await?;
+                        bounded_step(
+                            timeout,
+                            "failed to configure cache load",
+                            sqlx::query(
+                                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+                            )
+                            .execute(&mut *transaction),
+                        )
+                        .await?;
 
-                    let updated_at = sqlx::query_scalar::<_, Option<String>>(max_query.as_ref())
-                        .fetch_one(&mut *transaction)
-                        .await
-                        .streamling_with_context(|| {
-                            format!("failed to read cache version from table {full_table_name}")
-                        })?;
+                        let updated_at = bounded_step(
+                            timeout,
+                            "failed to read cache version",
+                            sqlx::query_scalar::<_, Option<String>>(max_query.as_ref())
+                                .fetch_one(&mut *transaction),
+                        )
+                        .await?;
 
-                    let cursor_query = sqlx::query(declare_cursor_query.as_ref());
-                    let cursor_query = if let Some(updated_since) = updated_since {
-                        cursor_query.bind(updated_since)
-                    } else {
-                        cursor_query
-                    };
-                    cursor_query
-                        .execute(&mut *transaction)
-                        .await
-                        .streamling_with_context(|| {
-                            format!("failed to open cache cursor for table {full_table_name}")
-                        })?;
+                        let cursor_query = sqlx::query(declare_cursor_query.as_ref());
+                        let cursor_query = if let Some(updated_since) = updated_since {
+                            cursor_query.bind(updated_since)
+                        } else {
+                            cursor_query
+                        };
+                        bounded_step(
+                            timeout,
+                            "failed to open cache cursor",
+                            cursor_query.execute(&mut *transaction),
+                        )
+                        .await?;
 
-                    let mut builder = LargeStringBuilder::new();
-                    let mut pages_loaded = 0;
-                    loop {
-                        let page: Vec<String> = sqlx::query_scalar(fetch_page_query.as_ref())
-                            .fetch_all(&mut *transaction)
-                            .await
-                            .streamling_with_context(|| {
-                                format!("failed to fetch cache page from table {full_table_name}")
-                            })?;
-                        if page.is_empty() {
-                            break;
+                        let mut builder = LargeStringBuilder::new();
+                        let mut pages_loaded = 0;
+                        loop {
+                            let page: Vec<String> = bounded_step(
+                                timeout,
+                                "failed to fetch cache page",
+                                sqlx::query_scalar(fetch_page_query.as_ref())
+                                    .fetch_all(&mut *transaction),
+                            )
+                            .await?;
+                            if page.is_empty() {
+                                break;
+                            }
+                            pages_loaded += 1;
+                            for value in page {
+                                builder.append_value(value);
+                            }
                         }
-                        pages_loaded += 1;
-                        for value in page {
-                            builder.append_value(value);
-                        }
+
+                        bounded_step(timeout, "failed to finish cache load", transaction.commit())
+                            .await?;
+                        Ok((updated_at, builder.finish(), pages_loaded))
                     }
-
-                    transaction.commit().await.streamling_with_context(|| {
-                        format!("failed to finish cache load for table {full_table_name}")
-                    })?;
-                    Ok((updated_at, builder.finish(), pages_loaded))
+                    .await;
+                    finish_bounded(conn, result, timeout, full_table_name.as_ref())
                 }
             },
             &operation_name,
-            &mut shutdown,
+            self.retry_budget,
         )
         .await
-        .ok_or_else(|| {
-            DynamicTableBackendError::Query(format!("{} cancelled by shutdown", operation_name))
-        })
     }
 
     /// Returns true when the caller should run the freshness check now.
@@ -642,7 +836,8 @@ impl PostgresDynamicTableBackend {
             r#"SELECT MAX("{}")::TEXT FROM {} WHERE "{}" >= CURRENT_TIMESTAMP AND FALSE"#,
             self.time_column_name, self.full_table_name, self.time_column_name
         );
-        sqlx::query(&query).execute(pool).await.map_err(|e| {
+        let timeout = self.client_statement_timeout;
+        let mut conn = pool.acquire().await.map_err(|e| {
             let err = classify_sqlx_error(
                 &format!(
                     "Failed to validate cache time column '{}'",
@@ -654,14 +849,44 @@ impl PostgresDynamicTableBackend {
             error!("{}", err);
             err
         })?;
-
-        Ok(())
+        match bounded_step(
+            timeout,
+            "Failed to validate cache time column",
+            sqlx::query(&query).execute(&mut *conn),
+        )
+        .await
+        {
+            Ok(_) => Ok(()),
+            Err(BoundedStepError::Timeout(_)) => Err(init_timed_out(
+                conn,
+                &format!(
+                    "Failed to validate cache time column '{}'",
+                    self.time_column_name
+                ),
+                &format!("table {}", self.full_table_name),
+                timeout,
+            )),
+            Err(BoundedStepError::Sqlx(_, e)) => {
+                let err = classify_sqlx_error(
+                    &format!(
+                        "Failed to validate cache time column '{}'",
+                        self.time_column_name
+                    ),
+                    &self.full_table_name,
+                    &e,
+                );
+                error!("{}", err);
+                Err(err)
+            }
+        }
     }
 
     /// Check if a batch of values exist in the table (internal method that doesn't split batches)
-    /// Retries with exponential backoff until it succeeds or shutdown is requested — SQL
-    /// transforms reach this through the dynamic-table UDF via `block_in_place`, so an
-    /// uncancellable retry loop here used to pin the drain forever against a sick backend. Statement timeout bounds individual queries.
+    /// Retries with exponential backoff until it succeeds, shutdown is requested, or the
+    /// retry budget runs out. SQL transforms reach this through the dynamic-table UDF via
+    /// `block_in_place`, so while it retries the transform is blocked and the pipeline
+    /// moves no data: an unbounded loop here pinned the drain and left a stalled pipeline
+    /// reporting Running. Statement timeout bounds individual queries.
     /// Uses Arc to wrap values so retry clones are cheap (reference count increment only).
     async fn contains_batch(
         &self,
@@ -677,9 +902,9 @@ impl PostgresDynamicTableBackend {
         let full_table_name: Arc<str> = Arc::from(self.full_table_name.as_str());
         let column_name: Arc<str> = Arc::from(self.column_name.as_str());
         let operation_name = format!("DynamicTable contains_batch ({})", self.full_table_name);
-        let mut shutdown = crate::shutdown::subscribe();
+        let timeout = self.client_statement_timeout;
 
-        retry_forever_with_backoff_until_cancelled_returning(
+        retry_within_budget(
             || {
                 // Arc clones are cheap (just incrementing reference counts)
                 let pool = pool.clone();
@@ -708,15 +933,17 @@ impl PostgresDynamicTableBackend {
                         sqlx_query = sqlx_query.bind(value);
                     }
 
-                    let existing_values: Vec<String> = sqlx_query
-                        .fetch_all(pool.as_ref())
-                        .await
-                        .streamling_with_context(|| {
-                            format!(
-                                "failed to check if values exist in table {}",
-                                full_table_name
-                            )
-                        })?;
+                    let mut conn = pool.acquire().await.streamling_with_context(|| {
+                        format!("failed to acquire connection for table {full_table_name}")
+                    })?;
+                    let result = bounded_step(
+                        timeout,
+                        "failed to check if values exist",
+                        sqlx_query.fetch_all(&mut *conn),
+                    )
+                    .await;
+                    let existing_values: Vec<String> =
+                        finish_bounded(conn, result, timeout, full_table_name.as_ref())?;
 
                     Ok(existing_values
                         .into_iter()
@@ -725,19 +952,17 @@ impl PostgresDynamicTableBackend {
                 }
             },
             &operation_name,
-            &mut shutdown,
+            self.retry_budget,
         )
         .await
-        .ok_or_else(|| {
-            DynamicTableBackendError::Query(format!("{} cancelled by shutdown", operation_name))
-        })
     }
 
     /// Append a batch of values to the table (internal method that doesn't split
-    /// batches). Retries forever with exponential backoff — it only returns when
-    /// the batch is committed (or the task is torn down), so callers may treat
-    /// its return as commit-success when deciding whether to mirror the keys
-    /// into the in-memory cache. Statement timeout prevents individual queries
+    /// batches). Retries with exponential backoff and only returns `Ok` once the
+    /// batch is committed, so callers may treat `Ok` as commit-success when
+    /// deciding whether to mirror the keys into the in-memory cache. Gives up
+    /// with an error on shutdown or once the retry budget runs out. Statement
+    /// timeout prevents individual queries
     /// from hanging. Uses Arc to wrap values so retry clones are cheap
     /// (reference count increment only).
     async fn append_batch(
@@ -757,9 +982,9 @@ impl PostgresDynamicTableBackend {
         let time_column_name: Arc<str> = Arc::from(self.time_column_name.as_str());
         let serialize_write = self.cache.is_some();
         let operation_name = format!("DynamicTable append_batch ({})", self.full_table_name);
-        let mut shutdown = crate::shutdown::subscribe();
+        let timeout = self.client_statement_timeout;
 
-        retry_forever_with_backoff_until_cancelled_returning(
+        retry_within_budget(
             || {
                 // Arc clones are cheap (just incrementing reference counts)
                 let pool = pool.clone();
@@ -806,51 +1031,56 @@ impl PostgresDynamicTableBackend {
                         sqlx_query = sqlx_query.bind(value);
                     }
 
-                    if serialize_write {
-                        let mut transaction = pool.begin().await.streamling_with_context(|| {
-                            format!("failed to begin cached write to table {full_table_name}")
-                        })?;
+                    let mut conn = pool.acquire().await.streamling_with_context(|| {
+                        format!("failed to acquire connection for table {full_table_name}")
+                    })?;
+                    let result = async {
+                        if serialize_write {
+                            let mut transaction =
+                                bounded_step(timeout, "failed to begin cached write", conn.begin())
+                                    .await?;
 
-                        // Cached writes serialize per table; add a dedicated version row
-                        // only if write throughput makes this lock material.
-                        sqlx::query(CACHE_WRITE_LOCK_QUERY)
-                            .bind(full_table_name.as_ref())
-                            .execute(&mut *transaction)
-                            .await
-                            .streamling_with_context(|| {
-                                format!(
-                                    "failed to serialize cached writes to table {full_table_name}"
-                                )
-                            })?;
+                            // Cached writes serialize per table; add a dedicated version row
+                            // only if write throughput makes this lock material.
+                            bounded_step(
+                                timeout,
+                                "failed to serialize cached writes",
+                                sqlx::query(CACHE_WRITE_LOCK_QUERY)
+                                    .bind(full_table_name.as_ref())
+                                    .execute(&mut *transaction),
+                            )
+                            .await?;
 
-                        sqlx_query
-                            .execute(&mut *transaction)
-                            .await
-                            .streamling_with_context(|| {
-                                format!("failed to append values to table {full_table_name}")
-                            })?;
-                        transaction.commit().await.streamling_with_context(|| {
-                            format!("failed to commit cached write to table {full_table_name}")
-                        })?;
-                    } else {
-                        sqlx_query
-                            .execute(pool.as_ref())
-                            .await
-                            .streamling_with_context(|| {
-                                format!("failed to append values to table {full_table_name}")
-                            })?;
+                            bounded_step(
+                                timeout,
+                                "failed to append values",
+                                sqlx_query.execute(&mut *transaction),
+                            )
+                            .await?;
+                            bounded_step(
+                                timeout,
+                                "failed to commit cached write",
+                                transaction.commit(),
+                            )
+                            .await?;
+                        } else {
+                            bounded_step(
+                                timeout,
+                                "failed to append values",
+                                sqlx_query.execute(&mut *conn),
+                            )
+                            .await?;
+                        }
+                        Ok(())
                     }
-
-                    Ok(())
+                    .await;
+                    finish_bounded(conn, result, timeout, full_table_name.as_ref())
                 }
             },
             &operation_name,
-            &mut shutdown,
+            self.retry_budget,
         )
-        .await
-        .ok_or_else(|| {
-            DynamicTableBackendError::Query(format!("{} cancelled by shutdown", operation_name))
-        })?;
+        .await?;
 
         trace!(
             "[append_batch] for table name '{}' with {} values",
@@ -861,14 +1091,24 @@ impl PostgresDynamicTableBackend {
     /// Ensure the pool is initialized and table exists. Called lazily on first use.
     ///
     /// The whole init attempt (connect + table/index setup + cache validation)
-    /// is retried forever with backoff while errors are retriable
-    /// (`Connection`: failed connects, transient Postgres outages) so a
-    /// temporarily unavailable database never fails the batch/pipeline.
-    /// Permanent configuration errors (`Initialization`: invalid identifiers,
-    /// missing column, non-orderable time column) fail fast. Each attempt is
-    /// bounded: sqlx's acquire timeout bounds connect, the statement timeout
-    /// bounds every query.
+    /// is retried with backoff while errors are retriable (`Connection`:
+    /// failed connects, transient Postgres outages) until shutdown is
+    /// requested or the retry budget runs out, so a brief database outage
+    /// never fails the batch/pipeline and never blocks a drain, while a lasting
+    /// one fails the pipeline with the last `Connection` error. Permanent
+    /// configuration errors (`Initialization`: invalid identifiers, missing
+    /// column, non-orderable time column) fail fast. Each attempt is bounded:
+    /// sqlx's acquire timeout bounds connect, the client deadline bounds every
+    /// query.
     async fn get_pool(&self) -> Result<Arc<PgPool>, DynamicTableBackendError> {
+        self.get_pool_until_cancelled(&crate::shutdown::subscribe())
+            .await
+    }
+
+    async fn get_pool_until_cancelled(
+        &self,
+        shutdown: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Arc<PgPool>, DynamicTableBackendError> {
         debug!(
             "Initializing PostgreSQL connection pool for dynamic table: {}",
             self.full_table_name
@@ -876,16 +1116,28 @@ impl PostgresDynamicTableBackend {
         self.pool
             .get_or_try_init(|| async {
                 let operation_name = format!("DynamicTable init pool ({})", self.full_table_name);
-                retry_if_retriable(
+                retry_retriable_until_cancelled(
                     || async { self.try_init_pool().await.map_err(StreamlingError::from) },
                     &operation_name,
+                    &retry_signal(shutdown, self.retry_budget),
                 )
                 .await
                 .map_err(|e| {
-                    e.inner()
+                    let err = e
+                        .inner()
                         .downcast_ref::<DynamicTableBackendError>()
                         .cloned()
-                        .unwrap_or_else(|| DynamicTableBackendError::Initialization(e.to_string()))
+                        .unwrap_or_else(|| DynamicTableBackendError::Initialization(e.to_string()));
+                    // A retriable error stops only on shutdown or an exhausted budget.
+                    match err {
+                        DynamicTableBackendError::Connection(detail) if !*shutdown.borrow() => {
+                            DynamicTableBackendError::Connection(format!(
+                                "{operation_name} still failing after retrying for {:?}: {detail}",
+                                self.retry_budget
+                            ))
+                        }
+                        err => err,
+                    }
                 })
             })
             .await
@@ -912,20 +1164,26 @@ impl PostgresDynamicTableBackend {
                 err
             })?;
 
-        // Set statement_timeout via SQL after connect (compatible with Neon and other pooled providers)
-        let statement_timeout_ms = STATEMENT_TIMEOUT.as_millis();
+        // Session settings via SQL after connect (compatible with Neon and other
+        // pooled providers). The idle-transaction timeout makes the server end a
+        // transaction whose client vanished (client deadline fired on a dead
+        // flow), releasing its advisory lock and snapshot.
+        let session_setup = format!(
+            "SET statement_timeout = {ms}; SET idle_in_transaction_session_timeout = {ms}",
+            ms = STATEMENT_TIMEOUT.as_millis()
+        );
+        let timeout = self.client_statement_timeout;
         let pool_options: PoolOptions<Postgres> = PoolOptions::default()
             .max_connections(
                 self.config
                     .max_connections
                     .unwrap_or(DEFAULT_MAX_CONNECTIONS),
             )
+            .acquire_timeout(timeout)
             .after_connect(move |conn: &mut sqlx::PgConnection, _meta| {
+                let session_setup = session_setup.clone();
                 Box::pin(async move {
-                    conn.execute(
-                        format!("SET statement_timeout = {}", statement_timeout_ms).as_str(),
-                    )
-                    .await?;
+                    conn.execute(session_setup.as_str()).await?;
                     Ok(())
                 })
             });
@@ -954,6 +1212,7 @@ impl PostgresDynamicTableBackend {
             pool_arc.clone(),
             self.full_table_name.clone(),
             &self.column_name,
+            timeout,
         )
         .await
         .map_err(|e| {
@@ -977,6 +1236,7 @@ impl PostgresDynamicTableBackend {
             PostgresDynamicTableBackendFactory::initialize_schema(
                 pool_arc.clone(),
                 &self.dt_schema_name,
+                timeout,
             )
             .await?;
 
@@ -1004,39 +1264,56 @@ impl PostgresDynamicTableBackend {
                 index_name, self.full_table_name, self.time_column_name
             );
 
-            let mut transaction = pool_arc.begin().await.map_err(|e| {
+            let mut conn = pool_arc.acquire().await.map_err(|e| {
                 let err =
-                    classify_sqlx_error("Failed to begin transaction", &self.full_table_name, &e);
+                    classify_sqlx_error("Failed to acquire connection", &self.full_table_name, &e);
                 error!("{}", err);
                 err
             })?;
-            sqlx::query(&create_table_sql)
-                .execute(&mut *transaction)
-                .await
-                .map_err(|e| {
-                    let err =
-                        classify_sqlx_error("Failed to create table", &self.full_table_name, &e);
-                    error!("{}", err);
-                    err
-                })?;
-            sqlx::query(&create_index_sql)
-                .execute(&mut *transaction)
-                .await
-                .map_err(|e| {
+            let create_result = async {
+                let mut transaction =
+                    bounded_step(timeout, "Failed to begin transaction", conn.begin()).await?;
+                bounded_step(
+                    timeout,
+                    "Failed to create table",
+                    sqlx::query(&create_table_sql).execute(&mut *transaction),
+                )
+                .await?;
+                bounded_step(
+                    timeout,
+                    "Failed to create index",
+                    sqlx::query(&create_index_sql).execute(&mut *transaction),
+                )
+                .await?;
+                bounded_step(
+                    timeout,
+                    "Failed to commit transaction",
+                    transaction.commit(),
+                )
+                .await?;
+                Ok(())
+            }
+            .await;
+            match create_result {
+                Ok(()) => {}
+                Err(BoundedStepError::Timeout(step)) => {
+                    return Err(init_timed_out(
+                        conn,
+                        &format!("{step} (index {index_name})"),
+                        &format!("table {}", self.full_table_name),
+                        timeout,
+                    ));
+                }
+                Err(BoundedStepError::Sqlx(step, e)) => {
                     let err = classify_sqlx_error(
-                        &format!("Failed to create index {index_name}"),
+                        &format!("{step} (index {index_name})"),
                         &self.full_table_name,
                         &e,
                     );
                     error!("{}", err);
-                    err
-                })?;
-            transaction.commit().await.map_err(|e| {
-                let err =
-                    classify_sqlx_error("Failed to commit transaction", &self.full_table_name, &e);
-                error!("{}", err);
-                err
-            })?;
+                    return Err(err);
+                }
+            }
             info!("Successfully created table: {}", self.full_table_name);
         } else {
             debug!(
@@ -1090,6 +1367,12 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Postgres TEXT cannot store U+0000: binding such a value fails with 22021 on
+/// every retry, so it can never be in the table and can never be written.
+fn storable_in_postgres(value: &str) -> bool {
+    !value.contains('\0')
+}
+
 /// Remove duplicate values from `(index, value)` pairs, keeping only the first
 /// occurrence of each value. This shrinks the SQL parameter list and may reduce
 /// batch count in `contains()` without changing results, because
@@ -1115,7 +1398,16 @@ impl DynamicTableBackend for PostgresDynamicTableBackend {
             e
         })?;
 
-        let values = extract_string_values(values)?;
+        let mut values = extract_string_values(values)?;
+        let extracted_len = values.len();
+        values.retain(|value| storable_in_postgres(value));
+        if values.len() < extracted_len {
+            warn!(
+                table = %self.full_table_name,
+                dropped = extracted_len - values.len(),
+                "Dropping dynamic-table values containing NUL bytes; Postgres TEXT cannot store them"
+            );
+        }
         let values_len = values.len();
         if values_len == 0 {
             return Ok(());
@@ -1123,8 +1415,8 @@ impl DynamicTableBackend for PostgresDynamicTableBackend {
 
         // Keep this pipeline's own writes visible without waiting for the next
         // freshness check: insert the keys we just committed to postgres into the
-        // cached set. Safe because `append_batch` retries forever until the batch
-        // commits (see its doc), so any key reaching this point is persisted —
+        // cached set. Safe because `append_batch` only returns `Ok` once the
+        // batch commits (see its doc), so any key reaching this point is persisted —
         // this can never produce a false positive. `updated_at` is deliberately
         // left untouched, so the next real refresh still fetches everything since
         // the old watermark (re-fetching our own rows is idempotent — `extend_from`
@@ -1231,14 +1523,13 @@ impl DynamicTableBackend for PostgresDynamicTableBackend {
         }
 
         // Uncached queries need owned strings for retries.
+        // Unstorable values are left out of the query; `build_contains_result`
+        // then reports them absent, which is exact.
         let value_indices: Vec<(usize, String)> = (0..string_array.len())
-            .filter_map(|i| {
-                if !string_array.is_null(i) {
-                    Some((i, string_array.value(i).to_string()))
-                } else {
-                    None
-                }
-            })
+            .filter(|&i| !string_array.is_null(i))
+            .map(|i| (i, string_array.value(i)))
+            .filter(|(_, value)| storable_in_postgres(value))
+            .map(|(i, value)| (i, value.to_string()))
             .collect();
 
         // Deduplicate values so each unique value is queried only once.
@@ -1484,8 +1775,8 @@ mod tests {
         assert!(out.is_null(0) && out.is_null(1));
 
         // Control: a non-empty batch must still require the (unreachable)
-        // database. Connection failures now retry forever, so that shows up
-        // as a blocked call rather than an error.
+        // database. Connection failures are retried, so that shows up as a
+        // blocked call rather than an error.
         let non_empty: ArrayRef = Arc::new(StringArray::from(vec![Some("v")]));
         assert!(
             tokio::time::timeout(Duration::from_millis(1000), backend.contains(non_empty))
@@ -1494,15 +1785,12 @@ mod tests {
             "non-empty batch must attempt the database lookup"
         );
     }
-    /// A failed initial connection must not surface as an error: the lazy
-    /// pool init retries forever with backoff (same as the query paths), so
-    /// `contains` keeps blocking until the database is reachable instead of
-    /// failing the batch/pipeline. The unreachable host makes every connect
-    /// attempt fail; sqlx internally retries for its 30s acquire timeout, so
-    /// the 65s simulated timeout only elapses if our own retry loop is in
-    /// charge (with paused time the wait costs no wall clock).
+    /// A failed initial connection is retried with backoff rather than failing
+    /// the batch at once, and gives up with a retriable `Connection` error once
+    /// the retry budget runs out, so a lasting outage fails the pipeline
+    /// instead of stalling it. Paused time makes the budget cost no wall clock.
     #[tokio::test(start_paused = true)]
-    async fn connect_failure_retries_instead_of_erroring() {
+    async fn connect_failure_retries_then_fails_after_retry_budget() {
         let mut config = postgres_config(false);
         config.host = "127.0.0.1".to_string();
         config.port = 1; // nothing listens here: every connect attempt fails
@@ -1521,13 +1809,88 @@ mod tests {
             .await
             .expect("backend construction is lazy and must not connect");
 
+        let started = tokio::time::Instant::now();
         let batch: ArrayRef = Arc::new(StringArray::from(vec![Some("v")]));
-        let result = tokio::time::timeout(Duration::from_secs(65), backend.contains(batch)).await;
+        let result = tokio::time::timeout(
+            RETRY_BUDGET + Duration::from_secs(180),
+            backend.contains(batch),
+        )
+        .await
+        .expect("connection failure must stop retrying once the retry budget runs out");
         assert!(
-            result.is_err(),
-            "connection failure must be retried, not returned as an error (got {result:?})"
+            started.elapsed() >= RETRY_BUDGET,
+            "connection failure must be retried for the whole budget, gave up after {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(&result, Err(DynamicTableBackendError::Connection(detail))
+                if detail.contains("still failing after retrying for")),
+            "exhausted budget must surface as a retriable Connection error naming the budget, \
+             got {result:?}"
         );
     }
+
+    /// The budget runs from the first failure: a failure after more than a
+    /// budget's worth of healthy work (a long cold cache scan) still gets retried.
+    #[tokio::test(start_paused = true)]
+    async fn late_first_failure_still_gets_the_full_retry_budget() {
+        let budget = Duration::from_secs(1);
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let result = retry_within_budget(
+            || async {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(budget * 10).await;
+                    return Err(StreamlingError::retriable("connection reset"));
+                }
+                Ok(7)
+            },
+            "late_failure",
+            budget,
+        )
+        .await;
+        assert!(matches!(result, Ok(7)), "got {result:?}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    /// A query that keeps timing out against a server that silently stopped
+    /// answering must fail once the retry budget runs out instead of blocking
+    /// the SQL transform forever.
+    #[tokio::test]
+    async fn silent_postgres_queries_fail_after_retry_budget() {
+        let factory =
+            PostgresDynamicTableBackendFactory::new(postgres_config(false)).expect("factory");
+        let backend = factory
+            .create_backend("silent_budget".to_string(), None, None, None, 1000, 0, None)
+            .await
+            .expect("backend")
+            .with_client_statement_timeout(Duration::from_millis(150))
+            .with_retry_budget(Duration::from_secs(1));
+
+        let (pool, _connections) = silent_pool().await;
+        let contains = tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.contains_batch(pool, vec![(0, "0xabc".to_string())]),
+        )
+        .await
+        .expect("contains_batch must give up once the retry budget runs out");
+        assert!(
+            matches!(contains, Err(DynamicTableBackendError::Connection(_))),
+            "got {contains:?}"
+        );
+
+        let (pool, _connections) = silent_pool().await;
+        let append = tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.append_batch(pool, vec!["0xabc".to_string()]),
+        )
+        .await
+        .expect("append_batch must give up once the retry budget runs out");
+        assert!(
+            matches!(append, Err(DynamicTableBackendError::Connection(_))),
+            "got {append:?}"
+        );
+    }
+
     #[tokio::test]
     async fn debounce_zero_passthrough_stays_zero() {
         // Defaulting to DEFAULT_CACHE_REFRESH_DEBOUNCE_MS happens in
@@ -1742,8 +2105,280 @@ mod tests {
     }
 
     #[test]
+    fn storable_in_postgres_rejects_nul_bytes() {
+        assert!(storable_in_postgres("0xabc"));
+        assert!(storable_in_postgres(""));
+        assert!(!storable_in_postgres("0xabc\0"));
+        assert!(!storable_in_postgres("\0"));
+    }
+
+    #[test]
     fn deduplicate_value_indices_empty_input() {
         let result = deduplicate_value_indices(vec![]);
         assert!(result.is_empty());
+    }
+
+    /// Pool init against a silent server must (a) ask the server to end
+    /// orphaned transactions, so a dropped client cannot leave the
+    /// cached-write advisory lock held until server TCP keepalive, and (b) stop
+    /// retrying once shutdown is requested instead of looping forever.
+    #[tokio::test]
+    async fn silent_postgres_pool_init_sets_idle_tx_timeout_and_honors_shutdown() {
+        let (addr, _connections, received) =
+            crate::utils::pg::spawn_silent_postgres_recording().await;
+        let mut config = postgres_config(true);
+        config.host = addr.ip().to_string();
+        config.port = addr.port();
+        let factory = PostgresDynamicTableBackendFactory::new(config).expect("factory");
+        let backend = factory
+            .create_backend(
+                "silent_pool_init".to_string(),
+                None,
+                None,
+                Some("updated_at".to_string()),
+                1000,
+                0,
+                None,
+            )
+            .await
+            .expect("backend")
+            .with_client_statement_timeout(Duration::from_millis(150));
+
+        let (_tx, shutdown) = tokio::sync::watch::channel(true);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            backend.get_pool_until_cancelled(&shutdown),
+        )
+        .await
+        .expect("pool init must stop retrying once shutdown is requested");
+        assert!(
+            matches!(result, Err(DynamicTableBackendError::Connection(_))),
+            "silent server must surface as a retriable Connection error, got {result:?}"
+        );
+
+        let received = String::from_utf8_lossy(&received.lock().expect("lock")).into_owned();
+        assert!(
+            received.contains("idle_in_transaction_session_timeout"),
+            "session setup must bound idle transactions server-side, sent: {received:?}"
+        );
+    }
+
+    /// Connect a 2-connection lazy pool to a silent fake Postgres server that
+    /// completes the startup handshake and then never answers any query.
+    async fn silent_pool() -> (Arc<PgPool>, Arc<std::sync::atomic::AtomicUsize>) {
+        let (addr, connections) = crate::utils::pg::spawn_silent_postgres().await;
+        let url = format!(
+            "postgres://user@{}:{}/db?sslmode=disable",
+            addr.ip(),
+            addr.port()
+        );
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_lazy(&url)
+            .expect("lazy pool");
+        (Arc::new(pool), connections)
+    }
+
+    /// Drive a retry-forever backend call against a silent server and wait for
+    /// at least `min_connections` physical connections to be opened. With a
+    /// 2-connection pool, reaching 3 connections proves both that each stalled
+    /// attempt timed out client-side and that the dead connection was detached
+    /// (releasing its pool permit instead of leaking it into a hung rollback).
+    async fn assert_retries_fresh_connections_on_silent_server<F, Fut>(
+        connections: &Arc<std::sync::atomic::AtomicUsize>,
+        min_connections: usize,
+        op: F,
+    ) where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future,
+    {
+        let waited = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = op() => {}
+                _ = async {
+                    while connections.load(Ordering::SeqCst) < min_connections {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                } => {}
+            }
+        })
+        .await;
+        assert!(
+            waited.is_ok() && connections.load(Ordering::SeqCst) >= min_connections,
+            "expected at least {min_connections} fresh connections on a silent Postgres server \
+             within 5s, got {} (query hung instead of timing out and detaching the dead socket)",
+            connections.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn client_statement_timeout_exceeds_server_statement_timeout() {
+        assert!(CLIENT_STATEMENT_TIMEOUT > STATEMENT_TIMEOUT);
+        assert_eq!(CLIENT_STATEMENT_TIMEOUT, STATEMENT_TIMEOUT * 2);
+    }
+
+    #[tokio::test]
+    async fn silent_postgres_does_not_hang_contains_batch() {
+        let (pool, connections) = silent_pool().await;
+        let factory =
+            PostgresDynamicTableBackendFactory::new(postgres_config(false)).expect("factory");
+        let backend = factory
+            .create_backend(
+                "silent_contains".to_string(),
+                None,
+                None,
+                None,
+                1000,
+                0,
+                None,
+            )
+            .await
+            .expect("backend")
+            .with_client_statement_timeout(Duration::from_millis(150));
+
+        assert_retries_fresh_connections_on_silent_server(&connections, 3, || {
+            backend.contains_batch(pool.clone(), vec![(0, "0xabc".to_string())])
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn silent_postgres_does_not_hang_cached_latest_update_and_load_cache() {
+        let (pool, connections) = silent_pool().await;
+        let factory =
+            PostgresDynamicTableBackendFactory::new(postgres_config(true)).expect("factory");
+        let backend = factory
+            .create_backend(
+                "silent_cache".to_string(),
+                None,
+                None,
+                Some("updated_at".to_string()),
+                1000,
+                0,
+                None,
+            )
+            .await
+            .expect("backend")
+            .with_client_statement_timeout(Duration::from_millis(150));
+
+        assert_retries_fresh_connections_on_silent_server(&connections, 3, || {
+            backend.latest_update(pool.clone())
+        })
+        .await;
+
+        let (pool2, connections2) = silent_pool().await;
+        assert_retries_fresh_connections_on_silent_server(&connections2, 3, || {
+            backend.load_cache(pool2.clone(), None)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn silent_postgres_does_not_hang_append_batch() {
+        // Uncached single-statement path.
+        let (pool, connections) = silent_pool().await;
+        let factory =
+            PostgresDynamicTableBackendFactory::new(postgres_config(false)).expect("factory");
+        let uncached = factory
+            .create_backend("silent_append".to_string(), None, None, None, 1000, 0, None)
+            .await
+            .expect("backend")
+            .with_client_statement_timeout(Duration::from_millis(150));
+
+        assert_retries_fresh_connections_on_silent_server(&connections, 3, || {
+            uncached.append_batch(pool.clone(), vec!["0xabc".to_string()])
+        })
+        .await;
+
+        // Cached transactional path (BEGIN + advisory lock + INSERT + COMMIT).
+        let (pool2, connections2) = silent_pool().await;
+        let factory2 =
+            PostgresDynamicTableBackendFactory::new(postgres_config(true)).expect("factory");
+        let cached = factory2
+            .create_backend(
+                "silent_append_cached".to_string(),
+                None,
+                None,
+                Some("updated_at".to_string()),
+                1000,
+                0,
+                None,
+            )
+            .await
+            .expect("backend")
+            .with_client_statement_timeout(Duration::from_millis(150));
+
+        assert_retries_fresh_connections_on_silent_server(&connections2, 3, || {
+            cached.append_batch(pool2.clone(), vec!["0xabc".to_string()])
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn silent_postgres_does_not_hang_init_checks() {
+        let (pool, connections) = silent_pool().await;
+        let factory =
+            PostgresDynamicTableBackendFactory::new(postgres_config(true)).expect("factory");
+        let backend = factory
+            .create_backend(
+                "silent_init".to_string(),
+                None,
+                None,
+                Some("updated_at".to_string()),
+                1000,
+                0,
+                None,
+            )
+            .await
+            .expect("backend")
+            .with_client_statement_timeout(Duration::from_millis(150));
+
+        // Three sequential calls on a 2-connection pool must each time out as a
+        // retriable Connection error and detach the dead socket so attempt 3
+        // still gets a fresh connection.
+        for attempt in 1..=3usize {
+            let err = tokio::time::timeout(
+                Duration::from_secs(3),
+                backend.validate_cache_time_column(pool.as_ref()),
+            )
+            .await
+            .expect("validate_cache_time_column must not hang on silent server")
+            .expect_err("must time out against silent server");
+            assert!(
+                matches!(err, DynamicTableBackendError::Connection(_)),
+                "timeout must classify as retriable Connection, got {err:?}"
+            );
+            assert_eq!(
+                connections.load(Ordering::SeqCst),
+                attempt,
+                "each timed-out attempt must detach its connection and open a fresh one"
+            );
+        }
+
+        let (pool2, connections2) = silent_pool().await;
+        for attempt in 1..=3usize {
+            let err = tokio::time::timeout(
+                Duration::from_secs(3),
+                PostgresDynamicTableBackendFactory::ensure_table_exists(
+                    pool2.clone(),
+                    "streamling.silent_init".to_string(),
+                    "value",
+                    Duration::from_millis(150),
+                ),
+            )
+            .await
+            .expect("ensure_table_exists must not hang on silent server")
+            .expect_err("must time out against silent server");
+            assert!(
+                matches!(err, DynamicTableBackendError::Connection(_)),
+                "timeout must classify as retriable Connection, got {err:?}"
+            );
+            assert_eq!(
+                connections2.load(Ordering::SeqCst),
+                attempt,
+                "each timed-out attempt must detach its connection and open a fresh one"
+            );
+        }
     }
 }

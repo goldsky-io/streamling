@@ -34,6 +34,7 @@ pub async fn execute_batch_insert(
     ctx: &SinkContext,
     checkpoint_epoch: Option<u64>,
     client_statement_timeout: Option<Duration>,
+    compact_decimals: bool,
 ) -> Result<()> {
     let query = query.to_string();
     let pool = pool.clone();
@@ -59,8 +60,14 @@ pub async fn execute_batch_insert(
                     for &batch_col_idx in &column_indices {
                         let array = &batch_columns[batch_col_idx];
                         let data_type = array.data_type();
-                        q = value_binding::bind_arrow_value_to_query(q, array, row_idx, data_type)
-                            .streamling_context("failed to bind Arrow value to query")?;
+                        q = value_binding::bind_arrow_value_to_query(
+                            q,
+                            array,
+                            row_idx,
+                            data_type,
+                            compact_decimals,
+                        )
+                        .streamling_context("failed to bind Arrow value to query")?;
                     }
                     if let Some(epoch) = checkpoint_epoch {
                         q = q.bind(epoch as i64);
@@ -110,6 +117,7 @@ pub async fn execute_batch_delete(
     num_rows: usize,
     ctx: &SinkContext,
     client_statement_timeout: Option<Duration>,
+    compact_decimals: bool,
 ) -> Result<()> {
     let query = query.to_string();
     let pool = pool.clone();
@@ -134,8 +142,14 @@ pub async fn execute_batch_delete(
                     for &pk_idx in &primary_key_indices {
                         let array = &batch_columns[pk_idx];
                         let data_type = array.data_type();
-                        q = value_binding::bind_arrow_value_to_query(q, array, row_idx, data_type)
-                            .streamling_context("failed to bind Arrow value to query")?;
+                        q = value_binding::bind_arrow_value_to_query(
+                            q,
+                            array,
+                            row_idx,
+                            data_type,
+                            compact_decimals,
+                        )
+                        .streamling_context("failed to bind Arrow value to query")?;
                     }
                 }
                 // See the INSERT path: bound each attempt so a hung connection

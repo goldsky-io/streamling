@@ -55,7 +55,7 @@ fn input(kind: &str) -> RecordBatch {
 async fn echo(kind: &str) {
     let input = input(kind);
     let expected_schema = to_avro("Test", input.schema().fields());
-    let expected = serialize(&expected_schema, &input);
+    let expected = serialize(&expected_schema, &input).unwrap();
     let state = SessionStateBuilder::new()
         .with_default_features()
         .with_query_planner(Arc::new(StreamlingQueryPlanner::new()))
@@ -81,7 +81,7 @@ async fn echo(kind: &str) {
         .unwrap();
     let actual: Vec<_> = batches
         .iter()
-        .flat_map(|b| serialize(&expected_schema, b))
+        .flat_map(|b| serialize(&expected_schema, b).unwrap())
         .collect();
     assert_eq!(
         actual, expected,
