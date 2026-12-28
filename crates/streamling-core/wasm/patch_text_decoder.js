@@ -26,3 +26,12 @@ globalThis.TextDecoder.prototype.decode = function fastDecode(view, options) {
   }
   return originalDecode.call(this, view, options);
 };
+
+// The decoder drops a U+FEFF at the start of a string, unless it has an option that flechette does not
+// give the one it makes. So flechette gets this class, and `runtime.js` puts the real one back.
+export const TextDecoder = globalThis.TextDecoder;
+globalThis.TextDecoder = class extends TextDecoder {
+  constructor(label) {
+    super(label, { ignoreBOM: true });
+  }
+};

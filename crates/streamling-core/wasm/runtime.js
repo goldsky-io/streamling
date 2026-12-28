@@ -11,9 +11,11 @@
 // `patch_text_decoder.js` is imported first so its `TextDecoder.prototype.decode`
 // patch is installed before flechette's own module-scope decoder is created
 // (flechette builds a `TextDecoder` at module load, in util/strings.js).
-import "./patch_text_decoder.js";
+import { TextDecoder } from "./patch_text_decoder.js";
 import { plainRow, readRows } from "./rows.js";
 import { Int64Batch } from "@uwdata/flechette/src/batch.js";
+
+globalThis.TextDecoder = TextDecoder;
 
 // A script gets a 64-bit integer as a number if one holds it exactly, else as a BigInt. Flechette
 // compares BigInts with numbers for that, and QuickJS orders negative ones wrongly.
@@ -70,10 +72,9 @@ function invoke() {
         ? inputBytes
         : new Uint8Array(inputBytes);
 
-    const kept = JSON.parse(Config.get("kept_columns") ?? "[]");
     let inputTable;
     try {
-      inputTable = readRows(inputUint8Array, kept);
+      inputTable = readRows(inputUint8Array);
     } catch (error) {
       throw new Error(
         `Failed to decode Arrow IPC input: ${error.message}${
@@ -82,7 +83,7 @@ function invoke() {
       );
     }
 
-    const results = collectResults(fn, inputTable, kept);
+    const results = collectResults(fn, inputTable);
     const out = fixLoneSurrogates(toNdjson(results));
 
     return Host.outputString(out);
@@ -102,7 +103,7 @@ function invoke() {
 // function doesn't include it in its returned row; otherwise, when the
 // returned row doesn't set `_gs_op` (or sets it to null/undefined), it
 // defaults to "i" (insert).
-function collectResults(fn, inputTable, kept) {
+function collectResults(fn, inputTable) {
   const results = [];
 
   for (let i = 0; i < inputTable.numRows; i++) {
@@ -137,7 +138,7 @@ function collectResults(fn, inputTable, kept) {
             );
           }
 
-          results.push(outputRow(row, inputTable.columns, i, kept));
+          results.push(outputRow(row, inputTable, i));
         }
         continue;
       }
@@ -148,7 +149,7 @@ function collectResults(fn, inputTable, kept) {
         );
       }
 
-      results.push(outputRow(result, inputTable.columns, i, kept));
+      results.push(outputRow(result, inputTable, i));
     } catch (error) {
       throw new Error(formatError(error, inputObj, i + 1));
     }
@@ -160,7 +161,7 @@ function collectResults(fn, inputTable, kept) {
 // JSON or a JavaScript number does not hold every value of the `kept` columns exactly. Where the
 // script left such a value as it was, the output has the number of its input row in its place, and the
 // host copies the value from there (see `KEPT_PREFIX` in `wasm_runner.rs`).
-function outputRow(result, columns, i, kept) {
+function outputRow(result, { columns, kept }, i) {
   const row = plainRow(result);
   if (columns._gs_op) {
     row._gs_op = columns._gs_op.at(i);
@@ -183,8 +184,16 @@ function isSame(a, b) {
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {
     return Object.is(a, b);
   }
+  if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b)) {
+    return a.constructor === b.constructor && a.length === b.length && base64(a) === base64(b);
+  }
   const keys = Object.keys(b);
   return keys.length === Object.keys(a).length && keys.every((key) => isSame(a[key], b[key]));
+}
+
+// Native code, unlike a loop over the bytes, which takes 10 times as long.
+function base64(array) {
+  return Host.arrayBufferToBase64(array.slice().buffer);
 }
 
 // JSON.stringify writes an unpaired UTF-16 surrogate (half of a 4-byte

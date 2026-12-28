@@ -21,9 +21,9 @@ use crate::utils::batch::enrich_batch_with_metadata;
 use arrow_schema::SchemaRef;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use async_trait::async_trait;
-use datafusion::arrow::array::{AsArray, RecordBatchOptions};
+use datafusion::arrow::array::{ArrayData, AsArray, RecordBatchOptions};
 use datafusion::arrow::compute::interleave;
-use datafusion::arrow::datatypes::UInt32Type;
+use datafusion::arrow::datatypes::{ArrowNativeType, ArrowPrimitiveType, Float16Type, UInt32Type};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DFSchema, DFSchemaRef, Statistics};
 use datafusion::error::DataFusionError;
@@ -370,8 +370,6 @@ impl ExecutionPlan for WasmRunnerExec {
         )?;
 
         let output_schema = self.schema.clone();
-        let kept = Arc::new(kept_columns(&self.input.schema(), &output_schema));
-        let plugin_kept = Arc::clone(&kept);
         let runtime_wasm_file_path = self.runtime_wasm_file_path.clone();
         let transpiled_code = self.transpiled_code.clone();
 
@@ -383,7 +381,7 @@ impl ExecutionPlan for WasmRunnerExec {
 
         builder.spawn(async move {
             let plugin = tokio::task::spawn_blocking(move || {
-                Self::create_wasm_plugin(runtime_wasm_file_path, transpiled_code, &plugin_kept)
+                Self::create_wasm_plugin(runtime_wasm_file_path, transpiled_code)
             })
             .await
             .map_err(|error| {
@@ -398,7 +396,6 @@ impl ExecutionPlan for WasmRunnerExec {
                 let batch = batch?;
                 let plugin = Arc::clone(&plugin);
                 let batch_output_schema = Arc::clone(&output_schema);
-                let kept = Arc::clone(&kept);
                 let result = tokio::task::spawn_blocking(move || {
                     let mut plugin = plugin.lock().map_err(|error| {
                         DataFusionError::from(crate::streamling_err!(
@@ -406,7 +403,7 @@ impl ExecutionPlan for WasmRunnerExec {
                             error
                         ))
                     })?;
-                    Self::process_batch(&batch, &mut plugin, &batch_output_schema, &kept)
+                    Self::process_batch(&batch, &mut plugin, &batch_output_schema)
                 })
                 .await
                 .map_err(|error| {
@@ -443,22 +440,45 @@ impl ExecutionPlan for WasmRunnerExec {
 /// With the name of a kept column: the column of the script output that has the input rows to copy from.
 const KEPT_PREFIX: &str = "_gs_kept_";
 
-/// The columns a script can return as they came, but whose values JSON or a JavaScript number does
-/// not hold exactly. The runtime tells which values the script left unchanged, and those are copied
-/// from the input.
-fn kept_columns(input: &Schema, output: &Schema) -> Vec<String> {
+/// The schema metadata that names the kept columns of a batch to the runtime.
+const KEPT_COLUMNS: &str = "_gs_kept";
+
+/// The columns a script can return as they came, but whose values in this batch JSON or a JavaScript
+/// number does not hold exactly. The runtime tells which values the script left unchanged, and those
+/// are copied from the input.
+fn kept_columns(input: &RecordBatch, output: &Schema) -> Vec<String> {
+    let input_schema = input.schema();
     output
         .fields()
         .iter()
         .filter(|field| {
-            input.field_with_name(field.name()).is_ok_and(|input| {
-                input.data_type() == field.data_type()
-                    && !is_exact_in_json(input)
-                    && !is_exact_in_json(field)
-            })
+            input_schema
+                .column_with_name(field.name())
+                .is_some_and(|(index, input_field)| {
+                    input_field.data_type() == field.data_type()
+                        && (!is_exact_in_json(input_field) && !is_exact_in_json(field)
+                            || has_float_unlike_json(&input.column(index).to_data()))
+                })
         })
         .map(|field| field.name().clone())
         .collect()
+}
+
+/// Whether a float in `data` is NaN, infinite or a negative zero. They are rare, and to keep a column
+/// has a cost for each of its rows.
+fn has_float_unlike_json(data: &ArrayData) -> bool {
+    fn any<T: ArrowNativeType + Into<f64>>(data: &ArrayData) -> bool {
+        data.buffer::<T>(0)[..data.len()].iter().any(|value| {
+            let value: f64 = (*value).into();
+            !value.is_finite() || (value == 0.0 && value.is_sign_negative())
+        })
+    }
+    match data.data_type() {
+        DataType::Float16 => any::<<Float16Type as ArrowPrimitiveType>::Native>(data),
+        DataType::Float32 => any::<f32>(data),
+        DataType::Float64 => any::<f64>(data),
+        _ => data.child_data().iter().any(has_float_unlike_json),
+    }
 }
 
 fn is_exact_in_json(field: &Field) -> bool {
@@ -557,7 +577,6 @@ impl WasmRunnerExec {
     fn create_wasm_plugin(
         runtime_wasm_file_path: Option<String>,
         transpiled_code: String,
-        kept: &[String],
     ) -> Result<Plugin> {
         let wasm = match runtime_wasm_file_path {
             Some(path) => Wasm::file(path),
@@ -573,7 +592,6 @@ impl WasmRunnerExec {
         const WASM_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
         let manifest = Manifest::new([wasm])
             .with_config_key("code", transpiled_code)
-            .with_config_key("kept_columns", serde_json::json!(kept).to_string())
             .with_timeout(WASM_CALL_TIMEOUT);
         Plugin::new(&manifest, [], true).map_err(|error| {
             DataFusionError::from(crate::streamling_err!(
@@ -587,7 +605,6 @@ impl WasmRunnerExec {
         batch: &RecordBatch,
         plugin: &mut Plugin,
         output_schema: &SchemaRef,
-        kept: &[String],
     ) -> Result<RecordBatch> {
         let input_metadata = batch.schema().metadata().clone();
 
@@ -602,8 +619,14 @@ impl WasmRunnerExec {
             return enrich_batch_with_metadata(empty_batch, input_metadata).map_err(Into::into);
         }
 
+        let kept = kept_columns(batch, output_schema);
+        let mut script_input = batch.clone();
+        script_input.schema_metadata_mut().insert(
+            KEPT_COLUMNS.to_string(),
+            serde_json::json!(kept).to_string(),
+        );
         let ipc_bytes = FromArrowToIpcConverter::new()
-            .convert_from_batch(batch)?
+            .convert_from_batch(&script_input)?
             .into_iter()
             .next();
 
@@ -628,9 +651,13 @@ impl WasmRunnerExec {
         // number in a string column) cast into the declared type instead of
         // erroring, since JS scripts commonly return numbers and strings
         // interchangeably.
-        let output_batch =
-            JsonToArrowConverter::try_new(schema_with_kept(output_schema, kept), true, None, true)?
-                .decode_ndjson(&output_bytes)?;
+        let output_batch = JsonToArrowConverter::try_new(
+            schema_with_kept(output_schema, &kept),
+            true,
+            None,
+            true,
+        )?
+        .decode_ndjson(&output_bytes)?;
         let output_batch = copy_kept(output_batch, batch, output_schema)?;
         enrich_batch_with_metadata(output_batch, input_metadata).map_err(Into::into)
     }
@@ -2640,10 +2667,8 @@ mod tests {
         script: &str,
         output_schema: &SchemaRef,
     ) -> Result<RecordBatch> {
-        let kept = kept_columns(&input_batch.schema(), output_schema);
-        let mut plugin =
-            WasmRunnerExec::create_wasm_plugin(None, script.to_string(), &kept).unwrap();
-        WasmRunnerExec::process_batch(input_batch, &mut plugin, output_schema, &kept)
+        let mut plugin = WasmRunnerExec::create_wasm_plugin(None, script.to_string()).unwrap();
+        WasmRunnerExec::process_batch(input_batch, &mut plugin, output_schema)
     }
 
     /// Converts every row of a batch to a `serde_json::Value` for structural
@@ -3077,7 +3102,7 @@ mod tests {
         }
     }
 
-    /// JSON, or a JavaScript number, does not hold the values of these columns exactly.
+    /// JSON, or a JavaScript number, does not hold the values of most of these columns exactly.
     #[test]
     fn test_wasm_keeps_the_values_that_a_script_does_not_change() {
         use arrow::array::{ArrayRef, AsArray, ListArray, MapBuilder, StringBuilder, StructArray};
@@ -3138,8 +3163,23 @@ mod tests {
                 small.clone(),
             ),
         ]);
+        // JSON has no NaN and no infinity, and the runtime writes a negative zero as 0.
+        let floats = [Some(f64::NAN), None, Some(-0.0)];
         let columns: Vec<(&str, ArrayRef)> = vec![
             ("id", Arc::new(Int64Array::from(vec![1, 2, 3]))),
+            (
+                "text",
+                text([Some("\u{feff}a"), None, Some("b")], DataType::Utf8),
+            ),
+            ("float", Arc::new(Float64Array::from(floats.to_vec()))),
+            (
+                "floats",
+                Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>([
+                    Some(vec![Some(f64::INFINITY), Some(0.1)]),
+                    None,
+                    Some(floats.to_vec()),
+                ])),
+            ),
             ("second", time(TimeUnit::Second, None)),
             ("milli", time(TimeUnit::Millisecond, None)),
             ("micro", time(TimeUnit::Microsecond, None)),
@@ -3230,6 +3270,19 @@ mod tests {
         // `input` has a timestamp in milliseconds.
         let extra = output["extra"].as_primitive::<Float64Type>();
         assert_eq!(extra.value(0), 1_706_933_106_123.456);
+    }
+
+    /// To compare the keys of these arrays takes longer than a script may run.
+    #[test]
+    fn test_wasm_returns_large_binary_values_fast() {
+        use arrow::array::BinaryArray;
+
+        let blob = vec![7; 32 << 20];
+        let blobs = Arc::new(BinaryArray::from(vec![blob.as_slice(), &blob[1..]]));
+        let input = RecordBatch::try_from_iter([("blob", blobs as _)]).unwrap();
+        let script = "function process(input) { return input; }";
+        let output = run_process_batch(&input, script, &input.schema()).unwrap();
+        assert!(output == input);
     }
 
     /// A script gets a 64-bit integer as a number when a number holds it exactly, else as a BigInt.
