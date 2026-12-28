@@ -265,31 +265,37 @@ fn hidden_sort_columns(
     key_types: &[String],
     scan_columns: &[String],
     scan_schema: &Schema,
-) -> Vec<HiddenSortColumn> {
+) -> streamling_core::error::Result<Vec<HiddenSortColumn>> {
     let star_select = scan_columns.iter().any(|c| c == "*");
     sorting_keys
         .iter()
         .zip(key_types)
         .enumerate()
         .filter_map(|(i, (key, key_type))| {
-            let comparable = comparable_key_expression(key, key_type);
+            let comparable = match comparable_key_expression(key, key_type) {
+                Ok(comparable) => comparable,
+                Err(e) => return Some(Err(e)),
+            };
             let selected = (star_select || scan_columns.iter().any(|c| c.trim() == key.as_str()))
                 && scan_schema.field_with_name(key).is_ok();
             if selected && comparable.is_none() {
                 return None;
             }
-            Some(HiddenSortColumn {
+            Some(Ok(HiddenSortColumn {
                 key: key.clone(),
                 expression: comparable.unwrap_or_else(|| key.clone()),
                 alias: format!("__streamling_sort_key_{i}"),
-            })
+            }))
         })
         .collect()
 }
 
 /// An expression that sorts like `key` once it is in Arrow, or `None` when the
-/// key itself does.
-fn comparable_key_expression(key: &str, key_type: &str) -> Option<String> {
+/// key itself does. Fails for a type whose order would be wrong.
+fn comparable_key_expression(
+    key: &str,
+    key_type: &str,
+) -> streamling_core::error::Result<Option<String>> {
     let mut base = key_type;
     while let Some(inner) = ["Nullable(", "LowCardinality("]
         .iter()
@@ -298,7 +304,7 @@ fn comparable_key_expression(key: &str, key_type: &str) -> Option<String> {
         base = inner;
     }
     let big_endian = |value: &str| format!("reverse(reinterpretAsFixedString({value}))");
-    match base {
+    Ok(match base {
         // Arrow output has them as little-endian bytes, which compare 256
         // before 1. Signed values also need the sign bit flipped.
         "UInt128" | "UInt256" => Some(big_endian(key)),
@@ -311,8 +317,18 @@ fn comparable_key_expression(key: &str, key_type: &str) -> Option<String> {
         }
         // Arrow output does not support it. Text gives a fixed order.
         "UUID" => Some(format!("toString({key})")),
+        // Nested in a Tuple or Array, their bytes would misorder rows. This also
+        // matches the unsigned types.
+        _ if base.contains("Int128") || base.contains("Int256") => {
+            return Err(streamling_err!(
+                "ClickHouse source cannot order rows by sorting key '{}' of type {}: \
+                 128-bit and 256-bit integers are not supported inside another type",
+                key,
+                key_type
+            ));
+        }
         _ => None,
-    }
+    })
 }
 
 /// A fully read page, emitted in the order of the table's sorting keys.
@@ -940,7 +956,7 @@ impl ClickHouseTableProvider {
         // key. Fetch the ones the configured columns lack under an alias.
         let key_types = client.fetch_key_types(table_name, &sorting_keys)?;
         let hidden_sort_columns =
-            hidden_sort_columns(&sorting_keys, &key_types, &scan_columns, &scan_schema);
+            hidden_sort_columns(&sorting_keys, &key_types, &scan_columns, &scan_schema)?;
         let scan_schema = if hidden_sort_columns.is_empty() {
             scan_schema
         } else {
@@ -4687,6 +4703,7 @@ mod tests {
                 &strings(columns),
                 &schema,
             )
+            .expect("supported keys")
             .into_iter()
             .map(|c| (c.key, c.alias))
             .collect::<Vec<_>>()
@@ -4726,10 +4743,25 @@ mod tests {
             &strings(&["Nullable(UInt256)", "FixedString(32)"]),
             &strings(&["*"]),
             &schema,
-        );
+        )
+        .expect("supported keys");
         assert_eq!(hidden.len(), 1);
         assert_eq!(hidden[0].key, "n");
         assert_eq!(hidden[0].expression, "reverse(reinterpretAsFixedString(n))");
+    }
+
+    #[test]
+    fn wide_integers_nested_in_a_key_are_rejected() {
+        for key_type in ["Tuple(a UInt256)", "Array(Nullable(Int128))"] {
+            let error = comparable_key_expression("t", key_type)
+                .expect_err("bytes would misorder rows")
+                .to_string();
+            assert!(error.contains("'t'") && error.contains(key_type), "{error}");
+        }
+        assert_eq!(
+            comparable_key_expression("t", "Tuple(a UInt64, b String)").expect("supported"),
+            None
+        );
     }
 
     #[test]
