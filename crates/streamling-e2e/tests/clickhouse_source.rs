@@ -1334,13 +1334,13 @@ async fn test_clickhouse_source_rejects_wide_integer_nested_in_sorting_key() {
     let clickhouse = ctx.clickhouse.as_ref().expect("ClickHouse not initialized");
     clickhouse
         .execute(
-            "CREATE TABLE nested_key (block_number UInt64, t Tuple(a UInt256), id String)
+            "CREATE TABLE nested_key (block_number UInt64, t Tuple(`a\\`b` UInt256, `c d` UInt64), id String)
              ENGINE = MergeTree() ORDER BY (block_number, t)",
         )
         .await
         .expect("Failed to create source table");
     clickhouse
-        .execute("INSERT INTO nested_key VALUES (100, tuple(1), 'a')")
+        .execute("INSERT INTO nested_key VALUES (100, tuple(1, 0), 'a')")
         .await
         .expect("Failed to insert source data");
 

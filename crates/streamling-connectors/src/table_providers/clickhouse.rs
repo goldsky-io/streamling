@@ -290,16 +290,27 @@ fn hidden_sort_columns(
         .collect()
 }
 
-/// Types from a `DESCRIBE` of the sorting keys. The format must escape newlines
-/// (`TabSeparated`, not `TabSeparatedRaw`): ClickHouse prints a named tuple over
-/// several lines, and a type cut short would hide what it contains.
-fn parse_key_types(described: &str) -> Vec<String> {
-    described
+/// Decode DESCRIBE metadata before interpreting SQL identifiers within a type.
+/// JSONEachRow preserves multiline types and escaped identifier characters.
+fn parse_key_types(described: &str) -> streamling_core::error::Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct DescribedKey {
+        name: String,
+        #[serde(rename = "type")]
+        key_type: String,
+    }
+
+    let keys = described
         .lines()
-        .filter(|line| line.starts_with("__streamling_sort_key_"))
-        .filter_map(|line| line.split('\t').nth(1))
-        .map(str::to_string)
-        .collect()
+        .filter(|line| !line.trim().is_empty())
+        .map(serde_json::from_str::<DescribedKey>)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .streamling_context("failed to decode ClickHouse sorting key types")?;
+    Ok(keys
+        .into_iter()
+        .filter(|key| key.name.starts_with("__streamling_sort_key_"))
+        .map(|key| key.key_type)
+        .collect())
 }
 
 /// An expression that sorts like `key` once it is in Arrow, or `None` when the
@@ -3133,7 +3144,7 @@ impl ClickHouseClient {
             .map(|(i, key)| format!("({key}) AS __streamling_sort_key_{i}"))
             .collect();
         let query = format!(
-            "DESCRIBE (SELECT {} FROM {}) FORMAT TabSeparated",
+            "DESCRIBE (SELECT {} FROM {}) FORMAT JSONEachRow",
             keys.join(", "),
             table_name
         );
@@ -3143,7 +3154,7 @@ impl ClickHouseClient {
                 .await
         })?;
         let body = String::from_utf8_lossy(&bytes);
-        let types = parse_key_types(&body);
+        let types = parse_key_types(&body)?;
         if types.len() != sorting_keys.len() {
             return Err(streamling_err!(
                 "could not read the types of sorting keys {:?} of ClickHouse table '{}': {}",
@@ -4772,13 +4783,21 @@ mod tests {
 
     #[test]
     fn a_wide_integer_in_a_named_tuple_is_found_in_a_describe_response() {
-        // As ClickHouse sends it: the newline inside the type is escaped.
-        let types = parse_key_types(
-            "__streamling_sort_key_0\tUInt64\t\t\t\t\t\n\
-             __streamling_sort_key_1\tTuple(\\n    a UInt256)\t\t\t\t\t\n",
-        );
-        assert_eq!(types, ["UInt64", "Tuple(\\n    a UInt256)"]);
-        assert!(comparable_key_expression("t", &types[1]).is_err());
+        for key_type in [
+            "Tuple(\n    a UInt256)",
+            "Tuple(\n    `a\\`b` UInt256,\n    `c d` UInt64)",
+        ] {
+            let response = serde_json::json!({
+                "name": "__streamling_sort_key_1",
+                "type": key_type,
+                "default_type": "",
+                "default_expression": "",
+            })
+            .to_string();
+            let types = parse_key_types(&response).expect("decoded metadata");
+            assert_eq!(types, [key_type]);
+            assert!(comparable_key_expression("t", &types[0]).is_err());
+        }
     }
 
     #[test]
