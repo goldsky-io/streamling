@@ -1320,3 +1320,58 @@ sinks:
         assert_eq!(newest, 100, "{table}: {newer} must win over {older}");
     }
 }
+
+/// The source cannot order a wide integer inside a tuple, so it must not start.
+/// The tuple is named because ClickHouse describes that type over several lines.
+#[tokio::test]
+async fn test_clickhouse_source_rejects_wide_integer_nested_in_sorting_key() {
+    init_tracing();
+
+    let ctx = TestContext::with_options(TestContextOptions::new().with_clickhouse())
+        .await
+        .expect("Failed to create test context");
+    let clickhouse = ctx.clickhouse.as_ref().expect("ClickHouse not initialized");
+    clickhouse
+        .execute(
+            "CREATE TABLE nested_key (block_number UInt64, t Tuple(a UInt256), id String)
+             ENGINE = MergeTree() ORDER BY (block_number, t)",
+        )
+        .await
+        .expect("Failed to create source table");
+    clickhouse
+        .execute("INSERT INTO nested_key VALUES (100, tuple(1), 'a')")
+        .await
+        .expect("Failed to insert source data");
+
+    let pipeline = r#"
+sources:
+  ch_source:
+    type: clickhouse
+    table_name: nested_key
+    columns: id,block_number
+    primary_key: id
+
+transforms: {}
+
+sinks:
+  ch_sink:
+    type: clickhouse
+    from: ch_source
+    table: nested_key_latest
+    primary_key: id
+"#;
+    let error = ctx
+        .run_pipeline_with_opts(
+            pipeline,
+            PipelineOpts::new()
+                .record_limit(1)
+                .timeout(std::time::Duration::from_secs(120)),
+        )
+        .await
+        .expect_err("the source must refuse to start")
+        .to_string();
+    assert!(
+        error.contains("exited with status: Some(1)"),
+        "expected a startup error, not a timeout: {error}"
+    );
+}
