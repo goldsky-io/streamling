@@ -518,7 +518,13 @@ pub async fn run_streamling_raw(
     );
 
     // Capture output
-    let output = cmd.output().await?;
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let child = cmd.spawn()?;
+    let mut guard = ChildTreeKillGuard::new(&child);
+    let output = child.wait_with_output().await?;
+    guard.disarm();
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
