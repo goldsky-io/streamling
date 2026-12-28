@@ -1,8 +1,10 @@
-use datafusion::logical_expr::LogicalPlan;
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer, Word};
 use std::collections::{HashMap, VecDeque};
+use streamling_core::error::Result;
 use streamling_core::functions::lookup::LOOKUP_NAMES;
+use streamling_core::sql_parse::referenced_tables;
+use streamling_core::streamling_user_bail;
 use streamling_core::topology;
 use tracing::debug;
 
@@ -20,32 +22,35 @@ fn get_transform_priority(transform: &topology::Transform) -> u8 {
 
 /// Topologically sort transforms to ensure dependencies are processed before dependents
 /// Dynamic tables are prioritized over other transforms when they have the same dependency level
-pub fn sort_transforms(
-    transforms: &HashMap<String, topology::Transform>,
-    existing_plans: &HashMap<String, LogicalPlan>,
-) -> Vec<String> {
+pub fn sort_transforms(transforms: &HashMap<String, topology::Transform>) -> Result<Vec<String>> {
     let mut in_degree = HashMap::new();
-    let mut dependencies = HashMap::new();
-
-    // Initialize all transforms
-    for transform_name in transforms.keys() {
-        in_degree.insert(transform_name.clone(), 0);
-        dependencies.insert(transform_name.clone(), Vec::new());
-    }
+    let mut dependencies: HashMap<String, Vec<String>> = HashMap::new();
+    // The transforms that each one reads.
+    let mut reads: HashMap<&str, Vec<String>> = HashMap::new();
 
     // Build dependency graph
     for (transform_name, transform) in transforms {
-        let transform_dependencies: Vec<String> = match transform {
-            topology::Transform::sql(topology::SqlTransform { sql, .. })
-            | topology::Transform::table(topology::TableTransform { sql, .. })
+        let mut transform_dependencies: Vec<String> = match transform {
+            topology::Transform::sql(topology::SqlTransform {
+                sql,
+                preserve_identifier_case,
+                ..
+            }) => {
+                let mut dependencies =
+                    extract_sql_dependencies(sql, *preserve_identifier_case, transforms);
+                // Planning it plans the SQL of the dynamic tables it checks too.
+                dependencies.extend(table_arguments(sql, &[DYNAMIC_TABLE_CHECK]));
+                dependencies
+            }
+            topology::Transform::table(topology::TableTransform { sql, .. })
             | topology::Transform::table_agg(topology::TableAggTransform { sql, .. }) => {
                 // Extract table references from SQL to find dependencies on other transforms
-                extract_sql_dependencies(sql, transforms, existing_plans)
+                extract_sql_dependencies(sql, false, transforms)
             }
             // Dynamic tables may depend on other transforms if they have an associated SQL query
             topology::Transform::dynamic_table(dt) => {
                 match &dt.sql {
-                    Some(query) => extract_sql_dependencies(query, transforms, existing_plans),
+                    Some(query) => extract_sql_dependencies(query, false, transforms),
                     None => vec![], // No SQL means no dependencies
                 }
             }
@@ -59,19 +64,15 @@ pub fn sort_transforms(
             transform_name, transform_dependencies
         );
 
-        for dep in transform_dependencies {
-            if dep == *transform_name {
-                continue; // ignore self-references (e.g. field paths that coincidentally match)
-            }
-            // Only count as dependency if it's another transform (not a source)
-            if transforms.contains_key(&dep) {
-                dependencies
-                    .get_mut(&dep)
-                    .unwrap()
-                    .push(transform_name.clone());
-                *in_degree.get_mut(transform_name).unwrap() += 1;
-            }
+        // Only count as dependency if it's another transform (not a source).
+        // The planner refuses one that reads itself.
+        transform_dependencies.retain(|dep| dep != transform_name && transforms.contains_key(dep));
+        for dep in &transform_dependencies {
+            let dependents = dependencies.entry(dep.clone()).or_default();
+            dependents.push(transform_name.clone());
         }
+        in_degree.insert(transform_name.clone(), transform_dependencies.len());
+        reads.insert(transform_name, transform_dependencies);
     }
 
     // Kahn's algorithm for topological sorting
@@ -104,7 +105,7 @@ pub fn sort_transforms(
 
         // Find newly ready transforms after processing this one
         let mut newly_ready = Vec::new();
-        for dependent in &dependencies[&transform_name] {
+        for dependent in dependencies.get(&transform_name).into_iter().flatten() {
             let degree = in_degree.get_mut(dependent).unwrap();
             *degree -= 1;
             if *degree == 0 {
@@ -114,21 +115,29 @@ pub fn sort_transforms(
         add_ready_transforms(&mut queue, newly_ready);
     }
 
-    // Check for cycles
-    if result.len() != transforms.len() {
-        let problematic_transforms: Vec<_> = in_degree
-            .iter()
-            .filter(|&(_, &degree)| degree > 0)
-            .map(|(name, _)| name.clone())
-            .collect();
-        panic!(
-            "Circular dependency detected in transforms: {:?}",
-            problematic_transforms
-        );
+    // Each transform that is left reads another one that is left, so following
+    // them leads into a cycle.
+    let is_left = |name: &&str| in_degree[*name] > 0;
+    if let Some(first) = transforms.keys().map(String::as_str).filter(is_left).min() {
+        let mut path = vec![first];
+        loop {
+            let last = path[path.len() - 1];
+            let read = reads[last].iter().map(String::as_str).filter(is_left).min();
+            let read = read.expect("a transform that is left reads one that is left");
+            path.push(read);
+            if let Some(start) = path[..path.len() - 1].iter().position(|name| *name == read) {
+                streamling_user_bail!(
+                    "transforms read each other in a cycle: {}. A transform can only read sources and transforms that do not depend on it",
+                    path[start..].join(" reads ")
+                );
+            }
+        }
     }
 
-    result
+    Ok(result)
 }
+
+const DYNAMIC_TABLE_CHECK: &str = "dynamic_table_check";
 
 /// Parsed SQL token categories for dependency detection.
 struct SqlTokens {
@@ -138,10 +147,33 @@ struct SqlTokens {
     /// Lowercased multi-part dotted identifiers like `schema.table` or
     /// `receipt.value.logs`, reconstructed from consecutive Word.Word runs.
     dotted_sequences: Vec<String>,
-    /// Lowercased table names from lookup calls such as `lookup_eq('<table>',
-    /// ...)`. A string literal is not a word, so these are collected
-    /// separately.
-    lookup_tables: Vec<String>,
+}
+
+/// The lowercased table names that `sql` gives to calls of `functions` as their
+/// first argument, a string literal: `lookup_eq('<table>', ...)`.
+fn table_arguments(sql: &str, functions: &[&str]) -> Vec<String> {
+    let tokens = Tokenizer::new(&GenericDialect {}, sql).tokenize();
+    let significant: Vec<Token> = tokens
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .collect();
+    significant
+        .windows(3)
+        .filter_map(|window| match window {
+            [
+                Token::Word(Word { value, .. }),
+                Token::LParen,
+                Token::SingleQuotedString(table),
+            ] if functions
+                .iter()
+                .any(|name| value.eq_ignore_ascii_case(name)) =>
+            {
+                Some(table.to_lowercase())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Tokenize SQL and collect both standalone words and dotted sequences.
@@ -162,31 +194,9 @@ fn extract_sql_tokens(sql: &str) -> SqlTokens {
             return SqlTokens {
                 standalone_words: Vec::new(),
                 dotted_sequences: Vec::new(),
-                lookup_tables: Vec::new(),
             };
         }
     };
-    let significant: Vec<&Token> = tokens
-        .iter()
-        .filter(|token| !matches!(token, Token::Whitespace(_)))
-        .collect();
-    let lookup_tables = significant
-        .windows(3)
-        .filter_map(|window| match window {
-            [
-                Token::Word(Word { value, .. }),
-                Token::LParen,
-                Token::SingleQuotedString(table),
-            ] if LOOKUP_NAMES
-                .iter()
-                .any(|name| value.eq_ignore_ascii_case(name)) =>
-            {
-                Some(table.to_lowercase())
-            }
-            _ => None,
-        })
-        .collect();
-
     let mut standalone_words = Vec::new();
     let mut dotted_sequences = Vec::new();
     // Accumulates the current dotted-or-standalone sequence.
@@ -260,46 +270,32 @@ fn extract_sql_tokens(sql: &str) -> SqlTokens {
     SqlTokens {
         standalone_words,
         dotted_sequences,
-        lookup_tables,
     }
 }
 
 /// The lowercased names of the tables that lookup calls in `sql` read.
 pub(crate) fn lookup_tables(sql: &str) -> Vec<String> {
-    extract_sql_tokens(sql).lookup_tables
+    table_arguments(sql, &LOOKUP_NAMES)
 }
 
-/// Extract dependencies from SQL queries by checking for transform references.
-///
-/// - Simple transform names (no dot) are matched against standalone word tokens.
-/// - Dotted transform names (e.g. `schema.table`) are matched against the
-///   reconstructed dotted sequences from the SQL.
-///
-/// Field paths like `receipt.value.logs` only appear in `dotted_sequences`,
-/// so a simple transform named `logs` won't false-match against them.
+/// The transforms that `sql` reads, by `FROM`, `JOIN` or a lookup. For SQL that
+/// does not parse, each one whose name is a word of it.
 fn extract_sql_dependencies(
     sql: &str,
+    preserve_identifier_case: bool,
     transforms: &HashMap<String, topology::Transform>,
-    _existing_plans: &HashMap<String, LogicalPlan>,
 ) -> Vec<String> {
-    let tokens = extract_sql_tokens(sql);
-    let mut dependencies = Vec::new();
-
-    for transform_name in transforms.keys() {
-        let transform_lower = transform_name.to_lowercase();
-        let referenced = if tokens.lookup_tables.contains(&transform_lower) {
-            true
-        } else if transform_lower.contains('.') {
-            tokens.dotted_sequences.contains(&transform_lower)
-        } else {
-            tokens.standalone_words.contains(&transform_lower)
-        };
-        if referenced {
-            dependencies.push(transform_name.clone());
+    let mut tables = lookup_tables(sql);
+    match referenced_tables(sql, preserve_identifier_case) {
+        Ok(read) => tables.extend(read),
+        Err(_) => {
+            let tokens = extract_sql_tokens(sql);
+            tables.extend(tokens.standalone_words);
+            tables.extend(tokens.dotted_sequences);
         }
     }
-
-    dependencies
+    let is_read = |name: &&String| tables.iter().any(|table| table.eq_ignore_ascii_case(name));
+    transforms.keys().filter(is_read).cloned().collect()
 }
 
 #[cfg(test)]
@@ -352,7 +348,7 @@ mod tests {
             create_sql_transform("SELECT id FROM z_table"),
         );
 
-        let order = sort_transforms(&transforms, &HashMap::new());
+        let order = sort_transforms(&transforms).unwrap();
 
         assert_eq!(order, ["z_table", "a_sql", "reader"]);
     }
@@ -377,7 +373,7 @@ mod tests {
             ),
         );
 
-        let order = sort_transforms(&transforms, &HashMap::new());
+        let order = sort_transforms(&transforms).unwrap();
 
         assert_eq!(order, ["prep", "rates", "enriched"]);
     }
@@ -404,7 +400,7 @@ mod tests {
                 )),
             );
 
-            let order = sort_transforms(&transforms, &HashMap::new());
+            let order = sort_transforms(&transforms).unwrap();
 
             assert_eq!(order, ["prep", "rates", "enriched"], "{lookup}");
         }
@@ -432,7 +428,7 @@ mod tests {
             ),
         );
 
-        let order = sort_transforms(&transforms, &HashMap::new());
+        let order = sort_transforms(&transforms).unwrap();
 
         assert_eq!(order, ["z_tokens", "a_volumes", "b_reader"]);
     }
@@ -472,8 +468,7 @@ mod tests {
     fn test_topological_sort_edge_cases() {
         // Test empty transforms
         let transforms = HashMap::new();
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         assert_eq!(result, Vec::<String>::new());
 
         // Test single transform
@@ -482,7 +477,7 @@ mod tests {
             "sql_transform".to_string(),
             create_sql_transform("SELECT * FROM source"),
         );
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         assert_eq!(result, vec!["sql_transform"]);
 
         // Test multiple independent transforms (no dependencies)
@@ -494,7 +489,7 @@ mod tests {
             "transform3".to_string(),
             create_sql_transform("SELECT * FROM source3"),
         );
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         assert_eq!(result.len(), 3);
         assert!(result.contains(&"sql_transform".to_string()));
         assert!(result.contains(&"transform2".to_string()));
@@ -544,8 +539,7 @@ mod tests {
             create_handler_transform("kafka_source", "http://i.com"),
         );
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
 
         assert_eq!(result.len(), 9);
 
@@ -594,8 +588,7 @@ mod tests {
             create_sql_transform("SELECT * FROM kafka_source"),
         );
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
 
         assert_eq!(result.len(), 4);
 
@@ -624,8 +617,7 @@ mod tests {
             "logs".to_string(),
             create_sql_transform("select id from logs_unnested"),
         );
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         assert_eq!(
             result,
             vec!["logs"],
@@ -641,8 +633,7 @@ mod tests {
             "logs".to_string(),
             create_sql_transform("select log from receipts_unnested, unnest(array_enumerate(receipt.value.logs)) as log"),
         );
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         assert_eq!(
             result,
             vec!["logs"],
@@ -662,7 +653,6 @@ mod tests {
             "source".to_string(),
             create_sql_transform("select * from source"),
         );
-        let existing_plans = HashMap::new();
         // logs depends on logs (self) -> cycle. source has no deps. So we get a cycle and panic,
         // unless we're only checking. Actually: "logs" with sql "from logs where" -> "logs" is a token, so logs depends on "logs". So in_degree[logs] = 1. So we have a cycle (logs -> logs). So sort_transforms would panic. So we can't use that for "real match" test easily. Instead test that "other" depending on "logs" works: other has sql "from logs", logs has sql "from logs_unnested". Then other depends on logs, logs has no deps. Order: logs, other.
         transforms.clear();
@@ -674,7 +664,7 @@ mod tests {
             "other".to_string(),
             create_sql_transform("select id from logs"),
         );
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         assert_eq!(result.len(), 2);
         let pos_logs = result.iter().position(|x| x == "logs").unwrap();
         let pos_other = result.iter().position(|x| x == "other").unwrap();
@@ -721,8 +711,7 @@ mod tests {
             create_handler_transform("kafka_source", "http://source.com"),
         );
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
 
         assert_eq!(result.len(), 5);
 
@@ -750,7 +739,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Circular dependency detected in transforms")]
     fn test_topological_sort_circular_dependency() {
         let mut transforms = HashMap::new();
 
@@ -767,9 +755,20 @@ mod tests {
             "transform_c".to_string(),
             create_handler_transform("transform_b", "http://c.com"),
         );
+        // Reads the cycle, but is not part of it.
+        transforms.insert(
+            "reader".to_string(),
+            create_handler_transform("transform_a", "http://d.com"),
+        );
 
-        let existing_plans = HashMap::new();
-        sort_transforms(&transforms, &existing_plans);
+        let err = sort_transforms(&transforms).unwrap_err();
+        assert!(!err.is_internal(), "{err}");
+        assert!(
+            err.to_string().contains(
+                "in a cycle: transform_a reads transform_c reads transform_b reads transform_a."
+            ),
+            "{err}"
+        );
     }
 
     #[test]
@@ -837,8 +836,7 @@ mod tests {
             });
         transforms.insert("independent_dynamic".to_string(), independent_dynamic);
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
 
         assert_eq!(result.len(), 5);
 
@@ -899,8 +897,7 @@ mod tests {
         });
         transforms.insert("updated_transactions".to_string(), updated_transactions);
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
 
         assert_eq!(result.len(), 3);
 
@@ -959,8 +956,7 @@ mod tests {
         });
         transforms.insert("cash".to_string(), sql_transform);
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
 
         assert_eq!(result.len(), 2);
 
@@ -1034,8 +1030,7 @@ mod tests {
             create_script_transform("collection_hashes"),
         );
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
 
         assert_eq!(result.len(), 5);
 
@@ -1107,8 +1102,7 @@ mod tests {
             create_sql_transform("SELECT * FROM orderfilled"),
         );
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
 
         assert_eq!(result.len(), 3);
         let pos = |name: &str| result.iter().position(|x| x == name).unwrap();
@@ -1163,10 +1157,9 @@ mod tests {
             create_sql_transform("SELECT * FROM matic.decoded"),
         );
 
-        let existing_plans = HashMap::new();
         // Must not panic — the old code would create a false cycle:
         // matic → final_output (real), final_output → matic (false from prefix)
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         assert_eq!(result.len(), 3);
         let pos = |name: &str| result.iter().position(|x| x == name).unwrap();
         assert!(
@@ -1189,8 +1182,7 @@ mod tests {
             create_sql_transform("SELECT id FROM custom.decoded_events WHERE id > 0"),
         );
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         let pos = |name: &str| result.iter().position(|x| x == name).unwrap();
         assert!(
             pos("custom.decoded_events") < pos("final_output"),
@@ -1215,8 +1207,7 @@ mod tests {
             create_sql_transform("SELECT * FROM matic.decoded"),
         );
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         let pos = |name: &str| result.iter().position(|x| x == name).unwrap();
         assert!(
             pos("matic.raw_logs") < pos("matic.decoded"),
@@ -1242,8 +1233,7 @@ mod tests {
             create_sql_transform("SELECT decoded.event_params[1] AS param FROM other_source"),
         );
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         assert_eq!(result.len(), 2);
         let pos = |name: &str| result.iter().position(|x| x == name).unwrap();
         // event_params should NOT be detected as a dep of processed —
@@ -1376,8 +1366,7 @@ mod tests {
             ),
         );
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         let pos = |name: &str| result.iter().position(|x| x == name).unwrap();
 
         assert!(
@@ -1401,8 +1390,7 @@ mod tests {
             ),
         );
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         let pos = |name: &str| result.iter().position(|x| x == name).unwrap();
         assert!(
             pos("raw_events") < pos("processed"),
@@ -1427,8 +1415,7 @@ mod tests {
             ),
         );
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         let pos = |name: &str| result.iter().position(|x| x == name).unwrap();
         assert!(
             pos("base") < pos("combined"),
@@ -1456,8 +1443,7 @@ mod tests {
             ),
         );
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         let pos = |name: &str| result.iter().position(|x| x == name).unwrap();
         assert!(
             pos("decoded_logs") < pos("balances"),
@@ -1503,8 +1489,7 @@ mod tests {
             create_sql_transform("SELECT * FROM values"),
         );
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         let pos = |name: &str| result.iter().position(|x| x == name).unwrap();
         assert!(
             pos("source") < pos("values"),
@@ -1520,8 +1505,7 @@ mod tests {
     fn test_topological_sort_newline_char() {
         // Test empty transforms
         let transforms = HashMap::new();
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         assert_eq!(result, Vec::<String>::new());
 
         // Test single transform
@@ -1535,7 +1519,7 @@ mod tests {
             create_sql_transform("select \n*\nfrom\nsql_transform\n"),
         );
 
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         assert_eq!(result, vec!["sql_transform", "transform2"]);
     }
 
@@ -1549,8 +1533,7 @@ mod tests {
             create_sql_transform("SELECT id FROM my_transform WHERE id > 0"),
         );
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         assert_eq!(result, vec!["my_transform"]);
     }
 
@@ -1591,8 +1574,7 @@ mod tests {
             create_sql_transform("SELECT e.id, u.val FROM events e, unnest(e.items) AS u(val)"),
         );
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         let pos = |name: &str| result.iter().position(|x| x == name).unwrap();
         assert!(
             pos("events") < pos("expanded"),
@@ -1614,8 +1596,7 @@ mod tests {
             create_sql_transform("SELECT result.output, result.status FROM some_source"),
         );
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         assert_eq!(result.len(), 2);
         // "output" after dot in "result.output" must NOT create a dependency
         // from processed → output. Both should sort independently.
@@ -1701,8 +1682,7 @@ mod tests {
             create_sql_transform("SELECT id, count(*) AS cnt FROM items GROUP BY id"),
         );
 
-        let existing_plans = HashMap::new();
-        let result = sort_transforms(&transforms, &existing_plans);
+        let result = sort_transforms(&transforms).unwrap();
         assert_eq!(result.len(), 3);
         let pos = |name: &str| result.iter().position(|x| x == name).unwrap();
         assert!(
@@ -1718,5 +1698,66 @@ mod tests {
             !result.contains(&"expanded".to_string()),
             "CTE alias should not appear as a transform"
         );
+    }
+
+    fn sorted(transforms: &[(&str, &str)]) -> Vec<String> {
+        let transforms = transforms
+            .iter()
+            .map(|(name, sql)| (name.to_string(), create_sql_transform(sql)))
+            .collect();
+        sort_transforms(&transforms).unwrap()
+    }
+
+    /// Only a table that the SQL reads is a dependency. Any other word can
+    /// equal the name of a transform.
+    #[test]
+    fn a_word_that_is_no_table_is_no_dependency() {
+        let vol = ("vol", "SELECT id, vol FROM price");
+        for price in [
+            "SELECT id, num AS vol FROM a",
+            "SELECT id, vol FROM a",
+            "SELECT id, num vol FROM a AS vol",
+            "WITH vol AS (SELECT id, num FROM a) SELECT id, num FROM Vol",
+            "SELECT id, num FROM (SELECT id, num FROM a) \"vol\"",
+        ] {
+            assert_eq!(
+                sorted(&[("price", price), vol]),
+                ["price", "vol"],
+                "{price}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_table_is_a_dependency_wherever_and_however_the_sql_names_it() {
+        for reader in [
+            "SELECT id FROM \"up-1\"",
+            "SELECT id FROM `up-1`",
+            "SELECT id FROM default.\"up-1\"",
+            "SELECT id FROM src UNION ALL SELECT id FROM \"up-1\"",
+            "SELECT id FROM src JOIN \"up-1\" USING (id)",
+            "SELECT id FROM src WHERE id IN (SELECT id FROM \"up-1\")",
+            "SELECT id, (SELECT max(id) FROM \"up-1\") AS m FROM src",
+            "WITH \"up-1\" AS (SELECT id FROM \"up-1\") SELECT id FROM \"up-1\"",
+            "SELECT id FROM src WHERE dynamic_table_check('up-1', id)",
+        ] {
+            let up = ("up-1", "SELECT id FROM src");
+            assert_eq!(sorted(&[("a", reader), up]), ["up-1", "a"], "{reader}");
+        }
+        for reader in ["SELECT id FROM ETH.Logs", "SELECT id FROM \"eth\".\"logs\""] {
+            let up = ("eth.logs", "SELECT id FROM src");
+            assert_eq!(sorted(&[("a", reader), up]), ["eth.logs", "a"], "{reader}");
+        }
+    }
+
+    /// The planner reports what is wrong with SQL that does not parse. Until
+    /// then its words are all there is to go by.
+    #[test]
+    fn sql_that_does_not_parse_depends_on_each_word() {
+        let order = sorted(&[
+            ("a", "SELECT id FROM up WHERE"),
+            ("up", "SELECT id FROM src"),
+        ]);
+        assert_eq!(order, ["up", "a"]);
     }
 }

@@ -1,5 +1,7 @@
+use crate::session::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
 use datafusion::logical_expr::sqlparser::ast::{SetExpr, Statement, TableFactor};
 use datafusion::logical_expr::sqlparser::parser::ParserError;
+use datafusion::sql::TableReference;
 use datafusion::sql::parser::DFParser;
 use datafusion::sql::resolve::resolve_table_references;
 use datafusion::sql::sqlparser::dialect::GenericDialect;
@@ -129,12 +131,28 @@ fn canonical_case(sql: String, preserve_identifier_case: bool) -> Result<String,
     Ok(tokens.into_iter().map(render).collect())
 }
 
-/// The tables that `sql` reads, unquoted names in lower case.
-pub fn referenced_tables(sql: &str) -> datafusion::error::Result<Vec<String>> {
+/// The name of the node that the session resolves `table` to.
+fn node_name(table: &TableReference) -> String {
+    let table = table
+        .clone()
+        .resolve(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+    if *table.schema == *DEFAULT_SCHEMA_NAME {
+        table.table.to_string()
+    } else {
+        format!("{}.{}", table.schema, table.table)
+    }
+}
+
+/// The names of the nodes that `sql` reads, subqueries included. As in the
+/// session, unquoted names are in lower case unless `preserve_identifier_case`.
+pub fn referenced_tables(
+    sql: &str,
+    preserve_identifier_case: bool,
+) -> datafusion::error::Result<Vec<String>> {
     let mut tables = Vec::new();
     for statement in DFParser::parse_sql_with_dialect(sql, &GenericDialect {})? {
-        let (read, _) = resolve_table_references(&statement, true)?;
-        tables.extend(read.iter().map(ToString::to_string));
+        let (read, _) = resolve_table_references(&statement, !preserve_identifier_case)?;
+        tables.extend(read.iter().map(node_name));
     }
     Ok(tables)
 }
@@ -517,8 +535,9 @@ mod tests {
         let sql = "WITH a AS (SELECT id FROM Src UNION ALL SELECT id FROM \"B-1\"), \
                    c AS (SELECT * FROM a UNION ALL SELECT * FROM a) \
                    SELECT id FROM c WHERE id IN (SELECT id FROM d)";
-        assert_eq!(referenced_tables(sql).unwrap(), ["B-1", "d", "src"]);
-        referenced_tables("SELECT id FROM (").unwrap_err();
+        assert_eq!(referenced_tables(sql, false).unwrap(), ["B-1", "d", "src"]);
+        assert_eq!(referenced_tables(sql, true).unwrap(), ["B-1", "Src", "d"]);
+        referenced_tables("SELECT id FROM (", false).unwrap_err();
     }
 
     #[test]

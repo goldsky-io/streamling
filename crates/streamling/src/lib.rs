@@ -2028,8 +2028,7 @@ impl Streamling {
         }
 
         // Process transforms in topological dependency order to avoid race conditions
-        let transform_order =
-            topology_sort::sort_transforms(&pipeline_topology.transforms, &pipeline_plans);
+        let transform_order = topology_sort::sort_transforms(&pipeline_topology.transforms)?;
 
         debug!("Transform order: {:?}", transform_order);
 
@@ -4434,9 +4433,13 @@ impl Streamling {
         let mut readers: HashMap<String, Vec<Option<String>>> = HashMap::new();
         for (name, transform) in &pipeline_topology.transforms {
             let tables = match transform {
-                topology::Transform::sql(topology::SqlTransform { sql, .. })
-                | topology::Transform::table(topology::TableTransform { sql, .. }) => {
-                    referenced_tables(sql).unwrap_or_default()
+                topology::Transform::sql(topology::SqlTransform {
+                    sql,
+                    preserve_identifier_case,
+                    ..
+                }) => referenced_tables(sql, *preserve_identifier_case).unwrap_or_default(),
+                topology::Transform::table(topology::TableTransform { sql, .. }) => {
+                    referenced_tables(sql, false).unwrap_or_default()
                 }
                 topology::Transform::handler(handler) => vec![handler.from.clone()],
                 topology::Transform::script(script) => vec![script.from.clone()],
@@ -5093,7 +5096,7 @@ mod tests {
                 sql("SELECT id FROM b UNION ALL SELECT id FROM c"),
             ))
             .unwrap();
-            let order = topology_sort::sort_transforms(&topology.transforms, &HashMap::new());
+            let order = topology_sort::sort_transforms(&topology.transforms).unwrap();
             let readers = Streamling::readers_by_node(&topology);
             let only = Streamling::read_only_by("wide", &readers, &order, &topology);
             let mut only: Vec<String> = only.into_iter().map(str::to_string).collect();
