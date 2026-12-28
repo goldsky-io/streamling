@@ -2,7 +2,7 @@ use arrow_schema::SchemaRef;
 use datafusion::arrow::array::{Array, Int64Array, StringArray};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::Result;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ use streamling_core::utils::arrow::{build_schema_from_columns, safe_take};
 use crate::table_providers::postgres::execution::{
     SinkContext, execute_batch_delete, execute_batch_insert,
 };
-use crate::table_providers::postgres::landing_epochs::LandingEpochs;
+use crate::table_providers::postgres::landing_epochs::{LandingEpochs, LandingStamps};
 use crate::table_providers::postgres::query_builder::PostgresQueryBuilder;
 use streamling_core::utils::pg::{PgTypeOptions, truncate_finalized_checkpoint_data};
 
@@ -71,6 +71,8 @@ pub struct BatchProcessorContext {
     pub append_only_mode: bool,
     /// Set for a landing table, whose finalized rows are deleted.
     pub landing_epochs: Option<Arc<Mutex<LandingEpochs>>>,
+    /// Types of the landing table's columns.
+    pub landing_types: HashMap<String, String>,
     /// The sink's `compact_decimals` and `native_arrays` options, which
     /// change the SQL cast of a column.
     pub type_options: PgTypeOptions,
@@ -166,13 +168,18 @@ async fn process_checkpoint_messages_with_truncation(
 /// integer: one statement takes at most this many values.
 const MAX_BIND_PARAMS: usize = u16::MAX as usize;
 
+/// How many values an INSERT into a landing table binds after its rows.
+const LANDING_PARAMS: usize = 3;
+
 /// Zero-copy row slices of `batch` that each bind at most [`MAX_BIND_PARAMS`]
-/// values, for a statement that binds `params_per_row` values per row.
+/// values, for a statement that binds `params_per_row` values per row and
+/// `other_params` after them.
 fn bind_limited_slices(
     batch: &RecordBatch,
     params_per_row: usize,
+    other_params: usize,
 ) -> impl Iterator<Item = RecordBatch> + '_ {
-    let rows_per_slice = (MAX_BIND_PARAMS / params_per_row.max(1)).max(1);
+    let rows_per_slice = ((MAX_BIND_PARAMS - other_params) / params_per_row.max(1)).max(1);
     (0..batch.num_rows())
         .step_by(rows_per_slice)
         .map(move |start| batch.slice(start, rows_per_slice.min(batch.num_rows() - start)))
@@ -183,11 +190,11 @@ fn bind_limited_slices(
 async fn execute_insert_slice(
     context: &BatchProcessorContext,
     batch: &RecordBatch,
-    landing_stamp: Option<i64>,
+    landing: Option<LandingStamps>,
 ) -> streamling_core::error::Result<()> {
-    let params_per_row = context.column_indices.len() + usize::from(landing_stamp.is_some());
-    for slice in bind_limited_slices(batch, params_per_row) {
-        execute_insert_statement(context, &slice, landing_stamp).await?;
+    let landing_params = landing.as_ref().map_or(0, |_| LANDING_PARAMS);
+    for slice in bind_limited_slices(batch, context.column_indices.len(), landing_params) {
+        execute_insert_statement(context, &slice, landing.clone()).await?;
     }
     Ok(())
 }
@@ -195,21 +202,33 @@ async fn execute_insert_slice(
 async fn execute_insert_statement(
     context: &BatchProcessorContext,
     slice: &RecordBatch,
-    landing_stamp: Option<i64>,
+    landing: Option<LandingStamps>,
 ) -> streamling_core::error::Result<()> {
-    let query = PostgresQueryBuilder::build_complete_upsert_query(
-        &context.schema_name,
-        &context.table,
-        &context.column_names,
-        &context.primary_key_columns,
-        slice.num_rows(),
-        Some(&context.original_schema),
-        &context.on_conflict,
-        context.update_where.as_ref(),
-        &context.table,
-        landing_stamp,
-        context.type_options,
-    );
+    let query = if landing.is_some() {
+        PostgresQueryBuilder::build_landing_insert_query(
+            &context.schema_name,
+            &context.table,
+            &context.column_names,
+            &context.primary_key_columns,
+            slice.num_rows(),
+            &context.original_schema,
+            &context.landing_types,
+            context.type_options,
+        )
+    } else {
+        PostgresQueryBuilder::build_complete_upsert_query(
+            &context.schema_name,
+            &context.table,
+            &context.column_names,
+            &context.primary_key_columns,
+            slice.num_rows(),
+            Some(&context.original_schema),
+            &context.on_conflict,
+            context.update_where.as_ref(),
+            &context.table,
+            context.type_options,
+        )
+    };
 
     let columns: Vec<_> = (0..slice.num_columns())
         .map(|i| slice.column(i).clone())
@@ -228,7 +247,7 @@ async fn execute_insert_statement(
         &context.column_indices,
         slice.num_rows(),
         &sink_ctx,
-        landing_stamp,
+        landing,
         context.client_statement_timeout,
         context.type_options.compact_decimals,
     )
@@ -243,7 +262,7 @@ async fn execute_delete_slice(
 ) -> streamling_core::error::Result<()> {
     let params_per_row =
         context.primary_key_indices.len() + usize::from(context.version_column.is_some());
-    for slice in bind_limited_slices(batch, params_per_row) {
+    for slice in bind_limited_slices(batch, params_per_row, 0) {
         execute_delete_statement(context, &slice).await?;
     }
     Ok(())
@@ -333,8 +352,12 @@ pub async fn process_batch(context: &BatchProcessorContext, batch: RecordBatch) 
             .lock()
             .expect("landing epochs mutex poisoned");
         for message in &checkpoint_messages {
-            if let CheckpointMessage::Marker { epoch, .. } = message {
-                landing_epochs.marker(epoch.0);
+            if let CheckpointMessage::Marker {
+                epoch,
+                created_at_ms,
+            } = message
+            {
+                landing_epochs.marker(epoch.0, *created_at_ms);
             }
         }
     }
@@ -351,17 +374,17 @@ pub async fn process_batch(context: &BatchProcessorContext, batch: RecordBatch) 
         return Ok(true);
     }
 
-    let landing_stamp = context.landing_epochs.as_ref().map(|landing_epochs| {
+    let landing = context.landing_epochs.as_ref().map(|landing_epochs| {
         landing_epochs
             .lock()
             .expect("landing epochs mutex poisoned")
-            .stamp()
+            .stamps()
     });
 
     if context.append_only_mode {
         // Append-only mode: INSERT everything (including deletes with _gs_op='d')
         // Don't split by operation type, no DELETE statements
-        execute_insert_slice(context, &batch, landing_stamp).await?;
+        execute_insert_slice(context, &batch, landing).await?;
     } else {
         // Normal mode: Split by _gs_op and process inserts/updates vs deletes separately
         // Get _gs_op column to identify delete operations
@@ -394,7 +417,7 @@ pub async fn process_batch(context: &BatchProcessorContext, batch: RecordBatch) 
         if !insert_indices.is_empty() {
             let filtered_batch = filter_batch_by_indices(&batch, &insert_indices)?;
 
-            execute_insert_slice(context, &filtered_batch, landing_stamp).await?;
+            execute_insert_slice(context, &filtered_batch, landing).await?;
         }
 
         // Process deletes
@@ -498,6 +521,7 @@ mod tests {
             version_column: None,
             append_only_mode: false,
             landing_epochs: None,
+            landing_types: HashMap::new(),
             type_options: PgTypeOptions::default(),
             client_statement_timeout: Some(Duration::from_secs(120)),
         };
@@ -520,11 +544,20 @@ mod tests {
             vec![Arc::new(Int64Array::from((0..20_000).collect::<Vec<i64>>())) as ArrayRef],
         )
         .unwrap();
-        let sizes: Vec<usize> = bind_limited_slices(&batch, 7)
+        let sizes: Vec<usize> = bind_limited_slices(&batch, 7, 0)
             .map(|slice| slice.num_rows())
             .collect();
         assert_eq!(sizes, vec![9_362, 9_362, 1_276]);
-        assert!(bind_limited_slices(&batch.slice(0, 0), 7).next().is_none());
+        // 65_535 leaves no room for more values at five per row.
+        let landing: Vec<usize> = bind_limited_slices(&batch, 5, LANDING_PARAMS)
+            .map(|slice| slice.num_rows())
+            .collect();
+        assert_eq!(landing, vec![13_106, 6_894]);
+        assert!(
+            bind_limited_slices(&batch.slice(0, 0), 7, 0)
+                .next()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -555,6 +588,7 @@ mod tests {
             version_column: None,
             append_only_mode: false,
             landing_epochs: None,
+            landing_types: HashMap::new(),
             type_options: PgTypeOptions::default(),
             client_statement_timeout: Some(Duration::from_secs(120)),
         };
