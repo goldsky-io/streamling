@@ -27,7 +27,7 @@ use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::lit;
 use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
-use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, col};
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, SubqueryAlias, Unnest, col};
 use datafusion::physical_expr::{PhysicalExpr, create_physical_expr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
@@ -501,9 +501,10 @@ impl SessionManager {
     }
 
     /// Recursively rewrite a plan to transparently propagate `_gs_op` through
-    /// projections and across unions. For projections that omit `_gs_op` while
-    /// the child still has it, append it. For unions, ensure all inputs carry
-    /// `_gs_op` consistently by projecting it into inputs that dropped it.
+    /// projections, CTEs and subqueries, and across unions. For projections that
+    /// omit `_gs_op` while the child still has it, append it. For unions, ensure
+    /// all inputs carry `_gs_op` consistently by projecting it into inputs that
+    /// dropped it.
     fn append_gs_op_to_projection_if_missing(plan: LogicalPlan) -> LogicalPlan {
         match plan {
             LogicalPlan::Projection(proj) => {
@@ -618,7 +619,11 @@ impl SessionManager {
                     .and_then(|b| b.build())
                     .unwrap_or(LogicalPlan::Filter(filter))
             }
-            // For other node types (including SubqueryAlias/Unnest), keep as-is.
+            LogicalPlan::SubqueryAlias(SubqueryAlias { ref input, .. })
+            | LogicalPlan::Unnest(Unnest { ref input, .. }) => {
+                let input = Self::append_gs_op_to_projection_if_missing(input.as_ref().clone());
+                plan.with_new_exprs(vec![], vec![input]).unwrap_or(plan)
+            }
             // Default: return the plan unchanged
             other => other,
         }
@@ -995,6 +1000,42 @@ mod tests {
                     .await
                     .unwrap(),
                 ["v", "_gs_op"]
+            );
+        }
+
+        /// A subquery that leaves `_gs_op` out used to lose it for good, and the
+        /// sinks need it.
+        #[tokio::test]
+        async fn gs_op_is_carried_out_of_ctes_and_subqueries() {
+            for sql in [
+                "SELECT id FROM src",
+                "SELECT id FROM (SELECT id, amount FROM src) x WHERE amount > 1",
+                "SELECT * FROM (SELECT id FROM (SELECT id, amount FROM src) x) y",
+                "WITH c AS (SELECT id, amount FROM src WHERE amount > 1) SELECT id FROM c",
+                "WITH c(id, v) AS (SELECT id, amount FROM src) SELECT d.id FROM c AS d",
+                "WITH c AS (SELECT id FROM src), d AS (SELECT id FROM c) SELECT id FROM d",
+                "SELECT unnest(make_array(id, amount)) AS id FROM src",
+                "WITH c AS (SELECT unnest(make_array(id, amount)) AS id FROM src) SELECT id FROM c",
+                "SELECT id FROM (SELECT id FROM src) x UNION ALL SELECT id FROM src",
+            ] {
+                let columns = columns(sql, false).await.expect(sql);
+                assert_eq!(columns, ["id", "_gs_op"], "{sql}");
+            }
+            // The rows of a branch keep their operation.
+            let sql = "SELECT id FROM (SELECT id FROM src) x UNION ALL SELECT id FROM src";
+            let (plan, _) = session()
+                .create_supported_logical_plan(sql.to_string())
+                .await
+                .unwrap();
+            assert!(!plan.display_indent().to_string().contains("Utf8(\"i\")"));
+            // One that the SQL computes is left alone.
+            let sql = "SELECT id, 'd' AS _gs_op FROM (SELECT id FROM src) x";
+            assert_eq!(columns(sql, false).await.unwrap(), ["id", "_gs_op"]);
+            assert_eq!(
+                columns("SELECT id FROM (SELECT id FROM no_op) x", false)
+                    .await
+                    .unwrap(),
+                ["id"]
             );
         }
 

@@ -69,6 +69,13 @@ impl ExternalHandlerNode {
     pub fn new(input: LogicalPlan, config: ExternalHandlerConfig) -> Self {
         Self { input, config }
     }
+
+    /// Whether the rows have no column `name`, though the schema has it, which
+    /// is that of the input.
+    pub fn removes_column(&self, name: &str) -> bool {
+        let overrides = self.config.schema_override.as_ref();
+        matches!(overrides.and_then(|o| o.get(name)), Some(None))
+    }
 }
 
 impl Debug for ExternalHandlerNode {

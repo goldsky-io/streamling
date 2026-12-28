@@ -27,6 +27,7 @@ use streamling_connectors::table_providers::print::PrintTableProvider;
 use streamling_core::checkpoints::checkpoint_management::{
     CheckpointControl, CheckpointCoordinator,
 };
+use streamling_core::data::COLUMN_NAME_OP;
 use streamling_core::error::{Result, ResultExt};
 use streamling_core::functions::lookup::LOOKUP_NAMES;
 use streamling_core::node_context::{NodeContext, TopologyNodeType, init_node_registry};
@@ -2409,6 +2410,7 @@ impl Streamling {
                             streamling_user_err!("{}: source '{}' not found", ctx.format(), from)
                         })?
                         .clone();
+                    Self::check_op_column(&reference_name, from, &source_plan)?;
 
                     let headers = if let Some(secret_name) =
                         secret_name_to_resolve(handler.secret_name.as_deref(), dry_run)
@@ -2828,7 +2830,7 @@ impl Streamling {
                     let skip_on_error = webhook.skip_on_error;
                     let primary_key_opt = &webhook.primary_key;
                     let (source_plan, source_schema) =
-                        Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                        Self::find_plan_with_op(&pipeline_plans, from, &reference_name)?;
 
                     let headers = if let Some(secret_name) =
                         secret_name_to_resolve(webhook.secret_name.as_deref(), dry_run)
@@ -2892,7 +2894,7 @@ impl Streamling {
                     let num_records_before_stop = print_sink.num_records_before_stop;
                     let primary_key_opt = &print_sink.primary_key;
                     let (source_plan, source_schema) =
-                        Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                        Self::find_plan_with_op(&pipeline_plans, from, &reference_name)?;
 
                     pk_registry.track_primary_key_for_transform_or_sink(
                         primary_key_opt,
@@ -2976,7 +2978,7 @@ impl Streamling {
                     let primary_key_opt = &postgres.primary_key;
                     let on_conflict = &postgres.on_conflict;
                     let (source_plan, source_schema) =
-                        Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                        Self::find_plan_with_op(&pipeline_plans, from, &reference_name)?;
                     let (update_where, dedup_version_column) = apply_conditional_upsert_column(
                         postgres.update_where.as_ref(),
                         postgres.conditional_upsert_column.as_deref(),
@@ -3108,7 +3110,7 @@ impl Streamling {
                     let batch_size = postgres.batch_size;
                     let primary_key_opt = &postgres.primary_key;
                     let (source_plan, source_schema) =
-                        Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                        Self::find_plan_with_op(&pipeline_plans, from, &reference_name)?;
 
                     let pk_metadata_opt = pk_registry.track_primary_key_for_transform_or_sink(
                         primary_key_opt,
@@ -3291,7 +3293,7 @@ impl Streamling {
                     let batch_flush_interval_ms =
                         batch_flush_interval.map(|d| d.as_millis() as u64);
                     let (source_plan, source_schema) =
-                        Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                        Self::find_plan_with_op(&pipeline_plans, from, &reference_name)?;
 
                     // STRM-6281: a Kafka sink without a usable primary key crashloops at
                     // runtime (`primary key column '' not found in batch`) or silently
@@ -3372,7 +3374,7 @@ impl Streamling {
                     let batch_flush_interval = &clickhouse_sink.batch_flush_interval;
                     let batch_size = clickhouse_sink.batch_size;
                     let (source_plan, source_schema) =
-                        Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                        Self::find_plan_with_op(&pipeline_plans, from, &reference_name)?;
 
                     let pk_metadata_opt = pk_registry.track_primary_key_for_transform_or_sink(
                         &Some(clickhouse_sink.primary_key),
@@ -4408,6 +4410,38 @@ impl Streamling {
             .clone();
         let schema = plan.schema().inner().clone();
         Ok((plan, schema))
+    }
+
+    /// [`Self::find_plan_and_schema`] for the sink `reader`, which tells inserts,
+    /// updates and deletes apart.
+    fn find_plan_with_op(
+        pipeline_plans: &HashMap<String, LogicalPlan>,
+        name: &str,
+        reader: &str,
+    ) -> Result<(LogicalPlan, SchemaRef)> {
+        let (plan, schema) = Self::find_plan_and_schema(pipeline_plans, name)?;
+        Self::check_op_column(reader, name, &plan)?;
+        Ok((plan, schema))
+    }
+
+    fn check_op_column(reader: &str, name: &str, plan: &LogicalPlan) -> Result<()> {
+        let removed = wrapping_node(plan).is_some_and(|node| match &node.input {
+            LogicalPlan::Extension(Extension { node }) => node
+                .as_any()
+                .downcast_ref::<ExternalHandlerNode>()
+                .is_some_and(|handler| handler.removes_column(COLUMN_NAME_OP)),
+            _ => false,
+        });
+        if removed
+            || !plan
+                .schema()
+                .has_column_with_unqualified_name(COLUMN_NAME_OP)
+        {
+            streamling_user_bail!(
+                "'{reader}' reads '{name}', which has no `{COLUMN_NAME_OP}` column. It tells inserts, updates and deletes apart: keep it in the output of '{name}'"
+            );
+        }
+        Ok(())
     }
 
     fn update_source_to_sink_mapping(
@@ -6838,6 +6872,48 @@ mod table_tests {
             err.contains("primary_key must name at least one column"),
             "{err}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_a_node_without_gs_op_where_it_is_read() {
+        let handler = "  out: { type: handler, from: src, url: 'http://127.0.0.1:1/', primary_key: id, schema_override: { _gs_op: null } }\n";
+        for (reader, sink) in [
+            ("o", "type: print"),
+            ("o", "type: webhook, url: 'http://127.0.0.1:1/'"),
+            (
+                "o",
+                "type: kafka, topic: t, topic_partitions: 1, data_format: json",
+            ),
+            (
+                "o",
+                "type: postgres, schema: public, table: t, primary_key: id",
+            ),
+            ("o", "type: clickhouse, table: t, primary_key: id"),
+            ("next", "type: blackhole"),
+        ] {
+            let next = match reader {
+                "next" => {
+                    "  next: { type: handler, from: out, url: 'http://127.0.0.1:1/', primary_key: id }\n"
+                }
+                _ => "",
+            };
+            let err = dry_run_error(&format!(
+                "transforms:\n{handler}{next}sinks:\n  o: {{ from: {}, {sink} }}\n",
+                if next.is_empty() { "out" } else { "next" }
+            ))
+            .await;
+            assert!(
+                err.contains(&format!(
+                    "'{reader}' reads 'out', which has no `_gs_op` column"
+                )),
+                "{sink}: {err}"
+            );
+        }
+        dry_run(&format!(
+            "transforms:\n{handler}sinks:\n  o: {{ type: blackhole, from: out }}\n"
+        ))
+        .await
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
