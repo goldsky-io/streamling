@@ -17,7 +17,7 @@ use crate::types::decimal_arb::{
 };
 use crate::{streamling_user_bail, streamling_user_err};
 use arrow::array::{
-    Array, ArrayRef, BooleanBuilder, LargeBinaryArray, LargeBinaryBuilder, StringBuilder,
+    Array, ArrayData, ArrayRef, BooleanBuilder, LargeBinaryArray, LargeBinaryBuilder, StringBuilder,
 };
 use arrow_schema::FieldRef;
 use bigdecimal::{BigDecimal, RoundingMode};
@@ -2524,6 +2524,38 @@ impl ScalarUDFImpl for DecimalArbArraySortFunc {
 
 // ---------- Metadata relabel for containers: decimal_arb_restamp ----------
 
+/// The fields inside a container, of the kinds that [`DecimalArbRestampFunc`]
+/// relabels.
+pub(super) fn container_fields(data_type: &DataType) -> &[FieldRef] {
+    match data_type {
+        DataType::Struct(fields) => fields,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => std::slice::from_ref(field),
+        _ => &[],
+    }
+}
+
+/// `data` as `target`, which differs in field metadata only: the Arrow data
+/// layout does not encode it, but every container inside names its own type.
+fn retype(data: ArrayData, target: &DataType) -> Result<ArrayData> {
+    if data.data_type() == target {
+        return Ok(data);
+    }
+    let children = data
+        .child_data()
+        .iter()
+        .zip(container_fields(target))
+        .map(|(child, field)| retype(child.clone(), field.data_type()))
+        .collect::<Result<_>>()?;
+    Ok(data
+        .into_builder()
+        .data_type(target.clone())
+        .child_data(children)
+        .build()?)
+}
+
 /// A container scalar with its one-row array retyped to `target` (same
 /// buffers; only field metadata differs). Non-container scalars carry their
 /// metadata on the field, not the type, and pass through.
@@ -2533,13 +2565,7 @@ fn retype_scalar(
 ) -> Result<datafusion::scalar::ScalarValue> {
     use arrow::array::{FixedSizeListArray, LargeListArray, ListArray, MapArray, StructArray};
     use datafusion::scalar::ScalarValue;
-    let retyped = |array: &dyn Array| {
-        array
-            .to_data()
-            .into_builder()
-            .data_type(target.clone())
-            .build()
-    };
+    let retyped = |array: &dyn Array| retype(array.to_data(), target);
     Ok(match scalar {
         ScalarValue::List(a) => ScalarValue::List(Arc::new(ListArray::from(retyped(a.as_ref())?))),
         ScalarValue::LargeList(a) => {
@@ -2665,18 +2691,11 @@ impl ScalarUDFImpl for DecimalArbRestampFunc {
             streamling_user_bail!("decimal_arb_restamp requires (value, template)");
         }
         let target = args.return_field.data_type().clone();
-        // Same buffers, new type: only field metadata differs, which the
-        // Arrow data layout does not encode.
-        let retype = |array: &ArrayRef| -> Result<ArrayRef> {
-            let data = array
-                .to_data()
-                .into_builder()
-                .data_type(target.clone())
-                .build()?;
-            Ok(make_array(data))
-        };
         match &args.args[0] {
-            ColumnarValue::Array(array) => Ok(ColumnarValue::Array(retype(array)?)),
+            ColumnarValue::Array(array) => Ok(ColumnarValue::Array(make_array(retype(
+                array.to_data(),
+                &target,
+            )?))),
             ColumnarValue::Scalar(scalar) => {
                 // `ScalarValue::try_from_array` rebuilds a container scalar
                 // with a fresh element field, dropping the metadata again, so

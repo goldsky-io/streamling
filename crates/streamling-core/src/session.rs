@@ -39,6 +39,7 @@ use streamling_common::functions::decimal_arb_aggregates::{
     DecimalArbArrayAggUdaf, DecimalArbAvgUdaf, DecimalArbExtremeUdaf, DecimalArbSumUdaf,
 };
 use streamling_common::functions::decimal_arb_coercion::DecimalArbExprPlanner;
+use streamling_common::functions::decimal_arb_containers::DecimalArbContainers;
 use streamling_common::functions::decimal_arb_predicate_optimizer::DecimalArbExprRewrite;
 use streamling_common::functions::decimal_arb_scale_unify::DecimalArbScaleUnifyRule;
 use streamling_common::functions::decimal_arb_sort_optimizer::DecimalArbSortRewriteRule;
@@ -260,6 +261,9 @@ impl SessionManager {
             // an operand is decimal_arb.
             .with_expr_planners(decimal_arb_expr_planners())
             .with_physical_optimizer_rules(StreamlingPhysicalOptimizerRules::rules())
+            // Keep the scale of the decimals inside lists, structs and maps
+            // where type coercion casts those to one type.
+            .with_analyzer_rule(Arc::new(DecimalArbContainers::new()))
             // Rewrite ORDER BY decimal_arb_col -> ORDER BY
             // decimal_arb_to_sort_key(...) so DataFusion's bytewise
             // sort over the canonical encoding produces correct

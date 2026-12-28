@@ -93,6 +93,42 @@ fn uncast(expr: &Expr) -> &Expr {
     }
 }
 
+/// `union` over branches whose columns are replaced by what `replace` makes of them, if
+/// anything.
+pub(super) fn replace_columns(
+    union: Union,
+    replace: impl Fn(usize, &Field, Expr) -> Option<Expr>,
+) -> Result<Union> {
+    let mut inputs = Vec::with_capacity(union.inputs.len());
+    for input in union.inputs {
+        let mut changed = false;
+        let columns = input
+            .schema()
+            .iter()
+            .enumerate()
+            .map(|(i, (qualifier, field))| {
+                let column = Expr::Column(Column::from((qualifier, field.as_ref())));
+                match replace(i, field, column.clone()) {
+                    Some(replaced) => {
+                        changed = true;
+                        // Keep the qualifier so references above the union still resolve.
+                        replaced.alias_qualified(qualifier.cloned(), field.name())
+                    }
+                    None => column,
+                }
+            })
+            .collect();
+        inputs.push(if changed {
+            Arc::new(LogicalPlan::Projection(Projection::try_new(
+                columns, input,
+            )?))
+        } else {
+            input
+        });
+    }
+    Union::try_new_with_loose_types(inputs)
+}
+
 /// What a column of a UNION becomes in each branch.
 struct UnionTarget {
     precision: u32,
@@ -258,44 +294,25 @@ impl DecimalArbScaleUnifyRule {
             return Ok(Transformed::no(LogicalPlan::Union(union)));
         }
 
-        let mut new_inputs = Vec::with_capacity(union.inputs.len());
-        for input in union.inputs {
-            let schema = input.schema().clone();
-            let mut exprs = Vec::with_capacity(targets.len());
-            let mut changed = false;
-            for ((qualifier, field), target) in schema.iter().zip(&targets) {
-                let col = Expr::Column(Column::from((qualifier, field.as_ref())));
-                let have = DecimalArbType::precision_scale_from_field(field);
-                let unified = match target {
-                    Some(target) if have.is_none() => {
-                        let template = Expr::Literal(
-                            ScalarValue::LargeBinary(None),
-                            Some(target.metadata.clone()),
-                        );
-                        self.restamp.call(vec![col, template])
-                    }
-                    Some(target) if have != Some((target.precision, target.scale)) => {
-                        self.rescale(col, target.precision, target.scale)
-                    }
-                    _ => {
-                        exprs.push(col);
-                        continue;
-                    }
-                };
-                // Keep the qualifier so references above the union still
-                // resolve.
-                exprs.push(unified.alias_qualified(qualifier.cloned(), field.name()));
-                changed = true;
+        let unify = |i: usize, field: &Field, column: Expr| {
+            let target = targets[i].as_ref()?;
+            match DecimalArbType::precision_scale_from_field(field) {
+                None => {
+                    let template = Expr::Literal(
+                        ScalarValue::LargeBinary(None),
+                        Some(target.metadata.clone()),
+                    );
+                    Some(self.restamp.call(vec![column, template]))
+                }
+                Some(have) if have != (target.precision, target.scale) => {
+                    Some(self.rescale(column, target.precision, target.scale))
+                }
+                Some(_) => None,
             }
-            new_inputs.push(if changed {
-                Arc::new(LogicalPlan::Projection(Projection::try_new(exprs, input)?))
-            } else {
-                input
-            });
-        }
-        Ok(Transformed::yes(LogicalPlan::Union(
-            Union::try_new_with_loose_types(new_inputs)?,
-        )))
+        };
+        Ok(Transformed::yes(LogicalPlan::Union(replace_columns(
+            union, unify,
+        )?)))
     }
 
     fn unify_join(

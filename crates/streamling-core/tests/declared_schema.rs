@@ -611,6 +611,24 @@ SELECT id, k AS x FROM t UNION ALL SELECT id, f AS x FROM t => Float64 => 1.0 NU
 SELECT id, ts AS x FROM t UNION ALL SELECT id, tn AS x FROM t => Timestamp(ms, Some("UTC")) => 1970-01-01T00:00:01Z NULL 1970-01-01T00:00:00Z 1970-01-01T00:00:01Z NULL 1970-01-01T00:00:00Z
 SELECT id, tn AS x FROM t UNION ALL SELECT id, ts AS x FROM t => Timestamp(ms, Some("UTC")) => 1970-01-01T00:00:01Z NULL 1970-01-01T00:00:00Z 1970-01-01T00:00:01Z NULL 1970-01-01T00:00:00Z
 SELECT id, bv AS x FROM t UNION ALL SELECT id, lb AS x FROM t => BinaryView => 61 NULL 31 61 NULL 31
+CASE WHEN b THEN make_array(v) ELSE make_array(nvl(v, 0)) END => List(arb(78, 0)) => [5] [0] [7]
+CASE WHEN b THEN named_struct('v', CAST(v AS DECIMAL(80, 3))) ELSE named_struct('v', CAST(w AS DECIMAL(80, 3))) END => Struct(v arb(80, 3)) => {5.000} {NULL} {7.500}
+CASE WHEN b THEN make_array(v) ELSE make_array(NULL) END => List(arb(78, 0)) => [5] [NULL] [NULL]
+coalesce(CASE WHEN b THEN make_array(named_struct('v', v)) END, make_array(named_struct('v', nvl(v, 0)))) => List(Struct(v arb(78, 0))) => [{5}] [{0}] [{7}]
+make_array(named_struct('v', v), named_struct('v', nvl(v, 0))) => List(Struct(v arb(78, 0))) => [{5}, {5}] [{NULL}, {0}] [{7}, {7}]
+array_append(make_array(make_array(v)), make_array(NULL)) => List(List(arb(78, 0))) => [[5], [NULL]] [[NULL], [NULL]] [[7], [NULL]]
+array_concat(make_array(named_struct('v', v)), make_array(named_struct('v', nvl(v, 0)))) => List(Struct(v arb(78, 0))) => [{5}, {5}] [{NULL}, {0}] [{7}, {7}]
+SELECT id, named_struct('v', v) AS x FROM t UNION ALL SELECT id, named_struct('v', v) AS x FROM t => Struct(v arb(78, 0)) => {5} {NULL} {7} {5} {NULL} {7}
+SELECT id, named_struct('v', nvl(v, 0)) AS x FROM t UNION ALL SELECT id, named_struct('v', v) AS x FROM t => Struct(v arb(78, 0)) => {5} {0} {7} {5} {NULL} {7}
+SELECT id, named_struct('v', v, 'w', w) AS x FROM t UNION ALL SELECT id, named_struct('w', w, 'v', v) AS x FROM t => Struct(v arb(78, 0), w arb(40, 3)) => {5, 5.125} {NULL, NULL} {7, 7.500} {5, 5.125} {NULL, NULL} {7, 7.500}
+SELECT id, make_array(v) AS x FROM t UNION ALL SELECT id, make_array(v, 0) AS x FROM t => List(arb(78, 0)) => [5] [NULL] [7] [5, 0] [NULL, 0] [7, 0]
+SELECT id, make_array(named_struct('v', v)) AS x FROM t UNION ALL SELECT id, make_array(named_struct('v', nvl(v, 0))) AS x FROM t => List(Struct(v arb(78, 0))) => [{5}] [{NULL}] [{7}] [{5}] [{0}] [{7}]
+SELECT id, make_array(v) AS x FROM t UNION ALL SELECT id, NULL AS x FROM t => List(arb(78, 0)) => [5] [NULL] [7] NULL NULL NULL
+SELECT id, make_array(NULL) AS x FROM t UNION ALL SELECT id, make_array(v) AS x FROM t => List(arb(78, 0)) => [NULL] [NULL] [NULL] [5] [NULL] [7]
+SELECT id, make_array(v) AS x FROM t UNION ALL SELECT id, make_array(CAST(3 AS DECIMAL(78, 0))) AS x FROM t => List(arb(78, 0)) => [5] [NULL] [7] [3] [3] [3]
+SELECT id, make_array(v) AS x FROM t UNION ALL SELECT id, make_array(v) AS x FROM t UNION ALL SELECT id, make_array(nvl(v, 0)) AS x FROM t => List(arb(78, 0)) => [5] [NULL] [7] [5] [NULL] [7] [5] [0] [7]
+SELECT id, x['v'] AS x FROM (SELECT id, named_struct('v', v) AS x FROM t UNION ALL SELECT id, named_struct('v', nvl(v, 0)) AS x FROM t) q => arb(78, 0) => 5 NULL 7 5 0 7
+WITH c AS (SELECT id, named_struct('v', v) AS y FROM t) SELECT id, y AS x FROM c UNION ALL SELECT id, y AS x FROM c => Struct(v arb(78, 0)) => {5} {NULL} {7} {5} {NULL} {7}
 WITH c AS (SELECT id, CASE WHEN b THEN 0 ELSE v END AS x FROM t) SELECT id, x FROM c => arb(78, 0) => 0 NULL 7
 WITH c AS (SELECT id, v AS y FROM t) SELECT id, nvl(y, 0) AS x FROM c WHERE y IS NULL => arb(78, 0) => 0
 SELECT id, x FROM (SELECT id, nvl(v, 0) AS x FROM t) q WHERE id > 1 => arb(78, 0) => 0 7
@@ -686,6 +704,44 @@ async fn a_transform_declares_what_it_produces() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A cast from one container to the other would read the bytes of its decimals as they are.
+#[tokio::test]
+async fn containers_of_different_decimals_do_not_mix() {
+    let mut taken = vec![];
+    for (one, other) in [
+        ("make_array(v)", "make_array(w)"),
+        ("named_struct('v', v)", "named_struct('v', w)"),
+        (
+            "make_array(named_struct('v', v))",
+            "make_array(named_struct('v', nvl(w, 0)))",
+        ),
+    ] {
+        for (one, other) in [(one, other), (other, one)] {
+            for sql in [
+                format!("SELECT id, {one} AS x FROM t UNION ALL SELECT id, {other} AS x FROM t"),
+                format!("CASE WHEN b THEN {one} ELSE {other} END"),
+            ] {
+                match check_column(&sql).await {
+                    Err(e) if e.contains("cast what") => {}
+                    other => taken.push(format!("{sql}: {other:?}")),
+                }
+            }
+        }
+    }
+    for sql in [
+        "SELECT id, make_array(v) AS x FROM t UNION ALL SELECT id, make_array(s) AS x FROM t",
+        "SELECT id, make_array(v) AS x FROM t UNION ALL SELECT id, make_array(lb) AS x FROM t",
+        "CASE WHEN b THEN make_array(v) ELSE make_array(s) END",
+        "array_append(make_array(make_array(v)), make_array(w))",
+    ] {
+        match check_column(sql).await {
+            Err(e) if e.contains("cast what") => {}
+            other => taken.push(format!("{sql}: {other:?}")),
+        }
+    }
+    assert!(taken.is_empty(), "{}", taken.join("\n"));
 }
 
 /// The Arrow types that the Avro writer has no type for.
