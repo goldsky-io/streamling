@@ -138,10 +138,40 @@ pub fn process_checkpoint_acks(
 }
 
 /// Per-epoch bookkeeping for [`MarkerAligner`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct MarkerState {
+    created_at_ms: u64,
     copies: usize,
     released: bool,
+}
+
+/// The last epochs of which one input of a [`MarkerAligner`] delivered a marker
+/// and a finalizer.
+#[derive(Clone, Debug, Default)]
+pub struct LastDelivered {
+    marker: Option<CheckpointEpoch>,
+    finalizer: Option<CheckpointEpoch>,
+}
+
+impl LastDelivered {
+    pub fn of(messages: &[CheckpointMessage]) -> Self {
+        let mut last = Self::default();
+        last.add(messages);
+        last
+    }
+
+    pub fn add(&mut self, messages: &[CheckpointMessage]) {
+        for message in messages {
+            let (last, epoch) = match message {
+                CheckpointMessage::Marker { epoch, .. } => (&mut self.marker, epoch),
+                CheckpointMessage::Finalizer(epoch) => (&mut self.finalizer, epoch),
+                CheckpointMessage::Ack { .. } | CheckpointMessage::SourceComplete(_) => continue,
+            };
+            if last.as_ref() < Some(epoch) {
+                *last = Some(epoch.clone());
+            }
+        }
+    }
 }
 
 /// Aligns checkpoint markers arriving on several concurrent streams down to a
@@ -155,21 +185,28 @@ struct MarkerState {
 /// every live input has delivered it, or the source commits offsets for data that
 /// is still in flight on the slower streams.
 ///
-/// Alignment only ever *delays* a marker; data is never blocked, so at-least-once
+/// The same goes for a finalizer: each input is a source partition that saves its
+/// own position first, and a sink may delete what a replay from the position
+/// before it needs. Finalizers are cumulative, so an epoch that an input skipped
+/// waits for the next one.
+///
+/// Alignment only ever *delays* a message; data is never blocked, so at-least-once
 /// delivery is preserved.
 #[derive(Debug)]
 pub struct MarkerAligner {
     inputs: usize,
-    /// The last epoch each finished input delivered (`None`: it delivered
-    /// none). Every input delivers markers in epoch order, so a finished input
-    /// delivered every epoch up to its watermark and will never deliver a
-    /// later one.
-    finished: Vec<Option<CheckpointEpoch>>,
+    /// The last epochs each finished input delivered. Every input delivers
+    /// markers in epoch order, so a finished input delivered every epoch up to
+    /// its watermark and will never deliver a later one.
+    finished: Vec<LastDelivered>,
     /// Released epochs stay recorded so a late copy from a slower input is
     /// absorbed rather than releasing the same epoch a second time. Entries are
     /// pruned when the epoch is finalized.
     epochs: BTreeMap<CheckpointEpoch, MarkerState>,
-    seen_finalizers: HashSet<u64>,
+    /// The copies of each finalizer that is not released yet.
+    finalizers: BTreeMap<CheckpointEpoch, usize>,
+    /// The last finalizer released.
+    finalized: Option<CheckpointEpoch>,
     seen_source_completions: HashSet<String>,
 }
 
@@ -179,7 +216,8 @@ impl MarkerAligner {
             inputs,
             finished: Vec::new(),
             epochs: BTreeMap::new(),
-            seen_finalizers: HashSet::new(),
+            finalizers: BTreeMap::new(),
+            finalized: None,
             seen_source_completions: HashSet::new(),
         }
     }
@@ -194,8 +232,12 @@ impl MarkerAligner {
                     ref epoch,
                     created_at_ms,
                 } => {
-                    let required = required_copies(self.inputs, &self.finished, epoch);
-                    let state = self.epochs.entry(epoch.clone()).or_default();
+                    let required = self.required_copies(|last| &last.marker, epoch);
+                    let state = self.epochs.entry(epoch.clone()).or_insert(MarkerState {
+                        created_at_ms,
+                        copies: 0,
+                        released: false,
+                    });
                     if state.released {
                         continue;
                     }
@@ -208,15 +250,16 @@ impl MarkerAligner {
                         });
                     }
                 }
-                // A finalizer/completion is a broadcast notification rather than a
-                // per-stream barrier: forwarding the first copy is both necessary
-                // and sufficient.
-                CheckpointMessage::Finalizer(ref epoch) => {
-                    self.epochs.retain(|e, _| e.0 > epoch.0);
-                    if self.seen_finalizers.insert(epoch.0) {
-                        released.push(message);
+                CheckpointMessage::Finalizer(epoch) => {
+                    self.epochs.retain(|e, _| *e > epoch);
+                    if self.finalized.as_ref() < Some(&epoch) {
+                        *self.finalizers.entry(epoch).or_default() += 1;
+                        released.extend(self.complete_finalizers());
                     }
                 }
+                // A completion is a broadcast notification rather than a
+                // per-stream barrier: forwarding the first copy is both necessary
+                // and sufficient.
                 CheckpointMessage::SourceComplete(ref source) => {
                     if self.seen_source_completions.insert(source.clone()) {
                         released.push(message);
@@ -233,41 +276,64 @@ impl MarkerAligner {
     /// for it; the ones up to it already counted its copy. Once every input
     /// has ended no copy can arrive any more, so every pending epoch is
     /// released.
-    pub fn input_done(
-        &mut self,
-        last_delivered: Option<CheckpointEpoch>,
-    ) -> Vec<CheckpointMessage> {
+    pub fn input_done(&mut self, last_delivered: LastDelivered) -> Vec<CheckpointMessage> {
         self.finished.push(last_delivered);
-        let all_finished = self.finished.len() >= self.inputs;
-        let mut released = Vec::new();
-        for (epoch, state) in self.epochs.iter_mut() {
-            if !state.released
-                && (all_finished
-                    || state.copies >= required_copies(self.inputs, &self.finished, epoch))
-            {
+        let mut released = self.complete_finalizers();
+        let complete: Vec<_> = self
+            .epochs
+            .iter()
+            .filter(|(epoch, state)| {
+                !state.released && state.copies >= self.required_copies(|last| &last.marker, epoch)
+            })
+            .map(|(epoch, _)| epoch.clone())
+            .collect();
+        for epoch in complete {
+            if let Some(state) = self.epochs.get_mut(&epoch) {
                 state.released = true;
                 released.push(CheckpointMessage::Marker {
-                    epoch: epoch.clone(),
-                    created_at_ms: now_ms(),
+                    epoch,
+                    created_at_ms: state.created_at_ms,
                 });
             }
         }
         released
     }
-}
 
-/// Copies of `epoch` a [`MarkerAligner`] needs: one per input, except the
-/// inputs that finished before it.
-fn required_copies(
-    inputs: usize,
-    finished: &[Option<CheckpointEpoch>],
-    epoch: &CheckpointEpoch,
-) -> usize {
-    let finished_before = finished
-        .iter()
-        .filter(|last| last.as_ref().is_none_or(|last| last < epoch))
-        .count();
-    inputs.saturating_sub(finished_before).max(1)
+    /// The pending finalizers up to the last one that every input delivered.
+    fn complete_finalizers(&mut self) -> Vec<CheckpointMessage> {
+        let last = self.finalizers.iter().rev().find(|(epoch, copies)| {
+            **copies >= self.required_copies(|last| &last.finalizer, epoch)
+        });
+        let Some((last, _)) = last else {
+            return Vec::new();
+        };
+        let last = last.clone();
+        let later = self.finalizers.split_off(&CheckpointEpoch(last.0 + 1));
+        let complete = std::mem::replace(&mut self.finalizers, later);
+        self.finalized = Some(last);
+        complete
+            .into_keys()
+            .map(CheckpointMessage::Finalizer)
+            .collect()
+    }
+
+    /// Copies of `epoch` to wait for: one per input, except the inputs that
+    /// finished before it, and none once all finished.
+    fn required_copies(
+        &self,
+        last: impl Fn(&LastDelivered) -> &Option<CheckpointEpoch>,
+        epoch: &CheckpointEpoch,
+    ) -> usize {
+        if self.finished.len() >= self.inputs {
+            return 0;
+        }
+        let finished_before = self
+            .finished
+            .iter()
+            .filter(|input| last(input).as_ref() < Some(epoch))
+            .count();
+        self.inputs - finished_before
+    }
 }
 
 /// Tracks, per sink, how many concurrent write streams must flush an epoch
@@ -316,6 +382,10 @@ pub fn sink_stream_done(
     let mut gates = SINK_ACK_GATES.lock();
     let Some(gate) = gates.get_mut(sink_id) else {
         return Vec::new();
+    };
+    let last_flushed = LastDelivered {
+        marker: last_flushed,
+        finalizer: None,
     };
     gate.input_done(last_flushed)
         .into_iter()
@@ -1642,7 +1712,7 @@ mod tests {
         let mut aligner = MarkerAligner::new(2);
         assert!(aligner.observe(vec![marker(7)]).is_empty());
         assert_eq!(
-            epochs_of(&aligner.input_done(Some(CheckpointEpoch(6)))),
+            epochs_of(&aligner.input_done(LastDelivered::of(&[marker(6)]))),
             vec![7],
             "an input that ended before epoch 7 can no longer withhold it"
         );
@@ -1655,7 +1725,9 @@ mod tests {
         let mut aligner = MarkerAligner::new(2);
         assert!(aligner.observe(vec![marker(5)]).is_empty());
         assert!(
-            aligner.input_done(Some(CheckpointEpoch(5))).is_empty(),
+            aligner
+                .input_done(LastDelivered::of(&[marker(5)]))
+                .is_empty(),
             "the other input has not delivered epoch 5"
         );
         assert_eq!(epochs_of(&aligner.observe(vec![marker(5)])), vec![5]);
@@ -1665,9 +1737,9 @@ mod tests {
     fn aligner_releases_every_pending_epoch_once_all_inputs_ended() {
         let mut aligner = MarkerAligner::new(2);
         aligner.observe(vec![marker(5)]);
-        aligner.input_done(Some(CheckpointEpoch(5)));
+        aligner.input_done(LastDelivered::of(&[marker(5)]));
         assert_eq!(
-            epochs_of(&aligner.input_done(Some(CheckpointEpoch(5)))),
+            epochs_of(&aligner.input_done(LastDelivered::of(&[marker(5)]))),
             vec![5],
             "no copy can arrive any more"
         );
@@ -1676,7 +1748,7 @@ mod tests {
     #[test]
     fn aligner_releases_later_epochs_at_the_reduced_input_count() {
         let mut aligner = MarkerAligner::new(2);
-        aligner.input_done(None);
+        aligner.input_done(LastDelivered::default());
         assert_eq!(
             epochs_of(&aligner.observe(vec![marker(3)])),
             vec![3],
@@ -1684,18 +1756,75 @@ mod tests {
         );
     }
 
+    fn finalizer(epoch: u64) -> CheckpointMessage {
+        CheckpointMessage::Finalizer(CheckpointEpoch(epoch))
+    }
+
+    fn finalizers_of(messages: &[CheckpointMessage]) -> Vec<u64> {
+        messages
+            .iter()
+            .filter_map(|m| match m {
+                CheckpointMessage::Finalizer(epoch) => Some(epoch.0),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Each input of a merge saves its own position before it forwards the
+    /// finalizer, and a sink deletes what it needs until all of them did.
     #[test]
-    fn aligner_forwards_finalizers_and_completions_once() {
+    fn aligner_releases_a_finalizer_only_after_every_input_delivers_it() {
         let mut aligner = MarkerAligner::new(2);
-        let first = aligner.observe(vec![CheckpointMessage::Finalizer(CheckpointEpoch(1))]);
-        assert_eq!(first.len(), 1, "the first finalizer copy is forwarded");
+        assert!(aligner.observe(vec![finalizer(1)]).is_empty());
+        assert_eq!(finalizers_of(&aligner.observe(vec![finalizer(1)])), [1]);
         assert!(
-            aligner
-                .observe(vec![CheckpointMessage::Finalizer(CheckpointEpoch(1))])
-                .is_empty(),
-            "a finalizer is a broadcast, not a barrier: later copies are dropped"
+            aligner.observe(vec![finalizer(1)]).is_empty(),
+            "a late copy"
         );
 
+        // The second input never delivers epoch 2, whose rows epoch 3 covers.
+        assert!(aligner.observe(vec![finalizer(2), finalizer(3)]).is_empty());
+        assert_eq!(finalizers_of(&aligner.observe(vec![finalizer(3)])), [2, 3]);
+    }
+
+    #[test]
+    fn aligner_does_not_wait_for_the_finalizer_of_an_ended_input() {
+        let ended = |epoch| LastDelivered::of(&[finalizer(epoch)]);
+        let mut aligner = MarkerAligner::new(2);
+        assert!(aligner.observe(vec![finalizer(1)]).is_empty());
+        assert!(
+            aligner.input_done(ended(1)).is_empty(),
+            "the other input has not saved its position yet"
+        );
+        assert_eq!(finalizers_of(&aligner.observe(vec![finalizer(1)])), [1]);
+
+        let mut aligner = MarkerAligner::new(3);
+        aligner.observe(vec![finalizer(2)]);
+        aligner.observe(vec![finalizer(2)]);
+        assert_eq!(finalizers_of(&aligner.input_done(ended(1))), [2]);
+
+        let mut aligner = MarkerAligner::new(2);
+        let messages = vec![finalizer(1), marker(2)];
+        let last_delivered = LastDelivered::of(&messages);
+        aligner.observe(messages);
+        assert!(aligner.input_done(last_delivered).is_empty());
+        let released = aligner.input_done(LastDelivered::default());
+        assert!(matches!(
+            released[..],
+            [
+                CheckpointMessage::Finalizer(CheckpointEpoch(1)),
+                // When the coordinator created it, not when the last input ended.
+                CheckpointMessage::Marker {
+                    created_at_ms: 0,
+                    ..
+                }
+            ]
+        ));
+    }
+
+    #[test]
+    fn aligner_forwards_a_completion_once() {
+        let mut aligner = MarkerAligner::new(2);
         let complete = CheckpointMessage::SourceComplete("src".to_string());
         assert_eq!(aligner.observe(vec![complete.clone()]).len(), 1);
         assert!(aligner.observe(vec![complete]).is_empty());

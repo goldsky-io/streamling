@@ -22,8 +22,9 @@ pub mod wasm_runner;
 pub mod wrapping;
 
 use crate::checkpoints::checkpoint_management::{
-    CheckpointEpoch, CheckpointMessage, MarkerAligner, enrich_batch_metadata_with_checkpoints,
-    extract_checkpoint_messages, last_marker_epoch, strip_checkpoint_messages,
+    CheckpointEpoch, CheckpointMessage, LastDelivered, MarkerAligner,
+    enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages, last_marker_epoch,
+    strip_checkpoint_messages,
 };
 use crate::telemetry::task_wait::TaskWaitMeter;
 use arrow::record_batch::RecordBatch;
@@ -191,7 +192,7 @@ pub(crate) fn spawn_aligning_forwarder(
 
     builder.spawn(async move {
         let mut stream = data;
-        let mut last_delivered = None;
+        let mut last_delivered = LastDelivered::default();
 
         while let Some(batch) = stream.next().await {
             match batch {
@@ -212,7 +213,7 @@ pub(crate) fn spawn_aligning_forwarder(
                     {
                         return Ok(());
                     }
-                    last_delivered = last_delivered.max(last_marker_epoch(&messages));
+                    last_delivered.add(&messages);
                     let released = aligner.lock().observe(messages);
                     if !released.is_empty()
                         && tx
