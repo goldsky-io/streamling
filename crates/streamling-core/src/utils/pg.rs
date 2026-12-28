@@ -10,6 +10,7 @@ use crate::utils::parse_primary_key_columns;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use sqlx::Executor;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -718,6 +719,25 @@ pub async fn create_schema_and_table_if_needed(
     }
 
     Ok(())
+}
+
+/// The type of each column of an existing table, without its length or scale.
+pub async fn table_column_types(
+    pool: &PgPool,
+    schema: &str,
+    table: &str,
+) -> Result<HashMap<String, String>> {
+    let types: Vec<(String, String)> = sqlx::query_as(
+        "SELECT attname::text, format_type(atttypid, -1) FROM pg_attribute \
+         WHERE attrelid = $1::text::regclass AND attnum > 0 AND NOT attisdropped",
+    )
+    .bind(format!(r#""{schema}"."{table}""#))
+    .fetch_all(pool)
+    .await
+    .streamling_with_context(|| {
+        format!("failed to read the column types of table '{schema}.{table}'")
+    })?;
+    Ok(types.into_iter().collect())
 }
 
 /// Deletes the rows of a landing table stamped with one of `stamps`, and those
