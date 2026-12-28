@@ -756,3 +756,105 @@ sinks:{first}{second}
         assert_eq!(balance, [(60, 3)], "{table}");
     }
 }
+
+// ============================================================================
+// A start while another process writes
+// ============================================================================
+
+/// The pipeline starts again while a second writer keeps landing rows, as the
+/// previous instance does in a rolling update. Every start replaces the trigger
+/// that counts them, and Postgres is slow to create the new one.
+#[tokio::test]
+async fn test_rows_landed_during_a_start_count() {
+    init_tracing();
+
+    let ctx = TestContext::new()
+        .await
+        .expect("Failed to create test context");
+    ctx.kafka
+        .register_schema(TRANSFER_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+    let transfer = Transfer {
+        id: 0,
+        account: "alice".to_string(),
+        amount: 1,
+    };
+    ctx.kafka
+        .produce_avro_records(&[transfer])
+        .await
+        .expect("Failed to produce records");
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  postgres_agg:
+    type: postgres_aggregate
+    from: kafka_source
+    landing_table: shared_transfers
+    agg_table: shared_balances
+    schema: streamling
+    primary_key: id
+    group_by:
+      account:
+        type: text
+    aggregate:
+      balance:
+        from: amount
+        fn: sum
+"#,
+        ctx.kafka_topic
+    );
+    let opts = || PipelineOpts::new().timeout(std::time::Duration::from_secs(8));
+    let _ = ctx.run_pipeline_with_opts(&pipeline, opts()).await;
+
+    for statement in [
+        "CREATE FUNCTION slow_ddl() RETURNS event_trigger LANGUAGE plpgsql AS
+             $$ BEGIN PERFORM pg_sleep(1); END $$",
+        "CREATE EVENT TRIGGER slow_ddl ON ddl_command_start
+             WHEN TAG IN ('CREATE TRIGGER') EXECUTE FUNCTION slow_ddl()",
+    ] {
+        ctx.postgres
+            .execute(statement)
+            .await
+            .expect("Failed to slow down CREATE TRIGGER");
+    }
+    let mut landed = 0;
+    let write = async {
+        loop {
+            landed += 1;
+            let row = format!(
+                "INSERT INTO streamling.shared_transfers (id, account, amount, _gs_op)
+                     VALUES ({landed}, 'bob', 1, 'c')"
+            );
+            ctx.postgres.execute(&row).await.expect("Failed to land");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::select! {
+        _ = ctx.run_pipeline_with_opts(&pipeline, opts()) => {}
+        () = write => {}
+    }
+
+    let balances: Vec<(String, i64)> = ctx
+        .postgres
+        .query("SELECT account, balance FROM streamling.shared_balances ORDER BY account")
+        .await
+        .expect("Failed to query the balances");
+    assert!(landed > 50, "{landed} rows landed");
+    assert_eq!(balances[0], ("alice".to_string(), 1));
+    assert!(
+        // The last row may have landed after the run ended.
+        (landed - 1..=landed).contains(&balances[1].1),
+        "{landed} rows landed, {} counted",
+        balances[1].1
+    );
+}
