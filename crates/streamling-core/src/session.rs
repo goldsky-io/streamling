@@ -22,7 +22,7 @@ use datafusion::datasource::provider_as_source;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionStateDefaults;
 use datafusion::execution::runtime_env::RuntimeEnv;
-use datafusion::execution::{SessionState, SessionStateBuilder, TaskContext};
+use datafusion::execution::{FunctionRegistry, SessionState, SessionStateBuilder, TaskContext};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::lit;
 use datafusion::logical_expr::planner::ExprPlanner;
@@ -42,6 +42,7 @@ use streamling_common::functions::decimal_arb_analyzer::DecimalArbAnalyzer;
 use streamling_common::functions::decimal_arb_coercion::DecimalArbExprPlanner;
 use streamling_common::functions::decimal_arb_scale_unify::DecimalArbScaleUnifyRule;
 use streamling_common::functions::decimal_arb_sort_optimizer::DecimalArbSortRewriteRule;
+use streamling_common::functions::struct_field::StructFieldRewrite;
 use streamling_flink_compat::{register_json_functions, register_string_aliases};
 
 pub static DEFAULT_CATALOG_NAME: &str = "default";
@@ -275,7 +276,7 @@ impl SessionManager {
             .with_optimizer_rule(Arc::new(scales()))
             .build();
 
-        let ctx = SessionContext::new_with_state(state);
+        let mut ctx = SessionContext::new_with_state(state);
 
         register_json_functions(&ctx)?;
         register_string_aliases(&ctx)?;
@@ -296,6 +297,7 @@ impl SessionManager {
         // array_agg keeps the built-in's collection but declares the element
         // metadata, so the list is a list of decimals rather than of bytes.
         ctx.register_udaf(DecimalArbArrayAggUdaf::into_udaf());
+        ctx.register_function_rewrite(Arc::new(StructFieldRewrite::default()))?;
         if include_plugin_udfs {
             crate::plugin::udf::register_plugin_udfs(&ctx);
         }

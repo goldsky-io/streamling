@@ -750,6 +750,9 @@ CASE WHEN b THEN w ELSE v END + 1 => arb(82, 3) => 6.125 NULL 8.000
 nvl(v, 0) + 1 => arb(79, 0) => 6 1 8
 abs(nvl(v, 0)) => arb(78, 0) => 5 0 7
 named_struct('v', v)['v'] + 1 => arb(79, 0) => 6 NULL 8
+st['v'] => arb(78, 0) => 5 NULL 7
+st['n']['w'] + 1 => arb(41, 3) => 6.125 NULL NULL
+coalesce(st['v'], 0) => arb(78, 0) => 5 0 7
 map(make_array(s), make_array(v)) => Map(Utf8, arb(78, 0)) => {x: 5} {y: NULL} {z: 7}
 MAP {s: v}['x'] => arb(78, 0) => 5 NULL NULL
 map_values(map(make_array(s), make_array(v))) => List(arb(78, 0)) => [5] [NULL] [7]
@@ -821,6 +824,40 @@ async fn a_transform_declares_what_it_produces() {
         match check_column(expression).await {
             Ok((t, r)) if t == data_type && r == rows => {}
             other => wrong.push(format!("{expression}: {other:?}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The row of a NULL struct still has values in its fields: what the source left there, or the
+/// struct that a `CASE` did not take.
+#[tokio::test]
+async fn a_field_of_a_null_struct_is_null() {
+    let mut wrong = vec![];
+    for (structs, field, expected) in [
+        ("st", "y['k']", "1 NULL 3"),
+        ("st", "y['v']", "5 NULL 7"),
+        ("st", "y['n']['w']", "5.125 NULL NULL"),
+        ("st", "get_field(y, 'n', 'w')", "5.125 NULL NULL"),
+        ("st", "y['n']['w'] IS NULL", "false true true"),
+        ("CASE WHEN id = 1 THEN st END", "y['v']", "5 NULL NULL"),
+        ("CASE WHEN id = 1 THEN a END", "y['id']", "1 NULL NULL"),
+        ("CASE WHEN id = 1 THEN m END", "y['id']", "1 NULL NULL"),
+    ] {
+        let p = Pipeline::over(wide_source());
+        let columns = "SELECT id, st, named_struct('id', id) AS a, \
+                       MAP {replace(s, s, 'id'): id} AS m FROM t";
+        p.transform("columns", columns).await.unwrap();
+        let structs_above = format!("SELECT id, {structs} AS z FROM columns");
+        p.transform("structs", &structs_above).await.unwrap();
+        for (transform, from, structs) in [("one", "columns", structs), ("two", "structs", "z")] {
+            let field = field.replace('y', &format!("({structs})"));
+            let sql = format!("SELECT id, {field} AS x FROM {from}");
+            p.transform(transform, &sql).await.unwrap();
+            match written(&p, transform).await {
+                Ok((_, rows)) if rows == expected => {}
+                other => wrong.push(format!("{sql}: {other:?}")),
+            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
