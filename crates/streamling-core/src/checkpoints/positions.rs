@@ -80,6 +80,11 @@ impl<V: Clone> SourcePositions<V> {
         checkpoint_batch(&mut messages, schema)
     }
 
+    /// The last epoch without a position, or whose position is saved.
+    pub fn closed(&self) -> u64 {
+        self.0.lock().closed
+    }
+
     /// The source sent its last row: `position` holds at every marker it did
     /// not record. Call it before the stream ends.
     pub fn finish(&self, position: V) {
