@@ -717,27 +717,24 @@ The sink uses the same PostgreSQL connection parameters as the regular Postgres 
 
 **Deduplication and Data Management:**
 
-The landing table uses append-only mode with a composite primary key (`primary_key` + `_gs_op`). The trigger only counts inserts. When a row comes again with the same key and operation as a landed one, there are two cases:
+The landing table uses append-only mode with a composite primary key (`primary_key` + `_gs_op`). The trigger only counts inserts. This enables:
 
-- It is a replay of the landed row. The sink updates that row (`ON CONFLICT DO UPDATE`), and nothing is counted.
-- It is a new row, for example because a reorg deleted and inserted the key again. The same statement first deletes the landed row, so the new one counts. The sink takes a row for a new one if this run wrote the landed row before the last finalized checkpoint, or if an earlier run wrote it and another operation on the key came since.
+- **Deduplication within checkpoint window**: Duplicate records (same primary key and operation type) arriving within the same checkpoint epoch are deduplicated via upsert (`ON CONFLICT DO UPDATE`). Records with the same key but different operations (e.g., insert and delete) are stored separately.
+- **Checkpoint-based truncation**: When checkpoint N is finalized, the sink deletes the rows that came before it, keeping the landing table small. Deduplication only works within this window. `_gs_checkpoint_epoch` (`BIGINT`) holds the time at which the row's epoch began, in Unix nanoseconds. Its last six digits tell runs and sinks apart, because a sink deletes only the rows it wrote itself. Earlier versions wrote the epoch's number; their rows are treated as rows of another run.
+- **Replays**: After a crash or a kill, or when a partition moves to another process in a rolling update, a source reads the rows since its last saved position again. The landing table still holds those until the replay has written them, so they count once. What no replay reaches, such as the rows of a run that was killed while it deleted them, is deleted 10 minutes after the first rows of the new run. A replay that takes longer than that counts rows twice. So can one from a plugin source built with `streamling-plugin` 0.2.5 or older, whose marker lets the next batch into the checkpoint: rebuild those.
 
-A different operation on the same key, such as a delete after an insert, is a row of its own.
+Rows that come again after the window count again:
 
-- **Replays.** After a crash or a kill, a source reads the rows since its last saved position again. The landing table still holds those, so the aggregates stay exact. When checkpoint N is finalized, the sink deletes the rows from before checkpoint N-2.
-- **ClickHouse sources**, also those of a hybrid source, read their unfinished page again. The aggregates stay exact if the sink takes a page within two checkpoints. The default page is 10 million rows, so set `STREAMLING__CLICKHOUSE_SOURCE__PAGE_SIZE` lower or `STREAMLING__CHECKPOINT_INTERVAL_SEC` higher for a big backfill.
-- **Rows of an earlier run** stay until the replay writes them again. Those that no replay reaches, about three checkpoints' worth per hard kill, are deleted one hour after the first rows of the new run.
-- `_gs_checkpoint_epoch` holds the time at which the row's checkpoint epoch began, in Unix nanoseconds. An odd number marks a row that a restart read again. Earlier versions wrote the epoch's number; their rows are treated as rows of an earlier run.
-- **Files.** A file source that feeds this sink saves how many rows of a file it sent, so a restart continues within the file. For that it reads one file at a time per partition and doesn't skip Parquet row groups by the pipeline's filters. If the file changed in the meantime, the restart reads it again from its start, and its rows that left the landing table count twice.
-
-A row that arrives again after the landing table let go of it counts again: a new application ID or a deleted state backend that starts the source over, a producer that sends an old row again, or a state backend that couldn't save positions for more than two checkpoints before a crash. To start over, drop both tables.
+- A ClickHouse source, also that of a hybrid source, reads its unfinished page again after a restart. The rows of that page that a checkpoint had finalized count twice. The default page is 10 million rows; set `STREAMLING__CLICKHOUSE_SOURCE__PAGE_SIZE` lower to repeat fewer.
+- A file source continues within the file, because with this sink it saves how many rows of the file it sent. For that it reads one file at a time per partition and doesn't skip Parquet row groups by the pipeline's filters. If the file changed in the meantime, the restart reads it again from its start.
+- A new application ID or a deleted state backend starts the source over. Drop both tables to start over.
 
 **Limitations:**
 
 - **SUM/AVG do not support updates**: These functions cannot correctly handle updates because they would need the old value to compute the delta. Updates are treated as new values, causing incorrect results. Use `sum` and `avg` only with insert/delete streams.
 - **COUNT supports all operations**: Inserts add +1, updates add 0 (no change), deletes add -1.
 - **MIN/MAX do not support deletes or updates**: These functions cannot retract values without rescanning the entire landing table. Use only with insert-only streams.
-- **Quick repeats of a key don't count**: a key that is deleted and inserted again within about one checkpoint is not counted again; after a restart, the same goes for a key whose insert and delete were both in the last checkpoints before the stop.
+- **Quick repeats of a key don't count**: a key that is deleted and inserted again within about one checkpoint is not counted again. After a kill that can be up to 10 minutes.
 
 ##### Examples
 

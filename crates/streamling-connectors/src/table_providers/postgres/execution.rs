@@ -6,7 +6,6 @@ use streamling_core::retry::{RetryOutcome, retry_forever_with_backoff_until_canc
 use streamling_core::streamling_err;
 use streamling_core::utils::pg::execute_bounded;
 
-use crate::table_providers::postgres::landing_epochs::LandingStamps;
 use crate::table_providers::postgres::value_binding;
 
 /// Upper bound for a single INSERT/DELETE attempt. Attempts are retried (with
@@ -25,7 +24,7 @@ pub struct SinkContext {
 /// Retries indefinitely until success — unless process shutdown is requested,
 /// in which case it stops between attempts and returns an error so the sink
 /// fails instead of acking a checkpoint for data that was never written.
-/// `landing` is bound after the rows of a landing table.
+/// If checkpoint_epoch is provided, binds the epoch value for each row.
 pub async fn execute_batch_insert(
     pool: &sqlx::PgPool,
     query: &str,
@@ -33,7 +32,7 @@ pub async fn execute_batch_insert(
     column_indices: &[usize],
     num_rows: usize,
     ctx: &SinkContext,
-    landing: Option<LandingStamps>,
+    checkpoint_epoch: Option<u64>,
     client_statement_timeout: Option<Duration>,
     compact_decimals: bool,
 ) -> Result<()> {
@@ -54,7 +53,7 @@ pub async fn execute_batch_insert(
             let pool = pool.clone();
             let batch_columns = batch_columns.clone();
             let column_indices = column_indices.clone();
-            let landing = landing.clone();
+            let checkpoint_epoch = checkpoint_epoch;
             async move {
                 let mut q = sqlx::query(&query);
                 for row_idx in 0..num_rows {
@@ -70,12 +69,9 @@ pub async fn execute_batch_insert(
                         )
                         .streamling_context("failed to bind Arrow value to query")?;
                     }
-                }
-                if let Some(landing) = landing {
-                    q = q
-                        .bind(landing.stamp)
-                        .bind(landing.settled)
-                        .bind(landing.first_stamp);
+                    if let Some(epoch) = checkpoint_epoch {
+                        q = q.bind(epoch as i64);
+                    }
                 }
                 // Bound each attempt so a hung connection cannot silently eat
                 // the whole shutdown budget: cancellation is only checked

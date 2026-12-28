@@ -28,7 +28,7 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan};
 use futures::StreamExt;
 use landing_epochs::LandingEpochs;
 use projection::build_projection_for_postgres;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use streamling_config::PostgresSinkConfig;
 use streamling_core::data::COLUMN_NAME_OP;
@@ -41,7 +41,7 @@ use streamling_core::telemetry::recorder::get_metrics_recorder;
 use streamling_core::topology::Telemetry;
 use streamling_core::utils::parse_primary_key_columns;
 use streamling_core::utils::pg::{
-    PgTypeOptions, PostgresConnection, create_schema_and_table_if_needed, table_column_types,
+    PgTypeOptions, PostgresConnection, create_schema_and_table_if_needed,
 };
 use tracing::{debug, info};
 
@@ -282,7 +282,8 @@ pub struct PostgresSinkExec {
     update_where: Option<BTreeMap<String, String>>,
     version_column: Option<String>,
     append_only_mode: bool,
-    checkpoint_truncation: bool,
+    /// With checkpoint truncation: what each write stream starts with.
+    landing_epochs: Option<LandingEpochs>,
     type_options: PgTypeOptions,
     parallelism: usize,
     /// Global `num_records_before_stop` progress, shared across
@@ -292,8 +293,8 @@ pub struct PostgresSinkExec {
     /// a record limit would never stop.
     records_processed: Arc<Mutex<u64>>,
     /// Pool + DDL shared across `ParallelSinkExec`'s concurrent per-partition
-    /// `write_all` calls, and the column types of a landing table.
-    connection: tokio::sync::OnceCell<(PostgresConnection, HashMap<String, String>)>,
+    /// `write_all` calls.
+    connection: tokio::sync::OnceCell<PostgresConnection>,
 }
 
 impl PostgresSinkExec {
@@ -328,7 +329,7 @@ impl PostgresSinkExec {
             update_where,
             version_column: None,
             append_only_mode,
-            checkpoint_truncation,
+            landing_epochs: checkpoint_truncation.then(LandingEpochs::new),
             type_options,
             parallelism,
             records_processed: Arc::new(Mutex::new(0u64)),
@@ -372,7 +373,7 @@ impl DataSink for PostgresSinkExec {
         // DDL is racy across sessions (the loser fails with a duplicate-key
         // error), and a pool per stream would multiply connections by the
         // partition count.
-        let (connection, landing_types) = self
+        let connection = self
             .connection
             .get_or_try_init(|| async {
                 // Create connection pool with enough connections for parallel tasks
@@ -391,7 +392,7 @@ impl DataSink for PostgresSinkExec {
                     &self.original_schema,
                     self.primary_key.as_ref(),
                     self.append_only_mode,
-                    self.checkpoint_truncation,
+                    self.landing_epochs.is_some(),
                     self.type_options,
                 )
                 .await
@@ -402,13 +403,7 @@ impl DataSink for PostgresSinkExec {
                     )
                 })?;
 
-                let landing_types = if self.checkpoint_truncation {
-                    table_column_types(connection.pool(), &self.schema_name, &self.table).await?
-                } else {
-                    HashMap::new()
-                };
-
-                Ok::<_, datafusion::common::DataFusionError>((connection, landing_types))
+                Ok::<_, datafusion::common::DataFusionError>(connection)
             })
             .await?;
 
@@ -448,9 +443,9 @@ impl DataSink for PostgresSinkExec {
             }),
             append_only_mode: self.append_only_mode,
             landing_epochs: self
-                .checkpoint_truncation
-                .then(|| Arc::new(Mutex::new(LandingEpochs::new()))),
-            landing_types: landing_types.clone(),
+                .landing_epochs
+                .clone()
+                .map(|epochs| Arc::new(Mutex::new(epochs))),
             type_options: self.type_options,
             client_statement_timeout: self.config.client_statement_timeout(),
         };

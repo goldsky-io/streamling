@@ -255,18 +255,6 @@ impl PostgresQueryBuilder {
         column_names: &[String],
         cast_map: &std::collections::HashMap<String, Option<String>>,
     ) -> String {
-        let rows = Self::value_rows(num_rows, num_placeholders_per_row, column_names, cast_map);
-        let rows: Vec<String> = rows.iter().map(|row| format!("({row})")).collect();
-        rows.join(", ")
-    }
-
-    /// The comma-separated placeholders of each row.
-    fn value_rows(
-        num_rows: usize,
-        num_placeholders_per_row: usize,
-        column_names: &[String],
-        cast_map: &std::collections::HashMap<String, Option<String>>,
-    ) -> Vec<String> {
         let mut values = Vec::new();
         let mut placeholder_num = 1;
 
@@ -287,104 +275,10 @@ impl PostgresQueryBuilder {
                     ph
                 })
                 .collect();
-            values.push(row_placeholders.join(", "));
+            values.push(format!("({})", row_placeholders.join(", ")));
         }
 
-        values
-    }
-
-    /// Build the INSERT into the landing table of an aggregation, whose trigger
-    /// counts the rows that the statement inserts, not those that conflict.
-    ///
-    /// A landed row has to hide its own replay, but not a new row with its key
-    /// and op. So the statement first deletes the landed rows that
-    /// - this run inserted in an epoch that is finalized, if their key and op
-    ///   come again: a run doesn't replay its own rows;
-    /// - an earlier run left, if another op of their key comes that has not
-    ///   landed: that row is new, so the source is past the landed one and no
-    ///   restart reads it again. Unless a row with the landed op comes before
-    ///   it, which is the replay.
-    ///
-    /// `table_types` are the types of the table's columns. A table that was
-    /// created with another type than the source has now takes the rows, but
-    /// finds a key by its index only in the table's own type.
-    ///
-    /// The caller binds the rows, then the stamp, the stamps of this run's
-    /// finalized epochs and the first stamp of this run.
-    pub fn build_landing_insert_query(
-        schema: &str,
-        table: &str,
-        column_names: &[String],
-        primary_key_columns: &[String],
-        num_rows: usize,
-        original_schema: &SchemaRef,
-        table_types: &std::collections::HashMap<String, String>,
-        type_options: PgTypeOptions,
-    ) -> String {
-        let quoted = |names: &[String]| {
-            let names: Vec<String> = names.iter().map(|name| format!(r#""{name}""#)).collect();
-            names.join(", ")
-        };
-        let columns = quoted(column_names);
-        let conflict_columns = quoted(primary_key_columns);
-        let same_key: Vec<String> = primary_key_columns
-            .iter()
-            .filter(|name| *name != COLUMN_NAME_OP)
-            .map(|name| {
-                let cast = table_types
-                    .get(name)
-                    .map_or(String::new(), |table_type| format!("::{table_type}"));
-                format!(r#""stored"."{name}" = "incoming"."{name}"{cast}"#)
-            })
-            .collect();
-        let same_key = same_key.join(" AND ");
-        let updates: String = column_names
-            .iter()
-            .filter(|name| !primary_key_columns.contains(name))
-            .map(|name| format!(r#""{name}" = EXCLUDED."{name}", "#))
-            .collect();
-
-        let cast_map = Self::build_cast_map(original_schema, column_names, type_options);
-        let rows: Vec<String> =
-            Self::value_rows(num_rows, column_names.len(), column_names, &cast_map)
-                .iter()
-                .enumerate()
-                .map(|(row, values)| format!("({row}, {values})"))
-                .collect();
-        let rows = rows.join(", ");
-        let bound = num_rows * column_names.len();
-        let (stamp, settled, first_stamp) = (bound + 1, bound + 2, bound + 3);
-
-        // The lookup is one index scan per row whatever the planner knows about
-        // the table (OFFSET 0 keeps it from becoming a hash join). The INSERT
-        // counts the deleted rows, so it starts after the DELETE is done. The
-        // DELETE checks the stamp again, because a timed-out attempt of the same
-        // statement can change the row meanwhile.
-        format!(
-            r#"WITH "incoming" ("_gs_row", {columns}) AS (VALUES {rows}),
-"landed" AS (
-    SELECT "stored"."tid", "stored"."stamp", "incoming"."_gs_row",
-        bool_or("stored"."op" = "incoming"."_gs_op") OVER (PARTITION BY "incoming"."_gs_row") AS "known",
-        min("incoming"."_gs_row") FILTER (WHERE "stored"."op" = "incoming"."_gs_op")
-            OVER (PARTITION BY "stored"."tid") AS "repeated_at"
-    FROM "incoming" CROSS JOIN LATERAL (
-        SELECT ctid AS "tid", "_gs_op" AS "op", "_gs_checkpoint_epoch" AS "stamp"
-        FROM "{schema}"."{table}" AS "stored" WHERE {same_key} OFFSET 0
-    ) AS "stored"
-),
-"gone" AS (
-    DELETE FROM "{schema}"."{table}" WHERE ctid = ANY (ARRAY(
-        SELECT "tid" FROM "landed"
-        WHERE ("stamp" = ANY (${settled}) AND "repeated_at" IS NOT NULL)
-            OR ("stamp" < ${first_stamp} AND NOT "known" AND "_gs_row" < coalesce("repeated_at", {num_rows}))
-    )) AND ("_gs_checkpoint_epoch" = ANY (${settled}) OR "_gs_checkpoint_epoch" < ${first_stamp})
-    RETURNING 1
-)
-INSERT INTO "{schema}"."{table}" AS "stored" ({columns}, "_gs_checkpoint_epoch")
-SELECT {columns}, ${stamp} FROM "incoming" WHERE (SELECT count(*) FROM "gone") >= 0
-ON CONFLICT ({conflict_columns}) DO UPDATE SET {updates}"_gs_checkpoint_epoch" = EXCLUDED."_gs_checkpoint_epoch"
-    + CASE WHEN "stored"."_gs_checkpoint_epoch" < ${first_stamp} THEN 1 ELSE "stored"."_gs_checkpoint_epoch" % 2 END"#
-        )
+        values.join(", ")
     }
 
     /// Build complete INSERT query with VALUES clause
@@ -392,6 +286,7 @@ ON CONFLICT ({conflict_columns}) DO UPDATE SET {updates}"_gs_checkpoint_epoch" =
     /// on_conflict: "update" for DO UPDATE SET, "nothing" for DO NOTHING
     /// update_where: optional map of column->operator conditions for conditional update
     /// target_table: the destination table name (used in WHERE clause column references)
+    /// If checkpoint_epoch is provided, adds _gs_checkpoint_epoch column
     pub fn build_complete_upsert_query(
         schema: &str,
         table: &str,
@@ -402,12 +297,16 @@ ON CONFLICT ({conflict_columns}) DO UPDATE SET {updates}"_gs_checkpoint_epoch" =
         on_conflict: &str,
         update_where: Option<&BTreeMap<String, String>>,
         target_table: &str,
+        checkpoint_epoch: Option<u64>,
         type_options: PgTypeOptions,
     ) -> String {
+        let column_names_with_epoch =
+            Self::upsert_columns(column_names, checkpoint_epoch.is_some());
+
         let (query_template, num_placeholders_per_row) = Self::build_upsert_query(
             schema,
             table,
-            column_names,
+            &column_names_with_epoch,
             primary_key_columns,
             on_conflict,
             update_where,
@@ -421,8 +320,12 @@ ON CONFLICT ({conflict_columns}) DO UPDATE SET {updates}"_gs_checkpoint_epoch" =
             std::collections::HashMap::new()
         };
 
-        let values_clause =
-            Self::build_values_clause(num_rows, num_placeholders_per_row, column_names, &cast_map);
+        let values_clause = Self::build_values_clause(
+            num_rows,
+            num_placeholders_per_row,
+            &column_names_with_epoch,
+            &cast_map,
+        );
 
         query_template.replace("$VALUES_PLACEHOLDER", &values_clause)
     }
@@ -706,6 +609,7 @@ mod tests {
             "update",
             None,
             "test",
+            None,
             PgTypeOptions::default(),
         );
 
@@ -829,6 +733,7 @@ mod tests {
             "update",
             None,
             "test",
+            None,
             PgTypeOptions::default(),
         );
 
@@ -911,6 +816,7 @@ mod tests {
                 "update",
                 Some(&update_where),
                 "t",
+                None,
                 PgTypeOptions {
                     compact_decimals: false,
                     native_arrays,
@@ -982,6 +888,7 @@ mod tests {
             "update",
             None,
             "test",
+            None,
             PgTypeOptions::default(),
         );
 
@@ -1032,6 +939,7 @@ mod tests {
             "nothing",
             None,
             "test",
+            None,
             PgTypeOptions::default(),
         );
 
@@ -1125,6 +1033,7 @@ mod tests {
             "nothing",
             None,
             "test",
+            None,
             PgTypeOptions::default(),
         );
 
@@ -1143,6 +1052,7 @@ mod tests {
             "update",
             None,
             "test",
+            None,
             PgTypeOptions::default(),
         );
 
@@ -1154,56 +1064,34 @@ mod tests {
     }
 
     #[test]
-    fn landing_insert_deletes_the_rows_that_hide_new_ones_first() {
-        use arrow_schema::Schema;
-        use std::collections::HashMap;
-        use std::sync::Arc;
+    fn test_build_complete_upsert_query_with_checkpoint_epoch() {
+        let columns = vec!["id".to_string(), "name".to_string(), "value".to_string()];
+        let pk_columns = vec!["id".to_string()];
 
-        let schema: SchemaRef = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::UInt64, false),
-            Field::new("day", DataType::Int64, false),
-            Field::new("name", DataType::Utf8, true),
-            Field::new(COLUMN_NAME_OP, DataType::Utf8, false),
-        ]));
-        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-
-        let query = PostgresQueryBuilder::build_landing_insert_query(
+        let query = PostgresQueryBuilder::build_complete_upsert_query(
             "public",
-            "land",
-            &names(&["id", "day", "name", "_gs_op"]),
-            &names(&["id", "day", "_gs_op"]),
+            "test",
+            &columns,
+            &pk_columns,
             2,
-            &schema,
-            &HashMap::from([("id".to_string(), "bigint".to_string())]),
+            None,
+            "update",
+            None,
+            "test",
+            Some(42),
             PgTypeOptions::default(),
         );
 
-        assert_eq!(
-            query,
-            r#"WITH "incoming" ("_gs_row", "id", "day", "name", "_gs_op") AS (VALUES (0, $1::numeric(20,0), $2, $3, $4), (1, $5::numeric(20,0), $6, $7, $8)),
-"landed" AS (
-    SELECT "stored"."tid", "stored"."stamp", "incoming"."_gs_row",
-        bool_or("stored"."op" = "incoming"."_gs_op") OVER (PARTITION BY "incoming"."_gs_row") AS "known",
-        min("incoming"."_gs_row") FILTER (WHERE "stored"."op" = "incoming"."_gs_op")
-            OVER (PARTITION BY "stored"."tid") AS "repeated_at"
-    FROM "incoming" CROSS JOIN LATERAL (
-        SELECT ctid AS "tid", "_gs_op" AS "op", "_gs_checkpoint_epoch" AS "stamp"
-        FROM "public"."land" AS "stored" WHERE "stored"."id" = "incoming"."id"::bigint AND "stored"."day" = "incoming"."day" OFFSET 0
-    ) AS "stored"
-),
-"gone" AS (
-    DELETE FROM "public"."land" WHERE ctid = ANY (ARRAY(
-        SELECT "tid" FROM "landed"
-        WHERE ("stamp" = ANY ($10) AND "repeated_at" IS NOT NULL)
-            OR ("stamp" < $11 AND NOT "known" AND "_gs_row" < coalesce("repeated_at", 2))
-    )) AND ("_gs_checkpoint_epoch" = ANY ($10) OR "_gs_checkpoint_epoch" < $11)
-    RETURNING 1
-)
-INSERT INTO "public"."land" AS "stored" ("id", "day", "name", "_gs_op", "_gs_checkpoint_epoch")
-SELECT "id", "day", "name", "_gs_op", $9 FROM "incoming" WHERE (SELECT count(*) FROM "gone") >= 0
-ON CONFLICT ("id", "day", "_gs_op") DO UPDATE SET "name" = EXCLUDED."name", "_gs_checkpoint_epoch" = EXCLUDED."_gs_checkpoint_epoch"
-    + CASE WHEN "stored"."_gs_checkpoint_epoch" < $11 THEN 1 ELSE "stored"."_gs_checkpoint_epoch" % 2 END"#
-        );
+        // Verify _gs_checkpoint_epoch is included in column list
+        assert!(query.contains(r#""id", "name", "value", "_gs_checkpoint_epoch""#));
+        // Verify ON CONFLICT is on original PK only (not including checkpoint epoch)
+        assert!(query.contains(r#"ON CONFLICT ("id")"#));
+        // Verify UPDATE SET includes all non-PK columns (including checkpoint epoch)
+        assert!(query.contains(r#""name" = EXCLUDED."name""#));
+        assert!(query.contains(r#""value" = EXCLUDED."value""#));
+        assert!(query.contains(r#""_gs_checkpoint_epoch" = EXCLUDED."_gs_checkpoint_epoch""#));
+        // Verify VALUES has 4 placeholders per row (3 columns + 1 epoch)
+        assert!(query.contains("($1, $2, $3, $4), ($5, $6, $7, $8)"));
     }
 
     #[test]
@@ -1281,6 +1169,7 @@ ON CONFLICT ("id", "day", "_gs_op") DO UPDATE SET "name" = EXCLUDED."name", "_gs
             "update",
             Some(&update_where),
             "my_table",
+            None,
             PgTypeOptions::default(),
         );
 
