@@ -31,5 +31,5 @@ npm run build
 
 The build process:
 
-- Bundles `runtime.js` with flechette using esbuild
+- Bundles `runtime.js` and `rows.js` (the input rows of a script) with flechette using esbuild
 - Compiles the bundled JavaScript to `runtime.wasm` using extism-js

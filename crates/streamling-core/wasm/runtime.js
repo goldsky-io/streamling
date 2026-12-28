@@ -12,7 +12,7 @@
 // patch is installed before flechette's own module-scope decoder is created
 // (flechette builds a `TextDecoder` at module load, in util/strings.js).
 import "./patch_text_decoder.js";
-import { tableFromIPC } from "@uwdata/flechette";
+import { plainRow, readRows } from "./rows.js";
 import { Int64Batch } from "@uwdata/flechette/src/batch.js";
 
 // A script gets a 64-bit integer as a number if one holds it exactly, else as a BigInt. Flechette
@@ -28,6 +28,22 @@ Int64Batch.prototype.value = function (index) {
 BigInt.prototype.toJSON = function () {
   return this.toString();
 };
+
+// Flechette exposes numeric lists as typed arrays; JSON needs regular arrays. A script does not see
+// this method, and a replacer function would be called for every value.
+const TypedArray = Object.getPrototypeOf(Uint8Array);
+function toNdjson(rows) {
+  TypedArray.prototype.toJSON = function () {
+    return Array.from(this);
+  };
+  try {
+    // One pass; repeated `+=` concatenation would copy the growing string on every row. arrow_json
+    // doesn't need a trailing newline after the last row.
+    return rows.map((row) => JSON.stringify(row)).join("\n");
+  } finally {
+    delete TypedArray.prototype.toJSON;
+  }
+}
 
 // `eval(code)` compiles the user's script into a callable function. The
 // compiled function is cached per plugin instance (keyed by the raw code
@@ -54,9 +70,10 @@ function invoke() {
         ? inputBytes
         : new Uint8Array(inputBytes);
 
+    const kept = JSON.parse(Config.get("kept_columns") ?? "[]");
     let inputTable;
     try {
-      inputTable = tableFromIPC(inputUint8Array, { useProxy: true });
+      inputTable = readRows(inputUint8Array, kept);
     } catch (error) {
       throw new Error(
         `Failed to decode Arrow IPC input: ${error.message}${
@@ -65,20 +82,8 @@ function invoke() {
       );
     }
 
-    const numRows = inputTable.numRows;
-    const results = collectResults(fn, inputTable, numRows);
-
-    // `results.map(...).join("\n")` builds the whole string in one pass;
-    // repeated `+=` concatenation would copy the growing string on every
-    // row. arrow_json doesn't need a trailing newline after the last row.
-    // Flechette exposes numeric lists as typed arrays; JSON needs regular arrays.
-    const out = fixLoneSurrogates(
-      results.map((row) => JSON.stringify(row, (_key, value) =>
-        ArrayBuffer.isView(value) && !(value instanceof DataView)
-          ? Array.from(value)
-          : value
-      )).join("\n")
-    );
+    const results = collectResults(fn, inputTable, kept);
+    const out = fixLoneSurrogates(toNdjson(results));
 
     return Host.outputString(out);
   } catch (error) {
@@ -97,13 +102,13 @@ function invoke() {
 // function doesn't include it in its returned row; otherwise, when the
 // returned row doesn't set `_gs_op` (or sets it to null/undefined), it
 // defaults to "i" (insert).
-function collectResults(fn, inputTable, numRows) {
+function collectResults(fn, inputTable, kept) {
   const results = [];
 
-  for (let i = 0; i < numRows; i++) {
+  for (let i = 0; i < inputTable.numRows; i++) {
     let inputObj;
     try {
-      inputObj = inputTable.get(i);
+      inputObj = inputTable.row(i);
     } catch (error) {
       throw new Error(
         `Failed to get row ${i} from table: ${error.message}${
@@ -132,13 +137,7 @@ function collectResults(fn, inputTable, numRows) {
             );
           }
 
-          if ("_gs_op" in inputObj) {
-            row._gs_op = inputObj._gs_op;
-          } else if (row._gs_op === null || row._gs_op === undefined) {
-            row._gs_op = "i";
-          }
-
-          results.push(row);
+          results.push(outputRow(row, inputTable.columns, i, kept));
         }
         continue;
       }
@@ -149,19 +148,43 @@ function collectResults(fn, inputTable, numRows) {
         );
       }
 
-      if ("_gs_op" in inputObj) {
-        result._gs_op = inputObj._gs_op;
-      } else if (result._gs_op === null || result._gs_op === undefined) {
-        result._gs_op = "i";
-      }
-
-      results.push(result);
+      results.push(outputRow(result, inputTable.columns, i, kept));
     } catch (error) {
       throw new Error(formatError(error, inputObj, i + 1));
     }
   }
 
   return results;
+}
+
+// JSON or a JavaScript number does not hold every value of the `kept` columns exactly. Where the
+// script left such a value as it was, the output has the number of its input row in its place, and the
+// host copies the value from there (see `KEPT_PREFIX` in `wasm_runner.rs`).
+function outputRow(result, columns, i, kept) {
+  const row = plainRow(result);
+  if (columns._gs_op) {
+    row._gs_op = columns._gs_op.at(i);
+  } else {
+    row._gs_op ??= "i";
+  }
+
+  let output = row;
+  for (const name of kept) {
+    if (row[name] != null && isSame(row[name], columns[name].at(i))) {
+      if (output === row) output = { ...row };
+      output[name] = undefined;
+      output["_gs_kept_" + name] = i;
+    }
+  }
+  return output;
+}
+
+function isSame(a, b) {
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {
+    return Object.is(a, b);
+  }
+  const keys = Object.keys(b);
+  return keys.length === Object.keys(a).length && keys.every((key) => isSame(a[key], b[key]));
 }
 
 // JSON.stringify writes an unpaired UTF-16 surrogate (half of a 4-byte
