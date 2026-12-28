@@ -447,17 +447,12 @@ impl SessionManager {
                     subquery_handling,
                 )
             }
-            LogicalPlan::Extension(extension) => {
-                let name = extension.node.name();
-                match name {
-                    "WrappingNode" | "Checkpointable" | "Plugin" | "TableOutput" => {
-                        Self::validate_plan_and_extract_source_name(
-                            inputs_through_nodes(plan)[0],
-                            subquery_handling,
-                        )
-                    }
-                    _ => Err(streamling_user_err!("unsupported extension: {}", name).into()),
-                }
+            // What the other nodes of the pipeline are made of.
+            LogicalPlan::Extension(_) if !inputs_through_nodes(plan).is_empty() => {
+                Self::validate_plan_and_extract_source_name(
+                    inputs_through_nodes(plan)[0],
+                    subquery_handling,
+                )
             }
             _ => Err(streamling_user_err!("unsupported plan: {}", plan.display()).into()),
         }

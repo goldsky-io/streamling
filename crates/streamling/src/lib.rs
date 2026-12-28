@@ -2473,8 +2473,10 @@ impl Streamling {
                         reference_name.clone(),
                     );
 
+                    let handler_node = ExternalHandlerNode::new(handler_input, handler_config);
+                    let rows_schema = handler_node.rows_schema()?;
                     let logical_plan = LogicalPlan::Extension(Extension {
-                        node: Arc::new(ExternalHandlerNode::new(handler_input, handler_config)),
+                        node: Arc::new(handler_node),
                     });
 
                     let wrapping_node = Arc::new(WrappingNode::new_with_non_null_cols(
@@ -2489,12 +2491,14 @@ impl Streamling {
                         wrapping_node.clone(),
                     );
 
+                    // also register this as a view in case another transform (e.g. SQL) refers to it
+                    let view = LogicalPlan::Extension(Extension {
+                        node: Arc::new(wrapping_node.with_rows_schema(rows_schema)?),
+                    });
+                    let view = ViewTable::new(view, None);
                     let logical_plan_with_telemetry = LogicalPlan::Extension(Extension {
                         node: wrapping_node,
                     });
-
-                    // also register this as a view in case another transform (e.g. SQL) refers to it
-                    let view = ViewTable::new(logical_plan_with_telemetry.clone(), None);
                     session_manager.register_table(reference_name.as_str(), Arc::new(view))?;
 
                     if let Some(_existing_plan) =
@@ -4425,18 +4429,17 @@ impl Streamling {
     }
 
     fn check_op_column(reader: &str, name: &str, plan: &LogicalPlan) -> Result<()> {
-        let removed = wrapping_node(plan).is_some_and(|node| match &node.input {
-            LogicalPlan::Extension(Extension { node }) => node
-                .as_any()
-                .downcast_ref::<ExternalHandlerNode>()
-                .is_some_and(|handler| handler.removes_column(COLUMN_NAME_OP)),
-            _ => false,
+        let handler = wrapping_node(plan).and_then(|node| match &node.input {
+            LogicalPlan::Extension(Extension { node }) => {
+                node.as_any().downcast_ref::<ExternalHandlerNode>()
+            }
+            _ => None,
         });
-        if removed
-            || !plan
-                .schema()
-                .has_column_with_unqualified_name(COLUMN_NAME_OP)
-        {
+        let schema = match handler {
+            Some(handler) => handler.rows_schema()?,
+            None => Arc::clone(plan.schema().inner()),
+        };
+        if schema.field_with_name(COLUMN_NAME_OP).is_err() {
             streamling_user_bail!(
                 "'{reader}' reads '{name}', which has no `{COLUMN_NAME_OP}` column. It tells inserts, updates and deletes apart: keep it in the output of '{name}'"
             );
@@ -4507,7 +4510,9 @@ impl Streamling {
     }
 
     /// The transforms that nothing but `reader` reads, or another of them, in the
-    /// order of `transform_order`. Not a table, which has a driver as well.
+    /// order of `transform_order`. Not a table, which has a driver as well, nor a
+    /// node that sets its own width, nor a script or handler: theirs is how many
+    /// calls they make at once.
     fn read_only_by<'a>(
         reader: &str,
         readers: &HashMap<String, Vec<Option<String>>>,
@@ -4516,15 +4521,16 @@ impl Streamling {
     ) -> Vec<&'a str> {
         let mut only: Vec<&str> = vec![];
         for node in transform_order.iter().rev() {
-            let is_table = matches!(
+            let inherits_width = matches!(
                 pipeline_topology.transforms.get(node),
-                Some(topology::Transform::table(_))
+                Some(transform @ (topology::Transform::sql(_) | topology::Transform::plugin(_)))
+                    if transform.parallelism().is_none()
             );
             let is_only = |name: &Option<String>| {
                 let name = name.as_deref();
                 name.is_some_and(|name| name == reader || only.contains(&name))
             };
-            if !is_table && readers.get(node).is_some_and(|all| all.iter().all(is_only)) {
+            if inherits_width && readers.get(node).is_some_and(|all| all.iter().all(is_only)) {
                 only.push(node);
             }
         }
@@ -5139,6 +5145,29 @@ mod tests {
         };
         assert_eq!(only(""), ["a", "b", "c"]);
         assert_eq!(only("  b_out: { type: print, from: b }\n"), ["c"]);
+    }
+
+    /// Whoever reads such a node gets what the node put out, at its own width.
+    #[test]
+    fn a_node_of_its_own_width_is_not_widened_for_its_reader() {
+        for node in [
+            "type: sql, parallelism: 2, sql: SELECT id FROM src",
+            "type: script, from: src, language: javascript, script: x",
+            "type: handler, from: src, url: http://localhost/",
+            "type: plugin, plugin: p, parallelism: 2, from: src",
+        ] {
+            let topology = topology::PipelineTopology::load_from_string(&format!(
+                "sources:\n  src: {{ type: kafka, topic: t, primary_key: id }}\ntransforms:\n  up: {{ type: sql, primary_key: id, sql: SELECT id FROM src }}\n  a: {{ primary_key: id, {} }}\n  b: {{ type: sql, primary_key: id, sql: SELECT id FROM a }}\nsinks: {{}}\n",
+                node.replace("src", "up"),
+            ))
+            .unwrap();
+            let order = topology_sort::sort_transforms(&topology.transforms).unwrap();
+            let readers = Streamling::readers_by_node(&topology);
+            let only = Streamling::read_only_by("wide", &readers, &order, &topology);
+            assert!(only.is_empty(), "{only:?}");
+            let only = Streamling::read_only_by("b", &readers, &order, &topology);
+            assert!(only.is_empty(), "{node}: {only:?}");
+        }
     }
 
     /// Regression: a SQL transform's `primary_key` names its OUTPUT columns,
@@ -6914,6 +6943,42 @@ mod table_tests {
         ))
         .await
         .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sql_reads_any_transform() {
+        for node in [
+            "type: sql, parallelism: 2, sql: SELECT * FROM src",
+            "type: script, from: src, language: javascript, script: 'function(row) { return row; }'",
+            "type: script, parallelism: 2, batch_size: 5, from: src, language: javascript, script: 'function(row) { return row; }'",
+            "type: handler, from: src, url: 'http://127.0.0.1:1/'",
+            "type: handler, parallelism: 2, batch_size: 5, from: src, url: 'http://127.0.0.1:1/'",
+        ] {
+            for parallelism in ["", "parallelism: 4, "] {
+                dry_run(&format!(
+                    "transforms:\n  a: {{ primary_key: id, {node} }}\n  out: {{ type: sql, primary_key: id, {parallelism}sql: 'SELECT id, num + 1 AS num FROM a' }}\nsinks:\n  o: {{ type: print, from: out }}\n"
+                ))
+                .await
+                .unwrap_or_else(|err| panic!("{node} {parallelism}: {err}"));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sql_reads_the_columns_that_a_handler_returns() {
+        let read = |sql: &str, overrides: &str| {
+            format!(
+                "transforms:\n  a: {{ type: handler, from: src, url: 'http://127.0.0.1:1/', primary_key: id, schema_override: {overrides} }}\n  out: {{ type: sql, primary_key: id, sql: '{sql}' }}\nsinks:\n  o: {{ type: print, from: out }}\n"
+            )
+        };
+        let overrides = "{ num: null, name: Utf8 }";
+        dry_run(&read("SELECT id, upper(name) AS name FROM a", overrides))
+            .await
+            .unwrap();
+        let err = dry_run_error(&read("SELECT id, num FROM a", overrides)).await;
+        assert!(err.contains("No field named num"), "{err}");
+        let err = dry_run_error(&read("SELECT id FROM a", "{ name: Text }")).await;
+        assert!(err.contains("unknown type 'Text' of 'name'"), "{err}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

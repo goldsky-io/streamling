@@ -195,6 +195,56 @@ async fn script_parallelism_widens_a_narrow_source() {
     );
 }
 
+/// SQL reads another node at the width it comes with, or at its own, and gets
+/// each row that a script drops, keeps or adds as the script put it out.
+#[tokio::test]
+async fn sql_reads_a_script_and_a_parallel_transform() {
+    init_tracing();
+
+    let ctx = TestContext::new()
+        .await
+        .expect("Failed to create test context");
+    let (dir, total) = write_csv_files(&ctx, "sql_over_nodes", 4);
+    let nodes = r#"transforms:
+  wide:
+    type: sql
+    primary_key: id
+    parallelism: 3
+    sql: select * from file_src
+  expand:
+    type: script
+    from: wide
+    language: javascript
+    primary_key: id
+    parallelism: 2
+    script: |
+      function(input) {
+        if (input.id % 3 === 0) return null;
+        return [0, 100].map(n => ({ id: input.id + n, value: input.value }));
+      }
+  narrow:
+    type: sql
+    primary_key: id
+    parallelism: 4
+    sql: select id, value from expand
+  last:
+    type: sql
+    primary_key: id
+    sql: select id from narrow union all select id + 1000 as id from wide
+"#;
+    let pipeline = pipeline(&dir, 1, None, None)
+        .replace("transforms: {}\n", nodes)
+        .replace("from: file_src\n    sample", "from: last\n    sample");
+
+    let ids = run_and_collect_ids(&ctx, &pipeline).await;
+
+    let kept = (1..=total).filter(|id| id % 3 != 0);
+    let mut expected: Vec<i64> = kept.flat_map(|id| [id, id + 100]).collect();
+    expected.extend(1001..=total + 1000);
+    expected.sort();
+    assert_eq!(ids, expected);
+}
+
 /// The reverse direction: a wide source narrowed by a transform. Rows are
 /// re-placed by key onto fewer streams, which is the same hash exchange running
 /// 4 -> 2.

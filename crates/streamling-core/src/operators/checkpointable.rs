@@ -1336,6 +1336,7 @@ mod tests {
         "BroadcastingExec",    // scan-sharing fan-out
         "SideOutputExec",      // reports no metrics; its input is a boundary
         "ExternalHandlerExec", // this node's HTTP transform
+        "HandlerRowsExec",     // reports no metrics; its input is a boundary
         "RebatchExec",         // this node's rebatch; nested WrappingExec still bounds
         "TableOutputExec",     // reports no metrics; its input is a boundary
         "WasmRunnerExec",      // this node's wasm transform

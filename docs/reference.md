@@ -471,6 +471,7 @@ following key features:
 - **Schema Management**:
   - Allows dynamic schema modification through overrides.
   - Can add new fields, modify existing field types, or remove fields.
+  - A SQL transform that reads the handler sees the columns after the overrides.
   - Preserves nullability constraints from the original schema.
 
 - **Response Handling**:

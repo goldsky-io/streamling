@@ -3,6 +3,7 @@ use crate::checkpoints::checkpoint_management::{
     last_marker_epoch, now_ms,
 };
 use crate::checkpoints::sources::SourceScan;
+use crate::operators::external_handlers::HandlerRowsExec;
 use crate::operators::filter::StreamingFilterExec;
 use crate::operators::inspect::LiveDataInspect;
 use crate::operators::projection::StreamingProjectionExec;
@@ -28,7 +29,7 @@ use arrow_schema::{Field as ArrowField, FieldRef, Schema as ArrowSchema, SchemaR
 use async_trait::async_trait;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::Session;
-use datafusion::common::{DFSchemaRef, DataFusionError, Result};
+use datafusion::common::{DFSchema, DFSchemaRef, DataFusionError, Result};
 use datafusion::common::{internal_err, not_impl_err};
 use datafusion::datasource::sink::DataSink;
 use datafusion::datasource::{TableProvider, TableType};
@@ -1564,9 +1565,11 @@ lazy_static::lazy_static! {
 /// It is a leaf to the optimizer, which would push a reader's predicate without
 /// columns into it, while all readers share one plan of it. Its `input` is
 /// optimized when the node is planned. [`inputs_through_nodes`] sees it.
-#[derive(PartialEq, Eq, PartialOrd, Clone)]
+#[derive(PartialEq, Eq, Clone)]
 pub struct WrappingNode {
     pub input: LogicalPlan,
+    /// The schema of the rows, where it isn't the one that `input` declares.
+    rows_schema: Option<DFSchemaRef>,
     pub reference_name: String,
     pub forced_non_null_columns: Vec<String>,
     pub telemetry: Option<Telemetry>,
@@ -1577,6 +1580,12 @@ pub struct WrappingNode {
 impl Hash for WrappingNode {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.reference_name.hash(state);
+    }
+}
+
+impl PartialOrd for WrappingNode {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        (&self.input, &self.reference_name).partial_cmp(&(&other.input, &other.reference_name))
     }
 }
 
@@ -1600,12 +1609,7 @@ impl SupportsSideOutputs for WrappingNode {
 
 impl WrappingNode {
     pub fn new(input: LogicalPlan, reference_name: String, telemetry: Option<Telemetry>) -> Self {
-        Self {
-            input,
-            reference_name,
-            forced_non_null_columns: Vec::new(),
-            telemetry,
-        }
+        Self::new_with_non_null_cols(input, reference_name, Vec::new(), telemetry)
     }
 
     pub fn new_with_non_null_cols(
@@ -1616,10 +1620,19 @@ impl WrappingNode {
     ) -> Self {
         Self {
             input,
+            rows_schema: None,
             reference_name,
             forced_non_null_columns,
             telemetry,
         }
+    }
+
+    /// This node, declaring the schema that its rows have.
+    pub fn with_rows_schema(&self, schema: SchemaRef) -> Result<Self> {
+        Ok(Self {
+            rows_schema: Some(Arc::new(DFSchema::try_from(schema)?)),
+            ..self.clone()
+        })
     }
 
     /// This node with another `input` of the same schema.
@@ -1659,7 +1672,7 @@ impl UserDefinedLogicalNodeCore for WrappingNode {
     }
 
     fn schema(&self) -> &DFSchemaRef {
-        self.input.schema()
+        self.rows_schema.as_ref().unwrap_or(self.input.schema())
     }
 
     fn expressions(&self) -> Vec<Expr> {
@@ -1773,6 +1786,17 @@ impl ExtensionPlanner for WrappingExtensionPlanner {
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         Ok(
             if let Some(wrapping_node) = node.as_any().downcast_ref::<WrappingNode>() {
+                if let Some(schema) = &wrapping_node.rows_schema {
+                    // All readers share the plan of the node itself.
+                    let node = WrappingNode {
+                        rows_schema: None,
+                        ..wrapping_node.clone()
+                    };
+                    let node = self.plan_extension(planner, &node, &[], &[], session_state);
+                    let rows = |node| HandlerRowsExec::new(node, Arc::clone(schema.inner()));
+                    return Ok(node.await?.map(|node| Arc::new(rows(node)) as _));
+                }
+
                 let reference_name = wrapping_node.reference_name.clone();
 
                 let sharing = session_state
