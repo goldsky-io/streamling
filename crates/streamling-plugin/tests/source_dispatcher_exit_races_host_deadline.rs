@@ -16,8 +16,8 @@ use streamling_plugin::api::SupportsGracefulShutdown;
 use streamling_plugin::ffi::PluginMetricsChannel;
 use streamling_plugin::shutdown::{self, ShutdownSignal, ShutdownSignal_TO};
 use streamling_plugin::{
-    CheckpointEpoch, PluginChannel, PluginChannels, PluginError, PluginMsg, SourcePlugin,
-    SourcePluginDispatcher,
+    CheckpointEpoch, PluginChannel, PluginChannels, PluginCheckpointEpoch, PluginError, PluginMsg,
+    SourcePlugin, SourcePluginDispatcher,
 };
 
 /// Host-side stand-in. `remaining_budget_ms` counts down from a fixed start so
@@ -58,6 +58,7 @@ fn schema() -> SchemaRef {
 /// iteration, and `terminate()` only flips `running`.
 struct TickingSource {
     running: AtomicBool,
+    batch_interval: Duration,
 }
 
 #[async_trait]
@@ -81,7 +82,7 @@ impl SourcePlugin for TickingSource {
         Ok(schema())
     }
     async fn generate_batch(&self) -> Result<RecordBatch, PluginError> {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(self.batch_interval).await;
         Ok(RecordBatch::new_empty(schema()))
     }
     async fn process_checkpoint_marker(&self, _epoch: CheckpointEpoch) -> Result<(), PluginError> {
@@ -128,6 +129,7 @@ async fn source_dispatcher_exits_promptly_after_terminate() {
 
     let source = Arc::new(TickingSource {
         running: AtomicBool::new(true),
+        batch_interval: Duration::from_millis(50),
     });
     let output_rx = chans.output.receiver.clone();
     let dispatcher = SourcePluginDispatcher::new(chans, source);
@@ -169,4 +171,59 @@ async fn source_dispatcher_exits_promptly_after_terminate() {
          remaining_budget <= DRAIN_SEND_RESERVE (2s), i.e. exactly at the host deadline"
     );
     eprintln!("dispatcher exited {exited_at:?} after SIGTERM");
+}
+
+/// A source at the tip may take long for a batch. Each message of the terminal
+/// checkpoint used to wait for one more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_makes_no_batch_behind_the_marker_of_a_shutdown() {
+    const BATCH_INTERVAL: Duration = Duration::from_secs(2);
+    shutdown::install_shutdown_signal(ShutdownSignal_TO::from_value(
+        TestHostSignal {
+            down: Arc::new(AtomicBool::new(true)),
+            budget_ms: Arc::new(std::sync::atomic::AtomicU64::new(60_000)),
+        },
+        TD_Opaque,
+    ));
+    let chans = PluginChannels {
+        input: PluginChannel::new(crossbeam_channel::bounded(50)),
+        output: PluginChannel::new(crossbeam_channel::bounded(50)),
+        metrics: PluginMetricsChannel::new(crossbeam_channel::bounded(4096)),
+    };
+    let (input, output) = (chans.input.sender.clone(), chans.output.receiver.clone());
+    let source = Arc::new(TickingSource {
+        running: AtomicBool::new(true),
+        batch_interval: BATCH_INTERVAL,
+    });
+    let dispatcher = SourcePluginDispatcher::new(chans, source);
+    let runtime = streamling_plugin::r#async::DirectTokioProxy::new().into_async_runtime_obj();
+    let handle = tokio::spawn(async move { dispatcher.start(runtime).await });
+
+    let epoch = PluginCheckpointEpoch(1);
+    for message in [PluginMsg::Init, PluginMsg::CheckpointMarker { epoch }] {
+        input.send(NonExhaustive::new(message)).unwrap();
+    }
+    let answer = |timeout| {
+        let message = tokio::task::block_in_place(|| output.recv_timeout(timeout));
+        message.map(|message| message.into_enum().unwrap())
+    };
+    loop {
+        match answer(BATCH_INTERVAL * 5).unwrap() {
+            PluginMsg::CheckpointMarker { .. } => break,
+            message => assert!(matches!(message, PluginMsg::NextBatch { .. })),
+        }
+    }
+    let marked = std::time::Instant::now();
+    let finalizer = PluginMsg::CheckpointFinalizer { epoch };
+    input.send(NonExhaustive::new(finalizer)).unwrap();
+    let message = answer(BATCH_INTERVAL * 5).unwrap();
+    assert!(
+        matches!(message, PluginMsg::CheckpointFinalizer { .. }),
+        "{message:?}"
+    );
+    input
+        .send(NonExhaustive::new(PluginMsg::Terminate))
+        .unwrap();
+    handle.await.unwrap().unwrap();
+    assert!(marked.elapsed() < BATCH_INTERVAL, "{:?}", marked.elapsed());
 }

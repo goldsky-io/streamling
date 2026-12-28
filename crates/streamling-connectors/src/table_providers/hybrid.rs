@@ -1889,9 +1889,8 @@ fn hold_for_the_phase(batch: &RecordBatch, pending: &Mutex<Vec<CheckpointMessage
 ///   `EpochState::InProgress` (HashSet insert is a no-op for duplicates)
 ///   and `EpochState::Finalized` (duplicate Ack just debug-logs). Duplicate
 ///   Acks are wasted work, never wrong results.
-/// - **Finalizer → postgres sink truncation**: idempotent — the truncation
-///   is `DELETE … WHERE _gs_checkpoint_epoch <= $1`, so a second call
-///   deletes zero rows.
+/// - **Finalizer → postgres sink truncation**: idempotent — the sink forgets
+///   the epochs whose rows it deleted, so a second call deletes nothing.
 /// - **Finalizer → plugin operator**: forwarded to user code as
 ///   `PluginMsg::CheckpointFinalizer { epoch }`. Plugins are expected to
 ///   treat duplicate finalizers as no-ops; this is part of the plugin

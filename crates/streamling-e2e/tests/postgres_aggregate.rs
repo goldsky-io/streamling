@@ -508,3 +508,123 @@ sinks:
         "aggregate totals must be exact under concurrent inserts"
     );
 }
+
+// ============================================================================
+// Replay after a hard kill
+// ============================================================================
+
+/// Rows that a restart reads again count once, however many checkpoints the
+/// new run finalizes before it reaches them. The second run reads them from a
+/// topic of its own, so the test decides when that is.
+#[tokio::test]
+async fn test_replayed_rows_count_once_after_later_checkpoints() {
+    init_tracing();
+
+    let ctx = TestContext::new()
+        .await
+        .expect("Failed to create test context");
+    let replay = ctx
+        .create_kafka_topic("replay")
+        .await
+        .expect("Failed to create the replay topic");
+    let transfers: Vec<Transfer> = (1..=4)
+        .map(|id| Transfer {
+            id,
+            account: "alice".to_string(),
+            amount: 10,
+        })
+        .collect();
+    for topic in [&ctx.kafka, &replay] {
+        topic
+            .register_schema(TRANSFER_SCHEMA)
+            .await
+            .expect("Failed to register schema");
+    }
+    let pipeline = |topic: &str| {
+        format!(
+            r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  postgres_agg:
+    type: postgres_aggregate
+    from: kafka_source
+    landing_table: replayed_transfers
+    agg_table: replayed_balances
+    schema: streamling
+    batch_flush_interval: 100ms
+    batch_size: 100
+    primary_key: id
+    group_by:
+      account:
+        type: text
+    aggregate:
+      balance:
+        from: amount
+        fn: sum
+"#
+        )
+    };
+
+    ctx.kafka
+        .produce_avro_records(&transfers)
+        .await
+        .expect("Failed to produce records");
+    // No checkpoint finalizes before the harness kills this run.
+    let _ = ctx
+        .run_pipeline_with_opts(
+            &pipeline(&ctx.kafka_topic),
+            PipelineOpts::new()
+                .timeout(std::time::Duration::from_secs(10))
+                .env("STREAMLING__CHECKPOINT_INTERVAL_SEC", "3600"),
+        )
+        .await;
+    let balance = "SELECT balance FROM streamling.replayed_balances";
+    let before: Vec<(i64,)> = ctx
+        .postgres
+        .query(balance)
+        .await
+        .expect("Failed to query the balance");
+    assert_eq!(before, [(40,)], "the first run wrote every row");
+
+    let second_pipeline = pipeline(&replay.topic);
+    let second_run = ctx.run_pipeline_with_opts(
+        &second_pipeline,
+        PipelineOpts::new()
+            .timeout(std::time::Duration::from_secs(15))
+            // The killed run still holds its place in the consumer group.
+            .env("STREAMLING__KAFKA_SOURCE__CONSUMER_GROUP_ID", &replay.topic)
+            .env("STREAMLING__CHECKPOINT_INTERVAL_SEC", "1"),
+    );
+    let late_rows = async {
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        replay
+            .produce_avro_records(&transfers)
+            .await
+            .expect("Failed to produce records");
+    };
+    let _ = tokio::join!(second_run, late_rows);
+
+    let after: Vec<(i64,)> = ctx
+        .postgres
+        .query(balance)
+        .await
+        .expect("Failed to query the balance");
+    assert_eq!(after, before, "the replayed rows counted again");
+    let landing_rows = ctx
+        .postgres
+        .count("SELECT COUNT(*) FROM streamling.replayed_transfers")
+        .await
+        .expect("Failed to count landing table rows");
+    assert_eq!(
+        landing_rows, 0,
+        "the second run wrote and finalized the rows"
+    );
+}

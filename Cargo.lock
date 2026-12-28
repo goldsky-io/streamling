@@ -7209,6 +7209,7 @@ dependencies = [
  "serial_test",
  "sqlx",
  "streamling-config",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

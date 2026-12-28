@@ -667,10 +667,10 @@ pub(crate) async fn shut_down(
         let mut registry = super::PLUGIN_INSTANCE_REGISTRY.write().unwrap();
         futures
             .iter()
-            .filter_map(|(key, _)| registry.remove(key).map(|channels| (key.clone(), channels)))
+            .filter_map(|(key, _)| registry.remove(key))
             .collect()
     };
-    super::terminate_plugins(entries, None).unwrap();
+    super::terminate_plugins(entries, Duration::from_secs(5)).await;
     let mut exits = Vec::new();
     for (key, future) in futures {
         let exit = tokio::time::timeout(Duration::from_secs(5), future)

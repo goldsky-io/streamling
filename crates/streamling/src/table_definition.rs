@@ -17,8 +17,8 @@ use streamling_config::TableBackendType;
 use streamling_core::sql_parse::{canonical_expr, canonical_sql, referenced_tables};
 use streamling_core::topology::{
     ClickhouseSource, FileSource, FileSourceMode, HybridBoundedSource, HybridSource,
-    HybridUnboundedSource, KafkaSource, PipelineTopology, PluginSource, PluginTransform, Source,
-    SqlTransform, TableAggTransform, TableTransform, Transform,
+    HybridUnboundedSource, KafkaSource, PipelineTopology, PluginSource, PluginTransform, Sink,
+    Source, SqlTransform, TableAggTransform, TableTransform, Transform,
 };
 use url::Url;
 
@@ -124,7 +124,20 @@ pub(crate) fn sources_of_tables(topology: &PipelineTopology) -> HashSet<String> 
         .iter()
         .filter(|(_, transform)| matches!(transform, Transform::table(_)))
         .map(|(name, _)| name.clone());
-    let mut nodes = with_upstream(topology, tables);
+    sources_of(topology, tables)
+}
+
+/// The sources whose rows reach a `postgres_aggregate` sink.
+pub(crate) fn sources_of_aggregates(topology: &PipelineTopology) -> HashSet<String> {
+    let inputs = topology.sinks.values().filter_map(|sink| match sink {
+        Sink::postgres_aggregate(sink) => Some(sink.from.clone()),
+        _ => None,
+    });
+    sources_of(topology, inputs)
+}
+
+fn sources_of(topology: &PipelineTopology, nodes: impl Iterator<Item = String>) -> HashSet<String> {
+    let mut nodes = with_upstream(topology, nodes);
     nodes.retain(|node| topology.sources.contains_key(node));
     nodes
 }

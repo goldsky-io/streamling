@@ -375,6 +375,8 @@ pub struct CheckpointCoordinator {
     /// The terminal epoch, once begun. [`CheckpointControl::await_terminal_finalized`]
     /// resolves when this epoch reaches `Finalized`.
     terminal_epoch: Arc<Mutex<Option<CheckpointEpoch>>>,
+    /// The sinks that failed. They ack no further epoch, and stay expected.
+    failed_sinks: Arc<Mutex<HashSet<String>>>,
     /// The source partitions that still read.
     reading: Arc<Reading>,
     /// Woken when an epoch finalizes, a marker is sent or a source partition
@@ -404,6 +406,7 @@ pub struct CheckpointControl {
     next_epoch: Arc<AtomicU64>,
     terminal_started: Arc<AtomicBool>,
     pub(super) terminal_epoch: Arc<Mutex<Option<CheckpointEpoch>>>,
+    failed_sinks: Arc<Mutex<HashSet<String>>>,
     pub(super) reading: Arc<Reading>,
     pub(super) changed: Arc<tokio::sync::Notify>,
 }
@@ -497,6 +500,25 @@ impl CheckpointControl {
         }
         self.changed.notify_waiters();
         record_in_flight_gauge(&self.epochs, &metrics_recorder);
+    }
+
+    /// Mark a sink as failed. It stays expected, so that no epoch it did not ack
+    /// finalizes, but the sources stop waiting for one.
+    pub fn sink_failed(&self, sink_id: &str) {
+        self.failed_sinks.lock().insert(sink_id.to_string());
+        self.changed.notify_waiters();
+    }
+
+    /// Whether every epoch in flight lacks the ack of a failed sink, so none will
+    /// finalize. The finalizers of earlier epochs were sent by then.
+    pub(crate) fn is_stuck(&self) -> bool {
+        let failed = self.failed_sinks.lock().clone();
+        !failed.is_empty()
+            && self.epochs.lock().values().all(|state| match state {
+                EpochState::Started { .. } | EpochState::Finalized => true,
+                EpochState::InProgress { acked_sinks, .. }
+                | EpochState::TimedOut { acked_sinks, .. } => !failed.is_subset(acked_sinks),
+            })
     }
 
     /// Begin the terminal checkpoint: the single final epoch, which covers all
@@ -865,6 +887,7 @@ impl CheckpointCoordinator {
             expected_sinks: Arc::new(Mutex::new(HashSet::new())),
             terminal_started: Arc::new(AtomicBool::new(false)),
             terminal_epoch: Arc::new(Mutex::new(None)),
+            failed_sinks: Arc::default(),
             reading: Arc::default(),
             changed: Arc::default(),
             running: Arc::new(AtomicBool::new(false)),
@@ -894,6 +917,7 @@ impl CheckpointCoordinator {
             next_epoch: Arc::clone(&self.next_epoch),
             terminal_started: Arc::clone(&self.terminal_started),
             terminal_epoch: Arc::clone(&self.terminal_epoch),
+            failed_sinks: Arc::clone(&self.failed_sinks),
             reading: Arc::clone(&self.reading),
             changed: Arc::clone(&self.changed),
         }

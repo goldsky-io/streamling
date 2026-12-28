@@ -567,7 +567,6 @@ impl PartitionedPlugin {
         .map_err(|e| streamling_err!("Plugin creation failed for {key}: {:?}", e))?;
         let restorable = result.take_restorable();
 
-        register_plugin_instance(&key, channels.clone());
         let (execution, exit) = track_exit(Box::pin(
             result
                 .execution_future
@@ -575,13 +574,15 @@ impl PartitionedPlugin {
         ));
         let mut labels = collect_labels(result.labels);
         labels.sort();
+        let instance = PluginInstance {
+            key: key.clone(),
+            channels: Arc::new(channels),
+            exit,
+            restorable,
+        };
+        register_plugin_instance(instance.clone());
         Ok(CreatedInstance {
-            instance: PluginInstance {
-                key: key.clone(),
-                channels: Arc::new(channels),
-                exit,
-                restorable,
-            },
+            instance,
             execution: (key, execution),
             output_schema: result.output_schema.into_option().map(Into::into),
             labels,
@@ -635,13 +636,7 @@ async fn roll_back(instances: Vec<PluginInstance>, futures: Vec<(String, Executi
             registry.remove(&instance.key);
         }
     }
-    let to_terminate = instances
-        .iter()
-        .map(|i| (i.key.clone(), (*i.channels).clone()))
-        .collect();
-    if let Err(e) = terminate_plugins(to_terminate, Some(ROLLBACK_DRAIN_BOUND)) {
-        warn!("Failed to terminate rolled-back plugin instances: {e}");
-    }
+    terminate_plugins(instances, ROLLBACK_DRAIN_BOUND).await;
     let drained = futures::future::join_all(futures.into_iter().map(|(key, future)| async move {
         if let Err(e) = future.await {
             warn!("Rolled-back plugin instance {key} exited with an error: {e}");
@@ -721,14 +716,14 @@ mod tests {
     /// Sends Terminate through the instance registry, the way teardown does,
     /// and waits for every dispatcher to exit.
     async fn terminate_and_drain(plugin: &PartitionedPlugin, instances: &[PluginInstance]) {
-        let entries: Vec<(String, PluginChannels)> = {
+        let registered = {
             let mut registry = PLUGIN_INSTANCE_REGISTRY.write().unwrap();
             instances
                 .iter()
-                .map(|i| (i.key.clone(), registry.remove(&i.key).unwrap()))
+                .map(|i| registry.remove(&i.key).unwrap())
                 .collect()
         };
-        terminate_plugins(entries, None).unwrap();
+        terminate_plugins(registered, Duration::from_secs(5)).await;
         for (key, future) in plugin.take_execution_futures() {
             future
                 .await

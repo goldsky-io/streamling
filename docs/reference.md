@@ -258,7 +258,9 @@ Use the same source name (`raw_events`) and `kafka_source.consumer_group_id` on 
 [checkpoints independently](#checkpointing). To resume partitions on a new replica, point both replicas at the
 same durable state backend (for example, the same PostgreSQL state table) and use the same `application_id`.
 At startup, Streamling reads [offsets from that state](#usage-with-kafka-source-checkpoints) and ignores
-broker-committed group offsets. Partition reassignment can replay records, so make sink writes idempotent.
+broker-committed group offsets. When the group rebalances, a partition that stays in the process, on the same or
+another of its `parallelism` instances, is read on from where it stopped. A partition that moves to another replica is
+read from the offset that the group committed last and can replay records, so make sink writes idempotent.
 
 In a pipeline with [tables](#tables) on a plugin backend, the source assigns its partitions itself, a fixed share to
 each of its `parallelism` instances: a table holds the instance whose checkpoint marker arrives first until the others
@@ -395,7 +397,7 @@ sources:
 
 **Sources of tables.** A [`table`](#tables) keeps the version of a key that arrives last. So a source whose rows reach one reads one file at a time, in path order in bounded mode and in `(last_modified, path)` order in continuous mode, and `parallelism` defaults to 1 in both. A higher `parallelism` logs a warning: its partitions read files at the same time, so an older file can overwrite the rows of a newer one, unless each key stays in one file.
 
-With tables on a plugin backend, a checkpoint can fall within a file. It then saves how many of the file's rows the tables hold, and a restart continues after them. If the file changed in the meantime, the restart reads it again from its start and logs a warning, so don't rewrite files in place.
+With tables on a plugin backend, or a [`postgres_aggregate`](#postgres-aggregation-sink) sink, a checkpoint can fall within a file. It then saves how many of the file's rows were sent before it, and a restart continues after them. If the file changed in the meantime, the restart reads it again from its start and logs a warning, so don't rewrite files in place.
 
 **Discovery semantics & caveats (continuous mode).** Discovery is **polling-based** and tracked with a **scalar `last_modified` watermark** plus a small set of paths already ingested at that exact timestamp. Understand these limits before relying on it:
 
@@ -707,10 +709,15 @@ The sink uses the same PostgreSQL connection parameters as the regular Postgres 
 
 **Deduplication and Data Management:**
 
-The landing table uses append-only mode with a composite primary key (`primary_key` + `_gs_op`). This enables:
+The landing table uses append-only mode with a composite primary key (`primary_key` + `_gs_op`). A row counts once while the landing table holds it: the same key and operation again updates the row (`ON CONFLICT DO UPDATE`), and the trigger only runs on inserts. A different operation on the same key, such as a delete after an insert, is a row of its own.
 
-- **Deduplication within checkpoint window**: Duplicate records (same primary key and operation type) arriving within the same checkpoint epoch are deduplicated via upsert (`ON CONFLICT DO UPDATE`). Records with the same key but different operations (e.g., insert and delete) are stored separately.
-- **Checkpoint-based truncation**: The landing table includes a `_gs_checkpoint_epoch` column. When checkpoint epoch N is finalized, all data from epoch N-1 is deleted, keeping the landing table small. Deduplication only works within this window.
+- **Replays.** After a crash or a kill, a source reads the rows since its last saved position again. The landing table still holds those, so the aggregates stay exact. When checkpoint N is finalized, the sink deletes the rows from before checkpoint N-2.
+- **ClickHouse sources**, also those of a hybrid source, read their unfinished page again. The aggregates stay exact if the sink takes a page within two checkpoints. The default page is 10 million rows, so set `STREAMLING__CLICKHOUSE_SOURCE__PAGE_SIZE` lower or `STREAMLING__CHECKPOINT_INTERVAL_SEC` higher for a big backfill.
+- **Rows of an earlier run** stay until the replay writes them again. Those that no replay reaches, about three checkpoints' worth per hard kill, are deleted once the new run has been up for 24 hours.
+- `_gs_checkpoint_epoch` holds the time at which the row's checkpoint epoch began, in Unix nanoseconds. Earlier versions wrote the epoch's number; their rows are treated as rows of an earlier run.
+- **Files.** A file source that feeds this sink saves how many rows of a file it sent, so a restart continues within the file. For that it reads one file at a time per partition and doesn't skip Parquet row groups by the pipeline's filters. If the file changed in the meantime, the restart reads it again from its start, and its rows that left the landing table count twice.
+
+A row that arrives again after the landing table let go of it counts again: a new application ID or a deleted state backend that starts the source over, a producer that sends an old row again, or a state backend that couldn't save positions for more than two checkpoints before a crash. To start over, drop both tables.
 
 **Limitations:**
 
@@ -1431,6 +1438,8 @@ one pipeline and distinct IDs for unrelated pipelines sharing a backend. The CLI
 - Uses SQLite for state storage
 - Good for single-node deployments or local development
 - Persists data to a local file
+- The engine and each plugin library take turns at the file, through a lock file beside it (`state.db-lock`). They
+  corrupt it otherwise, so rebuild plugins that were built with an SDK from before the lock file existed
 - Schema:
   ```sql
   CREATE TABLE state (

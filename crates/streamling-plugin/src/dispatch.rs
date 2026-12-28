@@ -505,7 +505,14 @@ impl SourcePluginDispatcher {
             }
             .into_ffi();
 
-            runtime.spawn(generate_batch_future).await;
+            // No checkpoint holds the rows behind the marker of a shutdown, so a
+            // restart reads them again. A batch may take long, and the host waits
+            // for the answers to its messages.
+            if cut.marked.load(Ordering::SeqCst) && crate::shutdown::is_shutting_down() {
+                runtime.sleep(crate::ffi::IDLE_POLL_INTERVAL.into()).await;
+            } else {
+                runtime.spawn(generate_batch_future).await;
+            }
 
             // A failing checkpoint hook must not exit with a possibly-full
             // input channel behind it — the host-side control writer would

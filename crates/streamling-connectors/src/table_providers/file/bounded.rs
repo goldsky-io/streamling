@@ -605,6 +605,63 @@ mod tests {
         );
     }
 
+    /// A `postgres_aggregate` sink adds up what it gets, so a restart must not
+    /// send the first rows of an unfinished file again.
+    #[tokio::test]
+    async fn a_source_that_counts_rows_restarts_behind_the_marker_within_a_file() {
+        const CHANNEL: &str = "file_source_counts_rows_test";
+        const ROWS: i64 = 200_000;
+        let name = "counts_rows";
+        let rows = (0..ROWS).map(|id| format!("{id},a\n")).collect::<String>();
+        let dir = temp_dir_with(name, &[("0.csv".to_string(), format!("id,name\n{rows}"))]);
+        let state_backend = bounded_backend(name);
+        let open = async || {
+            let (session_manager, mut provider) =
+                bounded_provider(&dir, name, None, state_backend.clone(), None).await;
+            Arc::get_mut(&mut provider).unwrap().counts_rows = true;
+            let state = session_manager.session_state();
+            let plan = provider.scan(&state, None, &[], None).await.unwrap();
+            let inbox = CheckpointInbox::subscribe_to(CHANNEL);
+            plan.downcast_ref::<FileSourceExec>()
+                .expect("a file source plan")
+                .execute_with_inbox(0, session_manager.session_context().task_ctx(), inbox)
+                .unwrap()
+        };
+        let send = |message| {
+            streamling_core::checkpoints::channels::send(CHANNEL, message).unwrap();
+        };
+
+        let mut stream = open().await;
+        let mut before_marker =
+            int64_values(&[stream.next().await.expect("a batch").unwrap()], "id");
+        send(CheckpointMessage::Marker {
+            epoch: CheckpointEpoch(1),
+            created_at_ms: now_ms(),
+        });
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            if !extract_checkpoint_messages(batch.schema().metadata()).is_empty() {
+                break;
+            }
+            before_marker.extend(int64_values(&[batch], "id"));
+        }
+        send(CheckpointMessage::Finalizer(CheckpointEpoch(1)));
+        let key = || bounded_progress_state_key(name);
+        while state_backend.get(key()).await.unwrap().is_none() {
+            stream.next().await.expect("a batch").unwrap();
+        }
+        drop(stream);
+
+        let mut ids = before_marker;
+        assert!((ids.len() as i64) < ROWS, "the marker came within the file");
+        let mut stream = open().await;
+        while let Some(batch) = stream.next().await {
+            ids.extend(int64_values(&[batch.unwrap()], "id"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(ids.into_iter().eq(0..ROWS), "every row exactly once");
+    }
+
     /// While another source reads, the last files are in the next periodic
     /// checkpoint. The one in flight at the end saves what it covers.
     #[tokio::test]

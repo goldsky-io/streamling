@@ -99,7 +99,7 @@ use streamling_core::telemetry::startup::{self, ProcessStartup};
 use streamling_state::{
     StateBackendFactories, StateKey, StateOperatorBackend, StateOperatorBackendFactory,
 };
-use table_definition::{sources_of_tables, table_definition};
+use table_definition::{sources_of_aggregates, sources_of_tables, table_definition};
 
 /// The one setting of `table.backends.in_memory`.
 fn in_memory_max_dead_ratio(config: &TableConfig) -> Result<f64> {
@@ -650,6 +650,7 @@ async fn build_source_providers(
     let mut source_names: Vec<&String> = topology.sources.keys().collect();
     source_names.sort();
 
+    let aggregate_sources = sources_of_aggregates(topology);
     let table_source = |name: &str| {
         let tables = checkpoint_control.tables()?;
         let feeds_table = table_sources.contains(name);
@@ -798,6 +799,9 @@ async fn build_source_providers(
                 let checkpoint_control = checkpoint_control.clone();
                 let feeds_table = table_sources.contains(reference_name);
                 let tables = table_source(reference_name);
+                // Tables and aggregates both add up the rows they get.
+                let counts_rows =
+                    feeds_table && tables.is_some() || aggregate_sources.contains(reference_name);
                 Box::pin(async move {
                     let mode = match &file.mode {
                         // A bounded file source is bounded work, so the drain
@@ -838,6 +842,7 @@ async fn build_source_providers(
                         file.format,
                         mode,
                         feeds_table,
+                        counts_rows,
                         tables,
                         &session_manager,
                         num_records_before_stop,
@@ -3734,11 +3739,15 @@ impl Streamling {
                         // Removing it would let those epochs (including
                         // the terminal one) finalize as if the data had
                         // been written. The pipeline is failing anyway —
-                        // let the epochs stall and the error propagate.
+                        // let the epochs stall and the error propagate. The
+                        // sources must not wait for them, though.
                         error!(
                             "Sink future [{}] completed with error: {}",
                             future_name, err
                         );
+                        for sink_name in &sink_names {
+                            checkpoint_control.sink_failed(sink_name);
+                        }
                     }
                 }
                 result.map(|_batches| ())
@@ -3988,8 +3997,8 @@ impl Streamling {
         // Terminate plugins, then AWAIT their dispatchers finishing their drain
         // (bounded) so the last buffered batches are flushed durably before the
         // runtime is dropped. This is the fix for the plugin/pubsub tail loss.
-        // The whole plugin phase (Terminate sends, per-plugin sliced, plus the
-        // dispatcher drain) is bounded by the global plugin drain budget
+        // The whole plugin phase (Terminate sends plus the dispatcher drain)
+        // is bounded by the global plugin drain budget
         // (STREAMLING__PLUGIN_DRAIN_BUDGET_SECS, default 60s — §5.4 Q2),
         // additionally capped by the watchdog's remaining time so it can
         // never outlive the hard exit. Under the fast-exit drain policy the
@@ -4003,7 +4012,7 @@ impl Streamling {
             streamling_core::shutdown::plugin_drain_budget().min(FAST_EXIT_PLUGIN_FLUSH_CAP)
         };
         let plugin_budget = remaining().min(configured_plugin_budget);
-        terminate_all_plugins(Some(plugin_budget))?;
+        let terminate = terminate_all_plugins(plugin_budget);
         // A plugin error surfacing HERE can, by construction, surface nowhere
         // else: a failed dispatcher holds its error until Terminate arrives
         // (the drain-discard contract), and Terminate is only sent during
@@ -4014,7 +4023,9 @@ impl Streamling {
         // does — otherwise the two chaos twins disagree: a wedged engine sink
         // exits 1 while the identical wedged PLUGIN sink exits 0.
         let mut teardown_plugin_error: Option<streamling_core::error::StreamlingError> = None;
-        if !plugin_set.is_empty() {
+        if plugin_set.is_empty() {
+            terminate.await;
+        } else {
             use futures::StreamExt as _;
             let pending = &mut pending_plugins;
             let first_error = &mut teardown_plugin_error;
@@ -4043,9 +4054,10 @@ impl Streamling {
             // `teardown_plugin_error` (via `first_error`), and the Err arm
             // below writes to it — the future must be dropped before the arm
             // runs, which a match on the awaited result guarantees.
+            let drain = futures::future::join(terminate, drain);
             let drained = timeout(plugin_budget.min(remaining()), drain).await;
             match drained {
-                Ok(()) => info!("All plugin dispatchers drained cleanly"),
+                Ok(_) => info!("All plugin dispatchers drained cleanly"),
                 Err(_) => {
                     let culprits =
                         streamling_core::plugin::diagnostics::describe_pending(&pending_plugins);
@@ -6772,6 +6784,19 @@ mod table_tests {
         .unwrap();
         assert_eq!(
             sources_of_tables(&topology),
+            HashSet::from(["src".to_string()])
+        );
+    }
+
+    #[test]
+    fn the_sources_of_aggregates_are_those_whose_rows_reach_one() {
+        let source = "{ type: kafka, topic: t, primary_key: id }";
+        let topology = PipelineTopology::load_from_string(&format!(
+            "sources:\n  src: {source}\n  other: {source}\ntransforms:\n  clean:\n    type: sql\n    primary_key: id\n    sql: SELECT id, num FROM src WHERE num > 0\nsinks:\n  out: {{ type: print, from: other }}\n  totals: {{ type: postgres_aggregate, from: clean, schema: s, landing_table: l, agg_table: a, primary_key: id, group_by: {{}}, aggregate: {{ n: {{ fn: count }} }} }}\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            sources_of_aggregates(&topology),
             HashSet::from(["src".to_string()])
         );
     }
