@@ -14,7 +14,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use streamling_config::{PostgresSinkConfig, postgres_connection_url};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 /// Manages PostgreSQL connection pool
 #[derive(Clone, Debug)]
@@ -720,8 +720,8 @@ pub async fn create_schema_and_table_if_needed(
     Ok(())
 }
 
-/// Truncate finalized checkpoint data from the table
-/// This is a best-effort operation - errors are logged but don't fail the pipeline
+/// Deletes the rows of a landing table stamped with one of `stamps`, and those
+/// with a stamp below `earlier_than`.
 ///
 /// The DELETE runs inline in the sink's batch loop, so it carries the same
 /// client-side bound as data statements (`execute_bounded`) — an unbounded
@@ -730,37 +730,21 @@ pub async fn truncate_finalized_checkpoint_data(
     pool: &PgPool,
     schema: &str,
     table: &str,
-    finalized_epoch: u64,
+    stamps: &[i64],
+    earlier_than: Option<i64>,
     statement_timeout: Option<Duration>,
 ) -> Result<()> {
+    if stamps.is_empty() && earlier_than.is_none() {
+        return Ok(());
+    }
     let delete_sql = format!(
-        r#"DELETE FROM "{}"."{}" WHERE "_gs_checkpoint_epoch" <= $1"#,
+        r#"DELETE FROM "{}"."{}" WHERE "_gs_checkpoint_epoch" = ANY($1) OR "_gs_checkpoint_epoch" < $2"#,
         schema, table
     );
-
-    debug!(
-        "Truncating landing table {}.{} for epochs <= {}",
-        schema, table, finalized_epoch
-    );
-
-    let query = sqlx::query(&delete_sql).bind(finalized_epoch as i64);
-    match execute_bounded(pool, query, statement_timeout).await {
-        Ok(rows_deleted) => {
-            info!(
-                "Truncated {} rows from {}.{} for epoch {}",
-                rows_deleted, schema, table, finalized_epoch
-            );
-            Ok(())
-        }
-        Err(e) => {
-            // Log error but don't fail the pipeline - truncation is best-effort cleanup
-            error!(
-                "Failed to truncate landing table {}.{} for epoch {}: {}",
-                schema, table, finalized_epoch, e
-            );
-            Ok(()) // Return Ok to not block the pipeline
-        }
-    }
+    let query = sqlx::query(&delete_sql).bind(stamps).bind(earlier_than);
+    let rows_deleted = execute_bounded(pool, query, statement_timeout).await?;
+    info!("Truncated {} rows from {}.{}", rows_deleted, schema, table);
+    Ok(())
 }
 
 /// Override schema for PostgreSQL inserts: convert nested types to Utf8

@@ -1,6 +1,7 @@
 mod batch_processor;
 mod columns;
 mod execution;
+mod landing_epochs;
 mod projection;
 pub mod query_builder;
 mod schema_extraction;
@@ -25,6 +26,7 @@ use datafusion::logical_expr::dml::InsertOp;
 use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan};
 use futures::StreamExt;
+use landing_epochs::LandingEpochs;
 use projection::build_projection_for_postgres;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -439,9 +441,10 @@ impl DataSink for PostgresSinkExec {
                     .map(|index| (name.clone(), index))
             }),
             append_only_mode: self.append_only_mode,
-            checkpoint_truncation: self.checkpoint_truncation,
+            landing_epochs: self
+                .checkpoint_truncation
+                .then(|| Arc::new(Mutex::new(LandingEpochs::new()))),
             type_options: self.type_options,
-            current_checkpoint_epoch: Arc::new(Mutex::new(0)),
             client_statement_timeout: self.config.client_statement_timeout(),
         };
 

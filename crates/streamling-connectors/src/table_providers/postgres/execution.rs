@@ -24,7 +24,7 @@ pub struct SinkContext {
 /// Retries indefinitely until success — unless process shutdown is requested,
 /// in which case it stops between attempts and returns an error so the sink
 /// fails instead of acking a checkpoint for data that was never written.
-/// If checkpoint_epoch is provided, binds the epoch value for each row.
+/// If landing_stamp is provided, binds it for each row.
 pub async fn execute_batch_insert(
     pool: &sqlx::PgPool,
     query: &str,
@@ -32,7 +32,7 @@ pub async fn execute_batch_insert(
     column_indices: &[usize],
     num_rows: usize,
     ctx: &SinkContext,
-    checkpoint_epoch: Option<u64>,
+    landing_stamp: Option<i64>,
     client_statement_timeout: Option<Duration>,
     compact_decimals: bool,
 ) -> Result<()> {
@@ -53,7 +53,7 @@ pub async fn execute_batch_insert(
             let pool = pool.clone();
             let batch_columns = batch_columns.clone();
             let column_indices = column_indices.clone();
-            let checkpoint_epoch = checkpoint_epoch;
+            let landing_stamp = landing_stamp;
             async move {
                 let mut q = sqlx::query(&query);
                 for row_idx in 0..num_rows {
@@ -69,8 +69,8 @@ pub async fn execute_batch_insert(
                         )
                         .streamling_context("failed to bind Arrow value to query")?;
                     }
-                    if let Some(epoch) = checkpoint_epoch {
-                        q = q.bind(epoch as i64);
+                    if let Some(stamp) = landing_stamp {
+                        q = q.bind(stamp);
                     }
                 }
                 // Bound each attempt so a hung connection cannot silently eat

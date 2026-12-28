@@ -297,7 +297,7 @@ impl PostgresQueryBuilder {
         on_conflict: &str,
         update_where: Option<&BTreeMap<String, String>>,
         target_table: &str,
-        checkpoint_epoch: Option<u64>,
+        checkpoint_epoch: Option<i64>,
         type_options: PgTypeOptions,
     ) -> String {
         let column_names_with_epoch =

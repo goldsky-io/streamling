@@ -701,10 +701,14 @@ The sink uses the same PostgreSQL connection parameters as the regular Postgres 
 
 **Deduplication and Data Management:**
 
-The landing table uses append-only mode with a composite primary key (`primary_key` + `_gs_op`). This enables:
+The landing table uses append-only mode with a composite primary key (`primary_key` + `_gs_op`). A row counts once while the landing table holds it: the same key and operation again updates the row (`ON CONFLICT DO UPDATE`), and the trigger only runs on inserts. A different operation on the same key, such as a delete after an insert, is a row of its own.
 
-- **Deduplication within checkpoint window**: Duplicate records (same primary key and operation type) arriving within the same checkpoint epoch are deduplicated via upsert (`ON CONFLICT DO UPDATE`). Records with the same key but different operations (e.g., insert and delete) are stored separately.
-- **Checkpoint-based truncation**: The landing table includes a `_gs_checkpoint_epoch` column. When checkpoint epoch N is finalized, all data from epoch N-1 is deleted, keeping the landing table small. Deduplication only works within this window.
+- **Replays.** After a crash or a kill, a source reads the rows since its last saved position again. The landing table still holds those, so the aggregates stay exact. When checkpoint N is finalized, the sink deletes the rows from before checkpoint N-2.
+- **ClickHouse sources**, also those of a hybrid source, read their unfinished page again. The aggregates stay exact if the sink takes a page within two checkpoints. The default page is 10 million rows, so set `STREAMLING__CLICKHOUSE_SOURCE__PAGE_SIZE` lower or `STREAMLING__CHECKPOINT_INTERVAL_SEC` higher for a big backfill.
+- **Rows of an earlier run** stay until the replay writes them again. Those that no replay reaches, about three checkpoints' worth per hard kill, are deleted once the new run has been up for 24 hours.
+- `_gs_checkpoint_epoch` holds the time at which the row's checkpoint epoch began, in Unix nanoseconds. Earlier versions wrote the epoch's number; their rows are treated as rows of an earlier run.
+
+A row that arrives again after the landing table let go of it counts again: a new application ID or a deleted state backend that starts the source over, a producer that sends an old row again, or a state backend that couldn't save positions for more than two checkpoints before a crash. To start over, drop both tables.
 
 **Limitations:**
 

@@ -19,6 +19,7 @@ use streamling_core::utils::arrow::{build_schema_from_columns, safe_take};
 use crate::table_providers::postgres::execution::{
     SinkContext, execute_batch_delete, execute_batch_insert,
 };
+use crate::table_providers::postgres::landing_epochs::LandingEpochs;
 use crate::table_providers::postgres::query_builder::PostgresQueryBuilder;
 use streamling_core::utils::pg::{PgTypeOptions, truncate_finalized_checkpoint_data};
 
@@ -68,34 +69,47 @@ pub struct BatchProcessorContext {
     /// removes only a stored row whose version is not newer.
     pub version_column: Option<(String, usize)>,
     pub append_only_mode: bool,
-    pub checkpoint_truncation: bool,
+    /// Set for a landing table, whose finalized rows are deleted.
+    pub landing_epochs: Option<Arc<Mutex<LandingEpochs>>>,
     /// The sink's `compact_decimals` and `native_arrays` options, which
     /// change the SQL cast of a column.
     pub type_options: PgTypeOptions,
-    pub current_checkpoint_epoch: Arc<Mutex<u64>>,
     /// Client-side bound for a single statement execution; see
     /// `PostgresSinkConfig::client_statement_timeout`.
     pub client_statement_timeout: Option<Duration>,
 }
 
-/// Handle checkpoint truncation for finalized epochs
-async fn handle_checkpoint_truncation(context: &BatchProcessorContext, truncate_epoch: u64) {
-    tracing::debug!(
-        "Handling checkpoint truncation for epoch {} on table {}.{}",
-        truncate_epoch,
-        context.schema_name,
-        context.table
-    );
-
-    // Truncate finalized data (best-effort, errors are logged but don't fail pipeline)
-    let _ = truncate_finalized_checkpoint_data(
+/// Deletes the landing table rows that no restart reads again once `epoch` is
+/// finalized. A failed delete is logged and repeated at the next Finalizer.
+async fn truncate_landing_table(
+    context: &BatchProcessorContext,
+    landing_epochs: &Mutex<LandingEpochs>,
+    epoch: u64,
+) {
+    let rows = landing_epochs
+        .lock()
+        .expect("landing epochs mutex poisoned")
+        .finalized(epoch);
+    let deleted = truncate_finalized_checkpoint_data(
         &context.pool,
         &context.schema_name,
         &context.table,
-        truncate_epoch,
+        &rows.stamps,
+        rows.earlier_than,
         context.client_statement_timeout,
     )
     .await;
+    match deleted {
+        Ok(()) => landing_epochs
+            .lock()
+            .expect("landing epochs mutex poisoned")
+            .deleted(&rows),
+        Err(e) => tracing::error!(
+            "Failed to truncate landing table {}.{} at epoch {epoch}: {e}",
+            context.schema_name,
+            context.table
+        ),
+    }
 }
 
 /// Process checkpoint messages with metrics and handle Finalizer for truncation.
@@ -138,9 +152,10 @@ async fn process_checkpoint_messages_with_truncation(
                 );
             }
             // NOTE: truncation is currently a BLOCKING operation. We can consider making it run concurrently
-            CheckpointMessage::Finalizer(epoch) if context.checkpoint_truncation && epoch.0 > 0 => {
-                let truncate_epoch = epoch.0 - 1; // Truncate N-1 when Finalizer(N) received
-                handle_checkpoint_truncation(context, truncate_epoch).await;
+            CheckpointMessage::Finalizer(epoch) => {
+                if let Some(landing_epochs) = &context.landing_epochs {
+                    truncate_landing_table(context, landing_epochs, epoch.0).await;
+                }
             }
             _ => {}
         }
@@ -168,11 +183,11 @@ fn bind_limited_slices(
 async fn execute_insert_slice(
     context: &BatchProcessorContext,
     batch: &RecordBatch,
-    epoch_for_rows: Option<u64>,
+    landing_stamp: Option<i64>,
 ) -> streamling_core::error::Result<()> {
-    let params_per_row = context.column_indices.len() + usize::from(epoch_for_rows.is_some());
+    let params_per_row = context.column_indices.len() + usize::from(landing_stamp.is_some());
     for slice in bind_limited_slices(batch, params_per_row) {
-        execute_insert_statement(context, &slice, epoch_for_rows).await?;
+        execute_insert_statement(context, &slice, landing_stamp).await?;
     }
     Ok(())
 }
@@ -180,7 +195,7 @@ async fn execute_insert_slice(
 async fn execute_insert_statement(
     context: &BatchProcessorContext,
     slice: &RecordBatch,
-    epoch_for_rows: Option<u64>,
+    landing_stamp: Option<i64>,
 ) -> streamling_core::error::Result<()> {
     let query = PostgresQueryBuilder::build_complete_upsert_query(
         &context.schema_name,
@@ -192,7 +207,7 @@ async fn execute_insert_statement(
         &context.on_conflict,
         context.update_where.as_ref(),
         &context.table,
-        epoch_for_rows,
+        landing_stamp,
         context.type_options,
     );
 
@@ -213,7 +228,7 @@ async fn execute_insert_statement(
         &context.column_indices,
         slice.num_rows(),
         &sink_ctx,
-        epoch_for_rows,
+        landing_stamp,
         context.client_statement_timeout,
         context.type_options.compact_decimals,
     )
@@ -313,13 +328,13 @@ pub async fn process_batch(context: &BatchProcessorContext, batch: RecordBatch) 
         checkpoint_messages
     );
 
-    // Update current epoch from the last Marker message if checkpoint truncation is enabled.
-    if context.checkpoint_truncation {
+    if let Some(landing_epochs) = &context.landing_epochs {
+        let mut landing_epochs = landing_epochs
+            .lock()
+            .expect("landing epochs mutex poisoned");
         for message in &checkpoint_messages {
             if let CheckpointMessage::Marker { epoch, .. } = message {
-                let mut current_epoch = context.current_checkpoint_epoch.lock().unwrap();
-                *current_epoch = epoch.0;
-                tracing::debug!("Updated current checkpoint epoch to: {}", epoch.0);
+                landing_epochs.marker(epoch.0);
             }
         }
     }
@@ -336,17 +351,17 @@ pub async fn process_batch(context: &BatchProcessorContext, batch: RecordBatch) 
         return Ok(true);
     }
 
-    // Get current checkpoint epoch if checkpoint truncation is enabled
-    let epoch_for_rows = if context.checkpoint_truncation {
-        Some(*context.current_checkpoint_epoch.lock().unwrap())
-    } else {
-        None
-    };
+    let landing_stamp = context.landing_epochs.as_ref().map(|landing_epochs| {
+        landing_epochs
+            .lock()
+            .expect("landing epochs mutex poisoned")
+            .stamp()
+    });
 
     if context.append_only_mode {
         // Append-only mode: INSERT everything (including deletes with _gs_op='d')
         // Don't split by operation type, no DELETE statements
-        execute_insert_slice(context, &batch, epoch_for_rows).await?;
+        execute_insert_slice(context, &batch, landing_stamp).await?;
     } else {
         // Normal mode: Split by _gs_op and process inserts/updates vs deletes separately
         // Get _gs_op column to identify delete operations
@@ -379,7 +394,7 @@ pub async fn process_batch(context: &BatchProcessorContext, batch: RecordBatch) 
         if !insert_indices.is_empty() {
             let filtered_batch = filter_batch_by_indices(&batch, &insert_indices)?;
 
-            execute_insert_slice(context, &filtered_batch, epoch_for_rows).await?;
+            execute_insert_slice(context, &filtered_batch, landing_stamp).await?;
         }
 
         // Process deletes
@@ -482,9 +497,8 @@ mod tests {
             update_where: None,
             version_column: None,
             append_only_mode: false,
-            checkpoint_truncation: false,
+            landing_epochs: None,
             type_options: PgTypeOptions::default(),
-            current_checkpoint_epoch: Arc::new(Mutex::new(0)),
             client_statement_timeout: Some(Duration::from_secs(120)),
         };
 
@@ -540,9 +554,8 @@ mod tests {
             update_where: None,
             version_column: None,
             append_only_mode: false,
-            checkpoint_truncation: false,
+            landing_epochs: None,
             type_options: PgTypeOptions::default(),
-            current_checkpoint_epoch: Arc::new(Mutex::new(0)),
             client_statement_timeout: Some(Duration::from_secs(120)),
         };
 
