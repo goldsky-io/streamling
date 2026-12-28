@@ -11,12 +11,6 @@ use crate::streamling_user_err;
 use crate::topology::{FileSourceMode, PipelineTopology, Source};
 use std::collections::HashMap;
 
-fn strip_sql_quotes(name: &str) -> &str {
-    name.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(name)
-}
-
 /// Validates that all sources and transforms have at least one consumer.
 /// Runs on the raw config before preprocessing.
 ///
@@ -92,8 +86,7 @@ pub fn validate_no_orphan_nodes(config: &str) -> crate::error::Result<()> {
             match extract_table_references_from_sql(sql) {
                 Ok(table_names) => {
                     for name in table_names {
-                        let key = strip_sql_quotes(&name).to_lowercase();
-                        if let Some(count) = node_consumers.get_mut(&key) {
+                        if let Some(count) = node_consumers.get_mut(&name.to_lowercase()) {
                             *count += 1;
                         }
                     }
@@ -217,6 +210,16 @@ sinks:
         let err = result.unwrap_err();
         assert!(err.to_string().contains("instructions"));
         assert!(err.to_string().contains("no consumers"));
+    }
+
+    #[test]
+    fn a_source_is_read_under_any_name_the_sql_gives_it() {
+        for table in ["\"eth\".\"logs\"", "`eth`.`logs`", "Eth.LOGS", "eth.logs"] {
+            let config = format!(
+                "sources:\n  Eth.logs: {{ type: kafka, topic: t }}\ntransforms:\n  tx: {{ type: sql, primary_key: id, sql: 'SELECT * FROM {table}' }}\nsinks:\n  out: {{ type: print, from: tx }}\n"
+            );
+            validate_no_orphan_nodes(&config).expect(table);
+        }
     }
 
     #[test]

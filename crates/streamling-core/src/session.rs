@@ -377,8 +377,6 @@ impl SessionManager {
         sql: String,
         preserve_identifier_case: bool,
     ) -> Result<(LogicalPlan, String)> {
-        // Pre-process SQL for bigint (casts + binary ops)
-        let processed_sql_bigint = preprocess_bigint_sql(&self.ctx, &sql).await?;
         let mut state = self.ctx.state();
         if preserve_identifier_case {
             state
@@ -387,6 +385,9 @@ impl SessionManager {
                 .sql_parser
                 .enable_ident_normalization = false;
         }
+        // Pre-process SQL for bigint (casts + binary ops)
+        let ctx = SessionContext::new_with_state(state.clone());
+        let processed_sql_bigint = preprocess_bigint_sql(&ctx, &sql).await?;
         let logical_plan = state.create_logical_plan(&processed_sql_bigint).await?;
 
         // Ensure _gs_op transparently propagates through SQL projections
@@ -879,7 +880,52 @@ mod tests {
                 table(vec![Field::new("id", DataType::Int64, false)]),
             )
             .unwrap();
+            for name in ["my-source", "eth.logs", "MySource"] {
+                sm.register_table(name, table(vec![Field::new("id", DataType::Int64, false)]))
+                    .unwrap();
+            }
             sm
+        }
+
+        /// The first table of a query went through the decimal_arb rewrite as it
+        /// was written, so it was only found in lower case and without quotes.
+        #[tokio::test]
+        async fn a_table_can_be_named_in_every_way_the_session_resolves() {
+            for table in [
+                "SRC",
+                "\"src\"",
+                "`src`",
+                "default.src",
+                "\"my-source\"",
+                "`my-source`",
+                "ETH.Logs",
+                "\"eth\".\"logs\"",
+                "\"MySource\"",
+            ] {
+                for sql in [
+                    format!("SELECT id FROM {table}"),
+                    format!("SELECT s.id FROM {table} AS s"),
+                    format!("SELECT id FROM (SELECT id FROM {table}) x"),
+                    format!("WITH C AS (SELECT id FROM {table}) SELECT id FROM c"),
+                    format!("WITH \"C d\" AS (SELECT id FROM {table}) SELECT id FROM \"C d\""),
+                    format!("SELECT id FROM {table} UNION ALL SELECT id FROM src"),
+                    format!("SELECT id FROM src UNION ALL SELECT id FROM {table}"),
+                ] {
+                    let columns = columns(&sql, false).await;
+                    assert_eq!(columns.expect(&sql)[0], "id", "{sql}");
+                }
+            }
+            columns("SELECT id FROM MySource", true).await.unwrap();
+            for (sql, preserve) in [
+                ("SELECT id FROM MySource", false),
+                ("SELECT id FROM SRC", true),
+                ("SELECT id FROM \"SRC\"", false),
+                ("SELECT id FROM \"eth.logs\"", false),
+                ("WITH \"C\" AS (SELECT id FROM src) SELECT id FROM C", false),
+            ] {
+                let err = columns(sql, preserve).await.expect_err(sql).to_string();
+                assert!(err.contains("not found"), "{sql}: {err}");
+            }
         }
 
         async fn columns(sql: &str, preserve_identifier_case: bool) -> Result<Vec<String>> {
