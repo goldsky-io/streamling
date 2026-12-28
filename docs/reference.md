@@ -542,6 +542,9 @@ Note: `script` field accepts any valid **browser** JavaScript or TypeScript snip
 single `input` argument. The input record is passed as `input` argument, and the transformed record must be returned
 from the function.
 
+An integer that a JavaScript number does not hold exactly (beyond ±(2^53 - 1)) is a `BigInt` in `input`. A script can
+return a `BigInt` for any integer column.
+
 **Batching**: `batch_size` accumulates that many rows per execution stream before invoking the script, and
 `batch_flush_interval` (e.g. `1s`) caps how long a partially filled batch waits before the script is invoked anyway.
 With `batch_size` set and no interval given, it defaults to `1s` — that default is specific to `script` transforms;

@@ -2845,6 +2845,74 @@ mod tests {
         assert_eq!(count_col.value(0), 9_007_199_254_740_993);
     }
 
+    /// A script gets a 64-bit integer as a number when a number holds it exactly, else as a BigInt.
+    #[test]
+    fn test_wasm_reads_every_64_bit_integer_exactly() {
+        use arrow::array::{Int32Array, ListArray, StructArray, UInt64Array};
+        use arrow::buffer::OffsetBuffer;
+
+        const SAFE: i64 = 9_007_199_254_740_991;
+        let signed = Int64Array::from(vec![
+            Some(0),
+            Some(-1),
+            Some(5),
+            Some(SAFE),
+            Some(-SAFE),
+            Some(SAFE + 1),
+            Some(-SAFE - 1),
+            Some(SAFE + 2),
+            Some(-SAFE - 2),
+            Some(i64::MAX),
+            Some(i64::MIN),
+            None,
+        ]);
+        let unsigned: UInt64Array = signed.iter().map(|v| v.map(|v| v as u64)).collect();
+        let kinds = |fits: fn(i64) -> bool| -> StringArray {
+            let kind = |v: Option<i64>| match v {
+                Some(v) if fits(v) => "number",
+                Some(_) => "bigint",
+                None => "object",
+            };
+            signed.iter().map(|v| Some(kind(v))).collect()
+        };
+        let fits = |v: i64| (-SAFE..=SAFE).contains(&v);
+        let fits_unsigned = |v: i64| (0..=SAFE).contains(&v);
+
+        let item = Arc::new(Field::new_list_field(DataType::Int64, true));
+        let list = ListArray::new(
+            item,
+            OffsetBuffer::from_lengths(vec![1; signed.len()]),
+            Arc::new(signed.clone()),
+            None,
+        );
+        let inner = StructArray::from(vec![(
+            Arc::new(Field::new("i", DataType::Int64, true)),
+            Arc::new(signed.clone()) as _,
+        )]);
+        let ids: Int32Array = (0..signed.len() as i32).collect();
+        let input = RecordBatch::try_from_iter_with_nullable([
+            ("id", Arc::new(ids) as _, false),
+            ("signed", Arc::new(signed.clone()) as _, true),
+            ("unsigned", Arc::new(unsigned.clone()) as _, true),
+            ("list", Arc::new(list) as _, true),
+            ("inner", Arc::new(inner) as _, true),
+            ("signed_kind", Arc::new(kinds(fits)) as _, true),
+            ("unsigned_kind", Arc::new(kinds(fits_unsigned)) as _, true),
+        ])
+        .unwrap();
+
+        let script = r#"
+        function invoke({ id, signed, unsigned, list, inner }) {
+            return {
+                id, signed, unsigned, list, inner: { i: inner.i },
+                signed_kind: typeof signed, unsigned_kind: typeof unsigned,
+            };
+        }
+        "#;
+        let output = run_process_batch(&input, script, &input.schema()).unwrap();
+        assert_eq!(to_json_rows(&output), to_json_rows(&input));
+    }
+
     #[tokio::test]
     async fn test_wasm_lone_surrogate_becomes_replacement_char() {
         // A lone (unpaired) UTF-16 surrogate serializes in JSON.stringify's

@@ -13,6 +13,15 @@
 // (flechette builds a `TextDecoder` at module load, in util/strings.js).
 import "./patch_text_decoder.js";
 import { tableFromIPC } from "@uwdata/flechette";
+import { Int64Batch } from "@uwdata/flechette/src/batch.js";
+
+// A script gets a 64-bit integer as a number if one holds it exactly, else as a BigInt. Flechette
+// compares BigInts with numbers for that, and QuickJS orders negative ones wrongly.
+Int64Batch.prototype.value = function (index) {
+  const value = this.values[index];
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : value;
+};
 
 // JSON.stringify throws on BigInt; writing it as a string lets the Rust
 // decoder parse it into int64/decimal_arb columns.
