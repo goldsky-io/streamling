@@ -4125,7 +4125,7 @@ impl KafkaSink {
                 self.config.get_schema_registry_settings().ok_or_else(|| {
                     streamling_user_err!("schema_registry_url is required for Avro format")
                 })?;
-            let avro_schema = to_avro(&self.topic, &self.schema.fields);
+            let avro_schema = to_avro(&self.topic, &self.schema.fields)?;
             let avro_schema =
                 post_process_avro_schema_for_writing(avro_schema, self.primary_key.clone());
 

@@ -54,7 +54,7 @@ fn input(kind: &str) -> RecordBatch {
 }
 async fn echo(kind: &str) {
     let input = input(kind);
-    let expected_schema = to_avro("Test", input.schema().fields());
+    let expected_schema = to_avro("Test", input.schema().fields()).unwrap();
     let expected = serialize(&expected_schema, &input).unwrap();
     let state = SessionStateBuilder::new()
         .with_default_features()

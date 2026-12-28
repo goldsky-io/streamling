@@ -321,12 +321,11 @@ fn schema_to_field_with_props(
             None,
         )?)),
         AvroSchema::Map(value_schema) => {
-            let value_field =
+            let key = Field::new("key", DataType::Utf8, false);
+            let value =
                 schema_to_field_with_props(&value_schema.types, Some("value"), false, None)?;
-            DataType::Dictionary(
-                Box::new(DataType::Utf8),
-                Box::new(value_field.data_type().clone()),
-            )
+            let entries = DataType::Struct(vec![key, value].into());
+            DataType::Map(Arc::new(Field::new("entries", entries, false)), false)
         }
         AvroSchema::Union(us) => {
             // If there are only two variants and one of them is null, set the other type as the field data type
@@ -484,8 +483,8 @@ fn default_field_name(dt: &DataType) -> &str {
         DataType::LargeList(_) => "largelist",
         DataType::Struct(_) => "struct",
         DataType::Union(_, _) => "union",
-        DataType::Dictionary(_, _) => "map",
-        DataType::Map(_, _) => unimplemented!("Map support not implemented"),
+        DataType::Dictionary(_, _) => "dictionary",
+        DataType::Map(_, _) => "map",
         DataType::RunEndEncoded(_, _) => {
             unimplemented!("RunEndEncoded support not implemented")
         }

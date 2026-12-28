@@ -4,7 +4,10 @@
 //! config-supplied input `schema` (no Schema Registry). Each message payload is a
 //! single UTF-8 JSON object produced via `produce_json_records`.
 
+use std::collections::HashMap;
+
 use serde::Serialize;
+use serde_json::json;
 use streamling_e2e::{init_tracing, PipelineOpts, TestContext};
 
 /// Test record serialized as a plain JSON object into the Kafka payload.
@@ -430,5 +433,103 @@ sinks:
             vec!["v0", "v1", "v2"],
             "key {key} must arrive in produced order on a single stream"
         );
+    }
+}
+
+/// A topic with a map could not be read at all. Its copy by an Avro sink is read back here.
+#[tokio::test]
+async fn kafka_avro_source_and_sink_carry_maps() {
+    init_tracing();
+
+    let ctx = TestContext::new()
+        .await
+        .expect("Failed to create test context");
+    ctx.kafka
+        .register_schema(
+            r#"{"type": "record", "name": "Row", "fields": [
+                {"name": "id", "type": "long"},
+                {"name": "tags", "type": {"type": "map", "values": "string"}},
+                {"name": "limits", "type": {"type": "map", "values":
+                    {"type": "record", "name": "Limits", "fields": [
+                        {"name": "steps", "type": {"type": "map", "values": "long"}}
+                    ]}
+                }}
+            ]}"#,
+        )
+        .await
+        .expect("Failed to register schema");
+    let rows = [
+        json!({"id": 1, "tags": {"a": "x", "b": ""}, "limits": {"k": {"steps": {"s": -7}}}}),
+        json!({"id": 2, "tags": {}, "limits": {}}),
+    ];
+
+    #[derive(Serialize)]
+    struct Limits {
+        steps: HashMap<&'static str, i64>,
+    }
+    #[derive(Serialize)]
+    struct Row {
+        id: i64,
+        tags: HashMap<&'static str, &'static str>,
+        limits: HashMap<&'static str, Limits>,
+    }
+    let steps = HashMap::from([("s", -7)]);
+    ctx.kafka
+        .produce_avro_records(&[
+            Row {
+                id: 1,
+                tags: HashMap::from([("a", "x"), ("b", "")]),
+                limits: HashMap::from([("k", Limits { steps })]),
+            },
+            Row {
+                id: 2,
+                tags: HashMap::new(),
+                limits: HashMap::new(),
+            },
+        ])
+        .await
+        .expect("Failed to produce records");
+
+    let copy = ctx
+        .create_kafka_topic("copy")
+        .await
+        .expect("Failed to create the topic of the copy");
+    for (from, to) in [(&ctx.kafka_topic, Some(&copy.topic)), (&copy.topic, None)] {
+        let sink = match to {
+            Some(topic) => {
+                format!("{{type: kafka, from: input, topic: {topic}, data_format: avro}}")
+            }
+            None => "{type: print, from: input, sample_every: 1}".to_string(),
+        };
+        let pipeline = format!(
+            r#"
+sources:
+  input: {{type: kafka, topic: {from}, starting_offsets: earliest, primary_key: id}}
+transforms: {{}}
+sinks:
+  out: {sink}
+"#
+        );
+        let output = ctx
+            .run_pipeline_with_capture(
+                &pipeline,
+                PipelineOpts::new()
+                    .record_limit(rows.len() as u64)
+                    .env("STREAMLING__RECORD_BATCH_SIZE", "1"),
+            )
+            .await
+            .expect("Pipeline execution failed");
+        if to.is_none() {
+            for expected in &rows {
+                let read = output
+                    .rows()
+                    .iter()
+                    .find(|row| row.data.get("id") == expected.get("id"))
+                    .unwrap_or_else(|| panic!("no row {expected}"));
+                for column in ["tags", "limits"] {
+                    assert_eq!(read.data.get(column), expected.get(column), "{column}");
+                }
+            }
+        }
     }
 }

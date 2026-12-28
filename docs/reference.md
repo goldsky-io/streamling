@@ -526,8 +526,8 @@ input stream. It's implemented as a custom DataFusion operator (`WasmRunnerExec`
   - TypeScript is transpiled to JavaScript in runtime using [swc](https://swc.rs/).
 
 The transformation preserves the schema of the input stream while allowing modifications to the record contents. Each
-record is passed to the JavaScript code as a parsed JSON object, and the code must return a new object that will be
-converted back to the Arrow format.
+record is passed to the JavaScript code as an object, and the code must return an object that will be converted back to
+the Arrow format: the changed input (`return input`), a copy of it (`return {...input, tier: 'premium'}`) or a new one.
 
 Sample configuration:
 
@@ -549,6 +549,15 @@ transforms:
 Note: `script` field accepts any valid **browser** JavaScript or TypeScript snippet inside a `process` function with a
 single `input` argument. The input record is passed as `input` argument, and the transformed record must be returned
 from the function.
+
+An integer that a JavaScript number does not hold exactly (beyond ±(2^53 - 1)) is a `BigInt` in `input`. A script can
+return a `BigInt` for any integer column.
+
+A value that the script returns unchanged, under the same column name and type, is the value of the input, also where
+the script sees less of it: a timestamp or a date is a number of milliseconds in `input`, a decimal a number, a map a
+list of `[key, value]` pairs, and binary data a `Uint8Array`. A number that the script itself writes to a timestamp
+column counts in the unit of that column (microseconds for `Timestamp(Microsecond)`), not in milliseconds, also inside a
+list or struct that it changes.
 
 **Batching**: `batch_size` accumulates that many rows per execution stream before invoking the script, and
 `batch_flush_interval` (e.g. `1s`) caps how long a partially filled batch waits before the script is invoked anyway.
