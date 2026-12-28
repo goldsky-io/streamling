@@ -6,8 +6,10 @@
 //! it, transforms and sinks, would misread the column.
 //!
 //! These tests chain transforms the way the pipeline builder does.
+use apache_avro::{from_avro_datum, to_avro_datum};
 use arrow::{
     array::*,
+    compute::concat_batches,
     datatypes::{DataType, Field, Int32Type, Schema, TimeUnit},
     record_batch::RecordBatch,
     util::display::array_value_to_string,
@@ -686,28 +688,53 @@ async fn a_transform_declares_what_it_produces() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A Kafka sink registers the Avro schema of the declared columns and encodes what comes.
+/// The Arrow types that the Avro writer has no type for.
+fn in_avro(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(..) | DataType::BinaryView | DataType::Date32 => false,
+        DataType::List(item) => in_avro(item.data_type()),
+        DataType::Struct(fields) => fields.iter().all(|field| in_avro(field.data_type())),
+        _ => true,
+    }
+}
+
+/// A Kafka sink registers the Avro schema of the declared columns and encodes what comes, and a
+/// sink merges the batches that come.
 #[tokio::test]
-async fn the_timestamps_of_a_transform_fit_its_avro_schema() {
-    let with_now = [
+async fn the_columns_of_a_transform_fit_its_avro_schema() {
+    let more = [
         "CASE WHEN b THEN to_timestamp(k) ELSE now() END",
         "make_array(CASE WHEN b THEN tn ELSE now() END)",
+        "make_array(named_struct('a', s, 'b', k))",
         "SELECT id, tn AS x FROM t UNION ALL SELECT id, now() AS x FROM t",
+        "SELECT id, now() AS x FROM t UNION ALL SELECT id, ts AS x FROM t",
+        "SELECT id, 0 AS x FROM t UNION ALL SELECT id, k AS x FROM t",
+        "SELECT id, k AS x FROM t UNION ALL SELECT id, 5 AS x FROM t",
+        "SELECT id, 'q' AS x FROM t UNION ALL SELECT id, CAST(k AS VARCHAR) AS x FROM t",
+        "WITH c AS (SELECT 'buy' AS side, id, v AS x FROM t UNION ALL \
+         SELECT 'sell' AS side, id, CAST(0 AS DECIMAL(78, 0)) AS x FROM t) SELECT id, x FROM c",
     ];
     let columns = COLUMNS
         .lines()
-        .filter_map(|line| line.split_once(" => Timestamp"))
-        .map(|(expression, _)| expression);
+        .filter_map(|line| Some(line.split_once(" => ")?.0));
     let mut wrong = vec![];
-    for expression in columns.chain(with_now) {
+    for expression in columns.chain(more) {
         let p = Pipeline::over(wide_source());
         let declared = p.transform("up", &query(expression)).await.unwrap();
+        if !declared.fields().iter().all(|f| in_avro(f.data_type())) {
+            continue;
+        }
+        let batches = p.drain("up").await.unwrap();
+        if let Err(e) = concat_batches(&batches[0].schema(), &batches) {
+            wrong.push(format!("{expression}: {e}"));
+        }
         let schema = to_avro("rows", declared.fields());
-        for batch in p.drain("up").await.unwrap() {
-            for row in serialize(&schema, &batch).unwrap() {
-                if !row.validate(&schema) {
-                    wrong.push(format!("{expression}: {row:?} is not of {declared:?}"));
-                }
+        for row in batches.iter().flat_map(|b| serialize(&schema, b).unwrap()) {
+            // A value without the index of its union still validates.
+            let read = to_avro_datum(&schema, row.clone())
+                .and_then(|bytes| from_avro_datum(&schema, &mut bytes.as_slice(), None));
+            if !matches!(&read, Ok(read) if *read == row) {
+                wrong.push(format!("{expression}: wrote {row:?}, read {read:?}"));
             }
         }
     }

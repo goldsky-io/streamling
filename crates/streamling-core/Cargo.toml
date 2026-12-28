@@ -96,6 +96,7 @@ paste.workspace = true
 test-utils = []
 
 [dev-dependencies]
+apache-avro.workspace = true
 rand.workspace = true
 # `experimental_metrics_custom_reader` exposes `ManualReader` + the `reader`
 # module so unit tests can install a collectable in-process meter provider and

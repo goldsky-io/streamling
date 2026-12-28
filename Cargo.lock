@@ -7043,6 +7043,7 @@ version = "0.6.0"
 dependencies = [
  "abi_stable",
  "anyhow",
+ "apache-avro",
  "arrow",
  "arrow-schema",
  "async-ffi",

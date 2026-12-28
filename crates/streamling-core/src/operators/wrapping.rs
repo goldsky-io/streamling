@@ -1000,6 +1000,7 @@ impl ExecutionPlan for WrappingExec {
         );
 
         let schema = self.schema();
+        let stream_schema = Arc::clone(&schema);
 
         let measured_stream = async_stream::stream! {
             // Lives as long as the stream: it accrues without spans.
@@ -1034,6 +1035,7 @@ impl ExecutionPlan for WrappingExec {
 
                 match batch_result {
                     Ok(batch) => {
+                        let batch = with_nulls_of(batch, &stream_schema);
                         if batch.num_rows() > 0 && let Some(started) = first_batch_from.take() {
                             metrics_recorder.record_node_startup_phase(
                                 startup::FIRST_BATCH,
@@ -1686,6 +1688,31 @@ pub fn wrapping_node(plan: &LogicalPlan) -> Option<&WrappingNode> {
         LogicalPlan::Extension(extension) => extension.node.as_any().downcast_ref(),
         _ => None,
     }
+}
+
+/// Marks as nullable the columns of `batch` that are nullable in `schema`. The branches of a UNION
+/// each keep their own, while whoever merges the batches of a stream takes one's for all.
+fn with_nulls_of(batch: RecordBatch, schema: &ArrowSchema) -> RecordBatch {
+    let own = batch.schema();
+    let widens = |(i, own): (usize, &FieldRef)| {
+        !own.is_nullable() && schema.fields().get(i).is_some_and(|f| f.is_nullable())
+    };
+    if !own.fields().iter().enumerate().any(widens) {
+        return batch;
+    }
+    let fields: Vec<_> = own
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, field)| match widens((i, field)) {
+            true => Arc::new(field.as_ref().clone().with_nullable(true)),
+            false => Arc::clone(field),
+        })
+        .collect();
+    let schema = ArrowSchema::new_with_metadata(fields, own.metadata().clone());
+    batch
+        .with_schema(Arc::new(schema))
+        .expect("the schema only allows more nulls")
 }
 
 /// Optimizes the plan that a node wraps.
