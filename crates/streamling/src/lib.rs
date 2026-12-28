@@ -27,6 +27,7 @@ use streamling_connectors::table_providers::print::PrintTableProvider;
 use streamling_core::checkpoints::checkpoint_management::{
     CheckpointControl, CheckpointCoordinator,
 };
+use streamling_core::data::COLUMN_NAME_OP;
 use streamling_core::error::{Result, ResultExt};
 use streamling_core::functions::lookup::LOOKUP_NAMES;
 use streamling_core::node_context::{NodeContext, TopologyNodeType, init_node_registry};
@@ -2028,8 +2029,7 @@ impl Streamling {
         }
 
         // Process transforms in topological dependency order to avoid race conditions
-        let transform_order =
-            topology_sort::sort_transforms(&pipeline_topology.transforms, &pipeline_plans);
+        let transform_order = topology_sort::sort_transforms(&pipeline_topology.transforms)?;
 
         debug!("Transform order: {:?}", transform_order);
 
@@ -2410,6 +2410,7 @@ impl Streamling {
                             streamling_user_err!("{}: source '{}' not found", ctx.format(), from)
                         })?
                         .clone();
+                    Self::check_op_column(&reference_name, from, &source_plan)?;
 
                     let headers = if let Some(secret_name) =
                         secret_name_to_resolve(handler.secret_name.as_deref(), dry_run)
@@ -2472,8 +2473,10 @@ impl Streamling {
                         reference_name.clone(),
                     );
 
+                    let handler_node = ExternalHandlerNode::new(handler_input, handler_config);
+                    let rows_schema = handler_node.rows_schema()?;
                     let logical_plan = LogicalPlan::Extension(Extension {
-                        node: Arc::new(ExternalHandlerNode::new(handler_input, handler_config)),
+                        node: Arc::new(handler_node),
                     });
 
                     let wrapping_node = Arc::new(WrappingNode::new_with_non_null_cols(
@@ -2488,12 +2491,14 @@ impl Streamling {
                         wrapping_node.clone(),
                     );
 
+                    // also register this as a view in case another transform (e.g. SQL) refers to it
+                    let view = LogicalPlan::Extension(Extension {
+                        node: Arc::new(wrapping_node.with_rows_schema(rows_schema)?),
+                    });
+                    let view = ViewTable::new(view, None);
                     let logical_plan_with_telemetry = LogicalPlan::Extension(Extension {
                         node: wrapping_node,
                     });
-
-                    // also register this as a view in case another transform (e.g. SQL) refers to it
-                    let view = ViewTable::new(logical_plan_with_telemetry.clone(), None);
                     session_manager.register_table(reference_name.as_str(), Arc::new(view))?;
 
                     if let Some(_existing_plan) =
@@ -2829,7 +2834,7 @@ impl Streamling {
                     let skip_on_error = webhook.skip_on_error;
                     let primary_key_opt = &webhook.primary_key;
                     let (source_plan, source_schema) =
-                        Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                        Self::find_plan_with_op(&pipeline_plans, from, &reference_name)?;
 
                     let headers = if let Some(secret_name) =
                         secret_name_to_resolve(webhook.secret_name.as_deref(), dry_run)
@@ -2893,7 +2898,7 @@ impl Streamling {
                     let num_records_before_stop = print_sink.num_records_before_stop;
                     let primary_key_opt = &print_sink.primary_key;
                     let (source_plan, source_schema) =
-                        Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                        Self::find_plan_with_op(&pipeline_plans, from, &reference_name)?;
 
                     pk_registry.track_primary_key_for_transform_or_sink(
                         primary_key_opt,
@@ -2977,7 +2982,7 @@ impl Streamling {
                     let primary_key_opt = &postgres.primary_key;
                     let on_conflict = &postgres.on_conflict;
                     let (source_plan, source_schema) =
-                        Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                        Self::find_plan_with_op(&pipeline_plans, from, &reference_name)?;
                     let (update_where, dedup_version_column) = apply_conditional_upsert_column(
                         postgres.update_where.as_ref(),
                         postgres.conditional_upsert_column.as_deref(),
@@ -3109,7 +3114,7 @@ impl Streamling {
                     let batch_size = postgres.batch_size;
                     let primary_key_opt = &postgres.primary_key;
                     let (source_plan, source_schema) =
-                        Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                        Self::find_plan_with_op(&pipeline_plans, from, &reference_name)?;
 
                     let pk_metadata_opt = pk_registry.track_primary_key_for_transform_or_sink(
                         primary_key_opt,
@@ -3292,7 +3297,7 @@ impl Streamling {
                     let batch_flush_interval_ms =
                         batch_flush_interval.map(|d| d.as_millis() as u64);
                     let (source_plan, source_schema) =
-                        Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                        Self::find_plan_with_op(&pipeline_plans, from, &reference_name)?;
 
                     // STRM-6281: a Kafka sink without a usable primary key crashloops at
                     // runtime (`primary key column '' not found in batch`) or silently
@@ -3373,7 +3378,7 @@ impl Streamling {
                     let batch_flush_interval = &clickhouse_sink.batch_flush_interval;
                     let batch_size = clickhouse_sink.batch_size;
                     let (source_plan, source_schema) =
-                        Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                        Self::find_plan_with_op(&pipeline_plans, from, &reference_name)?;
 
                     let pk_metadata_opt = pk_registry.track_primary_key_for_transform_or_sink(
                         &Some(clickhouse_sink.primary_key),
@@ -4411,6 +4416,37 @@ impl Streamling {
         Ok((plan, schema))
     }
 
+    /// [`Self::find_plan_and_schema`] for the sink `reader`, which tells inserts,
+    /// updates and deletes apart.
+    fn find_plan_with_op(
+        pipeline_plans: &HashMap<String, LogicalPlan>,
+        name: &str,
+        reader: &str,
+    ) -> Result<(LogicalPlan, SchemaRef)> {
+        let (plan, schema) = Self::find_plan_and_schema(pipeline_plans, name)?;
+        Self::check_op_column(reader, name, &plan)?;
+        Ok((plan, schema))
+    }
+
+    fn check_op_column(reader: &str, name: &str, plan: &LogicalPlan) -> Result<()> {
+        let handler = wrapping_node(plan).and_then(|node| match &node.input {
+            LogicalPlan::Extension(Extension { node }) => {
+                node.as_any().downcast_ref::<ExternalHandlerNode>()
+            }
+            _ => None,
+        });
+        let schema = match handler {
+            Some(handler) => handler.rows_schema()?,
+            None => Arc::clone(plan.schema().inner()),
+        };
+        if schema.field_with_name(COLUMN_NAME_OP).is_err() {
+            streamling_user_bail!(
+                "'{reader}' reads '{name}', which has no `{COLUMN_NAME_OP}` column. It tells inserts, updates and deletes apart: keep it in the output of '{name}'"
+            );
+        }
+        Ok(())
+    }
+
     fn update_source_to_sink_mapping(
         sources_to_sinks: &mut SourceToSinkMapping,
         source_name: String,
@@ -4434,9 +4470,13 @@ impl Streamling {
         let mut readers: HashMap<String, Vec<Option<String>>> = HashMap::new();
         for (name, transform) in &pipeline_topology.transforms {
             let tables = match transform {
-                topology::Transform::sql(topology::SqlTransform { sql, .. })
-                | topology::Transform::table(topology::TableTransform { sql, .. }) => {
-                    referenced_tables(sql).unwrap_or_default()
+                topology::Transform::sql(topology::SqlTransform {
+                    sql,
+                    preserve_identifier_case,
+                    ..
+                }) => referenced_tables(sql, *preserve_identifier_case).unwrap_or_default(),
+                topology::Transform::table(topology::TableTransform { sql, .. }) => {
+                    referenced_tables(sql, false).unwrap_or_default()
                 }
                 topology::Transform::handler(handler) => vec![handler.from.clone()],
                 topology::Transform::script(script) => vec![script.from.clone()],
@@ -4470,7 +4510,9 @@ impl Streamling {
     }
 
     /// The transforms that nothing but `reader` reads, or another of them, in the
-    /// order of `transform_order`. Not a table, which has a driver as well.
+    /// order of `transform_order`. Not a table, which has a driver as well, nor a
+    /// node that sets its own width, nor a script or handler: theirs is how many
+    /// calls they make at once.
     fn read_only_by<'a>(
         reader: &str,
         readers: &HashMap<String, Vec<Option<String>>>,
@@ -4479,15 +4521,16 @@ impl Streamling {
     ) -> Vec<&'a str> {
         let mut only: Vec<&str> = vec![];
         for node in transform_order.iter().rev() {
-            let is_table = matches!(
+            let inherits_width = matches!(
                 pipeline_topology.transforms.get(node),
-                Some(topology::Transform::table(_))
+                Some(transform @ (topology::Transform::sql(_) | topology::Transform::plugin(_)))
+                    if transform.parallelism().is_none()
             );
             let is_only = |name: &Option<String>| {
                 let name = name.as_deref();
                 name.is_some_and(|name| name == reader || only.contains(&name))
             };
-            if !is_table && readers.get(node).is_some_and(|all| all.iter().all(is_only)) {
+            if inherits_width && readers.get(node).is_some_and(|all| all.iter().all(is_only)) {
                 only.push(node);
             }
         }
@@ -5093,7 +5136,7 @@ mod tests {
                 sql("SELECT id FROM b UNION ALL SELECT id FROM c"),
             ))
             .unwrap();
-            let order = topology_sort::sort_transforms(&topology.transforms, &HashMap::new());
+            let order = topology_sort::sort_transforms(&topology.transforms).unwrap();
             let readers = Streamling::readers_by_node(&topology);
             let only = Streamling::read_only_by("wide", &readers, &order, &topology);
             let mut only: Vec<String> = only.into_iter().map(str::to_string).collect();
@@ -5102,6 +5145,29 @@ mod tests {
         };
         assert_eq!(only(""), ["a", "b", "c"]);
         assert_eq!(only("  b_out: { type: print, from: b }\n"), ["c"]);
+    }
+
+    /// Whoever reads such a node gets what the node put out, at its own width.
+    #[test]
+    fn a_node_of_its_own_width_is_not_widened_for_its_reader() {
+        for node in [
+            "type: sql, parallelism: 2, sql: SELECT id FROM src",
+            "type: script, from: src, language: javascript, script: x",
+            "type: handler, from: src, url: http://localhost/",
+            "type: plugin, plugin: p, parallelism: 2, from: src",
+        ] {
+            let topology = topology::PipelineTopology::load_from_string(&format!(
+                "sources:\n  src: {{ type: kafka, topic: t, primary_key: id }}\ntransforms:\n  up: {{ type: sql, primary_key: id, sql: SELECT id FROM src }}\n  a: {{ primary_key: id, {} }}\n  b: {{ type: sql, primary_key: id, sql: SELECT id FROM a }}\nsinks: {{}}\n",
+                node.replace("src", "up"),
+            ))
+            .unwrap();
+            let order = topology_sort::sort_transforms(&topology.transforms).unwrap();
+            let readers = Streamling::readers_by_node(&topology);
+            let only = Streamling::read_only_by("wide", &readers, &order, &topology);
+            assert!(only.is_empty(), "{only:?}");
+            let only = Streamling::read_only_by("b", &readers, &order, &topology);
+            assert!(only.is_empty(), "{node}: {only:?}");
+        }
     }
 
     /// Regression: a SQL transform's `primary_key` names its OUTPUT columns,
@@ -6835,6 +6901,84 @@ mod table_tests {
             err.contains("primary_key must name at least one column"),
             "{err}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_a_node_without_gs_op_where_it_is_read() {
+        let handler = "  out: { type: handler, from: src, url: 'http://127.0.0.1:1/', primary_key: id, schema_override: { _gs_op: null } }\n";
+        for (reader, sink) in [
+            ("o", "type: print"),
+            ("o", "type: webhook, url: 'http://127.0.0.1:1/'"),
+            (
+                "o",
+                "type: kafka, topic: t, topic_partitions: 1, data_format: json",
+            ),
+            (
+                "o",
+                "type: postgres, schema: public, table: t, primary_key: id",
+            ),
+            ("o", "type: clickhouse, table: t, primary_key: id"),
+            ("next", "type: blackhole"),
+        ] {
+            let next = match reader {
+                "next" => {
+                    "  next: { type: handler, from: out, url: 'http://127.0.0.1:1/', primary_key: id }\n"
+                }
+                _ => "",
+            };
+            let err = dry_run_error(&format!(
+                "transforms:\n{handler}{next}sinks:\n  o: {{ from: {}, {sink} }}\n",
+                if next.is_empty() { "out" } else { "next" }
+            ))
+            .await;
+            assert!(
+                err.contains(&format!(
+                    "'{reader}' reads 'out', which has no `_gs_op` column"
+                )),
+                "{sink}: {err}"
+            );
+        }
+        dry_run(&format!(
+            "transforms:\n{handler}sinks:\n  o: {{ type: blackhole, from: out }}\n"
+        ))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sql_reads_any_transform() {
+        for node in [
+            "type: sql, parallelism: 2, sql: SELECT * FROM src",
+            "type: script, from: src, language: javascript, script: 'function(row) { return row; }'",
+            "type: script, parallelism: 2, batch_size: 5, from: src, language: javascript, script: 'function(row) { return row; }'",
+            "type: handler, from: src, url: 'http://127.0.0.1:1/'",
+            "type: handler, parallelism: 2, batch_size: 5, from: src, url: 'http://127.0.0.1:1/'",
+        ] {
+            for parallelism in ["", "parallelism: 4, "] {
+                dry_run(&format!(
+                    "transforms:\n  a: {{ primary_key: id, {node} }}\n  out: {{ type: sql, primary_key: id, {parallelism}sql: 'SELECT id, num + 1 AS num FROM a' }}\nsinks:\n  o: {{ type: print, from: out }}\n"
+                ))
+                .await
+                .unwrap_or_else(|err| panic!("{node} {parallelism}: {err}"));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sql_reads_the_columns_that_a_handler_returns() {
+        let read = |sql: &str, overrides: &str| {
+            format!(
+                "transforms:\n  a: {{ type: handler, from: src, url: 'http://127.0.0.1:1/', primary_key: id, schema_override: {overrides} }}\n  out: {{ type: sql, primary_key: id, sql: '{sql}' }}\nsinks:\n  o: {{ type: print, from: out }}\n"
+            )
+        };
+        let overrides = "{ num: null, name: Utf8 }";
+        dry_run(&read("SELECT id, upper(name) AS name FROM a", overrides))
+            .await
+            .unwrap();
+        let err = dry_run_error(&read("SELECT id, num FROM a", overrides)).await;
+        assert!(err.contains("No field named num"), "{err}");
+        let err = dry_run_error(&read("SELECT id FROM a", "{ name: Text }")).await;
+        assert!(err.contains("unknown type 'Text' of 'name'"), "{err}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

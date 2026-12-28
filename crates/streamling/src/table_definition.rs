@@ -86,7 +86,7 @@ pub(crate) fn table_definition(topology: &PipelineTopology) -> Result<String> {
     let mut nodes = with_upstream(topology, tables.cloned());
     for (name, transform) in &topology.transforms {
         if let Transform::table_agg(TableAggTransform { sql, .. }) = transform
-            && references(topology, sql).iter().any(stored)
+            && references(topology, sql, false).iter().any(stored)
         {
             nodes.insert(name.clone());
         }
@@ -139,11 +139,15 @@ fn with_upstream(
     while let Some(node) = pending.pop() {
         match topology.transforms.get(&node) {
             _ if seen.contains(&node) => continue,
+            Some(Transform::sql(SqlTransform {
+                sql,
+                preserve_identifier_case,
+                ..
+            })) => pending.extend(references(topology, sql, *preserve_identifier_case)),
             Some(
-                Transform::sql(SqlTransform { sql, .. })
-                | Transform::table(TableTransform { sql, .. })
+                Transform::table(TableTransform { sql, .. })
                 | Transform::table_agg(TableAggTransform { sql, .. }),
-            ) => pending.extend(references(topology, sql)),
+            ) => pending.extend(references(topology, sql, false)),
             Some(Transform::handler(handler)) => pending.push(handler.from.clone()),
             Some(Transform::script(script)) => pending.push(script.from.clone()),
             Some(Transform::plugin(plugin)) => pending.push(plugin.from.clone()),
@@ -156,9 +160,13 @@ fn with_upstream(
 
 /// The nodes that `sql` reads, by `FROM` or by a lookup. All of them if it
 /// can't be told.
-fn references(topology: &PipelineTopology, sql: &str) -> Vec<String> {
+fn references(
+    topology: &PipelineTopology,
+    sql: &str,
+    preserve_identifier_case: bool,
+) -> Vec<String> {
     let nodes = || topology.sources.keys().chain(topology.transforms.keys());
-    let Ok(tables) = referenced_tables(sql) else {
+    let Ok(tables) = referenced_tables(sql, preserve_identifier_case) else {
         return nodes().cloned().collect();
     };
     let looked_up = lookup_tables(sql);

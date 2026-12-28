@@ -5,13 +5,16 @@ use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{Column, Result, internal_err};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::{
-    ColumnarValue, EmptyRelation, Expr, LogicalPlan, LogicalPlanBuilder, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, Expr, Join, LogicalPlan, LogicalPlanBuilder, ReturnFieldArgs,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, lit,
 };
 use std::sync::Arc;
 use streamling_common::types::decimal_arb::DecimalArbType;
 
 use crate::operators::wrapping::optimize_node_input;
+use crate::subqueries::{
+    endless_scan, is_stream, refuse_leftover_subqueries, refuse_waiting_for_a_stream,
+};
 
 /// Makes `plan` declare every column with the type and decimal_arb metadata that
 /// executing it produces.
@@ -59,17 +62,20 @@ pub(crate) async fn declare_produced_schema(
 /// The schema of the physical plan of `plan`. What it reads, sources and
 /// pipeline nodes, is replaced by its schema: planning a scan can start it.
 async fn produced_schema(state: &SessionState, plan: &LogicalPlan) -> Result<SchemaRef> {
-    let plan = optimize_node_input(state, plan)?
+    let plan = optimize_node_input(state, plan)?;
+    refuse_leftover_subqueries(&plan)?;
+    let plan = plan
         .transform_down_with_subqueries(|plan| {
             Ok(match plan {
-                LogicalPlan::TableScan(_) | LogicalPlan::Extension(_) => Transformed::new(
-                    LogicalPlan::EmptyRelation(EmptyRelation {
-                        produce_one_row: false,
-                        schema: plan.schema().clone(),
-                    }),
-                    true,
-                    TreeNodeRecursion::Jump,
-                ),
+                plan if is_stream(&plan) => {
+                    Transformed::new(endless_scan(plan.schema())?, true, TreeNodeRecursion::Jump)
+                }
+                // DataFusion says of every cross join that it waits for both sides, which
+                // is so for the left one only. Of a join with a filter it says which.
+                LogicalPlan::Join(join) if join.on.is_empty() && join.filter.is_none() => {
+                    let filter = Some(lit(true));
+                    Transformed::yes(LogicalPlan::Join(Join { filter, ..join }))
+                }
                 plan => Transformed::no(plan),
             })
         })?
@@ -78,6 +84,7 @@ async fn produced_schema(state: &SessionState, plan: &LogicalPlan) -> Result<Sch
         .query_planner()
         .create_physical_plan(&plan, state)
         .await?;
+    refuse_waiting_for_a_stream(&physical)?;
     Ok(physical.schema())
 }
 

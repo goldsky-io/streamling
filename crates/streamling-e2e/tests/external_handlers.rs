@@ -660,3 +660,78 @@ sinks:
         requests.len()
     );
 }
+
+/// SQL reads the columns that the handler returns, which `schema_override`
+/// gives, not those that the handler was sent.
+#[tokio::test]
+async fn test_sql_reads_the_rows_of_a_handler() {
+    init_tracing();
+
+    let ctx = TestContext::new()
+        .await
+        .expect("Failed to create test context");
+    let handler = ExternalHandlerResource::new()
+        .await
+        .expect("Failed to start handler server");
+    ctx.kafka
+        .register_schema(SLIM_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+    let records: Vec<SlimTestRecord> = (1..=6)
+        .map(|id| SlimTestRecord {
+            id: id.to_string(),
+            data: "x".to_string(),
+        })
+        .collect();
+    ctx.kafka
+        .produce_avro_records(&records)
+        .await
+        .expect("Failed to produce records");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    primary_key: id
+
+transforms:
+  enriched:
+    type: handler
+    from: kafka_source
+    url: {handler_url}
+    primary_key: id
+    parallelism: 2
+    schema_override:
+      data: null
+      note: Utf8
+  noted:
+    type: sql
+    primary_key: id
+    sql: SELECT id, coalesce(note, 'none') AS note FROM enriched WHERE _gs_op = 'i'
+
+sinks:
+  print_sink:
+    type: print
+    from: noted
+    sample_every: 1
+"#,
+        topic = ctx.kafka_topic,
+        handler_url = handler.passthrough_handler_url()
+    );
+
+    let output = ctx
+        .run_pipeline_with_capture(&pipeline, PipelineOpts::new().record_limit(6))
+        .await
+        .expect("Pipeline execution failed");
+
+    let mut ids: Vec<&str> = output
+        .rows()
+        .iter()
+        .filter(|row| row.data.get("note").and_then(|v| v.as_str()) == Some("none"))
+        .filter_map(|row| row.data.get("id").and_then(|v| v.as_str()))
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["1", "2", "3", "4", "5", "6"]);
+}

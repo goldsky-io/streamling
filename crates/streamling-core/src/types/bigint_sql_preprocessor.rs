@@ -7,6 +7,8 @@
 //! It is also used in the sql_parse module to pre-process SQL before creating a logical plan.
 
 use crate::error::{Result, ResultExt};
+use crate::session::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+use crate::sql_parse::{extract_from_setexpr, table_reference, tables_of_ctes};
 use crate::streamling_user_err;
 use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::sqlparser::ast::{
@@ -15,6 +17,7 @@ use datafusion::logical_expr::sqlparser::ast::{
     TableAlias, TableFactor, UnaryOperator, Value, Visit, Visitor, visit_expressions_mut,
 };
 use datafusion::logical_expr::sqlparser::parser::ParserError;
+use datafusion::sql::TableReference;
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 use std::collections::{HashMap, HashSet};
@@ -39,149 +42,19 @@ fn clone_strip_nested(expr: &SqlExpr) -> SqlExpr {
     }
 }
 
-fn extract_from_setexpr(
-    expr: &datafusion::logical_expr::sqlparser::ast::SetExpr,
-    tables: &mut Vec<String>,
-) -> std::result::Result<(), ParserError> {
-    match expr {
-        SetExpr::Select(select) if select.from.len() == 1 => {
-            let table_with_joins = select
-                .from
-                .first()
-                .expect("expected at least one FROM <table>");
-            if !table_with_joins.joins.is_empty() {
-                return Err(ParserError::ParserError(
-                    "JOIN queries not supported".into(),
-                ));
-            }
-            match &table_with_joins.relation {
-                TableFactor::Table { name, .. } => {
-                    let table_name = name.to_string();
-                    tables.push(table_name);
-                    Ok(())
-                }
-                TableFactor::Derived { subquery, .. } => {
-                    extract_from_setexpr(&subquery.body, tables)
-                }
-                _ => Err(ParserError::ParserError(
-                    "Only tables with from <table_name> is supported".into(),
-                )),
-            }
-        }
-        SetExpr::Select(_) => Err(ParserError::ParserError(
-            "Expected single query with FROM".into(),
-        )),
-        SetExpr::SetOperation { left, right, .. } => {
-            extract_from_setexpr(left, tables)?;
-            extract_from_setexpr(right, tables)?;
-            Ok(())
-        }
-        _ => Err(ParserError::ParserError(
-            "Only SELECT query supported".into(),
-        )),
-    }
-}
-
-fn extract_from_setexpr_with_ctes(
-    expr: &datafusion::logical_expr::sqlparser::ast::SetExpr,
-    cte_base_table_by_name: &std::collections::HashMap<String, String>,
-    tables: &mut Vec<String>,
-) -> std::result::Result<(), ParserError> {
-    match expr {
-        SetExpr::Select(select) if select.from.len() == 1 => {
-            let table_with_joins = select
-                .from
-                .first()
-                .expect("expected at least one FROM <table>");
-            if !table_with_joins.joins.is_empty() {
-                return Err(ParserError::ParserError(
-                    "JOIN queries not supported".into(),
-                ));
-            }
-            match &table_with_joins.relation {
-                TableFactor::Table { name, .. } => {
-                    let name_str = name.to_string();
-                    if let Some(base) = cte_base_table_by_name.get(&name_str) {
-                        tables.push(base.clone());
-                    } else {
-                        tables.push(name_str);
-                    }
-                    Ok(())
-                }
-                TableFactor::Derived { subquery, .. } => {
-                    // Resolve the base table of the subquery
-                    extract_from_setexpr_with_ctes(&subquery.body, cte_base_table_by_name, tables)
-                }
-                _ => Err(ParserError::ParserError(
-                    "Only tables with from <table_name> is supported".into(),
-                )),
-            }
-        }
-        SetExpr::Select(_) => Err(ParserError::ParserError(
-            "Expected single query with FROM".into(),
-        )),
-        SetExpr::SetOperation { left, right, .. } => {
-            extract_from_setexpr_with_ctes(left, cte_base_table_by_name, tables)?;
-            extract_from_setexpr_with_ctes(right, cte_base_table_by_name, tables)?;
-            Ok(())
-        }
-        _ => Err(ParserError::ParserError(
-            "Only SELECT query supported".into(),
-        )),
-    }
-}
-
 fn extract_table_references_from_stmt(
     stmt: &Statement,
-) -> std::result::Result<Vec<String>, ParserError> {
-    let mut tables = Vec::new();
-    match stmt {
-        Statement::Query(query) => {
-            // Resolve CTEs (non-recursive) to their underlying base tables
-            let mut cte_base_table_by_name: std::collections::HashMap<String, String> =
-                std::collections::HashMap::new();
-            if let Some(with) = &query.with {
-                if with.recursive {
-                    return Err(ParserError::ParserError(
-                        "Recursive CTEs are not supported".into(),
-                    ));
-                }
-                for cte in &with.cte_tables {
-                    // Each CTE can reference previously defined CTEs, so resolve in order
-                    let mut cte_tables = Vec::new();
-                    extract_from_setexpr_with_ctes(
-                        &cte.query.body,
-                        &cte_base_table_by_name,
-                        &mut cte_tables,
-                    )?;
-                    // Deduplicate to find unique base tables (CTEs can have UNION ALL with same table)
-                    let unique_cte_tables: std::collections::HashSet<String> =
-                        cte_tables.into_iter().collect();
-                    if unique_cte_tables.len() == 1 {
-                        let base = unique_cte_tables.into_iter().next().unwrap();
-                        let cte_name = cte.alias.name.to_string();
-                        cte_base_table_by_name.insert(cte_name, base);
-                    } else if unique_cte_tables.len() > 1 {
-                        // For UNION ALL with multiple tables, use the first table as the base
-                        // This is a limitation but allows the preprocessor to work
-                        let base = unique_cte_tables.into_iter().next().unwrap();
-                        let cte_name = cte.alias.name.to_string();
-                        cte_base_table_by_name.insert(cte_name, base);
-                    }
-                    // If no tables found, skip this CTE
-                }
-            }
-            if cte_base_table_by_name.is_empty() {
-                extract_from_setexpr(&query.body, &mut tables)?;
-            } else {
-                extract_from_setexpr_with_ctes(&query.body, &cte_base_table_by_name, &mut tables)?;
-            }
-            Ok(tables)
-        }
-        _ => Err(ParserError::ParserError(
+    preserve_identifier_case: bool,
+) -> std::result::Result<Vec<TableReference>, ParserError> {
+    let Statement::Query(query) = stmt else {
+        return Err(ParserError::ParserError(
             "Only SELECT query supported".into(),
-        )),
-    }
+        ));
+    };
+    let ctes = tables_of_ctes(query.with.as_ref(), preserve_identifier_case)?;
+    let mut tables = Vec::new();
+    extract_from_setexpr(&query.body, &ctes, preserve_identifier_case, &mut tables)?;
+    Ok(tables)
 }
 
 // ---------------- Public API ----------------
@@ -193,9 +66,16 @@ pub async fn preprocess_bigint_binary_ops_with_schema(
     let mut stmt = parse_single_statement(sql)
         .ok_or_else(|| streamling_user_err!("failed to parse SQL statement: {}", sql))?;
 
-    let tables = extract_table_references_from_stmt(&stmt).streamling_with_context(|| {
-        format!("failed to extract table references from SQL: {}", sql)
-    })?;
+    let preserve_identifier_case = !ctx
+        .state_ref()
+        .read()
+        .config_options()
+        .sql_parser
+        .enable_ident_normalization;
+    let tables = extract_table_references_from_stmt(&stmt, preserve_identifier_case)
+        .streamling_with_context(|| {
+            format!("failed to extract table references from SQL: {}", sql)
+        })?;
 
     if tables.is_empty() {
         return Err(streamling_user_err!(
@@ -204,18 +84,17 @@ pub async fn preprocess_bigint_binary_ops_with_schema(
         ));
     }
 
-    let (schema_name, table_name) =
-        crate::session::SessionManager::extract_schema_and_table_names(&tables[0]);
+    let resolve = |table: &TableReference| {
+        table
+            .clone()
+            .resolve(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME)
+    };
+    let first = resolve(&tables[0]);
+    let (schema_name, table_name) = (first.schema.as_ref(), first.table.as_ref());
 
-    let catalog = ctx
-        .catalog(crate::session::DEFAULT_CATALOG_NAME)
-        .ok_or_else(|| {
-            streamling_user_err!(
-                "catalog '{}' not found for SQL: {}",
-                crate::session::DEFAULT_CATALOG_NAME,
-                sql
-            )
-        })?;
+    let catalog = ctx.catalog(&first.catalog).ok_or_else(|| {
+        streamling_user_err!("catalog '{}' not found for SQL: {}", first.catalog, sql)
+    })?;
 
     let schema = catalog.schema(schema_name).ok_or_else(|| {
         streamling_user_err!("schema '{}' not found for SQL: {}", schema_name, sql)
@@ -241,23 +120,27 @@ pub async fn preprocess_bigint_binary_ops_with_schema(
     // Joined tables contribute their decimal_arb columns too; one that
     // cannot be resolved here is left for DataFusion to report.
     for table in tables.iter().skip(1) {
-        let (schema_name, table_name) =
-            crate::session::SessionManager::extract_schema_and_table_names(table);
-        let Some(schema) = catalog.schema(schema_name) else {
+        let resolved = resolve(table);
+        let schema = ctx.catalog(&resolved.catalog);
+        let Some(schema) = schema.and_then(|catalog| catalog.schema(&resolved.schema)) else {
             continue;
         };
-        let Ok(Some(provider)) = schema.table(table_name).await else {
+        let Ok(Some(provider)) = schema.table(&resolved.table).await else {
             continue;
         };
         columns.push((table.clone(), TableColumns::of(provider.schema().as_ref())));
     }
-    rewrite_decimal_arb_statement(&mut stmt, columns);
+    rewrite_decimal_arb_statement(&mut stmt, columns, preserve_identifier_case);
     Ok(stmt.to_string())
 }
 
 /// The schema-dependent rewrites of [`preprocess_bigint_binary_ops_with_schema`],
 /// given the columns of each table `stmt` references.
-fn rewrite_decimal_arb_statement(stmt: &mut Statement, tables: Vec<(String, TableColumns)>) {
+fn rewrite_decimal_arb_statement(
+    stmt: &mut Statement,
+    tables: Vec<(TableReference, TableColumns)>,
+    preserve_identifier_case: bool,
+) {
     let mut decimal_arb_cols: HashSet<String> = HashSet::new();
     let mut all_columns: HashSet<String> = HashSet::new();
     let mut struct_leaves: HashSet<String> = HashSet::new();
@@ -268,14 +151,13 @@ fn rewrite_decimal_arb_statement(stmt: &mut Statement, tables: Vec<(String, Tabl
         struct_leaves.extend(columns.struct_leaves);
         // Keyed by the full name and by the last segment, so `schema.t.c`,
         // `t.c` and an alias (added below) all resolve.
-        if let Some(last) = table.rsplit('.').next() {
-            by_qualifier.insert(last.to_string(), columns.decimal_arb.clone());
-        }
-        by_qualifier.insert(table, columns.decimal_arb);
+        by_qualifier.insert(table.table().to_string(), columns.decimal_arb.clone());
+        by_qualifier.insert(table.to_string(), columns.decimal_arb);
     }
     // Every alias a table is given resolves to that table's columns.
     let mut aliases = TableAliases {
         by_qualifier: &mut by_qualifier,
+        preserve_identifier_case,
     };
     let _ = stmt.visit(&mut aliases);
     let scope = DecimalArbNames {
@@ -1095,6 +977,7 @@ impl Visitor for ReboundCollector<'_> {
 /// x`) to that table's decimal_arb columns.
 struct TableAliases<'a> {
     by_qualifier: &'a mut HashMap<String, HashSet<String>>,
+    preserve_identifier_case: bool,
 }
 
 impl Visitor for TableAliases<'_> {
@@ -1107,14 +990,11 @@ impl Visitor for TableAliases<'_> {
             ..
         } = table_factor
         {
-            let full = name.to_string();
-            let columns = self
-                .by_qualifier
-                .get(&full)
-                .or_else(|| {
-                    full.rsplit('.')
-                        .next()
-                        .and_then(|last| self.by_qualifier.get(last))
+            let columns = table_reference(name, self.preserve_identifier_case)
+                .ok()
+                .and_then(|table| {
+                    let full = self.by_qualifier.get(&table.to_string());
+                    full.or_else(|| self.by_qualifier.get(table.table()))
                 })
                 .cloned();
             if let Some(columns) = columns {
@@ -1416,7 +1296,8 @@ pub fn preprocess_bigint_predicate(
         .ok_or_else(|| streamling_user_err!("failed to parse predicate: {}", predicate))?;
     rewrite_decimal_arb_statement(
         &mut stmt,
-        vec![(PREDICATE_TABLE.to_string(), TableColumns::of(schema))],
+        vec![(PREDICATE_TABLE.into(), TableColumns::of(schema))],
+        false,
     );
     if let Statement::Query(query) = stmt
         && let SetExpr::Select(select) = *query.body
@@ -1938,6 +1819,39 @@ mod tests {
                 variant,
                 rewritten
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_table_counts_however_and_wherever_the_sql_names_it() {
+        let ctx = setup_session_context();
+        register_decimal_arb_table(&ctx, "other", vec![("w", None)]);
+        register_decimal_arb_table(&ctx, "my-arb", vec![("v", None)]);
+        let text = "decimal_arb_to_string(v)";
+        for (sql, expected) in [
+            ("SELECT CAST(v AS TEXT) FROM \"my-arb\"", text),
+            ("SELECT CAST(v AS TEXT) FROM `my-arb`", text),
+            (
+                "SELECT CAST(a.v AS TEXT) FROM \"my-arb\" AS a",
+                "decimal_arb_to_string(a.v)",
+            ),
+            (
+                "SELECT CAST(\"my-arb\".v AS TEXT) FROM \"my-arb\"",
+                "decimal_arb_to_string(\"my-arb\".v)",
+            ),
+            (
+                "SELECT 'w' FROM other UNION ALL SELECT CAST(v AS TEXT) FROM \"my-arb\"",
+                text,
+            ),
+            (
+                "WITH C AS (SELECT w AS v FROM other UNION ALL SELECT v FROM \"my-arb\") \
+                 SELECT CAST(v AS TEXT) FROM c",
+                text,
+            ),
+        ] {
+            let rewritten = preprocess_bigint_binary_ops_with_schema(&ctx, sql).await;
+            let rewritten = rewritten.expect(sql);
+            assert!(rewritten.contains(expected), "{sql}: {rewritten}");
         }
     }
 

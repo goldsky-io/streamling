@@ -27,7 +27,7 @@ use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::lit;
 use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
-use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, col};
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, SubqueryAlias, Unnest, col};
 use datafusion::physical_expr::{PhysicalExpr, create_physical_expr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
@@ -244,6 +244,8 @@ impl SessionManager {
                 "datafusion.execution.listing_table_ignore_subdirectory",
                 false,
             )
+            // The optimizer rules that would choose how to partition a join don't run.
+            .set_bool("datafusion.optimizer.repartition_joins", false)
             .with_option_extension(StreamlingConfig::new(internal_buffer_size as usize))
             .with_extension(Arc::new(SharedSourceRegistry::default()));
 
@@ -370,8 +372,6 @@ impl SessionManager {
         sql: String,
         preserve_identifier_case: bool,
     ) -> Result<(LogicalPlan, String)> {
-        // Pre-process SQL for bigint (casts + binary ops)
-        let processed_sql_bigint = preprocess_bigint_sql(&self.ctx, &sql).await?;
         let mut state = self.ctx.state();
         if preserve_identifier_case {
             state
@@ -380,6 +380,9 @@ impl SessionManager {
                 .sql_parser
                 .enable_ident_normalization = false;
         }
+        // Pre-process SQL for bigint (casts + binary ops)
+        let ctx = SessionContext::new_with_state(state.clone());
+        let processed_sql_bigint = preprocess_bigint_sql(&ctx, &sql).await?;
         let logical_plan = state.create_logical_plan(&processed_sql_bigint).await?;
 
         // Ensure _gs_op transparently propagates through SQL projections
@@ -437,17 +440,12 @@ impl SessionManager {
                     subquery_handling,
                 )
             }
-            LogicalPlan::Extension(extension) => {
-                let name = extension.node.name();
-                match name {
-                    "WrappingNode" | "Checkpointable" | "Plugin" | "TableOutput" => {
-                        Self::validate_plan_and_extract_source_name(
-                            inputs_through_nodes(plan)[0],
-                            subquery_handling,
-                        )
-                    }
-                    _ => Err(streamling_user_err!("unsupported extension: {}", name).into()),
-                }
+            // What the other nodes of the pipeline are made of.
+            LogicalPlan::Extension(_) if !inputs_through_nodes(plan).is_empty() => {
+                Self::validate_plan_and_extract_source_name(
+                    inputs_through_nodes(plan)[0],
+                    subquery_handling,
+                )
             }
             _ => Err(streamling_user_err!("unsupported plan: {}", plan.display()).into()),
         }
@@ -493,9 +491,10 @@ impl SessionManager {
     }
 
     /// Recursively rewrite a plan to transparently propagate `_gs_op` through
-    /// projections and across unions. For projections that omit `_gs_op` while
-    /// the child still has it, append it. For unions, ensure all inputs carry
-    /// `_gs_op` consistently by projecting it into inputs that dropped it.
+    /// projections, CTEs and subqueries, and across unions. For projections that
+    /// omit `_gs_op` while the child still has it, append it. For unions, ensure
+    /// all inputs carry `_gs_op` consistently by projecting it into inputs that
+    /// dropped it.
     fn append_gs_op_to_projection_if_missing(plan: LogicalPlan) -> LogicalPlan {
         match plan {
             LogicalPlan::Projection(proj) => {
@@ -610,7 +609,11 @@ impl SessionManager {
                     .and_then(|b| b.build())
                     .unwrap_or(LogicalPlan::Filter(filter))
             }
-            // For other node types (including SubqueryAlias/Unnest), keep as-is.
+            LogicalPlan::SubqueryAlias(SubqueryAlias { ref input, .. })
+            | LogicalPlan::Unnest(Unnest { ref input, .. }) => {
+                let input = Self::append_gs_op_to_projection_if_missing(input.as_ref().clone());
+                plan.with_new_exprs(vec![], vec![input]).unwrap_or(plan)
+            }
             // Default: return the plan unchanged
             other => other,
         }
@@ -752,11 +755,16 @@ mod tests {
 
     mod plan_pipeline {
         use super::*;
-        use crate::operators::wrapping::WrappingSourceTableProvider;
-        use arrow::array::ArrayRef;
-        use datafusion::datasource::MemTable;
+        use crate::operators::wrapping::{WrappingNode, WrappingSourceTableProvider};
+        use crate::side_output::{SourceSideOutput, SupportsSideOutputs};
+        use arrow::array::{ArrayRef, AsArray};
+        use arrow::datatypes::Int64Type;
+        use datafusion::datasource::{MemTable, ViewTable};
+        use datafusion::logical_expr::Extension;
         use datafusion::physical_plan::{collect, displayable};
         use futures::future::try_join_all;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
         type Plans = Vec<(Arc<dyn ExecutionPlan>, Arc<TaskContext>)>;
@@ -834,6 +842,105 @@ mod tests {
             }
         }
 
+        /// Runs the transform `sql` beside another reader of `src`.
+        async fn transform(sql: &str) -> Result<Vec<RecordBatch>> {
+            transform_of(session(true), sql).await
+        }
+
+        async fn transform_of(session: SessionManager, sql: &str) -> Result<Vec<RecordBatch>> {
+            let (plan, _) = session.create_supported_logical_plan(sql.into()).await?;
+            let node = WrappingNode::new(plan, "app::t".to_string(), None);
+            let node = LogicalPlan::Extension(Extension {
+                node: Arc::new(node),
+            });
+            let other = session.create_logical_plan("SELECT id FROM src".into());
+            let queries = [("t".to_string(), node), ("other".to_string(), other.await?)];
+            let plans = session.plan_pipeline(&queries).await?;
+            let runs = plans
+                .into_iter()
+                .map(|(plan, context)| collect(plan, context));
+            let run = tokio::time::timeout(Duration::from_secs(10), try_join_all(runs));
+            Ok(run.await.expect("the pipeline must end")?.remove(0))
+        }
+
+        /// The transform reads `src` once it has the value of the subquery, so
+        /// the two cannot share a scan.
+        #[tokio::test]
+        async fn a_subquery_that_ends_early_runs_over_a_source_with_other_readers() {
+            for subquery in [
+                "SELECT max(num) FROM (SELECT num FROM src LIMIT 3)",
+                "SELECT num FROM src WHERE num = 3 LIMIT 1",
+                "SELECT unnest(make_array(num + v.x)) FROM (VALUES (2)) v(x), src LIMIT 1",
+                "SELECT max(x) FROM (VALUES (1), (3)) v(x)",
+                "SELECT max(x) FROM (VALUES (1), (3), (4)) v(x) WHERE x IN (SELECT 3)",
+                "SELECT max(value) FROM generate_series(1, 3)",
+            ] {
+                let sql = format!("SELECT id, CAST(({subquery}) AS BIGINT) AS top FROM src");
+                let batches = transform(&sql).await.expect(subquery);
+                let top = batches[0].column(1).as_primitive::<Int64Type>();
+                assert_eq!(top.values(), &[3, 3, 3], "{subquery}");
+            }
+            let folded = "SELECT id FROM src WHERE false AND id IN (SELECT num FROM src)";
+            assert!(transform(folded).await.unwrap().is_empty());
+        }
+
+        /// Counts the rows of the node it is attached to.
+        #[derive(Debug, Default)]
+        struct RowCount(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl SourceSideOutput for RowCount {
+            async fn process(&self, batch: &RecordBatch) -> Result<HashMap<String, String>> {
+                self.0.fetch_add(batch.num_rows(), Ordering::SeqCst);
+                Ok(HashMap::new())
+            }
+        }
+
+        /// The rest of the pipeline reads the rows again.
+        #[tokio::test]
+        async fn a_subquery_feeds_no_side_output() {
+            let session = session(true);
+            let counts: [Arc<RowCount>; 2] = Default::default();
+            let src = session.ctx.table_provider("src").await.unwrap();
+            let src = src.downcast_ref::<WrappingSourceTableProvider>().unwrap();
+            src.add_side_output(Arc::clone(&counts[0]) as _);
+            let plan = session.create_logical_plan("SELECT id, num FROM src".into());
+            let node = WrappingNode::new(plan.await.unwrap(), "app::fed".to_string(), None);
+            node.add_side_output(Arc::clone(&counts[1]) as _);
+            let node = LogicalPlan::Extension(Extension {
+                node: Arc::new(node),
+            });
+            let fed = Arc::new(ViewTable::new(node, None));
+            session.register_table("fed", fed).unwrap();
+
+            let sql = "SELECT id, (SELECT num FROM fed LIMIT 1) AS one FROM fed";
+            assert_eq!(transform_of(session, sql).await.unwrap()[0].num_rows(), 3);
+            assert_eq!(counts.map(|count| count.0.load(Ordering::SeqCst)), [3, 3]);
+        }
+
+        #[tokio::test]
+        async fn a_query_that_waits_for_the_end_of_a_stream_is_refused() {
+            for sql in [
+                "SELECT id FROM src WHERE id IN (SELECT num FROM src)",
+                "SELECT id FROM src WHERE id IN (SELECT 3)",
+                "SELECT id FROM src WHERE id NOT IN (SELECT num FROM src LIMIT 1)",
+                "SELECT id FROM src WHERE EXISTS (SELECT 1 FROM src b WHERE b.num = src.id)",
+                "SELECT id, (SELECT max(num) FROM src) AS top FROM src",
+                "SELECT id, (SELECT num FROM src ORDER BY num LIMIT 1) AS top FROM src",
+                "SELECT id, (SELECT sum(num) OVER () FROM src LIMIT 1) AS top FROM src",
+                "SELECT id, (SELECT max(b.num) FROM src b WHERE b.id = src.id) AS top FROM src",
+                "SELECT id, (SELECT v.x FROM (VALUES (1)) v(x), src WHERE num = v.x LIMIT 1) AS top FROM src",
+                "SELECT id, (SELECT v.x FROM (VALUES (1)) v(x), src WHERE num > v.x LIMIT 1) AS top FROM src",
+                "SELECT id, (SELECT v.x FROM (VALUES (1)) v(x) WHERE EXISTS (SELECT 1 FROM src) LIMIT 1) AS top FROM src",
+                "SELECT id FROM src UNION ALL SELECT id FROM src WHERE id IN (SELECT 3)",
+                "SELECT id FROM src UNION ALL SELECT max(id) AS id FROM src",
+                "SELECT id, id IN (SELECT num FROM src) AS known FROM src",
+            ] {
+                let err = transform(sql).await.expect_err(sql).to_string();
+                assert!(err.contains("`dynamic_table_check`"), "{sql}: {err}");
+            }
+        }
+
         #[tokio::test]
         async fn the_only_reader_of_a_source_is_planned_as_without_sharing() {
             let query = "SELECT id FROM src WHERE id > 1 UNION ALL SELECT id FROM src WHERE false";
@@ -872,7 +979,52 @@ mod tests {
                 table(vec![Field::new("id", DataType::Int64, false)]),
             )
             .unwrap();
+            for name in ["my-source", "eth.logs", "MySource"] {
+                sm.register_table(name, table(vec![Field::new("id", DataType::Int64, false)]))
+                    .unwrap();
+            }
             sm
+        }
+
+        /// The first table of a query went through the decimal_arb rewrite as it
+        /// was written, so it was only found in lower case and without quotes.
+        #[tokio::test]
+        async fn a_table_can_be_named_in_every_way_the_session_resolves() {
+            for table in [
+                "SRC",
+                "\"src\"",
+                "`src`",
+                "default.src",
+                "\"my-source\"",
+                "`my-source`",
+                "ETH.Logs",
+                "\"eth\".\"logs\"",
+                "\"MySource\"",
+            ] {
+                for sql in [
+                    format!("SELECT id FROM {table}"),
+                    format!("SELECT s.id FROM {table} AS s"),
+                    format!("SELECT id FROM (SELECT id FROM {table}) x"),
+                    format!("WITH C AS (SELECT id FROM {table}) SELECT id FROM c"),
+                    format!("WITH \"C d\" AS (SELECT id FROM {table}) SELECT id FROM \"C d\""),
+                    format!("SELECT id FROM {table} UNION ALL SELECT id FROM src"),
+                    format!("SELECT id FROM src UNION ALL SELECT id FROM {table}"),
+                ] {
+                    let columns = columns(&sql, false).await;
+                    assert_eq!(columns.expect(&sql)[0], "id", "{sql}");
+                }
+            }
+            columns("SELECT id FROM MySource", true).await.unwrap();
+            for (sql, preserve) in [
+                ("SELECT id FROM MySource", false),
+                ("SELECT id FROM SRC", true),
+                ("SELECT id FROM \"SRC\"", false),
+                ("SELECT id FROM \"eth.logs\"", false),
+                ("WITH \"C\" AS (SELECT id FROM src) SELECT id FROM C", false),
+            ] {
+                let err = columns(sql, preserve).await.expect_err(sql).to_string();
+                assert!(err.contains("not found"), "{sql}: {err}");
+            }
         }
 
         async fn columns(sql: &str, preserve_identifier_case: bool) -> Result<Vec<String>> {
@@ -942,6 +1094,42 @@ mod tests {
                     .await
                     .unwrap(),
                 ["v", "_gs_op"]
+            );
+        }
+
+        /// A subquery that leaves `_gs_op` out used to lose it for good, and the
+        /// sinks need it.
+        #[tokio::test]
+        async fn gs_op_is_carried_out_of_ctes_and_subqueries() {
+            for sql in [
+                "SELECT id FROM src",
+                "SELECT id FROM (SELECT id, amount FROM src) x WHERE amount > 1",
+                "SELECT * FROM (SELECT id FROM (SELECT id, amount FROM src) x) y",
+                "WITH c AS (SELECT id, amount FROM src WHERE amount > 1) SELECT id FROM c",
+                "WITH c(id, v) AS (SELECT id, amount FROM src) SELECT d.id FROM c AS d",
+                "WITH c AS (SELECT id FROM src), d AS (SELECT id FROM c) SELECT id FROM d",
+                "SELECT unnest(make_array(id, amount)) AS id FROM src",
+                "WITH c AS (SELECT unnest(make_array(id, amount)) AS id FROM src) SELECT id FROM c",
+                "SELECT id FROM (SELECT id FROM src) x UNION ALL SELECT id FROM src",
+            ] {
+                let columns = columns(sql, false).await.expect(sql);
+                assert_eq!(columns, ["id", "_gs_op"], "{sql}");
+            }
+            // The rows of a branch keep their operation.
+            let sql = "SELECT id FROM (SELECT id FROM src) x UNION ALL SELECT id FROM src";
+            let (plan, _) = session()
+                .create_supported_logical_plan(sql.to_string())
+                .await
+                .unwrap();
+            assert!(!plan.display_indent().to_string().contains("Utf8(\"i\")"));
+            // One that the SQL computes is left alone.
+            let sql = "SELECT id, 'd' AS _gs_op FROM (SELECT id FROM src) x";
+            assert_eq!(columns(sql, false).await.unwrap(), ["id", "_gs_op"]);
+            assert_eq!(
+                columns("SELECT id FROM (SELECT id FROM no_op) x", false)
+                    .await
+                    .unwrap(),
+                ["id"]
             );
         }
 
