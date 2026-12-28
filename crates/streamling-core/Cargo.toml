@@ -43,6 +43,7 @@ once_cell.workspace = true
 parking_lot.workspace = true
 delegate.workspace = true
 regex.workspace = true
+recursive.workspace = true
 itertools.workspace = true
 enum-display.workspace = true
 async-stream.workspace = true

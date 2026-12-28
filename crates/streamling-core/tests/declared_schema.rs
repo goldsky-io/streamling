@@ -861,6 +861,23 @@ async fn a_long_sum_plans_as_fast_as_a_short_one() {
     }
 }
 
+#[tokio::test]
+async fn a_union_of_many_branches_is_planned() {
+    let p = Pipeline::over(wide_source());
+    let branches = (0..100).map(|k| format!("SELECT id, v AS x FROM t WHERE k = {k}"));
+    let union = branches.collect::<Vec<_>>().join(" UNION ALL ");
+    p.transform("up", &union).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_long_chain_of_ctes_is_planned() {
+    let p = Pipeline::over(wide_source());
+    let ctes = (1..200).map(|i| format!("c{i} AS (SELECT id, x FROM c{})", i - 1));
+    let ctes = ctes.collect::<Vec<_>>().join(", ");
+    let chain = format!("WITH c0 AS (SELECT id, v AS x FROM t), {ctes} SELECT id, x FROM c199");
+    p.transform("up", &chain).await.unwrap();
+}
+
 /// The row of a NULL struct still has values in its fields: what the source left there, or the
 /// struct that a `CASE` did not take.
 #[tokio::test]

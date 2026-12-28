@@ -103,6 +103,8 @@ impl DecimalArbAnalyzer {
     }
 
     /// Settle `plan`, a subquery of a plan with the columns of `outer`, or one with none.
+    // A union is as deep as it has branches. This grows the stack, as in DataFusion's own walks.
+    #[recursive::recursive]
     fn settle(
         &self,
         plan: LogicalPlan,
