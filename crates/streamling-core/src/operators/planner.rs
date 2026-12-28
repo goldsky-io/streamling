@@ -1,6 +1,6 @@
 use crate::operators::{
-    broadcast, checkpointable, external_handlers, rebatch, repartition, scan_sharing, table_output,
-    wasm_runner, wrapping,
+    broadcast, checkpointable, external_handlers, rebatch, repartition, table_output, wasm_runner,
+    wrapping,
 };
 use crate::plugin;
 use async_trait::async_trait;
@@ -39,7 +39,6 @@ impl QueryPlanner for StreamlingQueryPlanner {
             Arc::new(checkpointable::CheckpointableExtensionPlanner {}),
             Arc::new(rebatch::RebatchExtensionPlanner {}),
             Arc::new(repartition::RepartitionExtensionPlanner {}),
-            Arc::new(scan_sharing::UnsharedPlanner {}),
             Arc::new(table_output::TableOutputExtensionPlanner {}),
             Arc::new(wrapping::WrappingExtensionPlanner {}),
             Arc::new(wasm_runner::WasmRunnerExtensionPlanner {}),

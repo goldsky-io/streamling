@@ -4,7 +4,6 @@
 
 use crate::operators::filter::StreamingFilterExec;
 use crate::operators::projection::StreamingProjectionExec;
-use crate::operators::scan_sharing::plans_subquery;
 use crate::streamling_err;
 use crate::utils::arrow::build_schema_from_columns;
 use arrow::array::{RecordBatch, RecordBatchOptions};
@@ -196,10 +195,6 @@ impl ExtensionPlanner for TableOutputExtensionPlanner {
         let sql = planner
             .create_physical_plan(&node.input, session_state)
             .await?;
-        // No side output has applied its SQL.
-        if plans_subquery(session_state.config()) {
-            return Ok(Some(sql));
-        }
         let mut input = Arc::clone(&sql);
         while let Some(below) = below_sql_operator(&input) {
             input = below;

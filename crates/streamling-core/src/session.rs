@@ -756,15 +756,12 @@ mod tests {
     mod plan_pipeline {
         use super::*;
         use crate::operators::wrapping::{WrappingNode, WrappingSourceTableProvider};
-        use crate::side_output::{SourceSideOutput, SupportsSideOutputs};
         use arrow::array::{ArrayRef, AsArray};
         use arrow::datatypes::Int64Type;
-        use datafusion::datasource::{MemTable, ViewTable};
+        use datafusion::datasource::MemTable;
         use datafusion::logical_expr::Extension;
         use datafusion::physical_plan::{collect, displayable};
         use futures::future::try_join_all;
-        use std::collections::HashMap;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
         type Plans = Vec<(Arc<dyn ExecutionPlan>, Arc<TaskContext>)>;
@@ -844,10 +841,7 @@ mod tests {
 
         /// Runs the transform `sql` beside another reader of `src`.
         async fn transform(sql: &str) -> Result<Vec<RecordBatch>> {
-            transform_of(session(true), sql).await
-        }
-
-        async fn transform_of(session: SessionManager, sql: &str) -> Result<Vec<RecordBatch>> {
+            let session = session(true);
             let (plan, _) = session.create_supported_logical_plan(sql.into()).await?;
             let node = WrappingNode::new(plan, "app::t".to_string(), None);
             let node = LogicalPlan::Extension(Extension {
@@ -863,14 +857,9 @@ mod tests {
             Ok(run.await.expect("the pipeline must end")?.remove(0))
         }
 
-        /// The transform reads `src` once it has the value of the subquery, so
-        /// the two cannot share a scan.
         #[tokio::test]
-        async fn a_subquery_that_ends_early_runs_over_a_source_with_other_readers() {
+        async fn a_subquery_over_constants_runs_over_a_source_with_other_readers() {
             for subquery in [
-                "SELECT max(num) FROM (SELECT num FROM src LIMIT 3)",
-                "SELECT num FROM src WHERE num = 3 LIMIT 1",
-                "SELECT unnest(make_array(num + v.x)) FROM (VALUES (2)) v(x), src LIMIT 1",
                 "SELECT max(x) FROM (VALUES (1), (3)) v(x)",
                 "SELECT max(x) FROM (VALUES (1), (3), (4)) v(x) WHERE x IN (SELECT 3)",
                 "SELECT max(value) FROM generate_series(1, 3)",
@@ -884,47 +873,16 @@ mod tests {
             assert!(transform(folded).await.unwrap().is_empty());
         }
 
-        /// Counts the rows of the node it is attached to.
-        #[derive(Debug, Default)]
-        struct RowCount(AtomicUsize);
-
-        #[async_trait::async_trait]
-        impl SourceSideOutput for RowCount {
-            async fn process(&self, batch: &RecordBatch) -> Result<HashMap<String, String>> {
-                self.0.fetch_add(batch.num_rows(), Ordering::SeqCst);
-                Ok(HashMap::new())
-            }
-        }
-
-        /// The rest of the pipeline reads the rows again.
         #[tokio::test]
-        async fn a_subquery_feeds_no_side_output() {
-            let session = session(true);
-            let counts: [Arc<RowCount>; 2] = Default::default();
-            let src = session.ctx.table_provider("src").await.unwrap();
-            let src = src.downcast_ref::<WrappingSourceTableProvider>().unwrap();
-            src.add_side_output(Arc::clone(&counts[0]) as _);
-            let plan = session.create_logical_plan("SELECT id, num FROM src".into());
-            let node = WrappingNode::new(plan.await.unwrap(), "app::fed".to_string(), None);
-            node.add_side_output(Arc::clone(&counts[1]) as _);
-            let node = LogicalPlan::Extension(Extension {
-                node: Arc::new(node),
-            });
-            let fed = Arc::new(ViewTable::new(node, None));
-            session.register_table("fed", fed).unwrap();
-
-            let sql = "SELECT id, (SELECT num FROM fed LIMIT 1) AS one FROM fed";
-            assert_eq!(transform_of(session, sql).await.unwrap()[0].num_rows(), 3);
-            assert_eq!(counts.map(|count| count.0.load(Ordering::SeqCst)), [3, 3]);
-        }
-
-        #[tokio::test]
-        async fn a_query_that_waits_for_the_end_of_a_stream_is_refused() {
+        async fn a_query_that_reads_a_stream_twice_or_to_its_end_is_refused() {
             for sql in [
                 "SELECT id FROM src WHERE id IN (SELECT num FROM src)",
                 "SELECT id FROM src WHERE id IN (SELECT 3)",
                 "SELECT id FROM src WHERE id NOT IN (SELECT num FROM src LIMIT 1)",
                 "SELECT id FROM src WHERE EXISTS (SELECT 1 FROM src b WHERE b.num = src.id)",
+                "SELECT id, (SELECT num FROM src LIMIT 1) AS top FROM src",
+                "SELECT id FROM src WHERE num = (SELECT max(num) FROM (SELECT num FROM src LIMIT 3))",
+                "SELECT id, (SELECT x + (SELECT num FROM src LIMIT 1) FROM (VALUES (1)) v(x)) AS top FROM src",
                 "SELECT id, (SELECT max(num) FROM src) AS top FROM src",
                 "SELECT id, (SELECT num FROM src ORDER BY num LIMIT 1) AS top FROM src",
                 "SELECT id, (SELECT sum(num) OVER () FROM src LIMIT 1) AS top FROM src",

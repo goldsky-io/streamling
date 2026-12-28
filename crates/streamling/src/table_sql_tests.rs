@@ -1,7 +1,7 @@
 //! A table has the rows that a SQL transform gives for the same SQL.
 
 use crate::table_restart_tests::sink_json;
-use crate::table_tests::{csv_source_of, in_a_child_process, in_child_processes, pipeline_of};
+use crate::table_tests::{csv_source_of, in_child_processes, pipeline_of};
 use std::time::Duration;
 
 /// `num` is 1, 2, 3 and 7 for the ids 1 to 4, and the wide decimal `v` is `num`
@@ -142,15 +142,6 @@ const QUERIES: &[(&str, &str)] = &[
     ),
 ];
 
-fn run_to_the_end(yaml: &str) {
-    let pipeline = pipeline_of("table_sql", yaml, &[]).unwrap();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let ended = runtime
-        .block_on(async { tokio::time::timeout(Duration::from_secs(60), pipeline.start()).await });
-    runtime.shutdown_background();
-    ended.expect("the pipeline must end").unwrap();
-}
-
 /// A pipeline has a few of the queries at a time.
 const QUERIES_PER_RUN: usize = 8;
 
@@ -185,7 +176,12 @@ fn a_table_has_the_rows_of_the_same_sql_transform() {
         csv_source_of(&rows)
     );
 
-    run_to_the_end(&yaml);
+    let pipeline = pipeline_of("table_sql", &yaml, &[]).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let ended = runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(60), pipeline.start()).await });
+    runtime.shutdown_background();
+    ended.expect("the pipeline must end").unwrap();
 
     let mut wrong = vec![];
     for (i, (sql, expected)) in runs[run].iter().enumerate() {
@@ -207,28 +203,4 @@ fn a_table_has_the_rows_of_the_same_sql_transform() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
-/// It has a reader of its own, whose rows no table has applied.
-#[test]
-fn a_subquery_evaluates_the_sql_of_a_table() {
-    if !in_a_child_process("table_sql_tests::a_subquery_evaluates_the_sql_of_a_table") {
-        return;
-    }
-    let rows = ["1,1", "2,2", "3,3"].map(str::to_owned);
-    let largest = "(SELECT num FROM tens WHERE num > 20 LIMIT 1)";
-    run_to_the_end(&format!(
-        "sources:\n{}transforms:\n  \
-         tens: {{ type: table, backend_type: in_memory, primary_key: id, \
-         sql: \"SELECT id, num * 10 AS num FROM src\" }}\n  \
-         out: {{ type: sql, primary_key: id, \
-         sql: \"SELECT id, num, {largest} AS largest FROM tens\" }}\n\
-         sinks:\n  memory: {{ type: memory, from: out }}\n",
-        csv_source_of(&rows)
-    ));
-    let rows = [1, 2, 3].map(|id| {
-        let num = id * 10;
-        format!(r#"{{"id":{id},"num":{num},"largest":30,"_gs_op":"i"}}"#)
-    });
-    assert_eq!(sink_json("memory"), rows);
 }

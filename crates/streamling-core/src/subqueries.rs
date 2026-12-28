@@ -1,5 +1,7 @@
 //! Which subqueries a SQL transform can run. A stream has no end, so whatever
-//! has to read one to its end never yields a row.
+//! has to read one to its end never yields a row. A subquery that takes only
+//! its first rows would have to read a source, with its position and its
+//! consumer group, a second time.
 
 use datafusion::catalog::streaming::StreamingTable;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -11,7 +13,6 @@ use datafusion::logical_expr::{Expr, LogicalPlan, TableScan};
 use datafusion::physical_expr::expressions::Literal;
 use datafusion::physical_optimizer::sanity_checker::check_finiteness_requirements;
 use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec};
-use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use std::sync::Arc;
 
@@ -42,7 +43,7 @@ pub(crate) fn endless_scan(schema: &DFSchemaRef) -> Result<LogicalPlan> {
 }
 
 /// Refuses the subqueries that are left in the optimized `plan`, but for the
-/// scalar ones that stand on their own. DataFusion runs no others.
+/// scalar ones over constants.
 pub(crate) fn refuse_leftover_subqueries(plan: &LogicalPlan) -> Result<()> {
     plan.apply_with_subqueries(|plan| {
         plan.apply_expressions(|expr| {
@@ -53,6 +54,13 @@ pub(crate) fn refuse_leftover_subqueries(plan: &LogicalPlan) -> Result<()> {
                 Expr::OuterReferenceColumn(..) => Err(unsupported(
                     "a subquery cannot read the columns of the outer query here",
                 )),
+                Expr::ScalarSubquery(subquery)
+                    if subquery.subquery.exists(|plan| Ok(is_stream(plan)))? =>
+                {
+                    Err(unsupported(
+                        "a subquery cannot read a source or a transform here",
+                    ))
+                }
                 _ => Ok(TreeNodeRecursion::Continue),
             })
         })
@@ -74,10 +82,6 @@ pub(crate) fn refuse_waiting_for_a_stream(plan: &Arc<dyn ExecutionPlan>) -> Resu
 }
 
 fn waits_for_a_stream(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    if let Some(exec) = plan.downcast_ref::<ScalarSubqueryExec>() {
-        let mut subqueries = exec.subqueries().iter();
-        return subqueries.any(|subquery| subquery.plan.boundedness().is_unbounded());
-    }
     // These gather the rows they match until they have a whole batch, or the
     // left rows that have a match until there are no more on the right.
     let gathers = plan.is::<HashJoinExec>()

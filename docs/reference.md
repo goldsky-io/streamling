@@ -432,11 +432,10 @@ The SQL transform allows executing SQL queries on input streams.
   - Input streams can be referenced by their reference names.
   - Allows filtering, projections, and column transformations. NOTE: stateful operations (e.g. joins and aggregations)
     have been explicitly disabled. They can be enabled when a proper distributed shuffle is supported.
-  - A subquery cannot read a stream to its end, as it has none. `IN (SELECT ...)`, `EXISTS` and aggregates over a source
-    or transform are refused. Write constants as a list (`k IN (1, 2)`), and keep the values of another node in a
-    [dynamic table](#dynamic-tables) for `dynamic_table_check`, or in a [table](#tables) for the [lookups](#lookups).
-  - A scalar subquery over constants works, and so does one over a stream with a `LIMIT`. It runs once, before the
-    transform reads its input, and waits until the stream has yielded that many rows.
+  - A subquery cannot read a source or a transform: not in `IN (SELECT ...)` or `EXISTS`, and not as a value with a
+    `LIMIT`. A subquery that gives one value from constants works. Write constants as a list (`k IN (1, 2)`), and keep the
+    values of another node in a [dynamic table](#dynamic-tables) for `dynamic_table_check`, or in a [table](#tables) for
+    the [lookups](#lookups).
 
 The transformation preserves the streaming nature of the data while allowing SQL-based modifications to the record
 contents. Each input batch is processed through the SQL query and produces a corresponding output batch.
