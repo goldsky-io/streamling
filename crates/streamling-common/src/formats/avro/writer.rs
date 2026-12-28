@@ -192,31 +192,20 @@ fn arrow_to_avro(name: &str, dt: &DataType) -> serde_json::value::Value {
     })
 }
 
-fn get_field_schema<'a>(schema: &'a Schema, name: &str, nullable: bool) -> &'a Schema {
-    let Schema::Record(record_schema) = schema else {
-        panic!("invalid avro schema -- struct field {name} should correspond to record schema");
+/// The Avro type of the values of a column, and whether its schema has null too: a value of such a
+/// schema has to name its branch. `schema` is that of the record with the field `name`, or for the
+/// items of a list, which have no name, their own. `None` for a column the record doesn't have.
+fn value_schema<'a>(schema: &'a Schema, name: &str) -> Option<(&'a Schema, bool)> {
+    let schema = match schema {
+        Schema::Record(record) if !name.is_empty() => {
+            &record.fields[*record.lookup.get(name)?].schema
+        }
+        schema => schema,
     };
-
-    // For lists the name is empty, but the schema argument is already the item schema
-    if name.is_empty() {
-        return schema;
-    }
-
-    let record_field_number = record_schema.lookup.get(name).unwrap();
-    let schema = &record_schema.fields[*record_field_number].schema;
-
-    if nullable {
-        let Schema::Union(__union_schema) = schema else {
-            panic!(
-                "invalid avro schema -- struct field {name} is nullable and should be represented by a union"
-            );
-        };
-        __union_schema.variants().get(1).unwrap_or_else(|| {
-            panic!("invalid avro schema -- struct field {name} should be a union with two variants")
-        })
-    } else {
-        schema
-    }
+    Some(match schema {
+        Schema::Union(union) => (union.variants().get(1)?, true),
+        schema => (schema, false),
+    })
 }
 
 fn sanitize_field(s: &str) -> String {
@@ -258,9 +247,33 @@ fn serialize_column<T: SerializeTarget>(
     values: &mut T,
     name: &str,
     column: &ArrayRef,
-    nullable: bool,
     field: Option<&Field>,
 ) -> Result<()> {
+    // Not the nullability of `field`: that of a batch can differ from the schema's.
+    let Some((schema, nullable)) = value_schema(schema, name) else {
+        return Ok(());
+    };
+    let null = || {
+        crate::streamling_user_err!(
+            "column '{}' has a null, but its Avro type has none",
+            field.map_or(name, |f| f.name().as_str())
+        )
+    };
+    macro_rules! put {
+        ($i:expr, $value:expr) => {{
+            let value: Option<Value> = $value;
+            let value = if nullable {
+                Value::Union(
+                    value.is_some() as u32,
+                    Box::new(value.unwrap_or(Value::Null)),
+                )
+            } else {
+                value.ok_or_else(null)?
+            };
+            values.add($i, name, value);
+        }};
+    }
+
     // decimal_arb columns store canonical bytes in a LargeBinary
     // array but must surface as Avro's `decimal` logical type. We
     // detect via the field's extension metadata before falling through
@@ -273,26 +286,13 @@ fn serialize_column<T: SerializeTarget>(
             if !values.is_some(i) {
                 continue;
             }
-            let avro_value = v.map(|bytes| {
-                let avro_bytes = decimal_arb_canonical_to_avro_bytes(bytes);
-                Value::Decimal(apache_avro::Decimal::from(avro_bytes))
-            });
-            if nullable {
-                values.add(
-                    i,
-                    name,
-                    Value::Union(
-                        avro_value.is_some() as u32,
-                        Box::new(avro_value.unwrap_or(Value::Null)),
-                    ),
-                );
-            } else {
-                values.add(
-                    i,
-                    name,
-                    avro_value.expect("non-nullable decimal_arb column has null cell"),
-                );
-            }
+            put!(
+                i,
+                v.map(|bytes| {
+                    let avro_bytes = decimal_arb_canonical_to_avro_bytes(bytes);
+                    Value::Decimal(apache_avro::Decimal::from(avro_bytes))
+                })
+            );
         }
         return Ok(());
     }
@@ -313,19 +313,7 @@ fn serialize_column<T: SerializeTarget>(
                 if !values.is_some(i) {
                     continue;
                 }
-                let value = v.map($to_value).transpose()?;
-                if nullable {
-                    values.add(
-                        i,
-                        name,
-                        Value::Union(
-                            value.is_some() as u32,
-                            Box::new(value.unwrap_or(Value::Null)),
-                        ),
-                    );
-                } else {
-                    values.add(i, name, value.expect("cannot be none"));
-                }
+                put!(i, v.map($to_value).transpose()?);
             }
         }};
     }
@@ -468,118 +456,46 @@ fn serialize_column<T: SerializeTarget>(
         }
 
         DataType::List(item) => {
-            let schema = get_field_schema(schema, name, nullable);
             let Schema::Array(item_schema) = schema else {
                 panic!(
                     "invalid avro schema -- list field {name} should correspond to array schema but is {schema:?}"
                 );
             };
 
-            let item_values: Vec<Option<Vec<Value>>> = if let Some(nulls) = column.nulls() {
-                nulls
-                    .iter()
-                    .map(|null| null.then(std::vec::Vec::new))
-                    .collect()
-            } else {
-                (0..column.len()).map(|_| Some(vec![])).collect()
-            };
-
-            for ((i, mut v), column) in item_values
-                .into_iter()
-                .enumerate()
-                .zip(column.as_list::<i32>().iter())
-            {
-                if let Some(v) = &mut v {
-                    serialize_column(
-                        &item_schema.items,
-                        v,
-                        "",
-                        &column.expect("unmasked null in list"),
-                        item.is_nullable(),
-                        Some(item.as_ref()),
-                    )?;
+            for (i, items) in column.as_list::<i32>().iter().enumerate() {
+                if !values.is_some(i) {
+                    continue;
                 }
-
-                if nullable {
-                    values.add(
-                        i,
-                        name,
-                        Value::Union(
-                            v.is_some() as u32,
-                            Box::new(v.map(Value::Array).unwrap_or_else(|| Value::Null)),
-                        ),
-                    );
-                } else {
-                    values.add(
-                        i,
-                        name,
-                        Value::Array(v.expect("null found in non-nullable list column")),
-                    );
-                }
+                let items = items.map(|items| {
+                    let mut v = vec![];
+                    serialize_column(&item_schema.items, &mut v, "", &items, Some(item))?;
+                    Ok::<_, StreamlingError>(Value::Array(v))
+                });
+                put!(i, items.transpose()?);
             }
         }
 
         DataType::Struct(fields) => {
-            let schema = get_field_schema(schema, name, nullable);
-            if nullable {
-                let mut struct_values: Vec<_> = if let Some(nulls) = column.nulls() {
-                    nulls
-                        .iter()
-                        .map(|null| null.then(|| Record::new(schema).unwrap()))
-                        .collect()
-                } else {
-                    (0..column.len())
-                        .map(|_| Some(Record::new(schema).unwrap()))
-                        .collect()
-                };
+            let mut struct_values: Vec<_> = (0..column.len())
+                .map(|i| {
+                    (values.is_some(i) && column.is_valid(i)).then(|| Record::new(schema).unwrap())
+                })
+                .collect();
 
-                for (field, column) in fields.iter().zip(column.as_struct().columns()) {
-                    let name = sanitize_field(field.name());
+            for (field, column) in fields.iter().zip(column.as_struct().columns()) {
+                let name = sanitize_field(field.name());
+                serialize_column(
+                    schema,
+                    &mut struct_values,
+                    &name,
+                    column,
+                    Some(field.as_ref()),
+                )?;
+            }
 
-                    serialize_column(
-                        schema,
-                        &mut struct_values,
-                        &name,
-                        column,
-                        field.is_nullable(),
-                        Some(field.as_ref()),
-                    )?;
-                }
-
-                for (i, struct_v) in struct_values.into_iter().enumerate() {
-                    values.add(
-                        i,
-                        name,
-                        Value::Union(
-                            struct_v.is_some() as u32,
-                            Box::new(if let Some(struct_v) = struct_v {
-                                struct_v.into()
-                            } else {
-                                Value::Null
-                            }),
-                        ),
-                    );
-                }
-            } else {
-                let mut struct_values = (0..column.len())
-                    .map(|_| Some(Record::new(schema).unwrap()))
-                    .collect::<Vec<_>>();
-
-                for (field, column) in fields.iter().zip(column.as_struct().columns()) {
-                    let name = sanitize_field(field.name());
-
-                    serialize_column(
-                        schema,
-                        &mut struct_values,
-                        &name,
-                        column,
-                        field.is_nullable(),
-                        Some(field.as_ref()),
-                    )?;
-                }
-
-                for (i, struct_v) in struct_values.into_iter().enumerate() {
-                    values.add(i, name, Into::<Value>::into(struct_v.expect("not null")));
+            for (i, v) in struct_values.into_iter().enumerate() {
+                if values.is_some(i) {
+                    put!(i, v.map(Into::into));
                 }
             }
         }
@@ -601,14 +517,7 @@ pub fn serialize(schema: &Schema, batch: &RecordBatch) -> Result<Vec<Value>> {
         let field = &batch.schema().fields[i];
 
         let name = sanitize_field(field.name());
-        serialize_column(
-            schema,
-            &mut values,
-            &name,
-            column,
-            field.is_nullable(),
-            Some(field.as_ref()),
-        )?;
+        serialize_column(schema, &mut values, &name, column, Some(field.as_ref()))?;
     }
 
     Ok(values.into_iter().flatten().map(|r| r.into()).collect())
@@ -1192,6 +1101,38 @@ mod tests {
                 "ts".to_string(),
                 TimestampMillis(ts_seconds * 1_000)
             )])]
+        );
+    }
+
+    #[test]
+    fn the_schema_decides_whether_a_value_names_its_branch() {
+        use datafusion::arrow::array::Int64Array;
+
+        let schema = |nullable| {
+            to_avro(
+                "t",
+                &vec![Field::new("x", DataType::Int64, nullable)].into(),
+            )
+        };
+        let batch = |values: Vec<Option<i64>>| {
+            let column: ArrayRef = Arc::new(Int64Array::from(values));
+            RecordBatch::try_from_iter([("x", column)]).unwrap()
+        };
+        let row = |value| Value::Record(vec![("x".into(), value)]);
+
+        let named = Value::Union(1, Box::new(Value::Long(7)));
+        assert_eq!(
+            serialize(&schema(true), &batch(vec![Some(7)])).unwrap(),
+            [row(named)]
+        );
+        assert_eq!(
+            serialize(&schema(false), &batch(vec![Some(7)])).unwrap(),
+            [row(Value::Long(7))]
+        );
+        let error = serialize(&schema(false), &batch(vec![Some(7), None])).unwrap_err();
+        assert!(
+            error.to_string().contains("column 'x' has a null"),
+            "{error}"
         );
     }
 
