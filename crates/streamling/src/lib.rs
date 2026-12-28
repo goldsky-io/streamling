@@ -3992,8 +3992,8 @@ impl Streamling {
         // Terminate plugins, then AWAIT their dispatchers finishing their drain
         // (bounded) so the last buffered batches are flushed durably before the
         // runtime is dropped. This is the fix for the plugin/pubsub tail loss.
-        // The whole plugin phase (Terminate sends, per-plugin sliced, plus the
-        // dispatcher drain) is bounded by the global plugin drain budget
+        // The whole plugin phase (Terminate sends plus the dispatcher drain)
+        // is bounded by the global plugin drain budget
         // (STREAMLING__PLUGIN_DRAIN_BUDGET_SECS, default 60s — §5.4 Q2),
         // additionally capped by the watchdog's remaining time so it can
         // never outlive the hard exit. Under the fast-exit drain policy the
@@ -4007,7 +4007,7 @@ impl Streamling {
             streamling_core::shutdown::plugin_drain_budget().min(FAST_EXIT_PLUGIN_FLUSH_CAP)
         };
         let plugin_budget = remaining().min(configured_plugin_budget);
-        terminate_all_plugins(Some(plugin_budget))?;
+        let terminate = terminate_all_plugins(plugin_budget);
         // A plugin error surfacing HERE can, by construction, surface nowhere
         // else: a failed dispatcher holds its error until Terminate arrives
         // (the drain-discard contract), and Terminate is only sent during
@@ -4018,7 +4018,9 @@ impl Streamling {
         // does — otherwise the two chaos twins disagree: a wedged engine sink
         // exits 1 while the identical wedged PLUGIN sink exits 0.
         let mut teardown_plugin_error: Option<streamling_core::error::StreamlingError> = None;
-        if !plugin_set.is_empty() {
+        if plugin_set.is_empty() {
+            terminate.await;
+        } else {
             use futures::StreamExt as _;
             let pending = &mut pending_plugins;
             let first_error = &mut teardown_plugin_error;
@@ -4047,9 +4049,10 @@ impl Streamling {
             // `teardown_plugin_error` (via `first_error`), and the Err arm
             // below writes to it — the future must be dropped before the arm
             // runs, which a match on the awaited result guarantees.
+            let drain = futures::future::join(terminate, drain);
             let drained = timeout(plugin_budget.min(remaining()), drain).await;
             match drained {
-                Ok(()) => info!("All plugin dispatchers drained cleanly"),
+                Ok(_) => info!("All plugin dispatchers drained cleanly"),
                 Err(_) => {
                     let culprits =
                         streamling_core::plugin::diagnostics::describe_pending(&pending_plugins);

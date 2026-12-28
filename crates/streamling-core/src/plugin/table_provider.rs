@@ -6,6 +6,7 @@ use crate::checkpoints::checkpoint_management::{
 use crate::checkpoints::positions::{SourcePositions, checkpoint_batch};
 use crate::checkpoints::sources::LivePartition;
 use crate::operators::parallel_sink::{ParallelSinkExec, ParallelSinks};
+use crate::plugin::InstanceExit;
 use crate::plugin::partitioned::{PluginInstance, PluginInstances};
 use crate::utils::batch::enrich_batch_with_metadata;
 use arrow_schema::SchemaRef;
@@ -38,6 +39,7 @@ use crate::telemetry::provider::get_reference_name_from_metric_key;
 use crate::telemetry::recorder::get_metrics_recorder;
 use crate::topology::Telemetry;
 use crate::utils::metrics::metric_metadata_id_to_reference_name;
+use abi_stable::external_types::crossbeam_channel;
 use abi_stable::nonexhaustive_enum::NonExhaustive;
 use crossbeam::channel::TryRecvError;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -47,9 +49,24 @@ use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use streamling_plugin::ffi::PluginMsg_NE;
 use streamling_plugin::{PluginCheckpointEpoch, PluginMsg};
 use tracing::log::trace;
 use tracing::{debug, error, info, warn};
+
+/// Sends a message to a source, unless its dispatcher exited with a full input. That is no
+/// failure yet: the output of the source tells whether it completed.
+async fn send_to_source(
+    sender: &crossbeam_channel::RSender<PluginMsg_NE>,
+    msg: PluginMsg_NE,
+    label: &str,
+    exit: &InstanceExit,
+) -> crate::error::Result<()> {
+    match crate::plugin::send_to_plugin(sender, msg, label, exit).await {
+        Err(_) if exit.has_exited() => Ok(()),
+        sent => sent,
+    }
+}
 
 /// Flush buffered checkpoint messages downstream on a synthetic empty batch,
 /// clearing the buffer. Used when there is no data batch for them to ride —
@@ -286,8 +303,10 @@ impl ExecutionPlan for PluginSourceExec {
         let tables = self.tables.clone();
         let shutdown_rx = self.shutdown.clone();
         let terminal_timeout = self.terminal_timeout;
+        let reader = crate::plugin::discard_late_output(instance, &self.scope);
 
         builder.spawn(async move {
+            let _reader = reader;
             // PostPlugin-stage scope: exits on channel disconnect at plugin
             // teardown; the stage placement means the drain ladder awaits it
             // AFTER the dispatcher flush it serves.
@@ -370,7 +389,7 @@ impl ExecutionPlan for PluginSourceExec {
                         }
                         if last_finalizer < last {
                             last_finalizer = last;
-                            crate::plugin::send_to_plugin(
+                            send_to_source(
                                 &plugin_input_sender,
                                 NonExhaustive::new(PluginMsg::CheckpointFinalizer {
                                     epoch: PluginCheckpointEpoch(last),
@@ -399,7 +418,7 @@ impl ExecutionPlan for PluginSourceExec {
                                 epoch.0, plugin_label
                             );
                             epoch_created_at.insert(epoch.0, now_ms());
-                            crate::plugin::send_to_plugin(
+                            send_to_source(
                                 &plugin_input_sender,
                                 NonExhaustive::new(PluginMsg::CheckpointMarker {
                                     epoch: PluginCheckpointEpoch(epoch.0),
@@ -754,7 +773,7 @@ impl ExecutionPlan for PluginSourceExec {
                                 "PluginSourceExec: Received checkpoint Marker epoch {} from coordinator, forwarding to plugin (batch_count={}, pending_buffer={})",
                                 epoch.0, batch_count, checkpoint_buffer.len()
                             );
-                            crate::plugin::send_to_plugin(
+                            send_to_source(
                                 &plugin_input_sender,
                                 NonExhaustive::new(PluginMsg::CheckpointMarker {
                                     epoch: PluginCheckpointEpoch(epoch.0),
@@ -773,7 +792,7 @@ impl ExecutionPlan for PluginSourceExec {
                                 continue;
                             }
                             last_finalizer = epoch.0;
-                            crate::plugin::send_to_plugin(
+                            send_to_source(
                                 &plugin_input_sender,
                                 NonExhaustive::new(PluginMsg::CheckpointFinalizer {
                                     epoch: PluginCheckpointEpoch(epoch.0),
@@ -1771,6 +1790,57 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         plugin.join().expect("test plugin thread panicked");
+    }
+
+    /// A source that finishes meanwhile waits for room to say so, before it takes
+    /// its `Terminate`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn a_plugin_gets_rid_of_its_last_messages_after_the_stream_ended() {
+        let channels = PluginChannels {
+            output: PluginChannel::new(ffi_channel::bounded(1)),
+            ..(*test_channels()).clone()
+        };
+        let channels = Arc::new(channels);
+        let control =
+            crate::checkpoints::checkpoint_management::CheckpointCoordinator::new().control();
+        let timeout = Duration::ZERO;
+        let (exec, _execution) = shut_down_source("late_source", &channels, control, timeout);
+        let stream = exec.execute(0, Arc::new(TaskContext::default()));
+        assert!(stream.unwrap().next().await.is_none());
+
+        for _ in 0..3 {
+            let last = NonExhaustive::new(PluginMsg::Terminate);
+            let sent = tokio::task::block_in_place(|| {
+                let output = &channels.output.sender;
+                output.send_timeout(last, Duration::from_secs(5))
+            });
+            sent.expect("nobody took the message before");
+        }
+    }
+
+    /// Its `Init` fills the input, so the terminal marker finds no room.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn a_source_that_completed_meanwhile_misses_the_terminal_marker() {
+        let channels = PluginChannels {
+            input: PluginChannel::new(ffi_channel::bounded(1)),
+            ..(*test_channels()).clone()
+        };
+        let channels = Arc::new(channels);
+        let completed = NonExhaustive::new(PluginMsg::Terminate);
+        channels.output.sender.try_send(completed).unwrap();
+        let control =
+            crate::checkpoints::checkpoint_management::CheckpointCoordinator::new().control();
+        let timeout = Duration::from_secs(60);
+        let (exec, execution) = shut_down_source("completed_source", &channels, control, timeout);
+        drop(execution);
+
+        let stream = exec.execute(0, Arc::new(TaskContext::default())).unwrap();
+        let batches = tokio::time::timeout(Duration::from_secs(5), stream.collect::<Vec<_>>())
+            .await
+            .expect("the stream must end with the source");
+        assert!(batches.iter().all(Result::is_ok), "{batches:?}");
     }
 
     /// The terminal epoch cannot finalize without the failed sink.

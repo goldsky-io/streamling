@@ -377,7 +377,9 @@ impl ExecutionPlan for PluginExec {
         let metrics_receiver = instance.channels.metrics.receiver.clone();
         let metric_metadata_id = self.metric_metadata_id.clone();
         let metrics_recorder = get_metrics_recorder();
+        let reader = crate::plugin::discard_late_output(instance, &self.scope);
         builder.spawn(async move {
+            let _reader = reader;
             // PostPlugin-stage scope: exits on channel disconnect at plugin
             // teardown; drained after the dispatcher flush it serves.
             forwarder_scope.spawn(process_plugin_metrics(
@@ -682,8 +684,7 @@ mod tests {
         let rendered = render(&plan);
         assert!(rendered.contains("PluginExec: partitions=1"), "{rendered}");
         assert!(rendered.contains("StreamingCoalesceExec"), "{rendered}");
-        crate::plugin::terminate_plugins(vec![(instance.key, (*instance.channels).clone())], None)
-            .unwrap();
+        crate::plugin::terminate_plugins(vec![instance], Duration::from_secs(5)).await;
         legacy.execution_future.await.unwrap();
     }
 
