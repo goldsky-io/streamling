@@ -1097,8 +1097,16 @@ sinks:
     let status = ctx
         .run_pipeline_with_opts(
             pipeline,
+            // Exercise metadata discovery with non-default JSON output framing.
             // Bounded source completes naturally; the limit is a safety net.
             PipelineOpts::new()
+                .env("STREAMLING__CLICKHOUSE_SOURCE__URL", {
+                    let mut url =
+                        url::Url::parse(&ctx.config.clickhouse_url).expect("ClickHouse URL");
+                    url.query_pairs_mut()
+                        .append_pair("output_format_json_array_of_rows", "1");
+                    url.to_string()
+                })
                 .record_limit(total_ids * 2)
                 .timeout(std::time::Duration::from_secs(120)),
         )
