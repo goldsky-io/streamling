@@ -1754,6 +1754,9 @@ fn amount(seq: i64) -> Amount {
 const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const EXIT_DEADLINE: Duration = Duration::from_secs(30);
 
+const ROWS_AT_ONCE: i64 = 10;
+const ROWS_AFTER_THE_STOP: i64 = 100;
+
 /// A pipeline that sends each row of `amounts`, a source in YAML, with the total
 /// of its group.
 fn running_totals(backend: &TableBackend, amounts: &str) -> String {
@@ -1870,10 +1873,8 @@ pub async fn a_restart_repeats_the_uninterrupted_run(
     crash: Option<(&str, &str)>,
 ) {
     const PARTITIONS: i32 = 2;
-    const ROWS_AT_ONCE: i64 = 10;
     /// Some checkpoints fit in between, at one per second.
     const ROWS_BEFORE_SIGTERM: i64 = 500;
-    const ROWS_AFTER_THE_STOP: i64 = 100;
 
     init_tracing();
     let ctx = backend.context().await;
@@ -1895,19 +1896,6 @@ pub async fn a_restart_repeats_the_uninterrupted_run(
     let pipeline = running_totals(backend, &source);
     let opts = restart_opts(backend, &ctx);
 
-    let stopped = AtomicBool::new(false);
-    let produce = async |from: i64| {
-        let rows = from..from + ROWS_AT_ONCE;
-        produce_amounts(&topic, rows.clone()).await;
-        rows.end
-    };
-    let produce_until_stopped = async {
-        let mut rows = 0;
-        while !stopped.load(Ordering::SeqCst) {
-            rows = produce(rows).await;
-        }
-        rows
-    };
     let first_run = async {
         if let Some(crash) = crash {
             run_until_crash(&ctx, &pipeline, opts.clone(), crash).await;
@@ -1919,13 +1907,8 @@ pub async fn a_restart_repeats_the_uninterrupted_run(
                 .expect("The first run failed");
             assert!(status.success());
         }
-        stopped.store(true, Ordering::SeqCst);
     };
-    let (mut rows, ()) = tokio::join!(produce_until_stopped, first_run);
-    let end = rows + ROWS_AFTER_THE_STOP;
-    while rows < end {
-        rows = produce(rows).await;
-    }
+    let rows = produce_amounts_past(&topic, 0, first_run).await;
     let all = wait_for_totals(&ctx, rows);
     let (status, _) = ctx
         .run_pipeline_with_sigterm_when(&pipeline, opts, all, EXIT_DEADLINE)
@@ -1944,16 +1927,57 @@ async fn produce_amounts(topic: &KafkaResource, rows: std::ops::Range<i64>) {
         .expect("Failed to produce records");
 }
 
-/// Like [`a_restart_repeats_the_uninterrupted_run`], with the first `archived`
-/// rows in ClickHouse. The next `live` ones, if any, are in Kafka, and a hybrid
-/// source reads both. The crash must come in the longer of its phases.
+/// Produces rows, from row `rows` on, until `stop` is done, and some more for a
+/// second run. So no machine is too fast to be stopped in the middle of its
+/// input. Returns how many rows there are.
+async fn produce_amounts_past(
+    topic: &KafkaResource,
+    mut rows: i64,
+    stop: impl Future<Output = ()>,
+) -> i64 {
+    let stopped = AtomicBool::new(false);
+    let produce = async {
+        while !stopped.load(Ordering::SeqCst) {
+            produce_amounts(topic, rows..rows + ROWS_AT_ONCE).await;
+            rows += ROWS_AT_ONCE;
+        }
+    };
+    let stop = async {
+        stop.await;
+        stopped.store(true, Ordering::SeqCst);
+    };
+    tokio::join!(produce, stop);
+    produce_amounts(topic, rows..rows + ROWS_AFTER_THE_STOP).await;
+    rows + ROWS_AFTER_THE_STOP
+}
+
+/// What the first run of [`a_restart_over_clickhouse_repeats_the_uninterrupted_run`]
+/// reads when it crashes.
+#[derive(Clone, Copy, PartialEq)]
+pub enum CrashIn {
+    ClickHouse,
+    /// ClickHouse, before a hybrid source goes on with Kafka.
+    Backfill,
+    /// Kafka, after a hybrid source has read ClickHouse.
+    Live,
+}
+
+/// Like [`a_restart_repeats_the_uninterrupted_run`], with the first rows in
+/// ClickHouse. The next ones, if any, are in Kafka, and a hybrid source reads
+/// both.
 pub async fn a_restart_over_clickhouse_repeats_the_uninterrupted_run(
     backend: &TableBackend,
     crash: (&str, &str),
-    archived: i64,
-    live: i64,
+    crash_in: CrashIn,
 ) {
     init_tracing();
+    // At a query per row the first run reads the many for longer than it takes
+    // to crash, on any machine.
+    let (archived, page_size) = if crash_in == CrashIn::Live {
+        (100, "50")
+    } else {
+        (2000, "1")
+    };
     let options = TestContextOptions::new().with_clickhouse();
     let ctx = backend.context_with(options).await;
     let clickhouse = ctx.clickhouse.as_ref().expect("no ClickHouse");
@@ -1974,9 +1998,8 @@ pub async fn a_restart_over_clickhouse_repeats_the_uninterrupted_run(
         .register_schema(AMOUNT_SCHEMA)
         .await
         .expect("Failed to register the schema");
-    produce_amounts(&ctx.kafka, archived..archived + live).await;
 
-    let source = if live == 0 {
+    let source = if crash_in == CrashIn::ClickHouse {
         "    type: clickhouse\n    table_name: amounts".to_string()
     } else {
         format!(
@@ -1988,23 +2011,33 @@ pub async fn a_restart_over_clickhouse_repeats_the_uninterrupted_run(
         )
     };
     let pipeline = running_totals(backend, &source);
-    let opts = restart_opts(backend, &ctx).env("STREAMLING__CLICKHOUSE_SOURCE__PAGE_SIZE", "50");
+    const PAGE_SIZE: &str = "STREAMLING__CLICKHOUSE_SOURCE__PAGE_SIZE";
+    let opts = restart_opts(backend, &ctx).env(PAGE_SIZE, "50");
 
-    run_until_crash(&ctx, &pipeline, opts.clone(), crash).await;
-    let sent = "SELECT count(*) FROM public.running_totals";
-    let sent = ctx.postgres.count(sent).await.expect("no rows");
-    assert_eq!(
-        sent > archived,
-        live > archived,
-        "the crash came after {sent} rows"
-    );
-    let status = if live == 0 {
-        ctx.run_pipeline_with_opts(&pipeline, opts).await
+    let first_run = async {
+        let opts = opts.clone().env(PAGE_SIZE, page_size);
+        run_until_crash(&ctx, &pipeline, opts, crash).await;
+        let sent = "SELECT count(*) FROM public.running_totals";
+        let sent = ctx.postgres.count(sent).await.expect("no rows");
+        assert!(
+            if crash_in == CrashIn::Live {
+                sent > archived
+            } else {
+                sent < archived
+            },
+            "the crash came after {sent} rows, and {archived} are in ClickHouse"
+        );
+    };
+    let (rows, status) = if crash_in == CrashIn::ClickHouse {
+        first_run.await;
+        let run = ctx.run_pipeline_with_opts(&pipeline, opts.clone());
+        (archived, run.await)
     } else {
-        let all = wait_for_totals(&ctx, archived + live);
-        let run = ctx.run_pipeline_with_sigterm_when(&pipeline, opts, all, EXIT_DEADLINE);
-        run.await.map(|(status, _)| status)
+        let rows = produce_amounts_past(&ctx.kafka, archived, first_run).await;
+        let all = wait_for_totals(&ctx, rows);
+        let run = ctx.run_pipeline_with_sigterm_when(&pipeline, opts.clone(), all, EXIT_DEADLINE);
+        (rows, run.await.map(|(status, _)| status))
     };
     assert!(status.expect("The second run failed").success());
-    assert_uninterrupted_totals(&ctx, archived + live).await;
+    assert_uninterrupted_totals(&ctx, rows).await;
 }

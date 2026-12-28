@@ -4,7 +4,7 @@
 
 #![cfg(unix)]
 
-use streamling_e2e::table_scenarios::{self, TableBackend};
+use streamling_e2e::table_scenarios::{self, CrashIn, TableBackend};
 use streamling_e2e::{build_basic_example_plugin, TestContext};
 
 #[tokio::test]
@@ -107,29 +107,28 @@ async fn test_a_crash_after_a_commit_repeats_the_uninterrupted_run() {
     table_scenarios::a_restart_repeats_the_uninterrupted_run(&file_tables().await, crash).await;
 }
 
-async fn crash_over_clickhouse(crash: &str, archived: i64, live: i64) {
+async fn crash_over_clickhouse(crash: &str, crash_in: CrashIn) {
     table_scenarios::a_restart_over_clickhouse_repeats_the_uninterrupted_run(
         &file_tables().await,
         (CRASH, crash),
-        archived,
-        live,
+        crash_in,
     )
     .await;
 }
 
 #[tokio::test]
 async fn test_a_crash_over_clickhouse_repeats_the_uninterrupted_run() {
-    for crash in ["prepared:3", "committed:3"] {
-        crash_over_clickhouse(crash, 5000, 0).await;
+    for crash in ["prepared:2", "committed:2"] {
+        crash_over_clickhouse(crash, CrashIn::ClickHouse).await;
     }
 }
 
 #[tokio::test]
 async fn test_a_crash_in_the_backfill_of_a_hybrid_repeats_the_uninterrupted_run() {
-    crash_over_clickhouse("committed:3", 5000, 100).await;
+    crash_over_clickhouse("committed:2", CrashIn::Backfill).await;
 }
 
 #[tokio::test]
 async fn test_a_crash_after_the_backfill_of_a_hybrid_repeats_the_uninterrupted_run() {
-    crash_over_clickhouse("committed:3", 100, 5000).await;
+    crash_over_clickhouse("committed:3", CrashIn::Live).await;
 }
