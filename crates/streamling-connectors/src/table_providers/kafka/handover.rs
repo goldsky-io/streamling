@@ -24,6 +24,8 @@ struct Start {
 #[derive(Debug)]
 struct Released {
     start: Start,
+    /// The generation of the group whose assignment had the partition last.
+    generation: i32,
     /// The instances whose next assignment may have the partition. Once each got
     /// one without it, another process reads the partition.
     awaited: BTreeSet<usize>,
@@ -76,12 +78,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl InstanceReads {
-    /// Leaves the `revoked` partitions to the next assignment of any instance.
-    /// `position` is `None` if another process may have read on.
+    /// Leaves the `revoked` partitions of the group's `generation` to the next
+    /// assignment of any instance. `position` is `None` if another process may
+    /// have read on.
     pub(super) fn release(
         &self,
         revoked: &TopicPartitionList,
         position: Option<&TopicPartitionList>,
+        generation: i32,
     ) {
         let mut reads = lock(&self.reads);
         let mut released = lock(&self.handover.released);
@@ -101,15 +105,20 @@ impl InstanceReads {
                 partition,
                 Released {
                     start: Start { offset, marked },
+                    generation,
                     awaited: (0..self.handover.instances).collect(),
                 },
             );
         }
     }
 
-    /// Has the `assigned` partitions start where an instance of this process
-    /// stopped, and returns how many do.
-    pub(super) fn take(&self, assigned: &TopicPartitionList) -> KafkaResult<usize> {
+    /// Has the partitions `assigned` in the group's `generation` start where an
+    /// instance of this process stopped, and returns how many do.
+    pub(super) fn take(
+        &self,
+        assigned: &TopicPartitionList,
+        generation: i32,
+    ) -> KafkaResult<usize> {
         let mut reads = lock(&self.reads);
         let mut released = lock(&self.handover.released);
         let mut taken = 0;
@@ -127,7 +136,11 @@ impl InstanceReads {
             }
         }
         released.retain(|_, partition| {
-            partition.awaited.remove(&self.instance);
+            // An instance can be so late that this is still the assignment of the
+            // generation in which another one had the partition.
+            if generation > partition.generation {
+                partition.awaited.remove(&self.instance);
+            }
             !partition.awaited.is_empty()
         });
         Ok(taken)
@@ -206,18 +219,18 @@ mod tests {
         )
     }
 
-    /// An instance that reads `partitions` from offset 0 on.
+    /// An instance that reads `partitions` from offset 0 on, in generation 1.
     fn reading(handover: &Handover, instance: usize, assigned: &[i32]) -> InstanceReads {
         let reads = handover.instance(instance);
-        reads.take(&partitions(assigned)).unwrap();
+        reads.take(&partitions(assigned), 1).unwrap();
         let start: Vec<_> = assigned.iter().map(|p| (*p, Offset::Offset(0))).collect();
         reads.start(&list(&start)).unwrap();
         reads
     }
 
-    fn taken(reads: &InstanceReads, assigned: &[i32]) -> Vec<(i32, Offset)> {
+    fn taken(reads: &InstanceReads, generation: i32, assigned: &[i32]) -> Vec<(i32, Offset)> {
         let assigned = partitions(assigned);
-        reads.take(&assigned).unwrap();
+        reads.take(&assigned, generation).unwrap();
         offsets(&assigned)
     }
 
@@ -236,12 +249,12 @@ mod tests {
             (1, Offset::Offset(9)),
             (2, Offset::Invalid),
         ]);
-        first.release(&partitions(&[0, 1, 2]), Some(&position));
+        first.release(&partitions(&[0, 1, 2]), Some(&position), 1);
 
-        assert_eq!(taken(&first, &[0]), [(0, Offset::Offset(7))], "kept");
+        assert_eq!(taken(&first, 2, &[0]), [(0, Offset::Offset(7))], "kept");
         // The second instance is still starting: a saved offset is older.
         let second = handover.instance(1);
-        second.take(&partitions(&[1, 2])).unwrap();
+        second.take(&partitions(&[1, 2]), 2).unwrap();
         let seek = list(&[(1, Offset::Offset(3)), (2, Offset::Beginning)]);
         second.start(&seek).unwrap();
         let expected = [(1, Offset::Offset(9)), (2, Offset::Offset(0))];
@@ -260,9 +273,9 @@ mod tests {
         first.mark(5);
         second.mark(4);
         let position = list(&[(0, Offset::Offset(7)), (1, Offset::Offset(9))]);
-        first.release(&partitions(&[0, 1]), Some(&position));
-        taken(&first, &[0]);
-        taken(&second, &[1]);
+        first.release(&partitions(&[0, 1]), Some(&position), 1);
+        taken(&first, 2, &[0]);
+        taken(&second, 2, &[1]);
 
         let position = [(1, Offset::Offset(12))];
         assert_eq!(to_save(&second, &position), [(1, Offset::Invalid)]);
@@ -278,10 +291,11 @@ mod tests {
     fn the_row_that_startup_drops_is_not_read() {
         let handover = Handover::new(2);
         let first = handover.instance(0);
-        first.take(&partitions(&[0])).unwrap();
-        first.release(&partitions(&[0]), Some(&list(&[(0, Offset::Offset(1))])));
+        first.take(&partitions(&[0]), 1).unwrap();
+        let position = list(&[(0, Offset::Offset(1))]);
+        first.release(&partitions(&[0]), Some(&position), 1);
         let second = handover.instance(1);
-        assert_eq!(taken(&second, &[0]), [(0, Offset::Invalid)]);
+        assert_eq!(taken(&second, 2, &[0]), [(0, Offset::Invalid)]);
     }
 
     #[test]
@@ -290,13 +304,31 @@ mod tests {
         let first = reading(&handover, 0, &[0, 1]);
         let second = reading(&handover, 1, &[]);
         let position = list(&[(0, Offset::Offset(7)), (1, Offset::Offset(9))]);
-        first.release(&partitions(&[0, 1]), Some(&position));
-        taken(&first, &[0]);
-        taken(&second, &[]);
-        assert_eq!(taken(&second, &[1]), [(1, Offset::Invalid)]);
+        first.release(&partitions(&[0, 1]), Some(&position), 1);
+        taken(&first, 2, &[0]);
+        taken(&second, 2, &[]);
+        assert_eq!(taken(&second, 3, &[1]), [(1, Offset::Invalid)]);
 
         // The group had removed the first instance before it noticed.
-        first.release(&partitions(&[0]), None);
-        assert_eq!(taken(&second, &[0]), [(0, Offset::Invalid)]);
+        first.release(&partitions(&[0]), None, 3);
+        assert_eq!(taken(&second, 4, &[0]), [(0, Offset::Invalid)]);
+    }
+
+    /// The second instance gets its partitions of generation 2 only after the
+    /// first one gave up its own, because a third one joined.
+    #[test]
+    fn a_late_assignment_does_not_forget_the_partitions_of_the_next() {
+        let handover = Handover::new(3);
+        let first = reading(&handover, 0, &[0, 1, 2, 3]);
+        let position = list(&[(0, Offset::Offset(10)), (1, Offset::Offset(20))]);
+        taken(&first, 2, &[0, 1]);
+        first.release(&partitions(&[0, 1]), Some(&position), 2);
+        let second = handover.instance(1);
+        taken(&second, 2, &[2, 3]);
+        second.release(&partitions(&[2, 3]), Some(&list(&[])), 2);
+
+        assert_eq!(taken(&first, 3, &[0]), [(0, Offset::Offset(10))]);
+        taken(&handover.instance(2), 3, &[2, 3]);
+        assert_eq!(taken(&second, 3, &[1]), [(1, Offset::Offset(20))]);
     }
 }

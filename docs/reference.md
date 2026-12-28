@@ -813,6 +813,8 @@ The Kafka sink allows emitting data to Kafka topics using Avro serialization wit
 implemented as a custom DataFusion Table Provider (`TableProvider`) with the following key features:
 
 - **Schema Management**: Automatically converts Arrow schemas into Avro schemas, registers them with the Schema Registry.
+  The order of the columns with lists of structs gives the structs their Avro names. On an existing topic, don't change
+  this order, and add new columns of this kind after the others: the Schema Registry can refuse the schema otherwise.
 - **Message Processing**:
   - Converts Arrow `RecordBatch`es to Avro-encoded messages.
   - Adds operation type column (`_gs_op`) to track INSERT/UPDATE/DELETE operations (see `Upsert Semantics` section

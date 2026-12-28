@@ -45,14 +45,16 @@ export function plainRow(row) {
   return row[ROW] ?? row;
 }
 
-// Reads a batch. The runtime reads the values of the `kept` columns again after the script.
-export function readRows(ipc, kept) {
-  const { names, children, numRows } = tableFromIPC(ipc);
+// Reads a batch. The runtime reads the values of the columns that the host names in `_gs_kept` again
+// after the script.
+export function readRows(ipc) {
+  const { schema, names, children, numRows } = tableFromIPC(ipc);
+  const kept = JSON.parse(schema.metadata.get("_gs_kept"));
   const batches = children.map((column) => column.data[0]);
   batches.forEach(useRows);
   const columns = columnsByName(names, batches);
   for (const name of kept) rememberLast(columns[name]);
-  return { numRows, columns, row: rowFactory(columns) };
+  return { numRows, columns, kept, row: rowFactory(columns) };
 }
 
 // Makes the second read of a value cheap: a timestamp takes several BigInt operations.
