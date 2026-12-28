@@ -7,7 +7,9 @@ use crate::operators::external_handlers::HandlerRowsExec;
 use crate::operators::filter::StreamingFilterExec;
 use crate::operators::inspect::LiveDataInspect;
 use crate::operators::projection::StreamingProjectionExec;
-use crate::operators::scan_sharing::{BroadcastingExec, SharedSourceRegistry, unshare_subqueries};
+use crate::operators::scan_sharing::{
+    BroadcastingExec, SharedSourceRegistry, plans_subquery, unshare_subqueries,
+};
 use crate::session::{get_streamling_config, get_streamling_config_from_session};
 use crate::side_output::{
     SideOutputPlacement, SourceSideOutput, SupportsSideOutputs, with_metadata,
@@ -515,6 +517,11 @@ impl TableProvider for WrappingSourceTableProvider {
             .scan_sharing_registry
             .as_ref()
             .and_then(|_| state.config().get_extension::<SharedSourceRegistry>());
+        let side_outputs = if plans_subquery(state.config()) {
+            vec![]
+        } else {
+            self.attached_side_outputs()
+        };
         if let Some(registry) = sharing.filter(|registry| registry.is_shared(&self.reference_name))
         {
             let handle = match registry.handle(&self.reference_name) {
@@ -530,7 +537,7 @@ impl TableProvider for WrappingSourceTableProvider {
                     let wrapped_exec = Self::wrap_with_side_outputs(
                         inner_exec,
                         &self.reference_name,
-                        self.attached_side_outputs(),
+                        side_outputs,
                         self.event_time_instrumentation.clone(),
                         self.input_rows_id.clone(),
                         true,
@@ -562,7 +569,7 @@ impl TableProvider for WrappingSourceTableProvider {
             let wrapped = Self::wrap_with_side_outputs(
                 inner_exec,
                 &self.reference_name,
-                self.attached_side_outputs(),
+                side_outputs,
                 self.event_time_instrumentation.clone(),
                 self.input_rows_id.clone(),
                 false,
@@ -1819,7 +1826,11 @@ impl ExtensionPlanner for WrappingExtensionPlanner {
                 let input_physical = planner.create_physical_plan(&input, session_state).await?;
                 check_schema(wrapping_node, &input_physical.schema())?;
 
-                let side_outputs = wrapping_node.get_side_outputs();
+                let side_outputs = if plans_subquery(session_state.config()) {
+                    vec![]
+                } else {
+                    wrapping_node.get_side_outputs()
+                };
 
                 // Validate that all forced non-null columns exist in the physical schema
                 if !wrapping_node.forced_non_null_columns.is_empty() {

@@ -22,6 +22,7 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
 };
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
+use datafusion::prelude::SessionConfig;
 use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -42,6 +43,7 @@ pub struct SharedSourceRegistry {
     /// the run loop right after construction; the detached fallback covers
     /// direct-construction tests (equivalent to the raw spawn it replaced).
     scope: Arc<OnceLock<Arc<crate::shutdown::ComponentScope>>>,
+    of_subquery: bool,
 }
 
 /// Nodes go by their metric key.
@@ -231,6 +233,13 @@ impl UserDefinedLogicalNodeCore for UnsharedPlan {
     }
 }
 
+/// Whether `config` plans a subquery. Its scans feed no side outputs: the rest
+/// of the pipeline applies the rows it reads, in their order.
+pub(crate) fn plans_subquery(config: &SessionConfig) -> bool {
+    let registry = config.get_extension::<SharedSourceRegistry>();
+    registry.is_some_and(|registry| registry.of_subquery)
+}
+
 pub struct UnsharedPlanner {}
 
 #[async_trait]
@@ -249,7 +258,10 @@ impl ExtensionPlanner for UnsharedPlanner {
         let mut state = session_state.clone();
         state
             .config_mut()
-            .set_extension(Arc::new(SharedSourceRegistry::default()));
+            .set_extension(Arc::new(SharedSourceRegistry {
+                of_subquery: true,
+                ..Default::default()
+            }));
         planner.create_physical_plan(plan, &state).await.map(Some)
     }
 }

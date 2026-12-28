@@ -763,12 +763,15 @@ mod tests {
     mod plan_pipeline {
         use super::*;
         use crate::operators::wrapping::{WrappingNode, WrappingSourceTableProvider};
+        use crate::side_output::{SourceSideOutput, SupportsSideOutputs};
         use arrow::array::{ArrayRef, AsArray};
         use arrow::datatypes::Int64Type;
-        use datafusion::datasource::MemTable;
+        use datafusion::datasource::{MemTable, ViewTable};
         use datafusion::logical_expr::Extension;
         use datafusion::physical_plan::{collect, displayable};
         use futures::future::try_join_all;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
         type Plans = Vec<(Arc<dyn ExecutionPlan>, Arc<TaskContext>)>;
@@ -848,7 +851,10 @@ mod tests {
 
         /// Runs the transform `sql` beside another reader of `src`.
         async fn transform(sql: &str) -> Result<Vec<RecordBatch>> {
-            let session = session(true);
+            transform_of(session(true), sql).await
+        }
+
+        async fn transform_of(session: SessionManager, sql: &str) -> Result<Vec<RecordBatch>> {
             let (plan, _) = session.create_supported_logical_plan(sql.into()).await?;
             let node = WrappingNode::new(plan, "app::t".to_string(), None);
             let node = LogicalPlan::Extension(Extension {
@@ -883,6 +889,40 @@ mod tests {
             }
             let folded = "SELECT id FROM src WHERE false AND id IN (SELECT num FROM src)";
             assert!(transform(folded).await.unwrap().is_empty());
+        }
+
+        /// Counts the rows of the node it is attached to.
+        #[derive(Debug, Default)]
+        struct RowCount(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl SourceSideOutput for RowCount {
+            async fn process(&self, batch: &RecordBatch) -> Result<HashMap<String, String>> {
+                self.0.fetch_add(batch.num_rows(), Ordering::SeqCst);
+                Ok(HashMap::new())
+            }
+        }
+
+        /// The rest of the pipeline reads the rows again.
+        #[tokio::test]
+        async fn a_subquery_feeds_no_side_output() {
+            let session = session(true);
+            let counts: [Arc<RowCount>; 2] = Default::default();
+            let src = session.ctx.table_provider("src").await.unwrap();
+            let src = src.downcast_ref::<WrappingSourceTableProvider>().unwrap();
+            src.add_side_output(Arc::clone(&counts[0]) as _);
+            let plan = session.create_logical_plan("SELECT id, num FROM src".into());
+            let node = WrappingNode::new(plan.await.unwrap(), "app::fed".to_string(), None);
+            node.add_side_output(Arc::clone(&counts[1]) as _);
+            let node = LogicalPlan::Extension(Extension {
+                node: Arc::new(node),
+            });
+            let fed = Arc::new(ViewTable::new(node, None));
+            session.register_table("fed", fed).unwrap();
+
+            let sql = "SELECT id, (SELECT num FROM fed LIMIT 1) AS one FROM fed";
+            assert_eq!(transform_of(session, sql).await.unwrap()[0].num_rows(), 3);
+            assert_eq!(counts.map(|count| count.0.load(Ordering::SeqCst)), [3, 3]);
         }
 
         #[tokio::test]
