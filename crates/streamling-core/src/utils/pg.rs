@@ -10,12 +10,11 @@ use crate::utils::parse_primary_key_columns;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use sqlx::Executor;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
-use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use streamling_config::{PostgresSinkConfig, postgres_connection_url};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Manages PostgreSQL connection pool
 #[derive(Clone, Debug)]
@@ -721,27 +720,22 @@ pub async fn create_schema_and_table_if_needed(
     Ok(())
 }
 
-/// The type of each column of an existing table, without its length or scale.
-pub async fn table_column_types(
-    pool: &PgPool,
-    schema: &str,
-    table: &str,
-) -> Result<HashMap<String, String>> {
-    let types: Vec<(String, String)> = sqlx::query_as(
-        "SELECT attname::text, format_type(atttypid, -1) FROM pg_attribute \
-         WHERE attrelid = $1::text::regclass AND attnum > 0 AND NOT attisdropped",
-    )
-    .bind(format!(r#""{schema}"."{table}""#))
-    .fetch_all(pool)
-    .await
-    .streamling_with_context(|| {
-        format!("failed to read the column types of table '{schema}.{table}'")
-    })?;
-    Ok(types.into_iter().collect())
+/// The last digits of a stamp in a landing table say which run wrote the row.
+pub const STAMP_RUNS: u64 = 1_000_000;
+
+/// The rows of a landing table that a run can delete, by their stamp.
+#[derive(Debug)]
+pub struct FinalizedStamps {
+    /// The rows of this run from before this stamp.
+    pub before: u64,
+    /// What this run's stamps are modulo [`STAMP_RUNS`].
+    pub run: u64,
+    /// Also those of any other run from before this one.
+    pub of_any_run_before: u64,
 }
 
-/// Deletes the rows of a landing table stamped with one of `stamps`, and those
-/// with a stamp below `earlier_than`.
+/// Deletes the `finalized` rows of a landing table. Best effort: an error is
+/// logged, and the next Finalizer covers the rows too.
 ///
 /// The DELETE runs inline in the sink's batch loop, so it carries the same
 /// client-side bound as data statements (`execute_bounded`) — an unbounded
@@ -750,21 +744,22 @@ pub async fn truncate_finalized_checkpoint_data(
     pool: &PgPool,
     schema: &str,
     table: &str,
-    stamps: &[i64],
-    earlier_than: Option<i64>,
+    finalized: FinalizedStamps,
     statement_timeout: Option<Duration>,
-) -> Result<()> {
-    if stamps.is_empty() && earlier_than.is_none() {
-        return Ok(());
-    }
+) {
     let delete_sql = format!(
-        r#"DELETE FROM "{}"."{}" WHERE "_gs_checkpoint_epoch" = ANY($1) OR "_gs_checkpoint_epoch" < $2"#,
-        schema, table
+        r#"DELETE FROM "{schema}"."{table}"
+           WHERE ("_gs_checkpoint_epoch" < $1 AND "_gs_checkpoint_epoch" % {STAMP_RUNS} = $2)
+               OR "_gs_checkpoint_epoch" < $3"#,
     );
-    let query = sqlx::query(&delete_sql).bind(stamps).bind(earlier_than);
-    let rows_deleted = execute_bounded(pool, query, statement_timeout).await?;
-    info!("Truncated {} rows from {}.{}", rows_deleted, schema, table);
-    Ok(())
+    let query = sqlx::query(&delete_sql)
+        .bind(finalized.before as i64)
+        .bind(finalized.run as i64)
+        .bind(finalized.of_any_run_before as i64);
+    match execute_bounded(pool, query, statement_timeout).await {
+        Ok(rows_deleted) => info!("Truncated {rows_deleted} rows from {schema}.{table}"),
+        Err(e) => error!("Failed to truncate landing table {schema}.{table}: {e}"),
+    }
 }
 
 /// Override schema for PostgreSQL inserts: convert nested types to Utf8

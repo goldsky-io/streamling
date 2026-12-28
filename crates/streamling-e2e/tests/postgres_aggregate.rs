@@ -514,11 +514,11 @@ sinks:
 // ============================================================================
 
 /// Rows that a restart reads again count once, however many checkpoints the
-/// new run finalizes before it reaches them. New rows of a key that the killed
-/// run left in the landing table count too. The second run reads a topic of its
-/// own, so the test decides when that is.
+/// new run finalizes before it reaches them. Every update of their keys after
+/// that counts. The second run reads a topic of its own, so the test decides
+/// when the replay comes.
 #[tokio::test]
-async fn test_replayed_rows_count_once_after_later_checkpoints() {
+async fn test_replayed_rows_count_once_and_their_updates_count() {
     init_tracing();
 
     let ctx = TestContext::new()
@@ -528,21 +528,21 @@ async fn test_replayed_rows_count_once_after_later_checkpoints() {
         .create_kafka_topic("replay")
         .await
         .expect("Failed to create the replay topic");
-    let transfers: Vec<Transfer> = (1..=5)
-        .map(|id| Transfer {
-            id,
-            account: "alice".to_string(),
-            amount: 10,
-        })
-        .collect();
-    // The source is past the last one: a restart doesn't read it again.
-    let (replayed, passed) = transfers.split_at(4);
     for topic in [&ctx.kafka, &replay] {
         topic
             .register_schema(TRANSFER_SCHEMA)
             .await
             .expect("Failed to register schema");
     }
+    let transfers = |amount: i64| -> Vec<Transfer> {
+        (1..=5)
+            .map(|id| Transfer {
+                id,
+                account: "alice".to_string(),
+                amount,
+            })
+            .collect()
+    };
     let pipeline = |topic: &str| {
         format!(
             r#"
@@ -577,7 +577,7 @@ sinks:
     };
 
     ctx.kafka
-        .produce_avro_records(&transfers)
+        .produce_avro_records(&transfers(10))
         .await
         .expect("Failed to produce records");
     // No checkpoint finalizes before the harness kills this run.
@@ -589,72 +589,99 @@ sinks:
                 .env("STREAMLING__CHECKPOINT_INTERVAL_SEC", "3600"),
         )
         .await;
-    let balance = "SELECT balance FROM streamling.replayed_balances";
-    let before: Vec<(i64,)> = ctx
-        .postgres
-        .query(balance)
-        .await
-        .expect("Failed to query the balance");
-    assert_eq!(before, [(50,)], "the first run wrote every row");
+    let balance = async || -> Vec<(i64,)> {
+        ctx.postgres
+            .query("SELECT balance FROM streamling.replayed_balances")
+            .await
+            .expect("Failed to query the balance")
+    };
+    assert_eq!(balance().await, [(50,)], "the first run wrote every row");
 
     let second_pipeline = pipeline(&replay.topic);
     let second_run = ctx.run_pipeline_with_opts(
         &second_pipeline,
         PipelineOpts::new()
-            .timeout(std::time::Duration::from_secs(23))
+            .timeout(std::time::Duration::from_secs(25))
             // The killed run still holds its place in the consumer group.
             .env("STREAMLING__KAFKA_SOURCE__CONSUMER_GROUP_ID", &replay.topic)
             .env("STREAMLING__CHECKPOINT_INTERVAL_SEC", "2"),
     );
     let late_rows = async {
-        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-        // Twice, a finalized checkpoint apart: the killed run can have written a
-        // key and op several times.
-        for _ in 0..2 {
-            replay
-                .produce_avro_records(replayed)
-                .await
-                .expect("Failed to produce records");
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let checkpoints = std::time::Duration::from_secs(5);
+        tokio::time::sleep(2 * checkpoints).await;
+        replay
+            .produce_avro_records(&transfers(10))
+            .await
+            .expect("Failed to produce records");
+        let mut balances = Vec::new();
+        for amount in [10, 20] {
+            tokio::time::sleep(checkpoints).await;
+            balances.push(balance().await);
+            for (op, amount) in [("d", amount), ("c", amount + 10)] {
+                replay
+                    .produce_avro_records_with_op(&transfers(amount), op)
+                    .await
+                    .expect("Failed to produce records");
+            }
         }
-        for op in ["d", "c"] {
-            replay
-                .produce_avro_records_with_op(passed, op)
-                .await
-                .expect("Failed to produce records");
-        }
+        balances
     };
-    let _ = tokio::join!(second_run, late_rows);
+    let (_, balances) = tokio::join!(second_run, late_rows);
 
-    let after: Vec<(i64,)> = ctx
-        .postgres
-        .query(balance)
-        .await
-        .expect("Failed to query the balance");
-    assert_eq!(
-        after, before,
-        "the replayed rows count once, the deleted and inserted one again"
-    );
+    assert_eq!(balances[0], [(50,)], "the replayed rows count once");
+    assert_eq!(balances[1], [(100,)], "the first update of a replayed key");
+    assert_eq!(balance().await, [(150,)], "the second one");
     let landing_rows = ctx
         .postgres
         .count("SELECT COUNT(*) FROM streamling.replayed_transfers")
         .await
         .expect("Failed to count landing table rows");
-    assert_eq!(
-        landing_rows, 0,
-        "the second run wrote and finalized the rows"
-    );
+    assert_eq!(landing_rows, 0, "every row is finalized");
 }
 
 // ============================================================================
-// A key that comes again within a run
+// A start while another process writes
 // ============================================================================
 
-/// A key that is inserted, deleted and inserted again a few checkpoints apart
-/// counts each time, as after a reorg. The key has a column of every kind that
-/// Postgres compares after a cast, and two sinks share the landing table.
+/// A pipeline that lands transfers and sums them per account.
+fn balances_pipeline(topic: &str, name: &str, batch_flush_interval: &str) -> String {
+    format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+
+transforms: {{}}
+
+sinks:
+  postgres_agg:
+    type: postgres_aggregate
+    from: kafka_source
+    landing_table: {name}_transfers
+    agg_table: {name}_balances
+    schema: streamling
+    batch_flush_interval: {batch_flush_interval}
+    batch_size: 100
+    primary_key: id
+    group_by:
+      account:
+        type: text
+    aggregate:
+      balance:
+        from: amount
+        fn: sum
+"#
+    )
+}
+
+/// In a rolling update, a partition comes from a process that landed rows which
+/// no checkpoint covers yet. The new one reads them again, some checkpoints
+/// later, and they count once.
 #[tokio::test]
-async fn test_reinserted_key_counts_again() {
+async fn test_rows_that_another_process_landed_count_once() {
     init_tracing();
 
     let ctx = TestContext::new()
@@ -664,102 +691,109 @@ async fn test_reinserted_key_counts_again() {
         .register_schema(TRANSFER_SCHEMA)
         .await
         .expect("Failed to register schema");
-
-    let sink = |name: &str| {
-        format!(
-            r#"
-  {name}:
-    type: postgres_aggregate
-    from: typed
-    landing_table: typed_transfers
-    agg_table: {name}
-    schema: streamling
-    batch_flush_interval: 100ms
-    batch_size: 100
-    primary_key: id, account, price, at, raw, large, tags
-    group_by:
-      account:
-        type: text
-    aggregate:
-      balance:
-        from: amount
-        fn: sum
-      transfers:
-        fn: count"#
-        )
-    };
-    let pipeline = format!(
-        r#"
-sources:
-  kafka_source:
-    type: kafka
-    topic: {topic}
-    starting_offsets: earliest
-    primary_key: id
-
-transforms:
-  typed:
-    type: sql
-    primary_key: id
-    sql: |
-      SELECT id, account, amount,
-        CAST(amount AS DECIMAL(20, 5)) AS price,
-        to_timestamp_millis(id) AS at,
-        CAST(account AS BYTEA) AS raw,
-        amount > 10 AS large,
-        make_array(account, 'x') AS tags,
-        CASE WHEN id > 1 THEN CAST(amount AS DECIMAL(20, 5)) END AS fee,
-        CASE WHEN id > 1 THEN make_array(id) END AS ids,
-        _gs_op
-      FROM kafka_source
-
-sinks:{first}{second}
-"#,
-        topic = ctx.kafka_topic,
-        first = sink("typed_balances"),
-        second = sink("typed_balances_too"),
-    );
-    let transfers: Vec<Transfer> = (1..=3)
+    let transfers: Vec<_> = (1..=5)
         .map(|id| Transfer {
             id,
             account: "alice".to_string(),
-            amount: 10 * id,
+            amount: 10,
         })
         .collect();
-
-    let run = ctx.run_pipeline_with_opts(
-        &pipeline,
-        PipelineOpts::new()
-            .timeout(std::time::Duration::from_secs(22))
-            .env("STREAMLING__CHECKPOINT_INTERVAL_SEC", "3"),
-    );
-    let rows = async {
-        tokio::time::sleep(std::time::Duration::from_secs(7)).await;
-        for op in ["c", "d", "c"] {
-            ctx.kafka
-                .produce_avro_records_with_op(&transfers, op)
-                .await
-                .expect("Failed to produce records");
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let checkpoints = std::time::Duration::from_secs(5);
+    let take_over = async {
+        let table = "SELECT COUNT(*) FROM pg_tables WHERE tablename = 'handed_over_transfers'";
+        while ctx.postgres.count(table).await.expect("Failed to query") == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-    };
-    let _ = tokio::join!(run, rows);
-
-    for table in ["typed_balances", "typed_balances_too"] {
-        let balance: Vec<(i64, i64)> = ctx
-            .postgres
-            .query(&format!(
-                "SELECT balance, transfers FROM streamling.{table}"
-            ))
+        // The process starts to finalize checkpoints before the rows land.
+        tokio::time::sleep(checkpoints).await;
+        ctx.postgres
+            .execute(
+                "INSERT INTO streamling.handed_over_transfers
+                     (id, account, amount, _gs_op, _gs_checkpoint_epoch)
+                 SELECT id, 'alice', 10, 'i',
+                     (extract(epoch FROM clock_timestamp()) * 1000000000)::bigint
+                 FROM generate_series(1, 5) id",
+            )
             .await
-            .expect("Failed to query the balance");
-        assert_eq!(balance, [(60, 3)], "{table}");
-    }
+            .expect("Failed to land the rows of the other process");
+        tokio::time::sleep(checkpoints).await;
+        ctx.kafka
+            .produce_avro_records(&transfers)
+            .await
+            .expect("Failed to produce records");
+        tokio::time::sleep(checkpoints).await;
+    };
+    ctx.run_pipeline_with_sigterm_when(
+        &balances_pipeline(&ctx.kafka_topic, "handed_over", "100ms"),
+        PipelineOpts::new().env("STREAMLING__CHECKPOINT_INTERVAL_SEC", "2"),
+        take_over,
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .expect("Streamling execution failed");
+
+    let balance: Vec<(i64,)> = ctx
+        .postgres
+        .query("SELECT balance FROM streamling.handed_over_balances")
+        .await
+        .expect("Failed to query the balance");
+    assert_eq!(balance, [(50,)]);
+    let landing_rows = ctx
+        .postgres
+        .count("SELECT COUNT(*) FROM streamling.handed_over_transfers")
+        .await
+        .expect("Failed to count landing table rows");
+    assert_eq!(landing_rows, 0, "the replay made them rows of this process");
 }
 
-// ============================================================================
-// A start while another process writes
-// ============================================================================
+/// The rows that the last marker flushes are finalized with it. No replay would
+/// reach them, so a later insert of their keys would not count if they stayed.
+#[tokio::test]
+async fn test_a_clean_stop_leaves_no_landed_row() {
+    init_tracing();
+
+    let ctx = TestContext::new()
+        .await
+        .expect("Failed to create test context");
+    ctx.kafka
+        .register_schema(TRANSFER_SCHEMA)
+        .await
+        .expect("Failed to register schema");
+    let transfers: Vec<_> = (1..=5)
+        .map(|id| Transfer {
+            id,
+            account: "alice".to_string(),
+            amount: 10,
+        })
+        .collect();
+    ctx.kafka
+        .produce_avro_records(&transfers)
+        .await
+        .expect("Failed to produce records");
+    ctx.run_pipeline_with_sigterm(
+        &balances_pipeline(&ctx.kafka_topic, "stopped", "1h"),
+        PipelineOpts::new()
+            .env("STREAMLING__CHECKPOINT_INTERVAL_SEC", "3600")
+            .env("STREAMLING__DRAIN_POLICY", "drain"),
+        std::time::Duration::from_secs(15),
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .expect("Streamling execution failed");
+
+    let balance: Vec<(i64,)> = ctx
+        .postgres
+        .query("SELECT balance FROM streamling.stopped_balances")
+        .await
+        .expect("Failed to query the balance");
+    assert_eq!(balance, [(50,)]);
+    let landing_rows = ctx
+        .postgres
+        .count("SELECT COUNT(*) FROM streamling.stopped_transfers")
+        .await
+        .expect("Failed to count landing table rows");
+    assert_eq!(landing_rows, 0);
+}
 
 /// The pipeline starts again while a second writer keeps landing rows, as the
 /// previous instance does in a rolling update. Every start replaces the trigger
