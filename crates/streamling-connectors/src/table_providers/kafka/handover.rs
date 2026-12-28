@@ -36,6 +36,8 @@ struct Released {
 pub(super) struct Handover {
     instances: usize,
     released: Arc<Mutex<BTreeMap<i32, Released>>>,
+    /// The offset at which an instance started first in each partition.
+    first_starts: Arc<Mutex<BTreeMap<i32, Offset>>>,
 }
 
 impl Handover {
@@ -43,6 +45,7 @@ impl Handover {
         Self {
             instances,
             released: Arc::default(),
+            first_starts: Arc::default(),
         }
     }
 
@@ -143,12 +146,30 @@ impl InstanceReads {
         others
     }
 
+    /// Those of `partitions` that an instance read already, at the offset where
+    /// the first one started.
+    pub(super) fn first_starts(
+        &self,
+        partitions: &TopicPartitionList,
+    ) -> KafkaResult<TopicPartitionList> {
+        let first_starts = lock(&self.handover.first_starts);
+        let mut starts = TopicPartitionList::new();
+        for element in partitions.elements() {
+            let partition = element.partition();
+            if let Some(offset) = first_starts.get(&partition) {
+                starts.add_partition_offset(element.topic(), partition, *offset)?;
+            }
+        }
+        Ok(starts)
+    }
+
     /// Has the `assigned` partitions start where an instance of this process
     /// stopped, and returns how many do. The others start at the offset they have
     /// in `assigned`.
     pub(super) fn take(&self, assigned: &TopicPartitionList) -> KafkaResult<usize> {
         let mut reads = lock(&self.reads);
         let mut released = lock(&self.handover.released);
+        let mut first_starts = lock(&self.handover.first_starts);
         let mut taken = 0;
         for mut element in assigned.elements() {
             let partition = element.partition();
@@ -165,6 +186,9 @@ impl InstanceReads {
                 None => {
                     let offset = element.offset();
                     reads.starts.insert(partition, Start { offset, marked: 0 });
+                    if let Offset::Offset(_) = offset {
+                        first_starts.entry(partition).or_insert(offset);
+                    }
                 }
             }
         }

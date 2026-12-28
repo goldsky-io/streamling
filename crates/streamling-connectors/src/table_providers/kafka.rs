@@ -405,7 +405,7 @@ impl AssignmentTrackingContext {
         generation: i32,
     ) -> rdkafka::error::KafkaResult<()> {
         self.take_assigned();
-        let position = if consumer.assignment_lost() {
+        let position = if Self::lost(consumer) {
             None
         } else {
             consumer
@@ -438,18 +438,33 @@ impl AssignmentTrackingContext {
         Some(batch)
     }
 
+    /// Whether the group removed the consumer, so that another process may have
+    /// read on in its partitions. librdkafka only calls an assignment lost if no
+    /// rebalance was pending by then.
+    fn lost(consumer: &impl Consumer<Self>) -> bool {
+        consumer.assignment_lost() || Self::generation(consumer) < 0
+    }
+
     /// The generation of the consumer group: in a rebalance callback, the one
-    /// that has the partitions of the callback. Negative if there is none.
+    /// that has the partitions of the callback. Negative if the consumer is not a
+    /// member of the group, or not any more.
     fn generation(consumer: &impl Consumer<Self>) -> i32 {
         // SAFETY: `consumer` keeps its client alive. The metadata is this
-        // function's own, and used only before it is destroyed.
+        // function's own, and used only before it is destroyed. The member ID is a
+        // C string in it.
         unsafe {
             let metadata =
                 bindings::rd_kafka_consumer_group_metadata(consumer.client().native_ptr());
             if metadata.is_null() {
                 return -1;
             }
-            let generation = bindings::rd_kafka_consumer_group_metadata_generation_id(metadata);
+            let member = bindings::rd_kafka_consumer_group_metadata_member_id(metadata);
+            // Its member ID is empty once the group removed it.
+            let generation = if member.is_null() || *member == 0 {
+                -1
+            } else {
+                bindings::rd_kafka_consumer_group_metadata_generation_id(metadata)
+            };
             bindings::rd_kafka_consumer_group_metadata_destroy(metadata);
             generation
         }
@@ -2096,8 +2111,8 @@ impl Startup<'_> {
                 })??;
             set_offsets(&offsets, &others)?;
         }
-        if self.consumer.assignment_lost() {
-            // Another process may have read on. The revoke callback comes next.
+        if AssignmentTrackingContext::lost(self.consumer) {
+            // The revoke callback comes next.
             return Ok(());
         }
         context
@@ -2136,8 +2151,9 @@ impl Startup<'_> {
         Ok(offsets)
     }
 
-    /// Where `partitions` start at startup, see [`startup_offsets`], and those of
-    /// them that have a saved offset.
+    /// Where `partitions` start, see [`startup_offsets`], and those of them that
+    /// have a saved offset. One without that this process read before starts where
+    /// it did then: the latest offset has moved on.
     async fn saved_or_start_at(
         &self,
         partitions: KafkaTopicPartitionList,
@@ -2148,9 +2164,16 @@ impl Startup<'_> {
             partitions.clone(),
         )
         .await?;
-        let offsets = startup_offsets(&partitions, &saved, self.start_at)
-            .and_then(|offsets| self.resolve_ends(&offsets).map(|()| offsets))
-            .streamling_with_context(|| format!("the start of topic '{}'", self.topic))?;
+        let start = || {
+            let first_starts = self.consumer.context().reads.first_starts(&partitions)?;
+            let mut offsets = startup_offsets(&partitions, &first_starts, self.start_at)?;
+            for tp in saved.elements() {
+                offsets.set_partition_offset(tp.topic(), tp.partition(), tp.offset())?;
+            }
+            self.resolve_ends(&offsets).map(|()| offsets)
+        };
+        let offsets =
+            start().streamling_with_context(|| format!("the start of topic '{}'", self.topic))?;
         Ok((offsets, saved))
     }
 }
@@ -5659,8 +5682,59 @@ mod tests {
         assert!(rows.iter().all(|(_, offset)| *offset >= 3), "{rows:?}");
     }
 
+    /// The group asks the source to give its partition back, and then removes it
+    /// because it doesn't: a blocked sink keeps the source from polling. librdkafka
+    /// does not report the partition as lost in that order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_that_the_group_removed_leaves_no_position() {
+        let topic = StartsFixture::new("removed-topic", 1).await;
+        let member = |context: AssignmentTrackingContext| -> StreamConsumer<_> {
+            let consumer: StreamConsumer<_> = KafkaCommon::build_client(&topic.config)
+                .set("group.id", topic.topic)
+                .set("enable.auto.commit", "false")
+                .set("session.timeout.ms", "4000")
+                .set("heartbeat.interval.ms", "100")
+                .create_with_context(context)
+                .expect("consumer");
+            consumer.subscribe(&[topic.topic]).expect("subscribe");
+            consumer
+        };
+        let own = assignment(&[0]);
+        let first = member(tracking(topic.topic));
+        let joined = async {
+            while first.context().take_assigned().is_none() {
+                let _ = tokio::time::timeout(Duration::from_millis(20), first.recv()).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), joined)
+            .await
+            .expect("the group assigns the partition");
+        let mut start = own.clone();
+        start.set_all_offsets(Offset::Offset(0)).unwrap();
+        first.context().assign(&first, &start).unwrap();
+        assert_eq!(first.context().reads.not_released(&own).count(), 1);
+
+        let second = member(tracking(topic.topic));
+        let removed = async {
+            while second.context().take_assigned().is_none() {
+                let _ = tokio::time::timeout(Duration::from_millis(20), second.recv()).await;
+            }
+            // The first member's next heartbeat tells it.
+            sleep(Duration::from_secs(1)).await;
+        };
+        tokio::time::timeout(Duration::from_secs(30), removed)
+            .await
+            .expect("the second member gets the partition");
+        assert!(!first.assignment_lost(), "what librdkafka says");
+        while !first.context().assignments.owned().is_empty() {
+            let _ = tokio::time::timeout(Duration::from_millis(20), first.recv()).await;
+        }
+        assert_eq!(first.context().reads.not_released(&own).count(), 1);
+    }
+
     /// A partition without rows since the start has an offset to save, so that a
-    /// restart reads those that come in between.
+    /// restart reads those that come in between. So does the source itself if the
+    /// group removes it before a checkpoint saved that offset.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_latest_start_is_an_offset_to_save() {
         let topic = StartsFixture::new("latest-topic", 1).await;
@@ -5687,9 +5761,19 @@ mod tests {
             .await
             .expect("the group assigns the partition")
             .expect("startup");
-        let position = assignment(&[0]);
-        consumer.context().reads.to_save(&position).unwrap();
-        assert_eq!(position.elements()[0].offset(), Offset::Offset(1));
+        let context = consumer.context();
+        let to_save = || {
+            let position = assignment(&[0]);
+            context.reads.to_save(&position).unwrap();
+            position.elements()[0].offset()
+        };
+        assert_eq!(to_save(), Offset::Offset(1));
+
+        topic.produce(0).await;
+        context.reads.release(&assignment(&[0]), None, 1);
+        context.on_assigned(&assignment(&[0]), 3);
+        startup.after_rebalance().await.expect("rebalance");
+        assert_eq!(to_save(), Offset::Offset(1));
     }
 
     /// The registry holds a schema of an earlier version of this sink, and
