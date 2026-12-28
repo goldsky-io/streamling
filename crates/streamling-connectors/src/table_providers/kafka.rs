@@ -1,4 +1,5 @@
 mod config_optimizer;
+mod handover;
 mod metadata;
 mod schema_registry;
 
@@ -17,6 +18,7 @@ use streamling_core::{
 };
 
 use crate::table_providers::kafka::config_optimizer::KafkaConfigOptimizer;
+use crate::table_providers::kafka::handover::{Handover, InstanceReads};
 use crate::table_providers::kafka::metadata::KafkaMetadata;
 use crate::table_providers::kafka::schema_registry::{
     SubjectVersionsClient, is_writer_schema_ahead, patch_schema_id_with_overrides,
@@ -310,13 +312,15 @@ impl PartitionAssignments {
     }
 }
 
-/// Consumer context that records the instance's partition assignment after
-/// every rebalance, and when it first owned a partition.
+/// Consumer context that keeps the read positions across every rebalance, and
+/// records the instance's partition assignment after it and when it first owned
+/// a partition.
 struct AssignmentTrackingContext {
     instance: usize,
     topic: String,
     assignments: PartitionAssignments,
     first_assigned_at: Arc<OnceLock<StdInstant>>,
+    reads: InstanceReads,
 }
 
 impl AssignmentTrackingContext {
@@ -331,6 +335,42 @@ impl AssignmentTrackingContext {
 impl ClientContext for AssignmentTrackingContext {}
 
 impl ConsumerContext for AssignmentTrackingContext {
+    fn pre_rebalance(&self, base_consumer: &BaseConsumer<Self>, rebalance: &Rebalance<'_>) {
+        match rebalance {
+            Rebalance::Revoke(revoked) => {
+                let position = if base_consumer.assignment_lost() {
+                    None
+                } else {
+                    base_consumer
+                        .position()
+                        .inspect_err(|e| {
+                            warn!(
+                                "Failed to read the position in topic '{}' at a rebalance: {}",
+                                self.topic, e
+                            )
+                        })
+                        .ok()
+                };
+                self.reads.release(revoked, position.as_ref());
+            }
+            // The default `rebalance` then assigns this list with its offsets.
+            Rebalance::Assign(assigned) => match self.reads.take(assigned) {
+                Ok(0) => {}
+                Ok(taken) => info!(
+                    "Reading on in {} of {} partitions of topic '{}' after a rebalance",
+                    taken,
+                    assigned.count(),
+                    self.topic
+                ),
+                Err(e) => warn!(
+                    "Failed to set the start offsets in topic '{}' after a rebalance: {}",
+                    self.topic, e
+                ),
+            },
+            Rebalance::Error(_) => {}
+        }
+    }
+
     fn post_rebalance(&self, base_consumer: &BaseConsumer<Self>, _rebalance: &Rebalance<'_>) {
         // The default `rebalance` has already (un)assigned synchronously, so
         // `assignment()` reflects this rebalance for eager and cooperative alike.
@@ -921,6 +961,7 @@ struct KafkaSourceExec {
     group_id: String,
     lag_group_id: String,
     assignments: PartitionAssignments,
+    handover: Handover,
     partition_lags: Arc<watch::Sender<PartitionLags>>,
 }
 
@@ -1020,6 +1061,7 @@ impl KafkaSourceExec {
             group_id,
             lag_group_id,
             assignments: PartitionAssignments::default(),
+            handover: Handover::new(parallelism),
             partition_lags: Arc::new(watch::channel(None).0),
         }
     }
@@ -1504,8 +1546,8 @@ impl KafkaSourceExec {
     }
 
     /// Why the broker has no row where `consumer` reads next.
-    fn out_of_range<C: ConsumerContext + 'static>(
-        consumer: &StreamConsumer<C>,
+    fn out_of_range(
+        consumer: &StreamConsumer<AssignmentTrackingContext>,
         source: &str,
         topic: &str,
         share: Option<&KafkaTopicPartitionList>,
@@ -1625,15 +1667,19 @@ impl KafkaSourceExec {
         Ok(true)
     }
 
-    /// Where `consumer` reads next. With `share`, every partition has an offset.
-    fn position<C: ConsumerContext + 'static>(
-        consumer: &StreamConsumer<C>,
+    /// The offsets of `consumer` that its next checkpoint saves. With `share`,
+    /// every partition has one.
+    fn position(
+        consumer: &StreamConsumer<AssignmentTrackingContext>,
         share: Option<&KafkaTopicPartitionList>,
     ) -> rdkafka::error::KafkaResult<KafkaTopicPartitionList> {
         let position = consumer.position()?;
         match share {
             Some(share) => position_or_start(position, share),
-            None => Ok(position),
+            None => {
+                consumer.context().reads.to_save(&position)?;
+                Ok(position)
+            }
         }
     }
 
@@ -1888,8 +1934,8 @@ impl KafkaSourceExec {
 
 /// How an instance gets its partitions, and where it starts in them. Either way
 /// returns `None` if shutdown comes first.
-struct Startup<'a, C: ConsumerContext + 'static> {
-    consumer: &'a StreamConsumer<C>,
+struct Startup<'a> {
+    consumer: &'a StreamConsumer<AssignmentTrackingContext>,
     state_backend: &'a Arc<dyn StateOperatorBackend<TopicPartitionOffset>>,
     reference_name: &'a str,
     topic: &'a str,
@@ -1900,7 +1946,7 @@ struct Startup<'a, C: ConsumerContext + 'static> {
     task_wait: &'a TaskWaitHandle,
 }
 
-impl<C: ConsumerContext + 'static> Startup<'_, C> {
+impl Startup<'_> {
     fn record(&self, phase: &str, duration: StdDuration) {
         get_metrics_recorder().record_node_startup_phase(phase, duration, self.metric_metadata_id);
     }
@@ -2017,10 +2063,15 @@ impl<C: ConsumerContext + 'static> Startup<'_, C> {
         self.record(startup::KAFKA_STATE_READ, state_read_at.elapsed());
 
         let seek_at = StdInstant::now();
-        let partitions_to_seek = startup_seek_list(&assignment, &saved, self.start_at)
-            .streamling_with_context(|| {
-                format!("failed to build the startup seek list (topic: {topic})")
-            })?;
+        let (partitions_to_seek, read_before) =
+            startup_seek_list(&assignment, &saved, self.start_at)
+                .and_then(|list| {
+                    let read_before = self.consumer.context().reads.start(&list)?;
+                    Ok((list, read_before))
+                })
+                .streamling_with_context(|| {
+                    format!("failed to build the startup seek list (topic: {topic})")
+                })?;
         for topic_partition in partitions_to_seek.elements() {
             debug!(
                 "Seeking to topic: {}, partition: {}, offset: {:?}",
@@ -2032,11 +2083,12 @@ impl<C: ConsumerContext + 'static> Startup<'_, C> {
         // One info! summary so the multi-partition case doesn't dump N
         // info! lines on startup.
         info!(
-            "Seeking {} partitions of topic '{}' from persisted state, {} to start_at {:?}",
+            "Seeking {} partitions of topic '{}' from persisted state, {} to start_at {:?}; {} of them go on where this process stopped",
             saved.count(),
             topic,
             partitions_to_seek.count() - saved.count(),
-            self.start_at
+            self.start_at,
+            read_before
         );
 
         let shutdown = streamling_core::shutdown::subscribe();
@@ -2457,6 +2509,7 @@ impl ExecutionPlan for KafkaSourceExec {
                 topic: self.topic.clone(),
                 assignments: self.assignments.clone(),
                 first_assigned_at: first_assigned_at.clone(),
+                reads: self.handover.instance(partition),
             },
         ));
         let subscribed_at = StdInstant::now();
@@ -2849,6 +2902,7 @@ impl ExecutionPlan for KafkaSourceExec {
                     match message {
                         CheckpointMessage::Marker { epoch, created_at_ms } => {
                             debug!("Received epoch marker: {:?}", epoch);
+                            let sent = epoch.0;
                             let marker = CheckpointMessage::Marker { epoch, created_at_ms };
 
                             match Self::position(&consumer, share.as_ref()) {
@@ -2860,6 +2914,7 @@ impl ExecutionPlan for KafkaSourceExec {
                                     error!("Failed to get current position: {}", e);
                                 }
                             }
+                            consumer.context().reads.mark(sent);
                             checkpoint_messages_buffer.push(marker);
                         }
                         CheckpointMessage::Finalizer(epoch) => {
@@ -5384,6 +5439,100 @@ mod tests {
         assert_eq!(retried, vec![(1, Offset::End)]);
     }
 
+    /// Starts one of two instances of a source, and adds the partition and
+    /// offset of each row that it reads to `rows`.
+    async fn read_in_group(
+        topic: &StartsFixture,
+        handover: &Handover,
+        assignments: &PartitionAssignments,
+        instance: usize,
+        rows: &Mutex<Vec<(i32, i64)>>,
+    ) {
+        let first_assigned_at = Arc::<OnceLock<StdInstant>>::default();
+        let consumer: StreamConsumer<_> = KafkaCommon::build_client(&topic.config)
+            .set("group.id", topic.topic)
+            .set("enable.auto.commit", "false")
+            .set("auto.offset.reset", "earliest")
+            // The mock waits 1 s less to rebalance, and 3 s for the first member.
+            .set("session.timeout.ms", "4000")
+            .set("heartbeat.interval.ms", "100")
+            .create_with_context(AssignmentTrackingContext {
+                instance,
+                topic: topic.topic.to_string(),
+                assignments: assignments.clone(),
+                first_assigned_at: first_assigned_at.clone(),
+                reads: handover.instance(instance),
+            })
+            .expect("consumer");
+        consumer.subscribe(&[topic.topic]).expect("subscribe");
+        let (_shutdown, stopping) = tokio::sync::watch::channel(false);
+        let startup = Startup {
+            consumer: &consumer,
+            state_backend: &topic.state,
+            reference_name: "source",
+            topic: topic.topic,
+            start_at: None,
+            metric_metadata_id: "source",
+            subscribed_at: StdInstant::now(),
+            shutdown_rx: &stopping,
+            task_wait: &TaskWaitMeter::claim(&TaskContext::default()),
+        };
+        startup.in_group(&first_assigned_at).await.expect("startup");
+        loop {
+            let row = consumer.recv().await.expect("row");
+            let mut rows = rows.lock().unwrap();
+            rows.push((row.partition(), row.offset()));
+        }
+    }
+
+    /// The second instance joins after the first one read rows that no
+    /// checkpoint covers yet: librdkafka alone starts every partition again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_instance_that_joins_later_repeats_and_skips_no_row() {
+        let topic = StartsFixture::new("rebalance-topic", 4).await;
+        let handover = Handover::new(2);
+        let assignments = PartitionAssignments::default();
+        let rows = Mutex::default();
+        let read = |instance| read_in_group(&topic, &handover, &assignments, instance, &rows);
+        let until = async |condition: &dyn Fn() -> bool| {
+            while !condition() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let joins_later = async {
+            until(&|| rows.lock().unwrap().len() == 4).await;
+            read(1).await
+        };
+        let produce = async {
+            until(&|| assignments.lock().get(&1).is_some_and(|own| own.len() == 2)).await;
+            for _ in 0..4 {
+                for partition in 0..4 {
+                    topic.produce(partition).await;
+                }
+            }
+            // A row that is read again comes before the new ones.
+            let last_rows = || (0..4).all(|p| rows.lock().unwrap().contains(&(p, 4)));
+            until(&last_rows).await;
+        };
+        let done = async {
+            tokio::select! {
+                () = read(0) => {}
+                () = joins_later => {}
+                () = produce => {}
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), done)
+            .await
+            .expect("both instances read");
+
+        let mut rows = rows.into_inner().unwrap();
+        rows.sort_unstable();
+        let each_once: Vec<(i32, i64)> = (0..4)
+            .flat_map(|partition| (0..5).map(move |offset| (partition, offset)))
+            .collect();
+        assert_eq!(rows, each_once);
+    }
+
     /// The seek retry runs after the startup wait has seen the assignment, so
     /// it must observe shutdown itself rather than retry for its whole budget.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5738,6 +5887,7 @@ mod tests {
             topic: "t".to_string(),
             assignments: PartitionAssignments::default(),
             first_assigned_at: Arc::default(),
+            reads: Handover::new(1).instance(0),
         };
         context.record_assignment(BTreeSet::new());
         assert!(context.first_assigned_at.get().is_none());

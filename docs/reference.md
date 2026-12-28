@@ -258,7 +258,9 @@ Use the same source name (`raw_events`) and `kafka_source.consumer_group_id` on 
 [checkpoints independently](#checkpointing). To resume partitions on a new replica, point both replicas at the
 same durable state backend (for example, the same PostgreSQL state table) and use the same `application_id`.
 At startup, Streamling reads [offsets from that state](#usage-with-kafka-source-checkpoints) and ignores
-broker-committed group offsets. Partition reassignment can replay records, so make sink writes idempotent.
+broker-committed group offsets. When the group rebalances, a partition that stays in the process, on the same or
+another of its `parallelism` instances, is read on from where it stopped. A partition that moves to another replica is
+read from the offset that the group committed last and can replay records, so make sink writes idempotent.
 
 In a pipeline with [tables](#tables) on a plugin backend, the source assigns its partitions itself, a fixed share to
 each of its `parallelism` instances: a table holds the instance whose checkpoint marker arrives first until the others
