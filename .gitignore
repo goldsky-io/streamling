@@ -13,7 +13,7 @@ cargo-flamegraph.trace
 infra/.output/
 
 state.db
-test_state.db
+state.db-lock
 .DS_Store
 
 .claude/**

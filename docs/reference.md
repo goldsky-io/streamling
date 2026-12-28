@@ -1432,6 +1432,8 @@ one pipeline and distinct IDs for unrelated pipelines sharing a backend. The CLI
 - Uses SQLite for state storage
 - Good for single-node deployments or local development
 - Persists data to a local file
+- The engine and each plugin library take turns at the file, through a lock file beside it (`state.db-lock`). They
+  corrupt it otherwise, so rebuild plugins that were built with an SDK from before the lock file existed
 - Schema:
   ```sql
   CREATE TABLE state (
