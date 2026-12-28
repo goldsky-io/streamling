@@ -948,7 +948,7 @@ arguments reach the session's analyzer rewrites. Non-decimal inputs keep DataFus
 mixed decimal calls that reach execution without a rewrite error rather than using bytewise behavior.
 These remain built-in functions, not additional decimal_arb UDF names.
 
-`greatest`, `least`, `coalesce`, `nvl`, `nvl2`, `nullif`, `abs`, `make_array`, `array_has`, `array_has_all`, `array_has_any`, `array_position`, `array_positions`, `array_remove`, `array_remove_n`, `array_remove_all`, `array_replace`, `array_replace_n`, `array_replace_all`, `array_append`, `array_prepend`.
+`greatest`, `least`, `coalesce`, `nvl`, `nvl2`, `nullif`, `abs`, `make_array`, `array_has`, `array_has_all`, `array_has_any`, `array_position`, `array_positions`, `array_remove`, `array_remove_n`, `array_remove_all`, `array_replace`, `array_replace_n`, `array_replace_all`, `array_append`, `array_prepend`, `array_concat`, `array_union`, `array_intersect`, `array_except`.
 
 Source: [`decimal_arb_builtin_shim.rs`](../crates/streamling-common/src/functions/decimal_arb_builtin_shim.rs).
 

@@ -98,6 +98,7 @@ use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{
     BinaryExpr, Expr, ExprSchemable, Operator, ScalarUDF, cast, lit, try_cast,
 };
+use std::iter;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -518,9 +519,10 @@ impl DecimalArbExprRewrite {
     ///
     /// The common scale is the widest present, so re-encoding a narrower
     /// member with `decimal_arb_rescale` is exact; the precision is the widest
-    /// integer part plus that scale, so every member fits. NULL members pass
-    /// through untouched. Returns `None` (leave the node to DataFusion) when no
-    /// member is decimal_arb, or when some non-null member cannot be coerced.
+    /// integer part plus that scale, so every member fits. NULL members become
+    /// NULLs of the storage type. Returns `None` (leave the node to DataFusion)
+    /// when no member is decimal_arb, or when some non-null member cannot be
+    /// coerced.
     fn unify(
         &self,
         exprs: Vec<Expr>,
@@ -559,7 +561,8 @@ impl DecimalArbExprRewrite {
         let exprs = items
             .into_iter()
             .map(|item| match item {
-                Branch::Null(e) => e,
+                // Coercion has no common type for NULL and the storage type.
+                Branch::Null(e) => cast(e, DataType::LargeBinary),
                 Branch::Arb(e, _, s) if s == s_out => e,
                 Branch::Arb(e, _, _) => self.rescale(e, p_out, s_out),
             })
@@ -1394,7 +1397,8 @@ impl DecimalArbExprRewrite {
                     None => self.textualize_args(sf, schema),
                 }
             }
-            // `nvl2(test, a, b)` returns `a` or `b`: unify those two.
+            // `nvl2(test, a, b)` returns `a` or `b`: unify those two. As the CASE
+            // it stands for, since coercion wants one type for all three.
             Expr::ScalarFunction(sf)
                 if sf.func.name() == "nvl2"
                     && sf.args.len() == 3
@@ -1403,13 +1407,15 @@ impl DecimalArbExprRewrite {
                 let hint = self.native_int_hint(&sf.args[1..], schema);
                 match self.unify(sf.args[1..].to_vec(), schema)? {
                     Some((branches, p, s)) => {
-                        let mut args = vec![sf.args[0].clone()];
-                        args.extend(branches);
+                        let tested = Box::new(sf.args[0].clone().is_not_null());
+                        let mut branches = branches.into_iter().map(Box::new);
+                        let case = Case {
+                            expr: None,
+                            when_then_expr: iter::once(tested).zip(branches.by_ref()).collect(),
+                            else_expr: branches.next(),
+                        };
                         Ok(Transformed::yes(self.stamp_meta(
-                            Expr::ScalarFunction(ScalarFunction {
-                                func: sf.func,
-                                args,
-                            }),
+                            Expr::Case(case),
                             p,
                             s,
                             hint,

@@ -524,9 +524,16 @@ ifnull(v, 0) => arb(78, 0) => 5 0 7
 ifnull(w, v) => arb(81, 3) => 5.125 NULL 7.500
 nvl(w, d) => arb(40, 3) => 5.125 NULL 7.500
 nvl2(v, v, 0) => arb(78, 0) => 5 0 7
+nvl2(k, v, NULL) => arb(78, 0) => 5 NULL 7
+nvl2(nullif(k, 3), v, w) => arb(81, 3) => 5.000 NULL 7.500
 coalesce(v, 0) => arb(78, 0) => 5 0 7
 coalesce(0, v) => arb(78, 0) => 0 0 0
 coalesce(v, w) => arb(81, 3) => 5.000 NULL 7.000
+coalesce(coalesce(v, w), 0) => arb(81, 3) => 5.000 0 7.000
+coalesce(coalesce(v, NULL), 0) => arb(78, 0) => 5 0 7
+coalesce(NULL, w) => arb(40, 3) => 5.125 NULL 7.500
+nvl(v, NULL) => arb(78, 0) => 5 NULL 7
+nvl(NULL, w) => arb(40, 3) => 5.125 NULL 7.500
 nullif(v, 5) => arb(78, 0) => NULL NULL 7
 nullif(5, v) => arb(78, 0) => NULL 5 5
 greatest(v, 6) => arb(78, 0) => 6 6 7
@@ -668,6 +675,11 @@ coalesce(CASE WHEN b THEN make_array(named_struct('v', v)) END, make_array(named
 make_array(named_struct('v', v), named_struct('v', nvl(v, 0))) => List(Struct(v arb(78, 0))) => [{5}, {5}] [{NULL}, {0}] [{7}, {7}]
 array_append(make_array(make_array(v)), make_array(NULL)) => List(List(arb(78, 0))) => [[5], [NULL]] [[NULL], [NULL]] [[7], [NULL]]
 array_concat(make_array(named_struct('v', v)), make_array(named_struct('v', nvl(v, 0)))) => List(Struct(v arb(78, 0))) => [{5}, {5}] [{NULL}, {0}] [{7}, {7}]
+array_concat(make_array(make_array(v)), make_array(make_array(nvl(v, 0)))) => List(List(arb(78, 0))) => [[5], [5]] [[NULL], [0]] [[7], [7]]
+array_concat(l, make_array(nvl(v, 0))) => List(arb(78, 0)) => [5, NULL, 5] [0] [7, 7]
+array_union(l, make_array(nvl(v, 0))) => List(arb(78, 0)) => [5, NULL] NULL [7]
+array_intersect(l, make_array(nvl(v, 0))) => List(arb(78, 0)) => [5] NULL [7]
+array_except(l, make_array(nvl(v, 0))) => List(arb(78, 0)) => [NULL] NULL []
 SELECT id, named_struct('v', v) AS x FROM t UNION ALL SELECT id, named_struct('v', v) AS x FROM t => Struct(v arb(78, 0)) => {5} {NULL} {7} {5} {NULL} {7}
 SELECT id, named_struct('v', nvl(v, 0)) AS x FROM t UNION ALL SELECT id, named_struct('v', v) AS x FROM t => Struct(v arb(78, 0)) => {5} {0} {7} {5} {NULL} {7}
 SELECT id, named_struct('v', v, 'w', w) AS x FROM t UNION ALL SELECT id, named_struct('w', w, 'v', v) AS x FROM t => Struct(v arb(78, 0), w arb(40, 3)) => {5, 5.125} {NULL, NULL} {7, 7.500} {5, 5.125} {NULL, NULL} {7, 7.500}
@@ -845,6 +857,7 @@ async fn containers_of_different_decimals_do_not_mix() {
         "array_append(make_array(make_array(v)), make_array(w))",
         "nvl(make_array(v), make_array(w))",
         "nvl(l, make_array(0))",
+        "array_concat(l, make_array(0))",
     ] {
         match check_column(sql).await {
             Err(e) if e.contains("cast what") => {}

@@ -186,6 +186,12 @@ impl CommonFunctions {
             ),
             DecimalArbBuiltinShim::wrap(datafusion::functions_nested::concat::array_append_udf()),
             DecimalArbBuiltinShim::wrap(datafusion::functions_nested::concat::array_prepend_udf()),
+            DecimalArbBuiltinShim::wrap(datafusion::functions_nested::concat::array_concat_udf()),
+            DecimalArbBuiltinShim::wrap(datafusion::functions_nested::set_ops::array_union_udf()),
+            DecimalArbBuiltinShim::wrap(
+                datafusion::functions_nested::set_ops::array_intersect_udf(),
+            ),
+            DecimalArbBuiltinShim::wrap(datafusion::functions_nested::except::array_except_udf()),
         ]
     }
 }
