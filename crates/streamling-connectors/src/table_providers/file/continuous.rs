@@ -17,10 +17,10 @@ use tokio::time::Instant;
 use streamling_core::checkpoints::checkpoint_management::CheckpointEpoch;
 use streamling_state::StateKey;
 
-use super::checkpoint::CheckpointInbox;
+use super::checkpoint::{CheckpointInbox, send_checkpoint_messages};
 use super::discovery::FileDiscovery;
-use super::progress::{FileKey, Progress, ProgressTracker};
-use super::reader::{PartitionReader, ReadPlan, RoundOutcome, read_rounds};
+use super::progress::{FileKey, PartialFile, Progress, ProgressTracker};
+use super::reader::{PartitionReader, ReadEnd, ReadPlan, RoundOutcome, ended_clean, read_rounds};
 
 /// Persisted discovery position for the continuous file source.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
@@ -40,6 +40,8 @@ pub struct FileWatermark {
     /// everything after that file; the list empties as the watermark catches up.
     #[serde(default)]
     pub committed_ahead: Vec<FileKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial: Vec<PartialFile>,
 }
 
 impl FileWatermark {
@@ -128,6 +130,10 @@ impl WatermarkProgress {
 
 impl Progress for WatermarkProgress {
     type Persisted = FileWatermark;
+
+    fn partial(&mut self) -> &mut Vec<PartialFile> {
+        &mut self.committed.partial
+    }
 
     fn commit(&mut self, files: Vec<FileKey>) -> FileWatermark {
         for file in files {
@@ -256,6 +262,14 @@ impl ReadPlan for ContinuousPlan {
         }
     }
 
+    fn open(&mut self, file: &PartitionedFile) -> u64 {
+        self.tracker.open(self.partition, FileKey::from(file))
+    }
+
+    fn emitted(&mut self, rows: usize) {
+        self.tracker.emitted(self.partition, rows);
+    }
+
     fn snapshot(&mut self, epoch: &CheckpointEpoch) {
         self.tracker.snapshot(self.partition, epoch);
     }
@@ -275,8 +289,12 @@ pub(super) async fn read_continuous_partition(
     tx: Sender<DataFusionResult<RecordBatch>>,
 ) -> DataFusionResult<()> {
     let end = read_rounds(&mut plan, &mut reader, &mut inbox, &tx).await;
-    plan.tracker.finish(plan.partition);
-    end.map(|_| ())
+    plan.tracker.finish(plan.partition, ended_clean(&end));
+    if end? == ReadEnd::Stopped {
+        let messages = std::mem::take(&mut inbox.buffer);
+        send_checkpoint_messages(&tx, &reader.output_schema, messages).await;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -294,6 +312,7 @@ mod tests {
     use object_store::path::Path;
     use streamling_core::checkpoints::checkpoint_management::CheckpointMessage;
     use streamling_state::in_memory::InMemoryStateOperatorBackendFactory;
+    use streamling_state::testing::FailableStateBackend;
     use streamling_state::{StateOperatorBackend, StateOperatorBackendFactory};
     use tokio::time::timeout;
 
@@ -378,6 +397,7 @@ mod tests {
             last_modified_ms: 1_700_000_000_123,
             boundary_paths: vec!["a/f1.csv".to_string(), "a/f2.csv".to_string()],
             committed_ahead: vec![key("a/f3.csv", 1_700_000_000_456)],
+            partial: Vec::new(),
         };
         let json = serde_json::to_string(&watermark).unwrap();
         let restored: FileWatermark = serde_json::from_str(&json).unwrap();
@@ -395,6 +415,7 @@ mod tests {
             last_modified_ms: 5,
             boundary_paths: vec!["done.csv".to_string()],
             committed_ahead: Vec::new(),
+            partial: Vec::new(),
         };
         // Strictly newer than the watermark.
         assert!(!watermark.covers(10, "new.csv"));
@@ -466,6 +487,7 @@ mod tests {
                 last_modified_ms: 30,
                 boundary_paths: vec!["c".to_string()],
                 committed_ahead: Vec::new(),
+                partial: Vec::new(),
             },
             "closing the gap folds the file carried past it; a folded file is ignored"
         );
@@ -491,6 +513,7 @@ mod tests {
             last_modified_ms: 10,
             boundary_paths: vec!["a".to_string()],
             committed_ahead: vec![key("c", 30)],
+            partial: Vec::new(),
         };
 
         let mut progress = WatermarkProgress::new(persisted.clone());
@@ -512,6 +535,7 @@ mod tests {
                 last_modified_ms: 30,
                 boundary_paths: vec!["c".to_string()],
                 committed_ahead: Vec::new(),
+                partial: Vec::new(),
             }
         );
 
@@ -519,6 +543,25 @@ mod tests {
         let mut progress = WatermarkProgress::new(persisted);
         assert!(progress.discover(vec![file("c", 30)]).is_empty());
         assert_eq!(progress.commit(Vec::new()).last_modified_ms, 30);
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_is_persisted_once_for_all_partitions() {
+        let store = Arc::new(InMemory::new());
+        let state_backend = Arc::new(FailableStateBackend::new(watermark_backend("idle")));
+        let mut plans = shared_plans(store, 2, 1, state_backend.clone());
+        for epoch in (1..4).map(CheckpointEpoch) {
+            let marker = CheckpointMessage::Marker {
+                epoch: epoch.clone(),
+                created_at_ms: 0,
+            };
+            for message in [marker, CheckpointMessage::Finalizer(epoch.clone())] {
+                for plan in &mut plans {
+                    handle_checkpoint_message(&message, plan).await.unwrap();
+                }
+            }
+            assert_eq!(state_backend.puts() as u64, epoch.0);
+        }
     }
 
     /// The watermark is persisted only on a checkpoint finalize, and covers only
@@ -560,6 +603,7 @@ mod tests {
             last_modified_ms: first.last_modified_ms,
             boundary_paths: vec![first.path],
             committed_ahead: Vec::new(),
+            partial: Vec::new(),
         };
         assert_eq!(
             persisted().await,
@@ -867,6 +911,43 @@ mod tests {
             empty_batches >= 2,
             "idle partitions must emit empty heartbeat batches; got {empty_batches}"
         );
+    }
+
+    /// A listing's files are otherwise read at the same time, so the short ones
+    /// would overtake the long first one.
+    #[tokio::test]
+    async fn a_source_that_feeds_a_table_reads_the_files_of_a_listing_in_order() {
+        const LONG: i64 = 50_000;
+        let long = (0..LONG).map(|id| format!("{id},a\n")).collect::<String>();
+        let mut files = vec![("0.csv".to_string(), format!("id,name\n{long}"))];
+        files.extend((1..4).map(|file| {
+            let id = LONG + file - 1;
+            (format!("{file}.csv"), format!("id,name\n{id},a\n"))
+        }));
+        let dir = temp_dir_with("continuous_feeds_table", &files);
+        let (session_manager, provider) = continuous_provider_feeding(
+            true,
+            &format!("{}/", dir.to_str().unwrap()),
+            "ordered_src",
+            1,
+        )
+        .await;
+        let state = session_manager.session_state();
+        let plan = provider.scan(&state, None, &[], None).await.unwrap();
+        let mut stream = plan
+            .execute(0, session_manager.session_context().task_ctx())
+            .unwrap();
+        let mut ids = Vec::new();
+        while ids.len() < LONG as usize + 3 {
+            let batch = timeout(Duration::from_secs(30), stream.next())
+                .await
+                .expect("the source must send every row")
+                .unwrap()
+                .unwrap();
+            ids.extend(int64_values(&[batch], "id"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ids.is_sorted());
     }
 
     /// A path naming one exact object (no trailing slash) must be ingested by

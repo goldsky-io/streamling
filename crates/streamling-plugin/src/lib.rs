@@ -7,13 +7,15 @@ mod dispatch;
 pub mod egress_guard;
 pub mod ffi;
 pub mod shutdown;
+pub mod table_backend;
+pub mod table_store;
 
 use crate::api::PluginStateBackendFactory;
 pub use crate::api::{
     CheckpointEpoch, InputPlacement, PartitionCount, PartitionedSinkPlugin,
     PartitionedSourcePlugin, PartitionedTransformPlugin, PluginError, PluginStateBackend,
-    PreprocessorPlugin, SideOutputPlugin, SinkDescription, SinkPlugin, SourceDescription,
-    SourcePlugin, TransformDescription, TransformPlugin,
+    PreprocessorPlugin, RestorableSource, SideOutputPlugin, SinkDescription, SinkPlugin,
+    SourceDescription, SourcePlugin, SourcePositionsByKey, TransformDescription, TransformPlugin,
 };
 use crate::r#async::PluginAsyncRuntimeObj;
 pub use crate::dispatch::{
@@ -113,6 +115,14 @@ pub struct PluginRuntimeConfiguration {
 }
 
 impl PluginResult {
+    /// Takes the SDK's own label off the plugin's: whether the instance can be
+    /// restored with tables on a durable backend.
+    pub fn take_restorable(&mut self) -> bool {
+        let labels = self.labels.len();
+        self.labels.retain(|label| label.key != RESTORABLE_LABEL);
+        self.labels.len() < labels
+    }
+
     pub fn new(
         execution_future: FfiFuture<RResult<(), RString>>,
         output_schema: ROption<SafeArrowSchema>,
@@ -246,7 +256,40 @@ impl PluginStateBackendConfig {
             serialized_config: serialized_config.into_c(),
         }
     }
+
+    /// Tells the plugin that the pipeline has tables on a durable backend, and its
+    /// `positions` in their last commit. An SDK that predates this ignores the
+    /// field.
+    pub fn with_committed_positions(
+        mut self,
+        positions: &SourcePositionsByKey,
+    ) -> serde_json::Result<Self> {
+        let mut config: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&self.serialized_config)?;
+        let positions = serde_json::to_value(positions)?;
+        config.insert(COMMITTED_POSITIONS.to_string(), positions);
+        self.serialized_config = serde_json::to_string(&config)?.into();
+        Ok(self)
+    }
+
+    /// `None` without tables on a durable backend.
+    pub(crate) fn committed_positions(&self) -> serde_json::Result<Option<SourcePositionsByKey>> {
+        let mut config: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&self.serialized_config)?;
+        config
+            .remove(COMMITTED_POSITIONS)
+            .map(serde_json::from_value)
+            .transpose()
+    }
 }
+
+/// See [`PluginStateBackendConfig::with_committed_positions`].
+const COMMITTED_POSITIONS: &str = "committed_source_positions";
+
+/// The key of the label that says that an instance can be restored with the tables
+/// on a durable backend: a source reports its position, a transform keeps no
+/// state. For the host only, and only sent to one that has such tables.
+const RESTORABLE_LABEL: &str = "streamling.restorable";
 
 /// Conversion trait that lets `register_plugin_source!` accept constructors
 /// returning either `Self` (infallible) or `Result<Self, PluginInitializationError>`
@@ -415,6 +458,7 @@ where
     info!("Creating {} with options: {:?}", id, options);
 
     let metrics_recorder = PluginMetricsRecorder::new(message_channels.metrics.sender.clone());
+    let durable_tables = state_backend_factory.has_durable_tables();
     // Rationale: Plugin factories are not necessarily `UnwindSafe`; we only convert panics into
     // `PluginInitializationError` and never observe partial plugin state after a panic.
     let source = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -434,7 +478,11 @@ where
             .into_c();
         }
     };
-    let labels = source.labels();
+    let reports_position = durable_tables && source.restorable().is_some();
+    let mut labels = source.labels();
+    if reports_position {
+        labels.push(PluginLabel::new(RESTORABLE_LABEL, ""));
+    }
     let output_schema = match source.output_schema() {
         Ok(schema) => schema,
         Err(e) => {
@@ -443,7 +491,8 @@ where
             )));
         }
     };
-    let dispatcher = SourcePluginDispatcher::new(message_channels, source);
+    let dispatcher =
+        SourcePluginDispatcher::new(message_channels, source).reporting_position(reports_position);
 
     let rt = runtime.clone();
     let dispatcher_future =
@@ -503,6 +552,7 @@ where
     info!("Creating {} with options: {:?}", id, options);
 
     let metrics_recorder = PluginMetricsRecorder::new(message_channels.metrics.sender.clone());
+    let durable_tables = state_backend_factory.has_durable_tables();
 
     // Rationale: See `transform_generator` — panics become initialization errors; no use-after-panic.
     let transform = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -523,7 +573,10 @@ where
             .into_c();
         }
     };
-    let labels = transform.labels();
+    let mut labels = transform.labels();
+    if durable_tables && !transform.keeps_state() {
+        labels.push(PluginLabel::new(RESTORABLE_LABEL, ""));
+    }
     let output_schema = match transform.output_schema() {
         Ok(schema) => schema,
         Err(e) => {
@@ -1714,6 +1767,14 @@ pub struct PluginModule {
         state_backend_config: PluginStateBackendConfig,
         message_channels: PluginChannels,
     ) -> RResult<PluginResult, PluginInitializationError>,
+
+    /// Returns the table backends this plugin provides. Can return an empty
+    /// vector. Absent (`None` accessor) for libraries built before table
+    /// backends, which provide none.
+    pub table_backend_descriptors: extern "C" fn() -> RResult<
+        RVec<table_backend::PluginTableBackendDescriptor>,
+        PluginInitializationError,
+    >,
 }
 
 impl RootModule for PluginModuleRef {

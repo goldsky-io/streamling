@@ -78,8 +78,9 @@ async fn topology(native: bool, membership: bool, sql: &str) -> Vec<RecordBatch>
         None,
     );
     ctx.register_table("t", Arc::new(provider)).unwrap();
-    let (sql_plan, name) = sm.create_supported_logical_plan(sql.into()).await.unwrap();
-    assert_eq!(name, "t");
+    // These rows end. Those of a pipeline do not, so it refuses the aggregates
+    // and most `NOT IN` below.
+    let sql_plan = sm.create_logical_plan(sql.into()).await.unwrap();
     let checkpoint = LogicalPlan::Extension(Extension {
         node: Arc::new(CheckpointableNode::new(
             sql_plan,
@@ -91,7 +92,6 @@ async fn topology(native: bool, membership: bool, sql: &str) -> Vec<RecordBatch>
         node: Arc::new(WrappingNode::new_with_non_null_cols(
             checkpoint,
             format!("decimal_arb_transform_{}", uuid::Uuid::new_v4()),
-            false,
             vec!["id".into()],
             None,
         )),

@@ -10,20 +10,15 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::error::Result as DataFusionResult;
 use serde_derive::{Deserialize, Serialize};
 use tokio::sync::mpsc::Sender;
-use tracing::{info, warn};
+use tracing::info;
 
-use streamling_core::checkpoints::checkpoint_management::{
-    CheckpointControl, CheckpointEpoch, CheckpointMessage, now_ms,
-};
-use streamling_core::telemetry::recorder::get_control_plane_metrics_recorder;
+use streamling_core::checkpoints::checkpoint_management::{CheckpointControl, CheckpointEpoch};
+use streamling_core::checkpoints::sources::LivePartition;
 use streamling_state::StateKey;
 
 use super::checkpoint::{CheckpointInbox, send_checkpoint_messages};
-use super::progress::{FileKey, Progress, ProgressTracker};
-use super::reader::{PartitionReader, ReadEnd, ReadPlan, RoundOutcome, read_rounds};
-
-/// Metrics component the checkpoint counters are grouped under.
-const CHECKPOINT_METRICS_COMPONENT: &str = "checkpoint_coordinator";
+use super::progress::{FileKey, PartialFile, Progress, ProgressTracker};
+use super::reader::{PartitionReader, ReadEnd, ReadPlan, RoundOutcome, ended_clean, read_rounds};
 
 /// Persisted progress for the bounded file source: the files already emitted
 /// under a finalized checkpoint, as path ranges coalesced over the listing. A gap
@@ -36,6 +31,8 @@ const CHECKPOINT_METRICS_COMPONENT: &str = "checkpoint_coordinator";
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct BoundedProgress {
     pub completed: Vec<PathRange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial: Vec<PartialFile>,
 }
 
 impl BoundedProgress {
@@ -125,6 +122,14 @@ impl ReadPlan for BoundedPlan {
         }
     }
 
+    fn open(&mut self, file: &PartitionedFile) -> u64 {
+        self.tracker.open(self.partition, FileKey::from(file))
+    }
+
+    fn emitted(&mut self, rows: usize) {
+        self.tracker.emitted(self.partition, rows);
+    }
+
     fn snapshot(&mut self, epoch: &CheckpointEpoch) {
         self.tracker.snapshot(self.partition, epoch);
     }
@@ -155,6 +160,10 @@ impl RangeProgress {
 impl Progress for RangeProgress {
     type Persisted = BoundedProgress;
 
+    fn partial(&mut self) -> &mut Vec<PartialFile> {
+        &mut self.progress.partial
+    }
+
     fn commit(&mut self, files: Vec<FileKey>) -> BoundedProgress {
         let mut completed = std::mem::take(&mut self.progress.completed);
         completed.extend(files.into_iter().map(|file| PathRange {
@@ -166,94 +175,60 @@ impl Progress for RangeProgress {
     }
 }
 
-/// Runs one bounded partition to the end of its stream. After the read loop,
-/// checkpoint messages that arrived after the last batch are flushed, and the
-/// source is closed with a terminal checkpoint round-trip as the hybrid source
-/// does: the terminal `Marker` after all data, a wait for the epoch to finalize,
-/// then the progress persist and a `Finalizer`.
+/// Runs one bounded partition to the end of its stream. After the read loop, the
+/// last partition stays until a checkpoint covers every file and the progress is
+/// persisted. The others flush the checkpoint messages that arrived after their
+/// last batch.
 pub(super) async fn read_bounded_partition(
     mut plan: BoundedPlan,
     mut reader: PartitionReader,
     mut inbox: CheckpointInbox,
     checkpoint_control: Option<CheckpointControl>,
+    live: Option<Arc<LivePartition>>,
     tx: Sender<DataFusionResult<RecordBatch>>,
 ) -> DataFusionResult<()> {
     let end = read_rounds(&mut plan, &mut reader, &mut inbox, &tx).await;
-    let is_last = plan.tracker.finish(plan.partition);
+    let is_last = plan.tracker.finish(plan.partition, ended_clean(&end));
     let end = end?;
     if end == ReadEnd::Disconnected {
         return Ok(());
     }
-    // Drain once more so a marker that arrived after the last batch still
-    // reaches the sinks.
-    inbox.drain(&mut plan).await?;
-
-    // A partition that exhausts while others still read must not mint the
-    // terminal epoch: that stops periodic checkpoints pipeline-wide. Every
-    // partition stopped by shutdown does (the first caller mints, the rest reuse
-    // it), because the aligners wait for a terminal marker copy per live stream.
-    let terminal = checkpoint_control
-        .filter(|_| end == ReadEnd::Stopped || is_last)
-        .map(|control| {
-            let epoch = control.begin_terminal_checkpoint();
-            inbox.buffer.push(CheckpointMessage::Marker {
-                epoch: epoch.clone(),
-                created_at_ms: now_ms(),
-            });
-            (control, epoch)
-        });
-    let messages = std::mem::take(&mut inbox.buffer);
-    if !reader
-        .task_wait
-        .send(send_checkpoint_messages(
-            &tx,
-            &reader.output_schema,
-            messages,
-        ))
-        .await
-    {
-        return Ok(());
-    }
-    let Some((control, epoch)) = terminal else {
+    // Every partition stopped by shutdown sends the terminal marker, because the
+    // aligners wait for a copy of it per live stream.
+    let control = checkpoint_control.filter(|_| end == ReadEnd::Stopped || is_last);
+    let Some(control) = control else {
+        inbox.drain(&mut plan).await?;
+        let messages = std::mem::take(&mut inbox.buffer);
+        reader
+            .task_wait
+            .send(send_checkpoint_messages(
+                &tx,
+                &reader.output_schema,
+                messages,
+            ))
+            .await;
         return Ok(());
     };
-
-    // The send above is buffered and the sinks pull concurrently, so awaiting
-    // here does not block their consumption of the marker batch. A wait on the
-    // sinks is neither input, work, nor a send.
-    if !reader
+    let mut last = control.last_checkpoint(
+        &reader.reference_name,
+        live,
+        inbox.receiver(),
+        std::mem::take(&mut inbox.buffer),
+    );
+    // A wait on the sinks is neither input, work, nor a send.
+    while let Some(epoch) = reader
         .task_wait
-        .untimed(control.await_terminal_finalized_on_completion())
+        .untimed(last.finalized(&tx, &reader.output_schema))
         .await
     {
-        // At least one live sink never confirmed its writes. Persisting would
-        // advance progress past unconfirmed files and a restart would skip them,
-        // so persist nothing and withhold the Finalizer; the files replay.
-        warn!(
-            "File source '{}': terminal checkpoint epoch {} did not finalize (sinks that never \
-             acked: {:?}); SKIPPING the progress persist and terminal Finalizer so the \
-             unconfirmed files are re-read on restart",
-            reader.reference_name,
-            epoch.0,
-            control.pending_terminal_ack_sinks()
-        );
-        get_control_plane_metrics_recorder(CHECKPOINT_METRICS_COMPONENT)
-            .record_count("checkpoint_terminal_finalizer_skipped", 1);
-        return Ok(());
+        plan.tracker.persist(&epoch).await?;
+        if last.covers_end() {
+            info!(
+                "File source '{}': read to the end; epoch {} finalized; progress persisted",
+                reader.reference_name, epoch.0
+            );
+        }
     }
-    plan.tracker.persist(&epoch).await?;
-    info!(
-        "File source '{}': terminal epoch {} finalized; progress persisted",
-        reader.reference_name, epoch.0
-    );
-    reader
-        .task_wait
-        .send(send_checkpoint_messages(
-            &tx,
-            &reader.output_schema,
-            vec![CheckpointMessage::Finalizer(epoch)],
-        ))
-        .await;
     Ok(())
 }
 
@@ -265,7 +240,9 @@ mod tests {
     use datafusion::datasource::TableProvider;
     use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
     use futures::StreamExt;
-    use streamling_core::checkpoints::checkpoint_management::extract_checkpoint_messages;
+    use streamling_core::checkpoints::checkpoint_management::{
+        CheckpointCoordinator, CheckpointMessage, extract_checkpoint_messages, now_ms,
+    };
 
     fn tracker_of(plan: &Arc<dyn ExecutionPlan>) -> Arc<ProgressTracker<RangeProgress>> {
         let exec = plan
@@ -371,7 +348,7 @@ mod tests {
 
         // Partition 0 finishes `d` and its stream ends.
         tracker.advance(0, file("d"));
-        assert!(!tracker.finish(0), "partition 1 is still reading");
+        assert!(!tracker.finish(0, true), "partition 1 is still reading");
         tracker.advance(1, file("f"));
 
         // Duplicate and older finalizers are no-ops, even though partition 0 has
@@ -388,7 +365,7 @@ mod tests {
 
         // Only the partition that takes the live count to zero is the last one.
         assert!(
-            tracker.finish(1),
+            tracker.finish(1, true),
             "the last partition to finish is the last"
         );
     }
@@ -437,6 +414,7 @@ mod tests {
                 key.clone(),
                 BoundedProgress {
                     completed: vec![range(&path_of("0.csv"), &path_of("1.csv"))],
+                    partial: Vec::new(),
                 },
             )
             .await
@@ -459,6 +437,7 @@ mod tests {
                 key,
                 BoundedProgress {
                     completed: vec![range(&path_of("0.csv"), &path_of("3.csv"))],
+                    partial: Vec::new(),
                 },
             )
             .await
@@ -553,9 +532,9 @@ mod tests {
     async fn bounded_partition_carries_markers_and_persists_while_reading() {
         const CHANNEL: &str = "file_source_marker_during_read_test";
 
-        // More files than the stream's buffer holds, so the partition is still
-        // reading when the marker arrives instead of having raced to the end.
-        let dir = temp_dir_with("marker_during_read", &csv_files(20));
+        // Many more files than the stream's buffer holds, so the partition is still
+        // reading when the marker and then the finalizer arrive.
+        let dir = temp_dir_with("marker_during_read", &csv_files(60));
         let state_backend = bounded_backend("marker_during_read");
         let (session_manager, provider) =
             bounded_provider(&dir, "marker_src", Some(1), state_backend.clone(), None).await;
@@ -626,6 +605,147 @@ mod tests {
         );
     }
 
+    /// A `postgres_aggregate` sink adds up what it gets, so a restart must not
+    /// send the first rows of an unfinished file again.
+    #[tokio::test]
+    async fn a_source_that_counts_rows_restarts_behind_the_marker_within_a_file() {
+        const CHANNEL: &str = "file_source_counts_rows_test";
+        const ROWS: i64 = 200_000;
+        let name = "counts_rows";
+        let rows = (0..ROWS).map(|id| format!("{id},a\n")).collect::<String>();
+        let dir = temp_dir_with(name, &[("0.csv".to_string(), format!("id,name\n{rows}"))]);
+        let state_backend = bounded_backend(name);
+        let open = async || {
+            let (session_manager, mut provider) =
+                bounded_provider(&dir, name, None, state_backend.clone(), None).await;
+            Arc::get_mut(&mut provider).unwrap().counts_rows = true;
+            let state = session_manager.session_state();
+            let plan = provider.scan(&state, None, &[], None).await.unwrap();
+            let inbox = CheckpointInbox::subscribe_to(CHANNEL);
+            plan.downcast_ref::<FileSourceExec>()
+                .expect("a file source plan")
+                .execute_with_inbox(0, session_manager.session_context().task_ctx(), inbox)
+                .unwrap()
+        };
+        let send = |message| {
+            streamling_core::checkpoints::channels::send(CHANNEL, message).unwrap();
+        };
+
+        let mut stream = open().await;
+        let mut before_marker =
+            int64_values(&[stream.next().await.expect("a batch").unwrap()], "id");
+        send(CheckpointMessage::Marker {
+            epoch: CheckpointEpoch(1),
+            created_at_ms: now_ms(),
+        });
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            if !extract_checkpoint_messages(batch.schema().metadata()).is_empty() {
+                break;
+            }
+            before_marker.extend(int64_values(&[batch], "id"));
+        }
+        send(CheckpointMessage::Finalizer(CheckpointEpoch(1)));
+        let key = || bounded_progress_state_key(name);
+        while state_backend.get(key()).await.unwrap().is_none() {
+            stream.next().await.expect("a batch").unwrap();
+        }
+        drop(stream);
+
+        let mut ids = before_marker;
+        assert!((ids.len() as i64) < ROWS, "the marker came within the file");
+        let mut stream = open().await;
+        while let Some(batch) = stream.next().await {
+            ids.extend(int64_values(&[batch.unwrap()], "id"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(ids.into_iter().eq(0..ROWS), "every row exactly once");
+    }
+
+    /// While another source reads, the last files are in the next periodic
+    /// checkpoint. The one in flight at the end saves what it covers.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_ended_source_beside_a_live_one_saves_progress_with_periodic_checkpoints() {
+        const CHANNEL: &str = "file_source_ended_beside_live_test";
+        const FILES: usize = 60;
+
+        let name = "ended_beside_live";
+        let dir = temp_dir_with(name, &csv_files(FILES));
+        let state_backend = bounded_backend(name);
+        let control = CheckpointCoordinator::new().control();
+        let _live = control.source_scan(1);
+        let (session_manager, provider) = bounded_provider_feeding(
+            false,
+            &dir,
+            name,
+            Some(1),
+            state_backend.clone(),
+            Some(control),
+            None,
+        )
+        .await;
+        let state = session_manager.session_state();
+        let plan = provider.scan(&state, None, &[], None).await.unwrap();
+        let exec = plan.downcast_ref::<FileSourceExec>().unwrap();
+        let inbox = CheckpointInbox::subscribe_to(CHANNEL);
+        let context = session_manager.session_context().task_ctx();
+        let mut stream = exec.execute_with_inbox(0, context, inbox).unwrap();
+        let send = |message| streamling_core::checkpoints::channels::send(CHANNEL, message);
+        let marker = |epoch| CheckpointMessage::Marker {
+            epoch: CheckpointEpoch(epoch),
+            created_at_ms: 0,
+        };
+        let messages_of = |batch: &RecordBatch| -> Vec<(&str, u64)> {
+            extract_checkpoint_messages(batch.schema().metadata())
+                .into_iter()
+                .map(|message| match message {
+                    CheckpointMessage::Marker { epoch, .. } => ("marker", epoch.0),
+                    CheckpointMessage::Finalizer(epoch) => ("finalizer", epoch.0),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+
+        let mut rows = 0;
+        let mut messages = Vec::new();
+        while rows < 3 * FILES {
+            let batch = stream.next().await.unwrap().unwrap();
+            rows += batch.num_rows();
+            messages.extend(messages_of(&batch));
+            if rows == 6 {
+                send(marker(1)).unwrap();
+            }
+        }
+        assert_eq!(messages, [("marker", 1)], "in flight at the end");
+
+        let prefix = provider.discovery.table_url.prefix().clone();
+        let covered = async || {
+            let saved = state_backend.get(bounded_progress_state_key(name)).await;
+            let saved = saved.unwrap().unwrap_or_default();
+            let covers = |file: &usize| {
+                let path = prefix.clone().join(format!("{file}.csv"));
+                saved.covers(path.as_ref())
+            };
+            (0..FILES).filter(covers).count()
+        };
+        for (epoch, all) in [(1, false), (2, true)] {
+            if epoch == 2 {
+                send(marker(2)).unwrap();
+                let batch = stream.next().await.unwrap().unwrap();
+                assert_eq!(messages_of(&batch), [("marker", 2)]);
+                assert!(covered().await < FILES, "before the epoch finalizes");
+            }
+            send(CheckpointMessage::Finalizer(CheckpointEpoch(epoch))).unwrap();
+            let batch = stream.next().await.unwrap().unwrap();
+            assert_eq!(messages_of(&batch), [("finalizer", epoch)]);
+            assert!(covered().await > 0, "{epoch}");
+            assert_eq!(covered().await == FILES, all, "{epoch}");
+        }
+        assert!(stream.next().await.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Like DataFusion's `SharedWorkSource`, the partitions share one queue of
     /// unopened files: a partition that runs ahead takes the files the others
     /// haven't started, instead of idling while they read their own share.
@@ -659,5 +779,83 @@ mod tests {
             vec![12, 0],
             "the partition that runs ahead reads every file; the other finds the queue empty"
         );
+    }
+
+    /// A table keeps the version of a key that arrives last, so files read at
+    /// the same time could leave it an older one.
+    #[tokio::test]
+    async fn a_source_that_feeds_a_table_reads_one_file_at_a_time_in_order() {
+        let name = "bounded_feeds_table";
+        let dir = temp_dir_with(name, &csv_files(6));
+        for (parallelism, partitions) in [(None, 1), (Some(3), 3)] {
+            let (session_manager, provider) = bounded_provider_feeding(
+                true,
+                &dir,
+                name,
+                parallelism,
+                bounded_backend(name),
+                None,
+                None,
+            )
+            .await;
+            let state = session_manager.session_context().state();
+            let plan = provider.scan(&state, None, &[], None).await.unwrap();
+            assert_eq!(plan.output_partitioning().partition_count(), partitions);
+            if partitions == 1 {
+                let batches = collect_partitions(&plan, &session_manager).await;
+                let expected: Vec<i64> = (0..6)
+                    .flat_map(|file| (0..3).map(move |row| file * 10 + row))
+                    .collect();
+                assert_eq!(int64_values(&batches, "id"), expected);
+            }
+        }
+        // As before for a source without tables.
+        let (session_manager, provider) =
+            bounded_provider(&dir, name, None, bounded_backend(name), None).await;
+        let state = session_manager.session_context().state();
+        let plan = provider.scan(&state, None, &[], None).await.unwrap();
+        assert_eq!(
+            plan.output_partitioning().partition_count(),
+            state.config().target_partitions().min(6)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restart_skips_the_rows_a_checkpoint_took_of_an_unchanged_file() {
+        let name = "partial_file";
+        let backend = bounded_backend(name);
+        let key = || StateKey::from(name);
+        let tracker = |progress| {
+            let progress = RangeProgress::new(vec!["a".to_string(), "b".to_string()], progress);
+            ProgressTracker::new(backend.clone(), key(), progress, 1)
+        };
+        let run = tracker(BoundedProgress::default());
+        assert_eq!(run.open(0, file("a")), 0);
+        run.emitted(0, 7);
+        run.advance(0, file("a"));
+        assert_eq!(run.open(0, file("b")), 0);
+        run.emitted(0, 3);
+        run.snapshot(0, &CheckpointEpoch(1));
+        run.emitted(0, 2);
+        run.persist(&CheckpointEpoch(1)).await.unwrap();
+
+        let saved = || async { backend.get(key()).await.unwrap().unwrap() };
+        assert_eq!(saved().await.completed, vec![range("a", "a")]);
+        let restarted = tracker(saved().await);
+        assert_eq!(restarted.open(0, file("b")), 3);
+        // The file's first rows can be others now.
+        let changed = FileKey {
+            last_modified_ms: 1,
+            ..file("b")
+        };
+        assert_eq!(tracker(saved().await).open(0, changed), 0);
+
+        restarted.emitted(0, 4);
+        restarted.advance(0, file("b"));
+        restarted.snapshot(0, &CheckpointEpoch(2));
+        restarted.persist(&CheckpointEpoch(2)).await.unwrap();
+        assert_eq!(saved().await.completed, vec![range("a", "b")]);
+        assert_eq!(saved().await.partial, Vec::new());
     }
 }

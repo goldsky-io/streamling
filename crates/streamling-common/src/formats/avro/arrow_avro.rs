@@ -24,8 +24,9 @@
 use crate::types::decimal_arb::{DecimalArbType, DecimalArbValue};
 use apache_avro::Schema as ApacheAvroSchema;
 use arrow::array::{
-    Array, ArrayRef, BinaryArray, FixedSizeBinaryArray, LargeBinaryArray, LargeBinaryBuilder,
-    LargeStringArray, ListArray, PrimitiveArray, StringArray, StructArray, new_null_array,
+    Array, ArrayRef, AsArray, BinaryArray, FixedSizeBinaryArray, LargeBinaryArray,
+    LargeBinaryBuilder, LargeStringArray, ListArray, MapArray, PrimitiveArray, StringArray,
+    StructArray, new_null_array,
 };
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::compute::{cast, concat_batches};
@@ -166,6 +167,7 @@ fn coerce_array(src: &ArrayRef, target: &Field) -> Result<ArrayRef> {
         DataType::Decimal256(p, s) => binary_or_passthrough_decimal256(src, *p, *s),
         DataType::List(child) => coerce_list(src, child),
         DataType::Struct(fields) => coerce_struct(src, fields),
+        DataType::Map(entries, ordered) => coerce_map(src, entries, *ordered),
         // High-precision (>76) *scaled* decimal → Utf8: arrow-avro decoded the stripped decimal as
         // raw big-endian bytes, so a generic `cast` to Utf8 would reinterpret those bytes as text
         // (garbage / invalid UTF-8). Format them as scale-aware decimal strings instead, matching
@@ -231,6 +233,26 @@ fn coerce_list(src: &ArrayRef, target_child: &FieldRef) -> Result<ArrayRef> {
     let list = ListArray::try_new(target_child.clone(), offsets, coerced_values, nulls)
         .map_err(arrow_err)?;
     Ok(Arc::new(list))
+}
+
+fn coerce_map(src: &ArrayRef, target_entries: &FieldRef, ordered: bool) -> Result<ArrayRef> {
+    let map = src.as_map_opt().ok_or_else(|| {
+        DataFusionError::Internal(format!(
+            "arrow-avro coerce_map: expected Map, got {:?}",
+            src.data_type()
+        ))
+    })?;
+    let entries: ArrayRef = Arc::new(map.entries().clone());
+    let entries = coerce_array(&entries, target_entries)?;
+    let map = MapArray::try_new(
+        target_entries.clone(),
+        map.offsets().clone(),
+        entries.as_struct().clone(),
+        map.nulls().cloned(),
+        ordered,
+    )
+    .map_err(arrow_err)?;
+    Ok(Arc::new(map))
 }
 
 fn coerce_struct(src: &ArrayRef, target_fields: &Fields) -> Result<ArrayRef> {
@@ -1121,6 +1143,81 @@ mod tests {
             amt_decimal,
             "nested wide decimal round-trips losslessly (no 128-bit truncation)"
         );
+    }
+
+    /// Reads `rows` of `schema`, and writes the batch again.
+    fn read_and_write(schema: &str, rows: &[Value]) -> Vec<Value> {
+        let writer = AvroWriterSchema::parse_str(schema).unwrap();
+        let mut decoder = ConfluentAvroDecoder::new();
+        decoder.register_writer_schema(1, schema).unwrap();
+        for row in rows {
+            let body = to_avro_datum(&writer, row.clone()).unwrap();
+            decoder.decode(&confluent_frame(1, &body)).unwrap();
+        }
+        let batch = decoder.flush().unwrap().expect("a batch");
+        let schema = crate::formats::avro::to_avro("R", batch.schema().fields()).unwrap();
+        let written = crate::formats::avro::serialize(&schema, &batch).unwrap();
+        for row in &written {
+            to_avro_datum(&schema, row.clone()).unwrap();
+        }
+        written
+    }
+
+    #[test]
+    fn maps_are_read_and_written() {
+        let schema = r#"{"type":"record","name":"R","fields":[
+            {"name":"m","type":{"type":"map","values":"long"}},
+            {"name":"n","type":["null",{"type":"map","values":["null","string"]}]},
+            {"name":"maps","type":{"type":"map","values":{"type":"map","values":"double"}}},
+            {"name":"list","type":{"type":"array","items":{"type":"map","values":"int"}}},
+            {"name":"records","type":{"type":"map","values":{"type":"record","name":"X","fields":[
+                {"name":"tags","type":["null",{"type":"map","values":"string"}]},
+                {"name":"amt","type":{"type":"bytes","logicalType":"decimal","precision":100,"scale":0}}
+            ]}}}
+        ]}"#;
+        let map = |entries: &[(&str, Value)]| {
+            let entries = entries.iter().map(|(k, v)| (k.to_string(), v.clone()));
+            Value::Map(entries.collect())
+        };
+        let some = |value| Value::Union(1, Box::new(value));
+        let none = || Value::Union(0, Box::new(Value::Null));
+        let text = |s: &str| Value::String(s.to_string());
+        let row = |m, n, maps, list, records| {
+            Value::Record(vec![
+                ("m".to_string(), m),
+                ("n".to_string(), n),
+                ("maps".to_string(), maps),
+                ("list".to_string(), Value::Array(list)),
+                ("records".to_string(), records),
+            ])
+        };
+        let record = |tags, amt: &[u8]| {
+            let amt = Value::Decimal(Decimal::from(amt.to_vec()));
+            Value::Record(vec![("tags".to_string(), tags), ("amt".to_string(), amt)])
+        };
+        let mut wide = [0xff; 33];
+        wide[0] = 0x7f;
+        let rows = [
+            row(
+                map(&[("a", Value::Long(1)), ("", Value::Long(i64::MIN))]),
+                some(map(&[("a", some(text("x"))), ("b", none())])),
+                map(&[("a", map(&[("b", Value::Double(0.5))])), ("c", map(&[]))]),
+                vec![map(&[("a", Value::Int(1))]), map(&[])],
+                map(&[
+                    ("a", record(some(map(&[("t", text("u"))])), &wide)),
+                    ("b", record(none(), &[0xff])),
+                ]),
+            ),
+            row(map(&[]), none(), map(&[]), vec![], map(&[])),
+            row(
+                map(&[("z", Value::Long(3))]),
+                some(map(&[])),
+                map(&[]),
+                vec![],
+                map(&[("z", record(some(map(&[])), &[1]))]),
+            ),
+        ];
+        assert_eq!(read_and_write(schema, &rows), rows);
     }
 
     // Backward-compatible schema evolution (mirrors e2e test_schema_evolution_new_field_with_default):

@@ -140,10 +140,11 @@ impl ExtensionPlanner for CheckpointableExtensionPlanner {
 /// - A nested [`CheckpointableExec`]: another transform's aggregation point
 ///   (its `metrics()` already covers its subtree).
 /// - A source-owned [`StreamingFilterExec`] / [`StreamingProjectionExec`]:
-///   `wrap_with_side_outputs_before_filter` re-applies a source's filter and
-///   projection ABOVE the source's `WrappingExec` (so side outputs observe
-///   pre-filter rows), which places those source-owned operators inside the
-///   consuming transform's subtree. Without stopping at them, an expensive
+///   `wrap_with_side_outputs` re-applies a source's filter and
+///   projection ABOVE the source's `WrappingExec` (so its metrics, and the
+///   side outputs placed before the filter, observe pre-filter rows), which
+///   places those source-owned operators inside the consuming transform's
+///   subtree. Without stopping at them, an expensive
 ///   source-level filter would be misattributed to the transform's compute.
 fn is_topology_boundary(plan: &Arc<dyn ExecutionPlan>) -> bool {
     // Closed set: `topology_boundary_closed_set_matches_operator_execution_plans`
@@ -403,9 +404,11 @@ mod tests {
     use super::*;
     use crate::checkpoints::checkpoint_management::{
         CheckpointEpoch, CheckpointMessage, enrich_batch_metadata_with_checkpoints,
-        extract_checkpoint_messages,
+        extract_checkpoint_messages, strip_checkpoint_messages,
     };
     use crate::optimizer::StreamlingPhysicalOptimizerRules;
+    use crate::table::Mark;
+    use crate::table::read::{latest_mark_stamps, mark_stamps};
     use arrow::array::{BooleanArray, Int32Array, StringArray};
     use arrow::datatypes::{DataType, Field};
     use arrow::record_batch::RecordBatch;
@@ -589,6 +592,33 @@ mod tests {
             ),
             "Should have correct checkpoint epoch"
         );
+    }
+
+    /// Without the marks, a transform further down would read the table's latest
+    /// rows instead of those as of the batch.
+    #[tokio::test]
+    async fn a_batch_with_a_marker_keeps_its_table_marks() {
+        let marker = CheckpointMessage::Marker {
+            epoch: CheckpointEpoch(42),
+            created_at_ms: 0,
+        };
+        let batch = create_test_batch_with_checkpoint(&[marker]);
+        let marks = mark_stamps(vec![("tokens".into(), Mark(7))]);
+        let mut metadata = batch.schema().metadata().clone();
+        metadata.extend(marks.clone());
+        let plain = strip_checkpoint_messages(&batch);
+        let stamped = batch.schema().as_ref().clone().with_metadata(metadata);
+        let stamped = batch.with_schema(Arc::new(stamped)).unwrap();
+
+        // One batch per partition. The first one's schema is the plan's.
+        let source = Arc::new(TestSourceExec::new(vec![plain, stamped]));
+        let checkpointable = CheckpointableExec::new(source, 10, "test".to_string());
+        let stream = checkpointable.execute(1, SessionContext::new().task_ctx());
+        let batch = stream.unwrap().next().await.unwrap().unwrap();
+
+        let metadata = batch.schema().metadata().clone();
+        assert_eq!(latest_mark_stamps([&metadata]).unwrap(), marks);
+        assert_eq!(extract_checkpoint_messages(&metadata).len(), 1);
     }
 
     /// Test checkpoint propagation through SQL filter that returns partial rows
@@ -1050,7 +1080,6 @@ mod tests {
                 below,
                 "nested_upstream".to_string(),
                 vec![],
-                vec![],
                 None,
             ));
             // A zero-compute root above the boundary, so this transform's own
@@ -1077,7 +1106,6 @@ mod tests {
                 below,
                 "nested_upstream".to_string(),
                 vec![],
-                vec![],
                 None,
             ))
         })
@@ -1096,7 +1124,7 @@ mod tests {
 
     /// A *source-owned* `StreamingFilterExec` (a source's filter re-applied
     /// above the source's `WrappingExec` by
-    /// `wrap_with_side_outputs_before_filter`) must also act as a topology
+    /// `wrap_with_side_outputs`) must also act as a topology
     /// boundary: its compute belongs to the source, not to the consuming
     /// transform. A transform-owned filter (not marked) is still descended
     /// into.
@@ -1306,8 +1334,11 @@ mod tests {
         "MultiSinkExec",       // sink fan-out
         "StreamingUnnestExec", // this transform's own compute
         "BroadcastingExec",    // scan-sharing fan-out
+        "SideOutputExec",      // reports no metrics; its input is a boundary
         "ExternalHandlerExec", // this node's HTTP transform
+        "HandlerRowsExec",     // reports no metrics; its input is a boundary
         "RebatchExec",         // this node's rebatch; nested WrappingExec still bounds
+        "TableOutputExec",     // reports no metrics; its input is a boundary
         "WasmRunnerExec",      // this node's wasm transform
         // Parallel-execution plumbing: these carry the plan's own partitions
         // rather than wrapping another topology node's subtree, so the metric
@@ -1566,7 +1597,6 @@ mod tests {
             checkpointable,
             node_id.to_string(),
             vec![],
-            vec![],
             None,
         ));
 
@@ -1607,7 +1637,6 @@ mod tests {
         let wrapping: Arc<dyn ExecutionPlan> = Arc::new(WrappingExec::new(
             checkpointable,
             node_id.to_string(),
-            vec![],
             vec![],
             None,
         ));
@@ -1653,7 +1682,6 @@ mod tests {
         let wrapping: Arc<dyn ExecutionPlan> = Arc::new(WrappingExec::new(
             checkpointable,
             node_id.to_string(),
-            vec![],
             vec![],
             None,
         ));
@@ -1706,7 +1734,6 @@ mod tests {
             checkpointable,
             node_id.to_string(),
             vec![],
-            vec![],
             None,
         ));
 
@@ -1750,7 +1777,6 @@ mod tests {
         let wrapping: Arc<dyn ExecutionPlan> = Arc::new(WrappingExec::new(
             checkpointable,
             node_id.to_string(),
-            vec![],
             vec![],
             None,
         ));

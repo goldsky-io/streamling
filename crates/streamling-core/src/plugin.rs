@@ -4,17 +4,18 @@ pub mod partitioned;
 mod preprocessor;
 pub mod side_output;
 pub mod table_provider;
-mod telemetry;
+pub(crate) mod telemetry;
 #[cfg(test)]
-mod test_plugins;
+pub(crate) mod test_plugins;
 pub mod udf;
 
 pub use preprocessor::build_plugin_preprocessors;
 
 use crate::app_config::AppConfig;
 use crate::data::COLUMN_NAME_OP;
-use crate::error::Result;
+use crate::error::{Result, StreamlingError};
 use crate::session::SessionManager;
+use crate::shutdown::ComponentScope;
 use crate::telemetry::provider::metric_key;
 use crate::telemetry::recorder::merge_metadata_tags;
 use crate::{streamling_err, streamling_user_bail, streamling_user_err};
@@ -26,8 +27,10 @@ use abi_stable::std_types::{RDuration, RErr, RNone, ROk, RResult, RSome, RVec};
 use abi_stable::traits::{IntoReprC, IntoReprRust};
 use arrow_schema::SchemaRef;
 use async_ffi::{FfiFuture, FutureExt as AsyncFfiFutureExt};
+use crossbeam::channel::TrySendError;
 use futures::FutureExt;
 use lazy_static::lazy_static;
+use partitioned::PluginInstance;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fmt::Debug;
@@ -46,6 +49,7 @@ pub use streamling_plugin::{
 };
 use streamling_plugin::{
     PluginRuntimeConfiguration, PluginSideOutputDescriptor, PluginUdfDescriptor,
+    SourcePositionsByKey,
 };
 use tokio::runtime::Handle;
 use tracing::{error, info, warn};
@@ -94,35 +98,28 @@ lazy_static! {
         RwLock::new(HashMap::new());
     static ref PLUGIN_DEFAULT_CAPS: RwLock<HashMap<PluginId, PluginChannelCaps>> =
         RwLock::new(HashMap::new());
-    static ref PLUGIN_INSTANCE_REGISTRY: RwLock<HashMap<String, PluginChannels>> =
+    static ref PLUGIN_INSTANCE_REGISTRY: RwLock<HashMap<String, PluginInstance>> =
         RwLock::new(HashMap::new());
 }
 
-fn register_plugin_instance(instance_key: &str, channels: PluginChannels) {
+fn register_plugin_instance(instance: PluginInstance) {
     // Keep a clone of the metrics receiver for the shutdown watchdog: at
     // watchdog time the async metrics forwarder may be long past its last
     // poll, and the crossbeam receiver clone lets the dump drain the
     // dispatcher's final liveness markers without a runtime.
-    diagnostics::register_diag_receiver(instance_key, channels.metrics.receiver.clone());
+    diagnostics::register_diag_receiver(&instance.key, instance.channels.metrics.receiver.clone());
     let mut reg = PLUGIN_INSTANCE_REGISTRY.write().unwrap();
-    reg.insert(instance_key.to_string(), channels);
+    reg.insert(instance.key.clone(), instance);
 }
 
-/// `send_budget` bounds the TOTAL time spent signalling Terminate across all
-/// plugins: each send gets an equal slice of it (floored at 100ms so a healthy
-/// plugin always gets a real chance, capped at the legacy 5s). `None` keeps
-/// the legacy 5s-per-plugin bound — fine for one plugin, but N wedged plugins
-/// serialize to N×5s, which overruns the shutdown budget from N=5; shutdown
-/// paths with a deadline should pass their remaining budget instead.
-pub fn terminate_all_plugins(send_budget: Option<Duration>) -> Result<()> {
+/// See [`terminate_plugins`].
+pub async fn terminate_all_plugins(bound: Duration) {
     info!("Terminating all plugins");
-    let mut reg = PLUGIN_INSTANCE_REGISTRY.write().unwrap();
-    if reg.is_empty() {
-        return Ok(());
-    }
-    let ids: Vec<(String, PluginChannels)> = reg.drain().collect();
-    drop(reg);
-    terminate_plugins(ids, send_budget)
+    let plugins = {
+        let mut reg = PLUGIN_INSTANCE_REGISTRY.write().unwrap();
+        reg.drain().map(|(_, instance)| instance).collect()
+    };
+    terminate_plugins(plugins, bound).await
 }
 
 /// Non-blocking, panic-safe variant of [`terminate_all_plugins`] for contexts
@@ -143,10 +140,11 @@ pub fn terminate_all_plugins_nonblocking() {
     if reg.is_empty() {
         return;
     }
-    let ids: Vec<(String, PluginChannels)> = reg.drain().collect();
+    let plugins: Vec<_> = reg.drain().collect();
     drop(reg);
-    for (plugin_id, channels) in ids {
-        if let Err(e) = channels
+    for (plugin_id, plugin) in plugins {
+        if let Err(e) = plugin
+            .channels
             .input
             .sender
             .try_send(NonExhaustive::new(PluginMsg::Terminate))
@@ -593,6 +591,12 @@ fn initialize_plugin_library(
     Ok(initialized)
 }
 
+/// Registers the plugins of a module that is part of this binary.
+pub fn register_plugin_module(module: PluginModuleRef, app_config: &AppConfig) -> Result<()> {
+    let path = Path::new("in-process plugins");
+    register_plugin_library(initialize_plugin_module(module, app_config, path)?)
+}
+
 /// Runs a loaded module's `init`.
 fn initialize_plugin_module(
     module: PluginModuleRef,
@@ -847,6 +851,27 @@ fn register_plugin_library(library: InitializedPluginLibrary) -> Result<()> {
         side_output::store_plugin_side_outputs(side_output_descriptors);
     }
 
+    // Absent for libraries built before table backends, which provide none.
+    if let Some(table_backend_descriptors_fn) = plugin_module.table_backend_descriptors() {
+        match table_backend_descriptors_fn() {
+            ROk(descriptors) => {
+                info!(
+                    "Loaded {} table backend(s) from plugin: {:?}",
+                    descriptors.len(),
+                    path
+                );
+                crate::table::plugin::store_plugin_table_backends(descriptors);
+            }
+            RErr(e) => {
+                streamling_user_bail!(
+                    "Failed to load table backend descriptors from {:?}: {:?}",
+                    path,
+                    e
+                );
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -874,6 +899,11 @@ fn require_plugin(plugin_id: &PluginId) -> Result<Arc<PluginModuleRef>> {
             registered_plugin_ids().join(", ")
         )
     })
+}
+
+/// The host's runtime, as plugins take it.
+pub(crate) fn host_async_runtime() -> PluginAsyncRuntimeObj {
+    create_plugin_async_runtime(Handle::current())
 }
 
 fn create_plugin_async_runtime(handle: Handle) -> PluginAsyncRuntimeObj {
@@ -924,17 +954,34 @@ fn create_shutdown_signal() -> streamling_plugin::shutdown::ShutdownSignalObj {
     streamling_plugin::shutdown::ShutdownSignal_TO::from_value(HostShutdownSignal, TD_Opaque)
 }
 
+/// With tables on a durable backend, `committed` has the positions of the node in
+/// their last commit, none for a transform.
 fn create_plugin_state_backend_config(
     app_config: &AppConfig,
     reference_name: &str,
+    committed: Option<&SourcePositionsByKey>,
 ) -> PluginStateBackendConfig {
     let serialized_state_backend_config = serde_json::to_string(&app_config.state_backend)
         .expect("Failed to serialize state backend config");
 
-    PluginStateBackendConfig::new(
+    let config = PluginStateBackendConfig::new(
         app_config.state_backend_namespace().to_string(),
         reference_name.to_string(),
         serialized_state_backend_config,
+    );
+    match committed {
+        Some(positions) => config
+            .with_committed_positions(positions)
+            .expect("Failed to serialize the committed source positions"),
+        None => config,
+    }
+}
+
+/// A restart gives a transform just the rows behind the tables' last commit.
+fn stateful_transform(reference_name: &str, plugin_type: &PluginId) -> StreamlingError {
+    streamling_user_err!(
+        "transform '{reference_name}' can't be restored with tables on a durable backend: plugin \
+         '{plugin_type}' does not declare that it keeps no state between batches"
     )
 }
 
@@ -1040,7 +1087,7 @@ async fn send_to_plugin_with<T>(
     is_shutting_down: impl Fn() -> bool,
     shutdown_grace: Duration,
 ) -> Result<()> {
-    use crossbeam::channel::{SendTimeoutError, TrySendError};
+    use crossbeam::channel::SendTimeoutError;
 
     // Fast path: room in the channel (the common case).
     let mut msg = match sender.try_send(msg) {
@@ -1194,6 +1241,8 @@ pub struct InitializedPlugin {
     pub channels: PluginChannels,
     /// Expected to be defined for sources and transforms, but not for sinks.
     pub output_schema: Option<SchemaRef>,
+    /// See [`partitioned::PluginInstance::restorable`].
+    restorable: bool,
 }
 
 impl InitializedPlugin {
@@ -1216,15 +1265,17 @@ impl InitializedPlugin {
             exit,
             channels,
             output_schema,
+            restorable: false,
         })
     }
 
     /// This plugin as the single instance of node `reference_name`.
-    pub fn instance(&self, reference_name: String) -> partitioned::PluginInstance {
-        partitioned::PluginInstance {
+    pub fn instance(&self, reference_name: String) -> PluginInstance {
+        PluginInstance {
             key: reference_name,
             channels: Arc::new(self.channels.clone()),
             exit: self.exit.clone(),
+            restorable: self.restorable,
         }
     }
 }
@@ -1243,12 +1294,13 @@ pub fn create_source_plugin(
     reference_name: String,
     plugin_type: String,
     options: HashMap<String, String>,
+    committed: Option<SourcePositionsByKey>,
 ) -> Result<InitializedPlugin> {
     let plugin_type: PluginId = plugin_type.into();
     let plugin_module = require_plugin(&plugin_type)?;
     let plugin_async_runtime = create_plugin_async_runtime(Handle::current());
     let plugin_state_backend_config =
-        create_plugin_state_backend_config(app_config, &reference_name);
+        create_plugin_state_backend_config(app_config, &reference_name, committed.as_ref());
     let plugin_channels = create_channels_for_plugin(app_config, &plugin_type);
 
     let create_fn = plugin_module.create();
@@ -1261,9 +1313,10 @@ pub fn create_source_plugin(
         plugin_channels.clone(),
     );
 
-    let result = create_result
+    let mut result = create_result
         .into_rust()
         .map_err(|e| streamling_err!("Plugin creation failed: {:?}", e))?;
+    let restorable = result.take_restorable();
     // Validate schema before registering so a missing/invalid output schema does
     // not leave a half-initialized entry in the plugin instance registry.
     let output_schema = result.output_schema.into_option().ok_or_else(|| {
@@ -1276,13 +1329,14 @@ pub fn create_source_plugin(
     let mapped_future = result
         .execution_future
         .map(|r| r.into_rust().map_err(|msg| msg.into_string()));
-    let initialized = InitializedPlugin::new(
+    let mut initialized = InitializedPlugin::new(
         plugin_type.to_string(),
         Box::pin(mapped_future),
         plugin_channels.clone(),
         Some(output_schema.into()),
     )?;
-    register_plugin_instance(reference_name.as_str(), plugin_channels);
+    initialized.restorable = restorable;
+    register_plugin_instance(initialized.instance(reference_name.clone()));
     merge_metadata_tags(
         &metric_key(&app_config.application_id, &reference_name),
         labels,
@@ -1296,12 +1350,14 @@ pub fn create_transform_plugin(
     plugin_type: String,
     options: HashMap<String, String>,
     input_schema: SchemaRef,
+    durable_tables: bool,
 ) -> Result<InitializedPlugin> {
     let plugin_type: PluginId = plugin_type.into();
     let plugin_module = require_plugin(&plugin_type)?;
     let plugin_async_runtime = create_plugin_async_runtime(Handle::current());
+    let committed = durable_tables.then(SourcePositionsByKey::new);
     let plugin_state_backend_config =
-        create_plugin_state_backend_config(app_config, &reference_name);
+        create_plugin_state_backend_config(app_config, &reference_name, committed.as_ref());
     let plugin_channels = create_channels_for_plugin(app_config, &plugin_type);
 
     let create_fn = plugin_module.create();
@@ -1314,9 +1370,10 @@ pub fn create_transform_plugin(
         plugin_channels.clone(),
     );
 
-    let result = create_result
+    let mut result = create_result
         .into_rust()
         .map_err(|e| streamling_err!("Plugin creation failed: {:?}", e))?;
+    let restorable = result.take_restorable();
     // Validate schema before registering so a missing/invalid output schema does
     // not leave a half-initialized entry in the plugin instance registry.
     let output_schema = result.output_schema.into_option().ok_or_else(|| {
@@ -1335,7 +1392,10 @@ pub fn create_transform_plugin(
         plugin_channels.clone(),
         Some(output_schema.into()),
     )?;
-    register_plugin_instance(reference_name.as_str(), plugin_channels);
+    register_plugin_instance(initialized.instance(reference_name.clone()));
+    if durable_tables && !restorable {
+        return Err(stateful_transform(&reference_name, &plugin_type));
+    }
     merge_metadata_tags(
         &metric_key(&app_config.application_id, &reference_name),
         labels,
@@ -1354,7 +1414,7 @@ pub fn create_sink_plugin(
     let plugin_module = require_plugin(&plugin_type)?;
     let plugin_async_runtime = create_plugin_async_runtime(Handle::current());
     let plugin_state_backend_config =
-        create_plugin_state_backend_config(app_config, &reference_name);
+        create_plugin_state_backend_config(app_config, &reference_name, None);
     let plugin_channels = create_channels_for_plugin(app_config, &plugin_type);
 
     let create_fn = plugin_module.create();
@@ -1382,7 +1442,7 @@ pub fn create_sink_plugin(
         plugin_channels.clone(),
         None,
     )?;
-    register_plugin_instance(reference_name.as_str(), plugin_channels);
+    register_plugin_instance(initialized.instance(reference_name.clone()));
     merge_metadata_tags(
         &metric_key(&app_config.application_id, &reference_name),
         labels,
@@ -1400,7 +1460,7 @@ pub fn create_preprocessor_plugin(
     let plugin_module = require_plugin(&plugin_type)?;
     let plugin_async_runtime = create_plugin_async_runtime(Handle::current());
     let plugin_state_backend_config =
-        create_plugin_state_backend_config(app_config, &reference_name);
+        create_plugin_state_backend_config(app_config, &reference_name, None);
     let plugin_channels = create_channels_with_caps(1, 1, 1);
 
     let create_fn = plugin_module.create();
@@ -1432,43 +1492,61 @@ pub fn create_preprocessor_plugin(
         exit,
         channels: plugin_channels,
         output_schema: None,
+        restorable: false,
     })
 }
 
-pub fn terminate_plugins(
-    plugins: Vec<(String, PluginChannels)>,
-    send_budget: Option<Duration>,
-) -> Result<()> {
-    // Bound the send so a plugin whose input channel is full (a wedged
-    // dispatcher) cannot park this call — and thus the whole shutdown path —
-    // forever on a blocking crossbeam send. A failure to signal one plugin must
-    // not stop us from terminating the rest, so warn and continue rather than
-    // bailing; the host awaits the dispatchers afterwards and the shutdown
-    // watchdog is the final backstop.
-    const TERMINATE_SEND_TIMEOUT_MAX: Duration = Duration::from_secs(5);
-    const TERMINATE_SEND_TIMEOUT_MIN: Duration = Duration::from_millis(100);
-    let per_plugin = match send_budget {
-        Some(total) => (total / plugins.len().max(1) as u32)
-            .clamp(TERMINATE_SEND_TIMEOUT_MIN, TERMINATE_SEND_TIMEOUT_MAX),
-        None => TERMINATE_SEND_TIMEOUT_MAX,
-    };
-    for (plugin_id, channels) in plugins {
-        info!("Terminating plugin {}", plugin_id);
+/// How long a dispatcher waits before it retries a full channel.
+const DISPATCHER_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
-        if let Err(e) = channels
-            .input
-            .sender
-            .send_timeout(NonExhaustive::new(PluginMsg::Terminate), per_plugin)
-        {
+/// Takes what `plugin` still sends once the returned guard is dropped, which the
+/// reader of its output holds. A dispatcher that waits for room in a full channel
+/// never gets to its `Terminate`. It takes one message per retry, so that a source
+/// does not read on at full speed for nothing.
+fn discard_late_output(
+    plugin: &PluginInstance,
+    scope: &ComponentScope,
+) -> tokio::sync::oneshot::Sender<()> {
+    let (reader, reader_gone) = tokio::sync::oneshot::channel();
+    let output = plugin.channels.output.receiver.clone();
+    let exit = plugin.exit.clone();
+    let stage = scope.stage_token().clone();
+    scope.spawn(stage.run_until_cancelled_owned(async move {
+        let _ = reader_gone.await;
+        while !exit.has_exited() {
+            let _ = output.try_recv();
+            tokio::time::sleep(DISPATCHER_RETRY_INTERVAL).await;
+        }
+    }));
+    reader
+}
+
+/// Sends `Terminate` to `plugins`, waiting up to `bound` while one's input channel
+/// is full. Its dispatcher reads no further message once it exited, so that ends the
+/// wait too. Poll the execution futures meanwhile, or the exit goes unnoticed.
+pub async fn terminate_plugins(plugins: Vec<PluginInstance>, bound: Duration) {
+    futures::future::join_all(plugins.into_iter().map(|plugin| async move {
+        info!("Terminating plugin {}", plugin.key);
+        let send = async {
+            let mut terminate = NonExhaustive::new(PluginMsg::Terminate);
+            while let Err(TrySendError::Full(unsent)) =
+                plugin.channels.input.sender.try_send(terminate)
+            {
+                if plugin.exit.has_exited() {
+                    return;
+                }
+                terminate = unsent;
+                tokio::time::sleep(IDLE_POLL_INTERVAL).await;
+            }
+        };
+        if tokio::time::timeout(bound, send).await.is_err() {
             warn!(
-                "Failed to send termination message to plugin {} within {:?}: {}. \
-                 Continuing to terminate remaining plugins.",
-                plugin_id, per_plugin, e
+                "Plugin {} did not take its termination message within {:?}",
+                plugin.key, bound
             );
         }
-    }
-
-    Ok(())
+    }))
+    .await;
 }
 
 #[cfg(test)]
@@ -1518,6 +1596,7 @@ mod tests {
             set_shutdown_signal: signal,
             describe_partitioned: base.describe_partitioned().unwrap(),
             create_partitioned: base.create_partitioned().unwrap(),
+            table_backend_descriptors: base.table_backend_descriptors().unwrap(),
         }
         .leak_into_prefix();
         let config = AppConfig::load().unwrap();
@@ -1644,6 +1723,36 @@ mod tests {
         assert!(err.to_string().contains("exited"), "got: {err}");
     }
 
+    fn instance(key: &str, channels: PluginChannels, exit: InstanceExit) -> PluginInstance {
+        PluginInstance {
+            key: key.to_string(),
+            channels: Arc::new(channels),
+            exit,
+            restorable: false,
+        }
+    }
+
+    /// The dispatcher of a source that finished leaves the markers it was sent
+    /// meanwhile unread.
+    #[tokio::test]
+    async fn terminate_does_not_wait_for_a_dispatcher_that_exited() {
+        let channels = create_channels_with_caps(1, 1, 1);
+        channels
+            .input
+            .sender
+            .try_send(NonExhaustive::new(PluginMsg::Init))
+            .expect("fills the single-slot input channel");
+        let (execution, exit) = track_exit(Box::pin(std::future::ready(Ok(()))));
+        let plugin = instance("finished", channels, exit);
+        let terminate = terminate_plugins(vec![plugin], Duration::from_secs(60));
+        let (_, finished) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(terminate, execution)
+        })
+        .await
+        .expect("nobody will read the message");
+        finished.unwrap();
+    }
+
     /// Regression: the panic hook calls
     /// into plugin termination; with a plugin input channel already full, a
     /// blocking (or even bounded-timeout) send parks the panicking thread and
@@ -1657,7 +1766,8 @@ mod tests {
             .sender
             .try_send(NonExhaustive::new(PluginMsg::Init))
             .expect("fills the single-slot input channel");
-        register_plugin_instance("nonblocking-terminate-test", channels);
+        let (_execution, exit) = track_exit(Box::pin(std::future::pending()));
+        register_plugin_instance(instance("nonblocking-terminate-test", channels, exit));
 
         let start = std::time::Instant::now();
         terminate_all_plugins_nonblocking();
@@ -1710,6 +1820,7 @@ mod tests {
             "ref".to_string(),
             UNKNOWN_PLUGIN.to_string(),
             HashMap::new(),
+            None,
         ) {
             Ok(_) => panic!("expected Err for unknown plugin"),
             Err(err) => assert_unknown_plugin_user_error(err),
@@ -1726,6 +1837,7 @@ mod tests {
             UNKNOWN_PLUGIN.to_string(),
             HashMap::new(),
             empty_schema,
+            false,
         ) {
             Ok(_) => panic!("expected Err for unknown plugin"),
             Err(err) => assert_unknown_plugin_user_error(err),

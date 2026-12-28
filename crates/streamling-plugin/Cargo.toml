@@ -1,6 +1,6 @@
 [package]
 name = "streamling-plugin"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 rust-version = "1.90.0"
 description = "Plugin SDK and FFI for extending Streamling."
@@ -9,6 +9,10 @@ repository.workspace = true
 
 [lints.clippy]
 too_many_arguments = "allow"
+
+[features]
+# `table_store::testing`: conformance checks and a database in memory for tests.
+table-testing = []
 
 [dependencies]
 streamling-plugin-derive = { workspace = true }
@@ -19,14 +23,18 @@ streamling-state = { workspace = true }
 
 arrow.workspace = true
 arrow-data.workspace = true
+arrow-schema = { workspace = true, features = ["serde"] }
 datafusion.workspace = true
 async-trait.workspace = true
 crossbeam-channel.workspace = true
 
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "sync"] }
 futures.workspace = true
 tokio-util.workspace = true
 reqwest.workspace = true
+parking_lot.workspace = true
+hashlink = "0.10"
+sha2 = "0.10"
 
 serde.workspace = true
 serde_json.workspace = true
@@ -39,4 +47,5 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "time"] }

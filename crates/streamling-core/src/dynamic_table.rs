@@ -4,24 +4,22 @@ mod postgres;
 
 use arrow_schema::DataType;
 use async_trait::async_trait;
-use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, RecordBatch, StringArray, StringViewArray,
-};
-use datafusion::arrow::compute::filter as arrow_filter;
-use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
+use datafusion::arrow::array::{Array, ArrayRef, RecordBatch, StringArray, StringViewArray};
+use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::{ColumnarValue, Expr, LogicalPlan};
-use datafusion::physical_expr::PhysicalExpr;
-use std::collections::HashMap;
+use datafusion::logical_expr::{Expr, LogicalPlan};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::num::NonZeroU32;
 use std::sync::{Arc, RwLock};
 use streamling_config::app_config::{DynamicTableBackendConfig, DynamicTableBackendType};
 
+use crate::batch_query::BatchQuery;
 use crate::error::Result as StreamlingResult;
 use crate::{streamling_err, streamling_user_err};
 
 use crate::dynamic_table::postgres::PostgresDynamicTableBackendFactory;
+use crate::operators::wrapping::{inputs_through_nodes, wrapping_node};
 use crate::session::SessionManager;
 use crate::side_output::SourceSideOutput;
 use crate::topology::{DynamicTableTransform, PipelineTopology, Transform};
@@ -232,100 +230,40 @@ impl Default for DynamicTableRegistry {
 #[derive(Debug)]
 pub struct DynamicTableSideOutput {
     backend: Arc<dyn DynamicTableBackend>,
-    projection_expr: Arc<dyn PhysicalExpr>,
-    filter_expr: Option<Arc<dyn PhysicalExpr>>,
+    query: BatchQuery,
 }
 
 impl DynamicTableSideOutput {
-    pub fn new(
+    /// `sql_plan` is the dynamic table's SQL: projections and filters over one
+    /// node, with a single string column.
+    pub fn try_new(
         backend: Arc<dyn DynamicTableBackend>,
-        projection_logical_exprs: Vec<Expr>,
-        filter_logical_expr: Option<Expr>,
+        sql_plan: LogicalPlan,
         session_state: &SessionState,
-        df_schema: &DFSchema,
     ) -> Result<Self> {
-        if projection_logical_exprs.is_empty() {
+        let columns = sql_plan.schema().fields().len();
+        if columns != 1 {
             return Err(streamling_user_err!(
-                "at least one projection expression is required for dynamic table side output"
+                "only one projection expression is supported for dynamic table side output (got {columns})"
             )
             .into());
         }
-
-        // Dynamic table backends only support a single string column
-        if projection_logical_exprs.len() > 1 {
-            return Err(streamling_user_err!(
-                "only one projection expression is supported for dynamic table side output (got {})",
-                projection_logical_exprs.len()
-            )
-            .into());
-        }
-
-        let projection_expr =
-            session_state.create_physical_expr(projection_logical_exprs[0].clone(), df_schema)?;
-
-        let filter_expr = if let Some(filter) = filter_logical_expr {
-            Some(session_state.create_physical_expr(filter, df_schema)?)
-        } else {
-            None
-        };
-
         Ok(Self {
             backend,
-            projection_expr,
-            filter_expr,
+            query: BatchQuery::analyzed(session_state, sql_plan)?,
         })
     }
 }
 
+// TODO: override `placement` with `SideOutputPlacement::AfterSourceFilter`, so
+// a dynamic table over a filtered source stores only the rows the filter keeps,
+// like a table does. Nothing blocks it, but it changes what existing pipelines
+// store, so it waits for a breaking release.
 #[async_trait]
 impl SourceSideOutput for DynamicTableSideOutput {
-    /// - If a filter expression is provided, it is applied first to filter the input batch.
-    /// - Then the projection expression is applied to extract the values to be stored in the dynamic table.
-    /// - The projection expression must result in a single string column.
-    /// - The resulting values are appended to the dynamic table backend.
-    async fn process(&self, batch: &RecordBatch) -> Result<()> {
-        let mut current_batch = batch.clone();
-        let mut arrays: Vec<ArrayRef> = batch.columns().to_vec();
-
-        if let Some(filter) = &self.filter_expr {
-            let value = filter.evaluate(batch)?;
-            let mask = match value {
-                ColumnarValue::Array(a) => a
-                    .as_any()
-                    .downcast_ref::<BooleanArray>()
-                    .cloned()
-                    .ok_or_else(|| {
-                        DataFusionError::from(streamling_err!(
-                            "dynamic table filter expression must return a boolean array, got {:?}",
-                            a.data_type()
-                        ))
-                    })?,
-                ColumnarValue::Scalar(s) => match s {
-                    ScalarValue::Boolean(Some(b)) => BooleanArray::from(vec![b; batch.num_rows()]),
-                    ScalarValue::Boolean(None) => BooleanArray::from(vec![false; batch.num_rows()]),
-                    _ => {
-                        return Err(streamling_err!(
-                            "dynamic table filter scalar must be boolean, got {:?}",
-                            s.data_type()
-                        )
-                        .into());
-                    }
-                },
-            };
-            let mut filtered = Vec::with_capacity(arrays.len());
-            for arr in arrays.into_iter() {
-                filtered.push(arrow_filter(&arr, &mask)?);
-            }
-            arrays = filtered;
-            // Recreate the batch with filtered arrays if filtering was applied
-            current_batch = RecordBatch::try_new(batch.schema(), arrays)?;
-        }
-
-        let value = self.projection_expr.evaluate(&current_batch)?;
-        let value = match value {
-            ColumnarValue::Array(a) => a,
-            ColumnarValue::Scalar(s) => s.to_array_of_size(batch.num_rows())?,
-        };
+    /// Appends the string column that the SQL gives for `batch` to the backend.
+    async fn process(&self, batch: &RecordBatch) -> Result<HashMap<String, String>> {
+        let value = Arc::clone(self.query.evaluate(batch)?.column(0));
 
         match value.data_type() {
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {}
@@ -340,49 +278,7 @@ impl SourceSideOutput for DynamicTableSideOutput {
         self.backend.append(value).await.map_err(|e| {
             DataFusionError::from(streamling_err!("dynamic table append failed: {e}"))
         })?;
-        Ok(())
-    }
-}
-
-/// Extract expressions from a SQL query. Only Projection and Filter are supported.
-/// Returns a tuple of (projection expressions, optional filter expression)
-pub fn extract_expressions_from_sql_query(plan: &LogicalPlan) -> Result<(Vec<Expr>, Option<Expr>)> {
-    match plan {
-        LogicalPlan::Projection(projection) => {
-            let exprs = projection.expr.clone();
-            // Unwrap common wrapper nodes to find an optional Filter or base scan
-            let mut current = projection.input.as_ref();
-            let filter_expr: Option<Expr> = loop {
-                match current {
-                    LogicalPlan::Filter(filter) => break Some(filter.predicate.clone()),
-                    LogicalPlan::TableScan(_) => break None,
-                    LogicalPlan::SubqueryAlias(alias) => {
-                        current = alias.input.as_ref();
-                    }
-                    // Treat Extension as a valid base (e.g., custom table provider)
-                    LogicalPlan::Extension(_) => break None,
-                    _ => {
-                        return Err(streamling_user_err!(
-                            "only Projection and Filter SQL queries are supported for dynamic tables"
-                        )
-                        .into());
-                    }
-                }
-            };
-            Ok((exprs, filter_expr))
-        }
-        LogicalPlan::Filter(filter) => {
-            let filter_expr = filter.predicate.clone();
-            Ok((vec![], Some(filter_expr)))
-        }
-        // Allow top-level wrappers by delegating to their inputs
-        LogicalPlan::SubqueryAlias(alias) => {
-            extract_expressions_from_sql_query(alias.input.as_ref())
-        }
-        _ => Err(streamling_user_err!(
-            "only Projection and Filter SQL queries are supported for dynamic tables"
-        )
-        .into()),
+        Ok(HashMap::new())
     }
 }
 
@@ -444,23 +340,29 @@ pub async fn validate_dynamic_table_usage(
 /// Returns a vector of table names used in dynamic_table_check UDF calls
 pub fn find_dynamic_table_udfs(plan: &LogicalPlan) -> Result<Vec<String>> {
     let mut table_names = Vec::new();
-    find_dynamic_table_udfs_recursive(plan, &mut table_names)?;
+    find_dynamic_table_udfs_recursive(plan, &mut table_names, &mut HashSet::new())?;
     Ok(table_names)
 }
 
-/// Recursive helper function to traverse the logical plan and collect dynamic table names
-fn find_dynamic_table_udfs_recursive(
-    plan: &LogicalPlan,
+/// Recursive helper function to traverse the logical plan and collect dynamic table names.
+/// Visits each of the `nodes` of the pipeline once.
+fn find_dynamic_table_udfs_recursive<'a>(
+    plan: &'a LogicalPlan,
     table_names: &mut Vec<String>,
+    nodes: &mut HashSet<&'a str>,
 ) -> Result<()> {
+    if wrapping_node(plan).is_some_and(|node| !nodes.insert(&node.reference_name)) {
+        return Ok(());
+    }
+
     // Check expressions in the current plan node
     for expr in plan.expressions() {
         find_dynamic_table_udfs_in_expr(&expr, table_names)?;
     }
 
     // Recursively check child plans
-    for child in plan.inputs() {
-        find_dynamic_table_udfs_recursive(child, table_names)?;
+    for child in inputs_through_nodes(plan) {
+        find_dynamic_table_udfs_recursive(child, table_names, nodes)?;
     }
 
     Ok(())
@@ -601,10 +503,9 @@ mod tests {
         );
     }
     use crate::side_output::SourceSideOutput;
-    use datafusion::arrow::array::StringArray;
+    use datafusion::arrow::array::{AsArray, Decimal128Array, StringArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::common::DFSchema;
     use datafusion::datasource::empty::EmptyTable;
     use datafusion::datasource::provider_as_source;
     use datafusion::logical_expr::expr::ScalarFunction;
@@ -971,190 +872,22 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_extract_expressions_from_sql_query_simple_select() {
+    /// Which `names` a dynamic table defined by `sql` over `src` has once it
+    /// processed a batch of them with their `amount`s, in hundredths.
+    async fn stored(sql: &str, names: &[&str], amounts: &[i128]) -> Vec<bool> {
         let session_manager = create_test_session_manager();
-
-        // Register a test table
-        let schema = create_test_schema();
-        let empty_table = Arc::new(EmptyTable::new(schema));
+        let names = StringArray::from(names.to_vec());
+        let amounts = Decimal128Array::from(amounts.to_vec())
+            .with_precision_and_scale(38, 2)
+            .unwrap();
+        let batch = RecordBatch::try_from_iter([
+            ("name", Arc::new(names.clone()) as ArrayRef),
+            ("amount", Arc::new(amounts)),
+        ])
+        .unwrap();
         session_manager
-            .register_table("test_table", empty_table)
+            .register_table("src", Arc::new(EmptyTable::new(batch.schema())))
             .unwrap();
-
-        let sql = "SELECT * FROM test_table";
-        let plan = session_manager
-            .create_logical_plan(String::from(sql))
-            .await
-            .unwrap();
-        let result = extract_expressions_from_sql_query(&plan);
-
-        assert!(result.is_ok(), "Should successfully parse simple SELECT *");
-        let (projection_exprs, filter_expr) = result.unwrap();
-
-        // For SELECT *, we expect wildcard expressions for each column
-        assert!(
-            !projection_exprs.is_empty(),
-            "Should have projection expressions for SELECT *"
-        );
-        assert!(filter_expr.is_none(), "Should have no filter expression");
-    }
-
-    #[tokio::test]
-    async fn test_extract_expressions_from_sql_query_projection() {
-        let session_manager = create_test_session_manager();
-
-        // Register a test table
-        let schema = create_test_schema();
-        let empty_table = Arc::new(EmptyTable::new(schema));
-        session_manager
-            .register_table("test_table", empty_table)
-            .unwrap();
-
-        let sql = "SELECT id, name FROM test_table";
-        let plan = session_manager
-            .create_logical_plan(String::from(sql))
-            .await
-            .unwrap();
-        let result = extract_expressions_from_sql_query(&plan);
-
-        assert!(result.is_ok(), "Should successfully parse projection query");
-        let (projection_exprs, filter_expr) = result.unwrap();
-
-        assert_eq!(
-            projection_exprs.len(),
-            2,
-            "Should have 2 projection expressions"
-        );
-        assert!(filter_expr.is_none(), "Should have no filter expression");
-
-        // Verify the expressions are column references
-        match &projection_exprs[0] {
-            Expr::Column(_) => (),
-            _ => panic!("First expression should be a column reference"),
-        }
-        match &projection_exprs[1] {
-            Expr::Column(_) => (),
-            _ => panic!("Second expression should be a column reference"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_extract_expressions_from_sql_query_filter_only() {
-        let session_manager = create_test_session_manager();
-
-        // Register a test table
-        let schema = create_test_schema();
-        let empty_table = Arc::new(EmptyTable::new(schema));
-        session_manager
-            .register_table("test_table", empty_table)
-            .unwrap();
-
-        let sql = "SELECT * FROM test_table WHERE id > 10";
-        let plan = session_manager
-            .create_logical_plan(String::from(sql))
-            .await
-            .unwrap();
-        let result = extract_expressions_from_sql_query(&plan);
-
-        assert!(
-            result.is_ok(),
-            "Should successfully parse query with WHERE clause"
-        );
-        let (projection_exprs, filter_expr) = result.unwrap();
-
-        assert!(
-            !projection_exprs.is_empty(),
-            "Should have projection expressions"
-        );
-        assert!(filter_expr.is_some(), "Should have filter expression");
-
-        // Verify the filter expression is a binary expression
-        let filter = filter_expr.unwrap();
-        match filter {
-            Expr::BinaryExpr(_) => (),
-            _ => panic!("Filter expression should be a binary expression"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_extract_expressions_from_sql_query_projection_and_filter() {
-        let session_manager = create_test_session_manager();
-
-        // Register a test table
-        let schema = create_test_schema();
-        let empty_table = Arc::new(EmptyTable::new(schema));
-        session_manager
-            .register_table("test_table", empty_table)
-            .unwrap();
-
-        let sql = "SELECT id, name FROM test_table WHERE id > 10";
-        let plan = session_manager
-            .create_logical_plan(String::from(sql))
-            .await
-            .unwrap();
-        let result = extract_expressions_from_sql_query(&plan);
-
-        assert!(
-            result.is_ok(),
-            "Should successfully parse projection with WHERE clause"
-        );
-        let (projection_exprs, filter_expr) = result.unwrap();
-
-        assert_eq!(
-            projection_exprs.len(),
-            2,
-            "Should have 2 projection expressions"
-        );
-        assert!(filter_expr.is_some(), "Should have filter expression");
-
-        // Verify the projection expressions are column references
-        match &projection_exprs[0] {
-            Expr::Column(_) => (),
-            _ => panic!("First expression should be a column reference"),
-        }
-        match &projection_exprs[1] {
-            Expr::Column(_) => (),
-            _ => panic!("Second expression should be a column reference"),
-        }
-
-        // Verify the filter expression is a binary expression
-        let filter = filter_expr.unwrap();
-        match filter {
-            Expr::BinaryExpr(_) => (),
-            _ => panic!("Filter expression should be a binary expression"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_extract_expressions_from_sql_query_unsupported_query() {
-        let session_manager = create_test_session_manager();
-
-        // Register a test table
-        let schema = create_test_schema();
-        let empty_table = Arc::new(EmptyTable::new(schema));
-        session_manager
-            .register_table("test_table", empty_table)
-            .unwrap();
-
-        // Test an unsupported query type (GROUP BY)
-        let sql = "SELECT COUNT(*) FROM test_table GROUP BY id";
-        let plan = session_manager
-            .create_logical_plan(String::from(sql))
-            .await
-            .unwrap();
-        let result = extract_expressions_from_sql_query(&plan);
-
-        assert!(result.is_err(), "Should fail for unsupported query types");
-        let error_msg = result.unwrap_err().to_string();
-        assert!(
-            error_msg.contains("only Projection and Filter SQL queries are supported"),
-            "Error should mention unsupported query type, got: {error_msg}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_dynamic_table_side_output_basic() {
         let backend = Arc::new(InMemoryDynamicTableBackend::new(
             "test_table".to_string(),
             None,
@@ -1162,104 +895,47 @@ mod tests {
             None,
             1000, // max_batch_size
         ));
-        let session_manager = create_test_session_manager();
-
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("name", DataType::Utf8, false),
-            Field::new("id", DataType::Int64, false),
-        ]));
-
-        let df_schema = DFSchema::try_from(schema.clone()).unwrap();
-
-        // Create a projection expression for the "name" column
-        let projection_exprs = vec![col("name")];
-
-        let side_output = DynamicTableSideOutput::new(
-            backend.clone(),
-            projection_exprs,
-            None, // No filter
-            &session_manager.session_state(),
-            &df_schema,
-        )
-        .unwrap();
-
-        let name_array = StringArray::from(vec!["Alice", "Bob", "Charlie"]);
-        let id_array = datafusion::arrow::array::Int64Array::from(vec![1, 2, 3]);
-
-        let batch =
-            RecordBatch::try_new(schema, vec![Arc::new(name_array), Arc::new(id_array)]).unwrap();
-
-        let result = side_output.process(&batch).await;
-        assert!(result.is_ok(), "Processing should succeed");
-
-        // Verify that the backend received the data
-        let test_values = StringArray::from(vec!["Alice"]);
-        let contains_result = backend.contains(Arc::new(test_values)).await.unwrap();
-        let boolean_array = contains_result
-            .as_any()
-            .downcast_ref::<BooleanArray>()
+        let plan = session_manager.create_logical_plan(sql.into()).await;
+        let state = session_manager.session_state();
+        DynamicTableSideOutput::try_new(backend.clone(), plan.unwrap(), &state)
+            .unwrap()
+            .process(&batch)
+            .await
             .unwrap();
-        assert!(boolean_array.value(0), "Backend should contain 'Alice'");
+        let contains = backend.contains(Arc::new(names)).await.unwrap();
+        let contains = contains.as_boolean().iter();
+        contains.map(|contains| contains == Some(true)).collect()
     }
 
     #[tokio::test]
-    async fn test_dynamic_table_side_output_with_filter() {
-        let backend = Arc::new(InMemoryDynamicTableBackend::new(
-            "test_table".to_string(),
-            None,
-            None,
-            None,
-            1000, // max_batch_size
-        ));
-        let session_manager = create_test_session_manager();
+    async fn a_side_output_stores_the_rows_its_filters_keep() {
+        for (sql, expected) in [
+            ("SELECT name FROM src", [true, true, true]),
+            (
+                "SELECT CAST(name AS VARCHAR) FROM src WHERE amount > 1",
+                [false, true, true],
+            ),
+            (
+                "SELECT name FROM (SELECT name, amount * 2 AS x FROM src WHERE amount > 1) WHERE x < 5",
+                [false, true, false],
+            ),
+            // Planning rewrites `arrow_cast` to a cast; it fails if invoked.
+            (
+                "SELECT arrow_cast(name, 'Utf8') FROM src WHERE arrow_cast(amount, 'Int32') > 1",
+                [false, true, true],
+            ),
+        ] {
+            let stored = stored(sql, &["a", "b", "c"], &[100, 200, 300]).await;
+            assert_eq!(stored, expected, "{sql}");
+        }
+    }
 
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("name", DataType::Utf8, false),
-            Field::new("id", DataType::Int64, false),
-        ]));
-
-        let df_schema = DFSchema::try_from(schema.clone()).unwrap();
-
-        // Create projection and filter expressions
-        let projection_exprs = vec![col("name")];
-        let filter_expr = Some(col("id").gt(lit(1))); // Filter where id > 1
-
-        let side_output = DynamicTableSideOutput::new(
-            backend.clone(),
-            projection_exprs,
-            filter_expr,
-            &session_manager.session_state(),
-            &df_schema,
-        )
-        .unwrap();
-
-        let name_array = StringArray::from(vec!["Alice", "Bob", "Charlie"]);
-        let id_array = datafusion::arrow::array::Int64Array::from(vec![1, 2, 3]);
-
-        let batch =
-            RecordBatch::try_new(schema, vec![Arc::new(name_array), Arc::new(id_array)]).unwrap();
-
-        let result = side_output.process(&batch).await;
-        assert!(result.is_ok(), "Processing with filter should succeed");
-
-        // Verify that only filtered data was added (Bob and Charlie, not Alice)
-        let test_values_alice = StringArray::from(vec!["Alice"]);
-        let contains_alice = backend.contains(Arc::new(test_values_alice)).await.unwrap();
-        let boolean_array_alice = contains_alice
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
-        assert!(
-            !boolean_array_alice.value(0),
-            "Backend should not contain 'Alice' due to filter"
-        );
-
-        let test_values_bob = StringArray::from(vec!["Bob"]);
-        let contains_bob = backend.contains(Arc::new(test_values_bob)).await.unwrap();
-        let boolean_array_bob = contains_bob
-            .as_any()
-            .downcast_ref::<BooleanArray>()
-            .unwrap();
-        assert!(boolean_array_bob.value(0), "Backend should contain 'Bob'");
+    /// DataFusion 54's simplifier would unwrap the cast into `amount = 4.00`,
+    /// which drops 3.99.
+    #[tokio::test]
+    async fn a_lossy_cast_comparison_keeps_what_the_cast_matches() {
+        let sql = "SELECT name FROM src WHERE CAST(amount AS DECIMAL(10, 0)) = 4";
+        let stored = stored(sql, &["3.99", "4.00", "4.60"], &[399, 400, 460]).await;
+        assert_eq!(stored, [true, true, false]);
     }
 }

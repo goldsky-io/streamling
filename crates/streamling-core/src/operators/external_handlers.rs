@@ -3,6 +3,7 @@ use crate::error::StreamlingError;
 use crate::formats::json::{FromArrowToJsonConverter, JsonToArrowConverter};
 use crate::formats::{FromArrowConverter, ToArrowConverter};
 use crate::retry::retry_if_retriable_until_cancelled;
+use crate::streamling_user_err;
 use crate::utils::batch::enrich_batch_with_metadata;
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use async_trait::async_trait;
@@ -14,7 +15,9 @@ use datafusion::logical_expr::{
     Expr, LogicalPlan, UserDefinedLogicalNode, UserDefinedLogicalNodeCore,
 };
 use datafusion::physical_expr::EquivalenceProperties;
-use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
+use datafusion::physical_plan::stream::{
+    RecordBatchReceiverStreamBuilder, RecordBatchStreamAdapter,
+};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, ExecutionPlanProperties,
     Partitioning, PlanProperties, Statistics,
@@ -68,6 +71,15 @@ pub struct ExternalHandlerNode {
 impl ExternalHandlerNode {
     pub fn new(input: LogicalPlan, config: ExternalHandlerConfig) -> Self {
         Self { input, config }
+    }
+
+    /// The schema of the rows. The node itself declares that of its input, which
+    /// its sinks create their tables with.
+    pub fn rows_schema(&self) -> crate::error::Result<SchemaRef> {
+        ExternalHandlerClient::apply_schema_overrides(
+            Arc::clone(self.input.schema().inner()),
+            self.config.schema_override.as_ref(),
+        )
     }
 }
 
@@ -274,6 +286,7 @@ impl ExecutionPlan for ExternalHandlerExec {
                                     client.execute(batch).await
                                 } else {
                                     // For empty batches, manually propagate metadata
+                                    let batch = RecordBatch::new_empty(client.schema.clone());
                                     let enriched_batch =
                                         enrich_batch_with_metadata(batch, input_metadata)?;
                                     Ok(Some(enriched_batch))
@@ -307,6 +320,64 @@ impl ExecutionPlan for ExternalHandlerExec {
 
     fn partition_statistics(&self, _partition: Option<usize>) -> Result<Arc<Statistics>> {
         Ok(Arc::new(Statistics::new_unknown(&self.schema())))
+    }
+}
+
+/// A handler as SQL reads it, which needs to know the schema of the rows.
+#[derive(Debug)]
+pub(crate) struct HandlerRowsExec {
+    input: Arc<dyn ExecutionPlan>,
+    properties: Arc<PlanProperties>,
+}
+
+impl HandlerRowsExec {
+    pub(crate) fn new(input: Arc<dyn ExecutionPlan>, schema: SchemaRef) -> Self {
+        let properties = PlanProperties::new(
+            EquivalenceProperties::new(schema),
+            Partitioning::UnknownPartitioning(input.output_partitioning().partition_count()),
+            input.pipeline_behavior(),
+            input.boundedness(),
+        );
+        Self {
+            input,
+            properties: Arc::new(properties),
+        }
+    }
+}
+
+impl DisplayAs for HandlerRowsExec {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "HandlerRowsExec")
+    }
+}
+
+impl ExecutionPlan for HandlerRowsExec {
+    fn name(&self) -> &'static str {
+        Self::static_name()
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(Self::new(children.swap_remove(0), self.schema())))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let rows = self.input.execute(partition, context)?;
+        Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema(), rows)))
     }
 }
 
@@ -364,8 +435,8 @@ pub struct ExternalHandlerClient {
     operator_timeout_sec: u32,
     skip_on_error: bool,
     from_json_converter: FromArrowToJsonConverter,
-    to_json_converter: Arc<Mutex<JsonToArrowConverter>>,
-    is_output_expected: bool,
+    /// Decodes the responses, for a handler whose output is expected.
+    to_json_converter: Option<Mutex<JsonToArrowConverter>>,
     metric_metadata_id: Option<String>,
 }
 
@@ -483,16 +554,23 @@ impl ExternalHandlerClient {
 
         debug!("Schema before overrides: {:?}", schema);
 
-        let schema = Self::apply_schema_overrides(schema, schema_override);
+        let schema = Self::apply_schema_overrides(schema, schema_override.as_ref())?;
 
         debug!("Schema after overrides: {:?}", schema);
 
         let from_json_converter = FromArrowToJsonConverter::new();
-        let to_json_converter = Arc::new(Mutex::new(JsonToArrowConverter::new(
-            schema.clone(),
-            one_row_per_request,
-            Self::unapply_envelope_field_to_extract(payload_version),
-        )));
+        // Only the rows of a response have to be of a type JSON decodes into.
+        let to_json_converter = is_output_expected
+            .then(|| {
+                JsonToArrowConverter::try_new(
+                    schema.clone(),
+                    one_row_per_request,
+                    Self::unapply_envelope_field_to_extract(payload_version),
+                    false,
+                )
+            })
+            .transpose()?
+            .map(Mutex::new);
 
         debug_assert!(
             !(skip_on_error && is_output_expected),
@@ -511,7 +589,6 @@ impl ExternalHandlerClient {
             skip_on_error,
             from_json_converter,
             to_json_converter,
-            is_output_expected,
             metric_metadata_id,
         })
     }
@@ -669,48 +746,39 @@ impl ExternalHandlerClient {
         .await
     }
 
+    /// `schema` without the columns that `overrides` maps to null, with the types
+    /// it gives to others, and with the columns it adds at the end.
     fn apply_schema_overrides(
         schema: SchemaRef,
-        overrides: Option<BTreeMap<String, Option<String>>>,
-    ) -> SchemaRef {
-        match overrides {
-            Some(overrides) => {
-                let mut new_fields: Vec<FieldRef> = schema
-                    .fields()
-                    .into_iter()
-                    // first, filter out fields that have null values in the overrides map
-                    .filter(|field| {
-                        let name = field.name();
-                        // no overrides configured
-                        !overrides.contains_key(name) ||
-                            // or an override configured and not null
-                            overrides.get(name).unwrap().is_some()
-                    })
-                    // second, change types of the existing fields
-                    .map(|field| {
-                        let name = field.name();
-                        let new_field: FieldRef = match overrides.get(name) {
-                            Some(Some(new_field_type)) => {
-                                let new_field_type: DataType = new_field_type.parse().unwrap();
-                                Arc::new(Field::new(name, new_field_type, field.is_nullable()))
-                            }
-                            _ => field.clone(),
-                        };
-                        new_field
-                    })
-                    .collect();
-                // finally, add new fields that are not present in the original schema
-                for (name, new_field_type) in overrides.iter() {
-                    if schema.field_with_name(name).is_err() && new_field_type.is_some() {
-                        let new_field_type: DataType =
-                            new_field_type.clone().unwrap().parse().unwrap();
-                        new_fields.push(Arc::new(Field::new(name, new_field_type, true)));
-                    }
+        overrides: Option<&BTreeMap<String, Option<String>>>,
+    ) -> crate::error::Result<SchemaRef> {
+        let Some(overrides) = overrides else {
+            return Ok(schema);
+        };
+        let field = |name: &str, data_type: &str, nullable| {
+            let data_type: DataType = data_type.parse().map_err(|e| {
+                streamling_user_err!("schema_override: unknown type '{data_type}' of '{name}': {e}")
+            })?;
+            Ok::<FieldRef, StreamlingError>(Arc::new(Field::new(name, data_type, nullable)))
+        };
+        let mut fields = vec![];
+        for own in schema.fields() {
+            match overrides.get(own.name()) {
+                None => fields.push(Arc::clone(own)),
+                Some(Some(data_type)) => {
+                    fields.push(field(own.name(), data_type, own.is_nullable())?)
                 }
-                Arc::new(Schema::new(new_fields))
+                Some(None) => {}
             }
-            None => schema,
         }
+        for (name, data_type) in overrides {
+            if let Some(data_type) = data_type
+                && schema.field_with_name(name).is_err()
+            {
+                fields.push(field(name, data_type, true)?);
+            }
+        }
+        Ok(Arc::new(Schema::new(fields)))
     }
 
     fn apply_envelope(&self, data: String, op: Option<String>) -> String {
@@ -837,24 +905,16 @@ impl ExternalHandlerClient {
             }
         }
 
-        let batch = if self.is_output_expected {
-            let mut to_json_converter_guard = self
-                .to_json_converter
-                .lock()
-                .expect("JSON converter lock poisoned");
-
-            for response in responses {
-                (*to_json_converter_guard).buffer(response);
-            }
-            match (*to_json_converter_guard).convert_to_batch() {
-                Ok(output_batch) => {
-                    let enriched_batch = enrich_batch_with_metadata(output_batch, input_metadata)?;
-                    Some(enriched_batch)
+        let batch = match &self.to_json_converter {
+            Some(converter) => {
+                let mut converter = converter.lock().expect("JSON converter lock poisoned");
+                for response in responses {
+                    converter.buffer(response);
                 }
-                Err(e) => return Err(e),
+                let output_batch = converter.convert_to_batch()?;
+                Some(enrich_batch_with_metadata(output_batch, input_metadata)?)
             }
-        } else {
-            None
+            None => None,
         };
 
         Ok(ExternalHandlerExecutionOutcome {
@@ -874,7 +934,7 @@ impl ExternalHandlerClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_schema::{DataType, Field, Schema};
+    use arrow_schema::{DataType, Field, IntervalUnit, Schema};
     use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray, UInt64Array};
     use std::collections::BTreeMap;
     use std::net::TcpListener;
@@ -918,7 +978,8 @@ mod tests {
         overrides.insert("b".to_string(), None);
 
         let new_schema =
-            ExternalHandlerClient::apply_schema_overrides(original_schema, Some(overrides));
+            ExternalHandlerClient::apply_schema_overrides(original_schema, Some(&overrides))
+                .unwrap();
 
         assert_eq!(new_schema.fields().len(), 4);
         assert_eq!(
@@ -1634,6 +1695,33 @@ mod tests {
         assert_eq!(http_server_state.total_requests(), 1);
     }
 
+    /// A sink ignores the responses, so its rows may have types JSON cannot be decoded into.
+    #[test]
+    fn only_an_expected_output_has_to_be_decodable() {
+        let interval = Field::new("x", DataType::Interval(IntervalUnit::MonthDayNano), true);
+        let client = |is_output_expected| {
+            ExternalHandlerClient::new(
+                Arc::new(Schema::new(vec![interval.clone()])),
+                "http://localhost/".to_string(),
+                None,
+                None,
+                None,
+                DEFAULT_TRIGGER_MAX_COUNT,
+                DEFAULT_OPERATOR_TIMEOUT_SEC,
+                None,
+                false,
+                is_output_expected,
+                None,
+                None,
+            )
+        };
+
+        assert!(client(false).is_ok());
+        let error = client(true).err().expect("the output cannot be decoded");
+        assert!(!error.is_internal(), "{error}");
+        assert!(error.to_string().contains("offending fields: x"), "{error}");
+    }
+
     #[tokio::test]
     async fn test_skip_on_error_skips_on_http_error_response() {
         let (http_server_address, http_server_state) = start_http_server().await;
@@ -1957,7 +2045,6 @@ mod tests {
         let wrapping = Arc::new(WrappingExec::new(
             handler,
             node_id.to_string(),
-            vec![],
             vec![],
             None,
         ));

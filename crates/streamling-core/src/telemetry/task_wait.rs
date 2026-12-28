@@ -78,6 +78,23 @@ pub struct TaskWaitTotals {
     pub busy: Duration,
 }
 
+/// `context` with `extension` for the plan below.
+pub(crate) fn with_extension<T: Send + Sync + 'static>(
+    context: &TaskContext,
+    extension: Arc<T>,
+) -> Arc<TaskContext> {
+    Arc::new(TaskContext::new(
+        context.task_id(),
+        context.session_id(),
+        context.session_config().clone().with_extension(extension),
+        context.scalar_functions().clone(),
+        context.higher_order_functions().clone(),
+        context.aggregate_functions().clone(),
+        context.window_functions().clone(),
+        context.runtime_env(),
+    ))
+}
+
 impl TaskWaitMeter {
     /// Wrapper side: a child context that carries a fresh meter for the node
     /// about to execute. The upstream node's wrapper replaces it with its own,
@@ -97,20 +114,7 @@ impl TaskWaitMeter {
             blocked,
             subtree: Mutex::default(),
         });
-        let child = TaskContext::new(
-            context.task_id(),
-            context.session_id(),
-            context
-                .session_config()
-                .clone()
-                .with_extension(Arc::clone(&meter)),
-            context.scalar_functions().clone(),
-            context.higher_order_functions().clone(),
-            context.aggregate_functions().clone(),
-            context.window_functions().clone(),
-            context.runtime_env(),
-        );
-        (Arc::new(child), meter)
+        (with_extension(context, Arc::clone(&meter)), meter)
     }
 
     /// Operator side: take the meter, if a wrapper installed one. The busy

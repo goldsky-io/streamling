@@ -1164,7 +1164,7 @@ async fn test_bounded_file_source_checkpoints_while_reading() {
     );
     assert!(
         logs.contains(&format!(
-            "terminal epoch {terminal_epoch} finalized; progress persisted"
+            "epoch {terminal_epoch} finalized; progress persisted"
         )),
         "the terminal epoch must finalize and persist the source's progress"
     );

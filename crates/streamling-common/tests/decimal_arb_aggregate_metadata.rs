@@ -9,7 +9,7 @@ use arrow::array::{Array, BooleanArray, Int64Array, LargeBinaryArray, StringArra
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::datasource::MemTable;
-use datafusion::execution::{FunctionRegistry, SessionStateBuilder, SessionStateDefaults};
+use datafusion::execution::{SessionStateBuilder, SessionStateDefaults};
 use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use std::str::FromStr;
@@ -20,8 +20,8 @@ use streamling_common::functions::CommonFunctions;
 use streamling_common::functions::decimal_arb_aggregates::{
     DecimalArbArrayAggUdaf, DecimalArbAvgUdaf, DecimalArbExtremeUdaf, DecimalArbSumUdaf,
 };
+use streamling_common::functions::decimal_arb_analyzer::DecimalArbAnalyzer;
 use streamling_common::functions::decimal_arb_coercion::DecimalArbExprPlanner;
-use streamling_common::functions::decimal_arb_predicate_optimizer::DecimalArbExprRewrite;
 use streamling_common::functions::decimal_arb_scale_unify::DecimalArbScaleUnifyRule;
 use streamling_common::functions::decimal_arb_sort_optimizer::DecimalArbSortRewriteRule;
 use streamling_common::types::decimal_arb::{
@@ -40,10 +40,13 @@ fn session() -> SessionContext {
         .with_default_features()
         // Our planner must run ahead of DataFusion's for array literals.
         .with_expr_planners(decimal_arb_planners())
+        .with_analyzer_rules(
+            DecimalArbAnalyzer::new(DecimalArbScaleUnifyRule::new()).ahead_of_default(),
+        )
         .with_optimizer_rule(Arc::new(DecimalArbSortRewriteRule::new()))
         .with_optimizer_rule(Arc::new(DecimalArbScaleUnifyRule::new()))
         .build();
-    let mut ctx = SessionContext::new_with_state(state);
+    let ctx = SessionContext::new_with_state(state);
     for udf in CommonFunctions::functions() {
         ctx.register_udf(udf);
     }
@@ -52,8 +55,6 @@ fn session() -> SessionContext {
     ctx.register_udaf(DecimalArbExtremeUdaf::min_udaf());
     ctx.register_udaf(DecimalArbExtremeUdaf::max_udaf());
     ctx.register_udaf(DecimalArbArrayAggUdaf::into_udaf());
-    ctx.register_function_rewrite(Arc::new(DecimalArbExprRewrite::new()))
-        .unwrap();
     ctx
 }
 
@@ -159,6 +160,31 @@ async fn aggregate_outputs_carry_precision_and_scale() {
     assert_eq!(decimals(&b, 1), vec![d("1.875")]);
     assert_eq!(decimals(&b, 2), vec![d("1.25")]);
     assert_eq!(decimals(&b, 3), vec![d("2.50")]);
+}
+
+/// Partial sums reach the final one through `state()` and `merge_batch`,
+/// whose state carries each partial's non-null count.
+#[tokio::test]
+async fn partial_sums_merge_into_the_final_sum() {
+    let ctx = session();
+    let mut rows = FIVE_GROUPS.to_vec();
+    rows.extend([(6, None), (6, None)]);
+    table(&ctx, &rows);
+    let b = query(&ctx, "SELECT k, SUM(v) AS s FROM t GROUP BY k ORDER BY k").await;
+    assert_eq!(ints(&b, 0), vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(
+        decimals(&b, 1),
+        vec![
+            d("-4.00"),
+            d("2.00"),
+            d("0.50"),
+            d("-0.50"),
+            d("100.00"),
+            None
+        ]
+    );
+    let b = query(&ctx, "SELECT SUM(v) AS s FROM t").await;
+    assert_eq!(decimals(&b, 0), vec![d("98.00")]);
 }
 
 #[tokio::test]

@@ -348,8 +348,8 @@ $$;"#,
 
     /// Generates the PostgreSQL trigger statement.
     ///
-    /// Returns the DROP and CREATE TRIGGER statements that invoke the function.
-    /// Uses separate statements because CREATE OR REPLACE TRIGGER was only added in Postgres 14.
+    /// Returns the DROP and CREATE TRIGGER statements that invoke the function:
+    /// CREATE OR REPLACE TRIGGER was only added in Postgres 14.
     pub fn generate_trigger_statement_sql(&self) -> Result<String> {
         let function_name = format!("{}_to_{}_fn", self.source_table, self.target_table);
         let trigger_name = format!("{}_to_{}_trigger", self.source_table, self.target_table);
@@ -617,13 +617,12 @@ EXECUTE FUNCTION {function_name}();"#,
         let trigger_sql = self.generate_trigger_statement_sql()?;
         debug!("Creating PostgreSQL trigger: {}", trigger_sql);
 
-        // These statements should be executed separately
-        for statement in trigger_sql.split(';').filter(|s| !s.trim().is_empty()) {
-            sqlx::query(statement)
-                .execute(connection.pool())
-                .await
-                .streamling_with_context(|| "failed to execute trigger statement")?;
-        }
+        // Sent as one query, both statements are one transaction: rows that
+        // another process lands between them would never be counted.
+        sqlx::raw_sql(&trigger_sql)
+            .execute(connection.pool())
+            .await
+            .streamling_with_context(|| "failed to create PostgreSQL trigger")?;
 
         // Not needed anymore
         connection.pool().close().await;

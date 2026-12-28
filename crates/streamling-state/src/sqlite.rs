@@ -24,15 +24,81 @@ use sqlx::pool::PoolOptions;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{Row, SqlitePool};
 use std::fmt::Debug;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::info;
 
 const DEFAULT_MAX_CONNECTIONS: u32 = 10;
 const DEFAULT_TABLE_NAME: &str = "state";
+/// As long as sqlx waits for a free connection.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Keeps every other user of the database file out while one uses it.
+///
+/// SQLite's own locks belong to the process. The engine and each plugin library
+/// have a copy of SQLite in the same process, and the copies don't see each
+/// other's locks: they write at once and corrupt the file. The lock of this file
+/// beside it belongs to whoever opened it.
+#[derive(Clone, Debug)]
+struct FileLock {
+    /// `None` for a database in memory.
+    path: Option<PathBuf>,
+}
+
+impl FileLock {
+    fn beside(options: &SqliteConnectOptions, database_path: &str) -> Self {
+        let mut path = options.get_filename().as_os_str().to_owned();
+        path.push("-lock");
+        Self {
+            path: (!database_path.contains(":memory:")).then(|| path.into()),
+        }
+    }
+
+    /// Holds the lock until the returned file is dropped.
+    async fn acquire(&self) -> Result<Option<File>, StateBackendError> {
+        let Some(path) = &self.path else {
+            return Ok(None);
+        };
+        let failed = |error| {
+            StateBackendError::with_source(
+                StateBackendErrorKind::Connection,
+                format!("failed to lock {}", path.display()),
+                error,
+            )
+        };
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .map_err(failed)?;
+        let locked = async {
+            loop {
+                match file.try_lock() {
+                    Ok(()) => return Ok(()),
+                    Err(TryLockError::WouldBlock) => {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    Err(TryLockError::Error(error)) => return Err(failed(error)),
+                }
+            }
+        };
+        match tokio::time::timeout(LOCK_TIMEOUT, locked).await {
+            Ok(locked) => locked.map(|()| Some(file)),
+            Err(_) => Err(StateBackendError::new(
+                StateBackendErrorKind::Connection,
+                format!("{} stayed locked for {LOCK_TIMEOUT:?}", path.display()),
+            )),
+        }
+    }
+}
 
 pub struct SqliteStateOperatorBackendFactory {
     pool: Arc<SqlitePool>,
+    lock: FileLock,
     state_table_name: String,
 }
 
@@ -47,6 +113,8 @@ impl SqliteStateOperatorBackendFactory {
         let options = SqliteConnectOptions::from_str(format!("sqlite:{}", database_path).as_str())
             .unwrap()
             .create_if_missing(true);
+        let lock = FileLock::beside(&options, &database_path);
+        let _locked = lock.acquire().await?;
 
         let pool = PoolOptions::<sqlx::Sqlite>::new()
             .max_connections(max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS))
@@ -66,6 +134,7 @@ impl SqliteStateOperatorBackendFactory {
 
         Ok(Self {
             pool,
+            lock,
             state_table_name,
         })
     }
@@ -109,6 +178,7 @@ impl StateOperatorBackendFactory for SqliteStateOperatorBackendFactory {
     {
         Arc::new(SqliteStateOperatorBackend::new(
             self.pool.clone(),
+            self.lock.clone(),
             self.state_table_name.clone(),
             namespace,
         ))
@@ -118,12 +188,18 @@ impl StateOperatorBackendFactory for SqliteStateOperatorBackendFactory {
 #[derive(Debug)]
 struct SqliteStateOperatorBackend {
     pool: Arc<SqlitePool>,
+    lock: FileLock,
     state_table_name: String,
     namespace: String,
 }
 
 impl SqliteStateOperatorBackend {
-    fn new(pool: Arc<SqlitePool>, state_table_name: String, namespace: &str) -> Self {
+    fn new(
+        pool: Arc<SqlitePool>,
+        lock: FileLock,
+        state_table_name: String,
+        namespace: &str,
+    ) -> Self {
         info!(
             "Creating a new SQLite JSON state backend for namespace: {}",
             namespace
@@ -131,6 +207,7 @@ impl SqliteStateOperatorBackend {
 
         Self {
             pool,
+            lock,
             state_table_name,
             namespace: namespace.to_string(),
         }
@@ -143,6 +220,7 @@ where
     V: Serialize + for<'de> Deserialize<'de> + Send + Sync + Unpin + Debug + 'static,
 {
     async fn get(&self, key: StateKey) -> Result<Option<V>, StateBackendError> {
+        let _locked = self.lock.acquire().await?;
         let result = sqlx::query(
             format!(
                 r#"
@@ -186,6 +264,7 @@ where
 
     async fn put(&self, key: StateKey, value: V) -> Result<(), StateBackendError> {
         let json_str = serde_json::to_string(&value).unwrap();
+        let _locked = self.lock.acquire().await?;
         sqlx::query(
             format!(
                 r#"
@@ -213,6 +292,7 @@ where
     }
 
     async fn remove(&self, key: StateKey) -> Result<(), StateBackendError> {
+        let _locked = self.lock.acquire().await?;
         sqlx::query(
             format!(
                 r#"
@@ -238,6 +318,7 @@ where
     }
 
     async fn clear(&self) -> Result<(), StateBackendError> {
+        let _locked = self.lock.acquire().await?;
         sqlx::query(
             format!(
                 r#"

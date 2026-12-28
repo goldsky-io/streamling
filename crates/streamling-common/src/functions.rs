@@ -49,8 +49,10 @@ pub mod conv_base;
 pub mod current_date;
 pub mod current_time;
 pub mod decimal_arb_aggregates;
+pub mod decimal_arb_analyzer;
 pub mod decimal_arb_builtin_shim;
 pub mod decimal_arb_coercion;
+pub mod decimal_arb_containers;
 pub mod decimal_arb_ops;
 pub mod decimal_arb_predicate_optimizer;
 pub mod decimal_arb_scale_unify;
@@ -66,6 +68,7 @@ pub mod keccak256;
 pub mod now;
 pub mod pg_array_literal;
 pub mod split_string_to_array;
+pub mod struct_field;
 pub mod to_large_list;
 // The u256_ops module was deleted alongside the U256Type retirement.
 pub mod util;
@@ -184,6 +187,12 @@ impl CommonFunctions {
             ),
             DecimalArbBuiltinShim::wrap(datafusion::functions_nested::concat::array_append_udf()),
             DecimalArbBuiltinShim::wrap(datafusion::functions_nested::concat::array_prepend_udf()),
+            DecimalArbBuiltinShim::wrap(datafusion::functions_nested::concat::array_concat_udf()),
+            DecimalArbBuiltinShim::wrap(datafusion::functions_nested::set_ops::array_union_udf()),
+            DecimalArbBuiltinShim::wrap(
+                datafusion::functions_nested::set_ops::array_intersect_udf(),
+            ),
+            DecimalArbBuiltinShim::wrap(datafusion::functions_nested::except::array_except_udf()),
         ]
     }
 }

@@ -1,7 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use crate::table_providers::clickhouse::{ClickHouseClient, ClickHouseTableProvider, run_blocking};
 use crate::table_providers::kafka::KafkaSourceTableProvider;
@@ -17,16 +16,19 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use streamling_config::AppConfig;
-use streamling_core::checkpoints::channels::{subscribe_with_id, unsubscribe};
+use streamling_core::checkpoints::channels::{next_message, subscribe_with_id, unsubscribe};
 use streamling_core::checkpoints::checkpoint_management::{
-    CHECKPOINT_COORDINATOR_CHANNEL, CheckpointControl, CheckpointEpoch, CheckpointMessage,
-    enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages, last_marker_epoch, now_ms,
+    CHECKPOINT_COORDINATOR_CHANNEL, CheckpointControl, CheckpointMessage,
+    enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages,
 };
+use streamling_core::checkpoints::positions::{SourcePositions, checkpoint_batch};
+use streamling_core::checkpoints::sources::LivePartition;
 use streamling_core::data::COLUMN_NAME_OP;
 use streamling_core::error::{ResultExt, StreamlingError};
 use streamling_core::operators::wrapping::WrappingSourceTableProvider;
 use streamling_core::session::SessionManager;
 use streamling_core::side_output::{SourceSideOutput, SupportsSideOutputs};
+use streamling_core::table::source::{Position, TableSource, entry};
 use streamling_core::telemetry::provider::{
     metric_key, metric_key_hybrid_src_bounded, metric_key_hybrid_src_unbounded,
 };
@@ -76,6 +78,10 @@ fn bounded_has_persisted_state(source: &Arc<dyn TableProvider>) -> bool {
     }
 
     false
+}
+
+fn state_key(reference_name: &str) -> StateKey {
+    StateKey(format!("hybrid_source_{reference_name}_v1"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -158,7 +164,17 @@ pub struct HybridTableProvider {
     /// and shutdown watcher spawn through it so the teardown drain ladder
     /// tracks them. `None` in tests (direct construction).
     scope: Arc<streamling_core::shutdown::ComponentScope>,
+    tables: Option<HybridTables>,
 }
+
+/// The two handles on the tables' checkpoints: one for the position of the whole
+/// source, and one through which the running phase reports its own.
+#[derive(Clone)]
+struct HybridTables {
+    source: TableSource,
+    phases: TableSource,
+}
+
 impl Debug for HybridTableProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HybridTableProvider")
@@ -226,6 +242,7 @@ impl HybridTableProvider {
             checkpoint_control: None,
             shutdown_rx: None,
             scope: streamling_core::shutdown::ComponentScope::detached("hybrid-source"),
+            tables: None,
         };
 
         Ok(provider)
@@ -278,12 +295,29 @@ impl HybridTableProvider {
         // phases' background tasks (Kafka lag reporter, ClickHouse
         // checkpointing) — all drain together at teardown.
         scope: Arc<streamling_core::shutdown::ComponentScope>,
+        // The commits of a table backend hold this source's position.
+        tables: Option<TableSource>,
     ) -> DataFusionResult<Self> {
         use crate::table_providers::clickhouse::ClickHouseTableProvider;
         use crate::table_providers::kafka::{KafkaFormat, KafkaSourceTableProvider};
         use datafusion::common::ScalarValue;
 
         let mut bounded_table_providers = Vec::new();
+        let tables = tables.map(|source| HybridTables {
+            phases: source.of_phases(),
+            source,
+        });
+        let phases = tables.as_ref().map(|tables| tables.phases.clone());
+        let resumes_from_tables = tables
+            .as_ref()
+            .is_some_and(|tables| tables.source.restored_keys().is_some());
+        let resumed_phase = match &tables {
+            Some(tables) => tables
+                .source
+                .restored::<HybridSourceState>(&state_key(&reference_name).0)?
+                .map(|state| state.current_phase),
+            None => None,
+        };
 
         let application_id = app_config.application_id.clone();
         // Both phases count the rows they pull in as the hybrid node's input.
@@ -330,7 +364,8 @@ impl HybridTableProvider {
                                 reference_name
                             )
                         })?
-                        .with_scope(scope.clone()),
+                        .with_scope(scope.clone())
+                        .with_tables(phases.clone()),
                     );
                     Arc::new(
                         WrappingSourceTableProvider::new(
@@ -367,6 +402,13 @@ impl HybridTableProvider {
                     let start_at = bounded_source
                         .start_at
                         .map(|start_at| start_at.split(',').map(ScalarValue::from).collect());
+                    // Every phase stores its split under one key, so the stored
+                    // one is only for the phase that the commit names.
+                    let start_at = match resumed_phase {
+                        Some(phase) if phase == idx => None,
+                        _ if resumes_from_tables => Some(start_at.unwrap_or_default()),
+                        _ => start_at,
+                    };
                     // Unbounded source schema will be the source of truth for the hybrid source schema
                     // TODO: allow projection. Needs kafka changes
                     let unbounded_schema = unbounded_table_provider.schema();
@@ -400,7 +442,8 @@ impl HybridTableProvider {
                             app_config.internal_buffer_size as usize,
                             app_config.record_batch_size as usize,
                         )?
-                        .with_scope(scope.clone()),
+                        .with_scope(scope.clone())
+                        .with_tables(phases.clone()),
                     );
                     debug!(
                         "Clickhouse schema for bounded source: {:?}",
@@ -452,7 +495,7 @@ impl HybridTableProvider {
 
         let state_backend =
             state_backend_factory.create::<HybridSourceState>(application_id.as_str());
-        let provider = Self::new(
+        let mut provider = Self::new(
             reference_name,
             config,
             schema,
@@ -460,6 +503,7 @@ impl HybridTableProvider {
             session_manager,
         )?
         .with_scope(scope);
+        provider.tables = tables;
         debug!("Created HybridTableProvider: {:?}", provider);
 
         Ok(provider)
@@ -625,13 +669,34 @@ impl HybridTableProvider {
         }
     }
 
+    /// Whether a checkpoint saved a position of any phase.
+    pub async fn has_saved_position(&self) -> bool {
+        if self
+            .config
+            .bounded_sources
+            .iter()
+            .any(bounded_has_persisted_state)
+        {
+            return true;
+        }
+        let unbounded = self
+            .config
+            .unbounded_source
+            .downcast_ref::<WrappingSourceTableProvider>()
+            .map(|wrapped| wrapped.get_inner());
+        match unbounded
+            .as_ref()
+            .and_then(|inner| inner.downcast_ref::<KafkaSourceTableProvider>())
+        {
+            Some(kafka) => kafka.has_any_persisted_offset().await,
+            None => false,
+        }
+    }
+
     pub async fn load_state(&self) -> DataFusionResult<()> {
         match self
             .state_backend
-            .get(StateKey(format!(
-                "hybrid_source_{}_v1",
-                self.reference_name
-            )))
+            .get(state_key(&self.reference_name))
             .await
         {
             Ok(Some(saved_state)) => {
@@ -811,6 +876,31 @@ impl HybridTableProvider {
         self.put_state(state).await
     }
 
+    /// Handles the Finalizer of `epoch`: persists a finished phase whose tail it
+    /// covers.
+    async fn finalize(
+        &self,
+        epoch: u64,
+        recorded: &SourcePositions<Position>,
+        commits: &Mutex<PhaseCommits>,
+    ) {
+        recorded.finalized(epoch);
+        let phase = commits
+            .lock()
+            .expect("phase commits mutex poisoned")
+            .finalized(epoch);
+        if let Some(phase) = phase
+            && let Err(e) = self.commit_phase(phase).await
+        {
+            // The next Finalizer cannot retry this phase, so a restart replays
+            // its tail (duplicates only).
+            error!(
+                "Hybrid source '{}': persisting phase {} failed: {:?}",
+                self.reference_name, phase, e
+            );
+        }
+    }
+
     /// Persist the phase advance through `phase` once a Finalizer covers the
     /// finished phase's tail. Cumulative: a lower phase is a no-op.
     pub async fn commit_phase(&self, phase: usize) -> DataFusionResult<()> {
@@ -823,21 +913,24 @@ impl HybridTableProvider {
     }
 
     async fn persist_committed(&self, phase: usize) -> DataFusionResult<()> {
-        let unbounded_offsets = self.state.read().await.unbounded_offsets.clone();
-        self.put_state(HybridSourceState {
+        self.put_state(self.state_in(phase).await).await
+    }
+
+    /// The state to save while `phase` runs.
+    async fn state_in(&self, phase: usize) -> HybridSourceState {
+        HybridSourceState {
             current_phase: phase,
             completed_phases: (0..self.config.bounded_sources.len())
                 .map(|i| i < phase)
                 .collect(),
-            unbounded_offsets,
-        })
-        .await
+            unbounded_offsets: self.state.read().await.unbounded_offsets.clone(),
+        }
     }
 
     async fn put_state(&self, state: HybridSourceState) -> DataFusionResult<()> {
         info!("Saving hybrid source state: {:?}", state);
 
-        let key = StateKey(format!("hybrid_source_{}_v1", self.reference_name));
+        let key = state_key(&self.reference_name);
         let backoffs = [
             std::time::Duration::from_millis(100),
             std::time::Duration::from_millis(500),
@@ -1142,12 +1235,9 @@ fn project_onto_source(
 
 /// Align a batch to `target` by selecting the target's columns by NAME.
 ///
-/// Inner phase plans do not reliably honor the projection pushed into the
-/// hybrid scan (the bounded ClickHouse provider ignores it entirely and emits
-/// every column, in ClickHouse DESCRIBE order rather than the hybrid/Kafka
-/// schema order), so the hybrid exec — which declares `target` as its output
-/// schema — must reshape each batch itself. Name-based selection is
-/// deliberately insensitive to both column order and extra columns.
+/// An unprojected phase emits every column, in its own order (ClickHouse
+/// DESCRIBE order rather than the hybrid/Kafka schema order), so the hybrid
+/// exec, which declares `target` as its output schema, reshapes each batch.
 ///
 /// A nullable target column that `source` (the phase's declared schema) does
 /// not have at all — e.g. a Kafka field the ClickHouse dataset dropped — is
@@ -1287,111 +1377,61 @@ impl ExecutionPlan for HybridSourceExec {
 
         // Hybrid-level checkpoint subscription.
         //
-        // Each inner source independently subscribes to
-        // CHECKPOINT_COORDINATOR_CHANNEL for its own bookkeeping (clickhouse
-        // saves split state on Finalizer, kafka snapshots offsets on Marker,
-        // etc.) and attaches Markers/Finalizers to outgoing batches so sinks
-        // can ack. Both subscriptions are scoped to the inner source's
-        // `execute()` — so during the bounded→unbounded transition there is a
-        // window where:
-        //
-        //   - the bounded source has unsubscribed (its pagination loop ended
-        //     and its `checkpointing_task` was joined), and
-        //   - the unbounded source has not yet subscribed (its `execute()`
-        //     has not been called by the hybrid loop yet).
-        //
-        // Any Marker the coordinator broadcasts during that window is
-        // delivered to zero source subscribers (the broadcast iterator just
-        // skips when no senders exist for the channel id) and is therefore
-        // never attached to a batch. The sink never sees that epoch, never
-        // sends an Ack, and the coordinator stalls forever — exactly the
-        // production stall observed when a bounded ClickHouse phase finishes
-        // in a handful of ms.
-        //
-        // Adding a hybrid-level subscription that lives across all transitions
-        // closes the gap: we accumulate any Markers/Finalizers that arrive
-        // while no inner source is hooked up, then flush them either as a
-        // synthetic empty batch (when an inner stream ends mid-transition) or
-        // merged onto the next real batch the inner source produces. The
-        // inner sources keep their own subscriptions — this is a strict
-        // additive safety net, not a replacement.
+        // Each phase subscribes to CHECKPOINT_COORDINATOR_CHANNEL itself, in its
+        // `execute()`, and sends each marker at the cut that its position covers.
+        // While a phase runs, its markers are therefore left to it. A marker that
+        // comes when no phase is subscribed (the bounded source unsubscribed, the
+        // next one has not started) would reach no sink, and its epoch would never
+        // be acked. So the hybrid source has its own subscription for all phases:
+        // what no phase sent goes out once the running one ends, and the next one
+        // starts with the marker in flight.
         let (hybrid_marker_rx, hybrid_marker_sub_id) =
             subscribe_with_id(CHECKPOINT_COORDINATOR_CHANNEL);
         let pending_markers: Arc<Mutex<Vec<CheckpointMessage>>> = Arc::new(Mutex::new(Vec::new()));
         let (forwarder_shutdown_tx, mut forwarder_shutdown_rx) = tokio::sync::watch::channel(());
 
         // Forwarder: drains the hybrid subscription into `pending_markers`.
-        // crossbeam recv is sync, so use spawn_blocking with a short timeout
-        // to stay responsive to shutdown (same pattern as
-        // `ClickHouseSourceExec::execute`'s `checkpointing_task`).
         let pending_for_drain = pending_markers.clone();
         let commits: Arc<Mutex<PhaseCommits>> = Arc::default();
         let commits_for_drain = commits.clone();
+        let mut positions = PhasePositions {
+            phases: provider.tables.as_ref().map(|tables| tables.phases.clone()),
+            ..Default::default()
+        };
+        let positions_for_drain = positions.recorded.clone();
+        if let Some(tables) = &provider.tables {
+            let recorded = positions.recorded.clone();
+            tables
+                .source
+                .track(partition, move |epoch| Ok(recorded.at(epoch)))?;
+        }
         let provider_for_drain = provider.clone();
+        let rx_for_drain = hybrid_marker_rx.clone();
+        let live = LivePartition::of(&context);
         let scope = provider.scope.clone();
         let forwarder_handle = scope.spawn(async move {
             loop {
-                let rx = hybrid_marker_rx.clone();
-                let recv = tokio::task::spawn_blocking(move || {
-                    rx.recv_timeout(Duration::from_millis(250))
-                });
-                tokio::select! {
+                let message = tokio::select! {
                     biased;
                     _ = forwarder_shutdown_rx.changed() => break,
-                    res = recv => match res {
-                        Ok(Ok(msg)) => {
-                            if let CheckpointMessage::Finalizer(epoch) = &msg {
-                                let phase = commits_for_drain.lock().expect("phase commits mutex poisoned").finalized(epoch.0);
-                                if let Some(phase) = phase
-                                    && let Err(e) = provider_for_drain.commit_phase(phase).await
-                                {
-                                    // The next Finalizer cannot retry this phase, so
-                                    // a restart replays its tail (duplicates only).
-                                    error!(
-                                        "Hybrid source '{}': persisting phase {} failed: {:?}",
-                                        provider_for_drain.reference_name, phase, e
-                                    );
-                                }
-                            }
-                            if matches!(
-                                msg,
-                                CheckpointMessage::Marker { .. }
-                                    | CheckpointMessage::Finalizer(_)
-                            ) {
-                                pending_for_drain.lock().unwrap().push(msg);
-                            }
-                            // Acks and SourceComplete are not relevant to
-                            // the safety-net: sinks consume Acks from the
-                            // channel directly, and SourceComplete is a
-                            // source-side signal.
-                        }
-                        Ok(Err(crossbeam::channel::RecvTimeoutError::Timeout)) => {
-                            // Expected: 250ms tick to stay responsive to shutdown.
-                        }
-                        Ok(Err(crossbeam::channel::RecvTimeoutError::Disconnected)) => {
-                            // Unreachable in practice (CHECKPOINT_CHANNELS is a
-                            // process-lifetime Lazy), but if it ever happens the
-                            // safety-net cannot do anything more — exit cleanly
-                            // instead of hot-spinning.
-                            warn!(
-                                "Hybrid checkpoint forwarder: channel disconnected; \
-                                 exiting forwarder task"
-                            );
-                            break;
-                        }
-                        Err(join_err) => {
-                            // spawn_blocking panicked. Same disposition as
-                            // ClickHouseSourceExec's checkpointing_task: log and
-                            // exit rather than busy-loop on the panic mode.
-                            error!(
-                                "Hybrid checkpoint forwarder: recv spawn_blocking \
-                                 panicked: {:?}",
-                                join_err
-                            );
-                            break;
-                        }
+                    message = next_message(&rx_for_drain) => message,
+                };
+                let Some(message) = message else { break };
+                // Sinks consume Acks from the channel directly, and
+                // SourceComplete is a source-side signal.
+                match &message {
+                    CheckpointMessage::Marker { .. } => {}
+                    CheckpointMessage::Finalizer(epoch) => {
+                        provider_for_drain
+                            .finalize(epoch.0, &positions_for_drain, &commits_for_drain)
+                            .await;
                     }
+                    _ => continue,
                 }
+                pending_for_drain
+                    .lock()
+                    .expect("pending markers mutex poisoned")
+                    .push(message);
             }
         });
 
@@ -1433,12 +1473,27 @@ impl ExecutionPlan for HybridSourceExec {
             // (instead of `return`) so the forwarder is signalled to
             // stop, joined, and the subscription is unsubscribed even
             // when downstream drops the receiver mid-stream.
+            let mut ended = false;
             'outer: loop {
                 // Capture the phase before streaming so we know what we were
                 // executing regardless of any concurrent state changes.
                 let executing_phase = provider.state.read().await.current_phase;
                 let is_executing_unbounded =
                     executing_phase >= provider.config.bounded_sources.len();
+                if is_executing_unbounded && provider.config.job_mode {
+                    info!(
+                        "Job mode: all {} bounded phase(s) complete, terminating hybrid source",
+                        provider.config.bounded_sources.len()
+                    );
+                    positions.state = Some((
+                        state_key(&provider.reference_name).0,
+                        provider.state_in(executing_phase).await,
+                    ));
+                    positions.completed = true;
+                    provider.shutdown();
+                    ended = true;
+                    break 'outer;
+                }
 
                 let current_source_result = provider.get_current_source().await;
                 let current_source_schema = match current_source_result {
@@ -1453,6 +1508,10 @@ impl ExecutionPlan for HybridSourceExec {
                     let _ = reserved_meter.send(tx.send(Err(e))).await;
                     break 'outer;
                 }
+                positions.state = Some((
+                    state_key(&provider.reference_name).0,
+                    provider.state_in(executing_phase).await,
+                ));
 
                 let stream_result = provider
                     .get_current_execution_stream(
@@ -1486,12 +1545,10 @@ impl ExecutionPlan for HybridSourceExec {
                         Ok(batch) => {
                             let schema_clone = schema_for_main.clone();
                             let source_schema_clone = current_source_schema.clone();
-                            let normalized = match reserved_meter.work(run_blocking(move || {
-                                // Inner phases do not reliably honor the pushed-down
-                                // projection (the bounded ClickHouse scan ignores it
-                                // and emits every column, in ClickHouse order), so
-                                // align each batch to the declared (projected)
-                                // schema by name before anything downstream sees it.
+                            let mut normalized = match reserved_meter.work(run_blocking(move || {
+                                // The columns of a phase may come in another order,
+                                // and some may be missing: align each batch to the
+                                // declared (projected) schema by name.
                                 let batch = align_batch_to_schema(
                                     &batch,
                                     &schema_clone,
@@ -1515,11 +1572,13 @@ impl ExecutionPlan for HybridSourceExec {
                                     break 'outer;
                                 }
                             };
-                            let merged = merge_pending_markers(normalized, &pending_for_main);
-                            commits.lock().expect("phase commits mutex poisoned").sent(last_marker_epoch(
-                                &extract_checkpoint_messages(merged.schema().metadata()),
-                            ));
-                            if reserved_meter.send(tx.send(Ok(merged))).await.is_err() {
+                            hold_for_the_phase(&normalized, &pending_for_main);
+                            let messages = commits
+                                .lock()
+                                .expect("phase commits mutex poisoned")
+                                .sending(&mut normalized);
+                            positions.record(&messages);
+                            if reserved_meter.send(tx.send(Ok(normalized))).await.is_err() {
                                 break 'outer;
                             }
                         }
@@ -1537,15 +1596,16 @@ impl ExecutionPlan for HybridSourceExec {
                 // into the next iteration of the loop and the next inner
                 // source's `execute()` runs, any marker that arrived in this
                 // window is invisible to the data stream forever.
-                let flushed = flush_pending_to_synth_batch(
+                flush_pending_to_synth_batch(
                     &pending_for_main,
+                    &commits,
                     &schema_for_synth,
                     &tx,
                     &reserved_meter,
                     &reference_name_for_spawn,
+                    &positions,
                 )
                 .await;
-                commits.lock().expect("phase commits mutex poisoned").sent(flushed);
 
                 let shutdown_requested =
                     shutdown_rx.as_ref().map(|rx| *rx.borrow()).unwrap_or(false);
@@ -1555,9 +1615,7 @@ impl ExecutionPlan for HybridSourceExec {
                 if is_executing_unbounded {
                     // The unbounded (Kafka) stream ended — in practice only on
                     // shutdown (the watcher above called `provider.shutdown()`)
-                    // or if the topic itself ended. Emit the terminal checkpoint
-                    // so the tail is covered and the sinks flush + ack a final
-                    // epoch before we stop, then exit.
+                    // or if the topic itself ended.
                     if shutdown_requested {
                         info!(
                             "Hybrid source '{}': unbounded stream ended after shutdown request, finalizing",
@@ -1566,76 +1624,26 @@ impl ExecutionPlan for HybridSourceExec {
                     } else {
                         warn!("Unbounded source stream ended, exiting hybrid source");
                     }
-                    if let Some(control) = &checkpoint_control {
-                        emit_terminal_checkpoint(
-                            control,
-                            &pending_for_main,
-                            &schema_for_synth,
-                            &tx,
-                            &reserved_meter,
-                            &provider,
-                        )
-                        .await;
-                    }
+                    ended = true;
                     break 'outer;
                 }
 
                 // Bounded stream ended. If shutdown was requested, do not advance
-                // into another phase: emit the terminal checkpoint for what we
-                // produced and stop.
+                // into another phase.
                 if shutdown_requested {
                     info!(
-                        "Hybrid source '{}': shutdown requested during bounded phase; \
-                         emitting terminal checkpoint and stopping",
+                        "Hybrid source '{}': shutdown requested during bounded phase; stopping",
                         reference_name_for_spawn
                     );
                     provider.shutdown();
-                    if let Some(control) = &checkpoint_control {
-                        emit_terminal_checkpoint(
-                            control,
-                            &pending_for_main,
-                            &schema_for_synth,
-                            &tx,
-                            &reserved_meter,
-                            &provider,
-                        )
-                        .await;
-                    }
+                    ended = true;
                     break 'outer;
                 }
 
                 match provider.advance_to_next_phase().await {
                     Ok(()) => {
-                        let state = provider.state.read().await;
-                        let now_unbounded =
-                            state.current_phase >= provider.config.bounded_sources.len();
-                        commits.lock().expect("phase commits mutex poisoned").phase_ended(state.current_phase);
-                        drop(state);
-
-                        if now_unbounded && provider.config.job_mode {
-                            info!(
-                                "Job mode: all {} bounded phase(s) complete, terminating hybrid source",
-                                provider.config.bounded_sources.len()
-                            );
-                            // Emit the terminal checkpoint while the sinks are
-                            // still consuming this stream, so the last bounded
-                            // rows are covered by a finalized checkpoint and the
-                            // sinks flush + ack before teardown.
-                            if let Some(control) = &checkpoint_control {
-                                emit_terminal_checkpoint(
-                                    control,
-                                    &pending_for_main,
-                                    &schema_for_synth,
-                                    &tx,
-                                    &reserved_meter,
-                                    &provider,
-                                )
-                                .await;
-                            }
-                            provider.shutdown();
-                            break 'outer;
-                        }
-
+                        let reached = provider.state.read().await.current_phase;
+                        commits.lock().expect("phase commits mutex poisoned").phase_ended(reached);
                         info!("Advanced to next phase, continuing with new source");
                         continue;
                     }
@@ -1651,31 +1659,50 @@ impl ExecutionPlan for HybridSourceExec {
                 }
             }
 
-            // Final flush: if the loop exited with markers still buffered
-            // (e.g. downstream dropped mid-batch, unbounded stream ended,
-            // job_mode termination), they would otherwise be lost when the
-            // subscription is torn down. Best-effort: if `tx` is already
-            // closed the send is silently dropped, which matches the
-            // pipeline-shutting-down semantics of those exit paths.
-            flush_pending_to_synth_batch(
-                &pending_for_main,
-                &schema_for_synth,
-                &tx,
-                &reserved_meter,
-                &reference_name_for_spawn,
-            )
-            .await;
-
-            // Tear down the hybrid subscription. If the loop panicked above
-            // we won't reach this block — but in that case the spawned task's
-            // unwind drops `forwarder_shutdown_tx`, which still wakes the
-            // forwarder via its `changed().await` and lets it exit. The
-            // subscription entry in CHECKPOINT_CHANNELS will leak until
-            // process exit, which is the same panic-leak class as every
-            // other source (clickhouse, kafka, plugin) — not a regression
-            // introduced by this PR.
+            // If the loop panicked above we won't reach this block — but in that
+            // case the spawned task's unwind drops `forwarder_shutdown_tx`, which
+            // still wakes the forwarder via its `changed().await` and lets it
+            // exit. The subscription entry in CHECKPOINT_CHANNELS will leak until
+            // process exit, which is the same panic-leak class as every other
+            // source (clickhouse, kafka, plugin).
             let _ = forwarder_shutdown_tx.send(());
             let _ = forwarder_handle.await;
+            if let Some(control) = checkpoint_control.filter(|_| ended) {
+                positions.finish();
+                let queued = std::mem::take(
+                    &mut *pending_for_main
+                        .lock()
+                        .expect("pending markers mutex poisoned"),
+                );
+                let sent = commits
+                    .lock()
+                    .expect("phase commits mutex poisoned")
+                    .last_sent_marker;
+                let mut last = control
+                    .last_checkpoint(&provider.reference_name, live, hybrid_marker_rx, queued)
+                    .after(sent.unwrap_or(0));
+                // The wait is in no state: the driver times only inside
+                // `ReservedMeter::work`/`send`.
+                while let Some(epoch) = last.finalized(&tx, &schema_for_synth).await {
+                    provider
+                        .finalize(epoch.0, &positions.recorded, &commits)
+                        .await;
+                }
+            } else {
+                // If the loop exited with markers still buffered (e.g. downstream
+                // dropped mid-batch), they would otherwise be lost. Best-effort:
+                // if `tx` is already closed the send is silently dropped.
+                flush_pending_to_synth_batch(
+                    &pending_for_main,
+                    &commits,
+                    &schema_for_synth,
+                    &tx,
+                    &reserved_meter,
+                    &reference_name_for_spawn,
+                    &positions,
+                )
+                .await;
+            }
             unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, hybrid_marker_sub_id);
             // The shutdown watcher may never fire (clean job-mode completion);
             // abort it so it doesn't pin the provider Arc until process exit.
@@ -1702,10 +1729,25 @@ struct PhaseCommits {
 }
 
 impl PhaseCommits {
-    fn sent(&mut self, marker: Option<CheckpointEpoch>) {
-        if let Some(CheckpointEpoch(epoch)) = marker {
-            self.last_sent_marker = self.last_sent_marker.max(Some(epoch));
+    /// Drops the markers of `batch` that were sent before, and returns its other
+    /// messages. A phase also gets the marker in flight when it starts, which
+    /// the phase before it may have sent, and an aligner would take the second
+    /// one for that of another input.
+    fn sending(&mut self, batch: &mut RecordBatch) -> Vec<CheckpointMessage> {
+        let mut messages = extract_checkpoint_messages(batch.schema_ref().metadata());
+        let all = messages.len();
+        messages.retain(|message| match message {
+            CheckpointMessage::Marker { epoch, .. } => {
+                let is_new = Some(epoch.0) > self.last_sent_marker;
+                self.last_sent_marker = self.last_sent_marker.max(Some(epoch.0));
+                is_new
+            }
+            _ => true,
+        });
+        if messages.len() < all {
+            enrich_batch_metadata_with_checkpoints(batch.schema_metadata_mut(), &messages);
         }
+        messages
     }
 
     fn phase_ended(&mut self, reached: usize) {
@@ -1726,184 +1768,83 @@ impl PhaseCommits {
     }
 }
 
-/// Merge any markers buffered by the hybrid-level subscription into the
-/// outgoing batch's metadata, deduping by epoch so we never attach the same
-/// Marker/Finalizer twice when the inner source already wrote one to the
-/// same batch.
-///
-/// Note: the dedup HashSets are scoped to a single call — they do not
-/// survive across batches. If the inner source attaches a message M to a
-/// later batch B+1 while the hybrid forwarder already attached M to B,
-/// downstream operators see M twice across the two batches. This is
-/// operationally safe under the contracts each consumer obeys:
-///
-/// - **Marker → sink Ack**: the coordinator's Ack handler is idempotent
-///   per `(epoch, sink)` — see `checkpoint_management.rs`:
-///   `EpochState::InProgress` (HashSet insert is a no-op for duplicates)
-///   and `EpochState::Finalized` (duplicate Ack just debug-logs). Duplicate
-///   Acks are wasted work, never wrong results.
-/// - **Finalizer → postgres sink truncation**: idempotent — the truncation
-///   is `DELETE … WHERE _gs_checkpoint_epoch <= $1`, so a second call
-///   deletes zero rows.
-/// - **Finalizer → plugin operator**: forwarded to user code as
-///   `PluginMsg::CheckpointFinalizer { epoch }`. Plugins are expected to
-///   treat duplicate finalizers as no-ops; this is part of the plugin
-///   contract, not a streamling-side guarantee. If we ever ship a plugin
-///   that performs non-idempotent work on finalize, this dedup window
-///   needs to be widened (e.g. an across-batch attached-epochs set held by
-///   the hybrid spawn).
-///
-/// The inner source's marker delivery remains the primary path; this
-/// helper is a strict additive safety net. Lock is held only long
-/// enough to drain.
-fn merge_pending_markers(
-    batch: RecordBatch,
-    pending: &Arc<Mutex<Vec<CheckpointMessage>>>,
-) -> RecordBatch {
-    let drained: Vec<CheckpointMessage> = {
-        let mut g = pending.lock().unwrap();
-        if g.is_empty() {
-            return batch;
-        }
-        std::mem::take(&mut *g)
-    };
+/// Records where the source stood at each marker, for the tables' commits: the
+/// phase, and the position of the phase. Without tables it does nothing.
+#[derive(Default)]
+struct PhasePositions {
+    phases: Option<TableSource>,
+    /// The state to save while the current phase runs.
+    state: Option<(String, HybridSourceState)>,
+    /// No phase is left, so the state alone is the position.
+    completed: bool,
+    recorded: SourcePositions<Position>,
+}
 
-    let existing = extract_checkpoint_messages(batch.schema().metadata());
-    let mut seen_marker = HashSet::new();
-    let mut seen_finalizer = HashSet::new();
-    let mut combined = Vec::with_capacity(existing.len() + drained.len());
-    for msg in existing.into_iter().chain(drained.iter().cloned()) {
-        let keep = match &msg {
-            CheckpointMessage::Marker { epoch, .. } => seen_marker.insert(epoch.0),
-            CheckpointMessage::Finalizer(epoch) => seen_finalizer.insert(epoch.0),
-            _ => true,
-        };
-        if keep {
-            combined.push(msg);
+impl PhasePositions {
+    /// Call it before `messages` are sent. A marker at which the phase recorded
+    /// no position gets none here, and its epoch doesn't commit.
+    fn record(&self, messages: &[CheckpointMessage]) {
+        for message in messages {
+            if let CheckpointMessage::Marker { epoch, .. } = message
+                && let Some(position) = self.at(epoch.0)
+            {
+                self.recorded
+                    .record(std::slice::from_ref(message), &position);
+            }
         }
     }
 
-    let mut md = batch.schema().metadata().clone();
-    enrich_batch_metadata_with_checkpoints(&mut md, &combined);
-    let new_schema = Arc::new(Schema::new_with_metadata(
-        batch.schema().fields().clone(),
-        md,
-    ));
-    match RecordBatch::try_new(new_schema, batch.columns().to_vec()) {
-        Ok(merged) => merged,
-        Err(e) => {
-            // Re-queue the drained markers so the next merge or the final
-            // synthetic flush gets another shot at attaching them. Without
-            // this, a transient try_new failure would silently lose every
-            // hybrid-buffered Marker for this batch. Note: a retry on the
-            // very next batch will likely fail for the same reason (same
-            // schema shape); the recovery point is typically the final
-            // synthetic flush in `flush_pending_to_synth_batch`, which uses
-            // `RecordBatch::new_empty` and cannot fail.
-            warn!(
-                "Hybrid source: failed to rebuild batch with merged markers \
-                 ({} marker(s) requeued for next successful attach or final flush): {}",
-                drained.len(),
-                e
-            );
-            pending.lock().unwrap().extend(drained);
-            batch
+    /// The source ended: its position holds at every marker it did not send yet.
+    fn finish(&self) {
+        if let Some(position) = self.at(u64::MAX) {
+            self.recorded.finish(position);
         }
+    }
+
+    fn at(&self, epoch: u64) -> Option<Position> {
+        let (Some(phases), Some((key, state))) = (&self.phases, &self.state) else {
+            return None;
+        };
+        let phase = if self.completed {
+            Ok(Some(Position::new()))
+        } else {
+            phases.phase_at(epoch)
+        };
+        let position = phase.and_then(|phase| {
+            let Some(mut position) = phase else {
+                return Ok(None);
+            };
+            position.push(entry(key, state)?);
+            Ok(Some(position))
+        });
+        position.unwrap_or_else(|e| {
+            error!("Hybrid source: no position at checkpoint {epoch}: {e}");
+            None
+        })
     }
 }
 
-// The finalize-timeout bound lives in `streamling_core::shutdown`
-// (`terminal_checkpoint_finalize_timeout`) so every terminal-checkpoint
-// emitter (this source and the Kafka streaming shutdown path) shares it.
-use streamling_core::shutdown::terminal_checkpoint_finalize_timeout;
-
-/// Emit the terminal checkpoint round-trip inline on the data stream, so both
-/// the marker and the finalizer keep a consistent cut and reach inline
-/// consumers (sinks) the same way every other checkpoint does:
-///
-/// 1. `Marker` on a synthetic batch after all real data, so the sinks flush and
-///    ack a final epoch covering everything they received.
-/// 2. Wait (bounded) for the coordinator to finalize that epoch — meaning every
-///    live sink acked it.
-/// 3. `Finalizer` on a second synthetic batch, so inline consumers run their
-///    finalize work (offset/state commit, staging truncation) before the stream
-///    ends.
-///
-/// `begin_terminal_checkpoint` is idempotent across the sources of a
-/// multi-source pipeline: the first caller mints the epoch, the rest reuse it,
-/// and it finalizes once every sink has acked it (or been dropped from the
-/// expected set via `sink_completed`).
-///
-/// Send failures on `tx` are logged, not surfaced: every call site is a
-/// completion path that ends the stream immediately after this returns, and
-/// the only way the receiver is gone is that downstream already tore down —
-/// there is no caller decision an error could change.
-async fn emit_terminal_checkpoint(
-    control: &CheckpointControl,
-    pending: &Arc<Mutex<Vec<CheckpointMessage>>>,
-    schema_for_synth: &SchemaRef,
-    tx: &tokio::sync::mpsc::Sender<DataFusionResult<RecordBatch>>,
-    meter: &ReservedMeter,
-    provider: &HybridTableProvider,
-) {
-    let reference_name = provider.reference_name.as_str();
-    let terminal = control.begin_terminal_checkpoint();
-
+/// Leaves the messages of `pending` to the running phase, which sends each marker
+/// at the cut its position covers. Forgets those that `batch` or a batch before
+/// it had; the rest, which the phase never got, are sent once it ends.
+fn hold_for_the_phase(batch: &RecordBatch, pending: &Mutex<Vec<CheckpointMessage>>) {
+    let sent = extract_checkpoint_messages(batch.schema_ref().metadata());
+    let is_sent = |message: &CheckpointMessage| {
+        sent.iter().any(|sent| match (sent, message) {
+            (
+                CheckpointMessage::Marker { epoch: sent, .. },
+                CheckpointMessage::Marker { epoch, .. },
+            )
+            | (CheckpointMessage::Finalizer(sent), CheckpointMessage::Finalizer(epoch)) => {
+                epoch <= sent
+            }
+            _ => false,
+        })
+    };
     pending
         .lock()
         .expect("pending markers mutex poisoned")
-        .push(CheckpointMessage::Marker {
-            epoch: terminal.clone(),
-            created_at_ms: now_ms(),
-        });
-    flush_pending_to_synth_batch(pending, schema_for_synth, tx, meter, reference_name).await;
-
-    // The send above is buffered and the sinks pull concurrently, so awaiting
-    // here does not block their consumption of the marker batch. The wait is
-    // in no state: the driver times only inside `ReservedMeter::work`/`send`.
-    if !control.await_terminal_finalized_on_completion().await {
-        let finalize_timeout = terminal_checkpoint_finalize_timeout();
-        // At least one live sink never confirmed its writes. Do NOT emit the
-        // Finalizer: it tells inline consumers to commit/truncate past the
-        // terminal epoch, and doing that for an epoch that never finalized
-        // would advance durable state past unconfirmed data — the restart
-        // would then skip replaying exactly the tail this mechanism exists to
-        // protect. Skipping only costs the end-of-job finalize work (e.g.
-        // staging cleanup); at-least-once replay covers the data itself.
-        warn!(
-            "Hybrid source '{}': terminal checkpoint did not finalize within {:?} of shutdown \
-             (sinks that never acked: {:?}); SKIPPING the terminal Finalizer so no consumer \
-             commits past unconfirmed data (it will be replayed on restart)",
-            reference_name,
-            finalize_timeout,
-            control.pending_terminal_ack_sinks()
-        );
-        // Counter alongside the warn: a skipped terminal Finalizer means the
-        // tail silently replays on the next restart — operators need a metric
-        // to alert on, not just a log line. Grouped under the coordinator's
-        // component id with the other checkpoint_* counters.
-        streamling_core::telemetry::recorder::get_control_plane_metrics_recorder(
-            "checkpoint_coordinator",
-        )
-        .record_count("checkpoint_terminal_finalizer_skipped", 1);
-        return;
-    }
-
-    pending
-        .lock()
-        .expect("pending markers mutex poisoned")
-        .push(CheckpointMessage::Finalizer(terminal));
-    flush_pending_to_synth_batch(pending, schema_for_synth, tx, meter, reference_name).await;
-
-    // The terminal Marker rode after every batch, so its finalization covers
-    // any phase advance still awaiting a Finalizer.
-    let phase = provider.state.read().await.current_phase;
-    if let Err(e) = provider.commit_phase(phase).await {
-        error!(
-            "Hybrid source '{}': persisting phase {} after the terminal checkpoint failed: {:?}",
-            reference_name, phase, e
-        );
-    }
+        .retain(|message| !is_sent(message));
 }
 
 /// Flush any markers currently buffered in `pending` to the downstream
@@ -1920,62 +1861,41 @@ async fn emit_terminal_checkpoint(
 /// downstream may already be gone on teardown paths, in which case the
 /// pipeline is shutting down anyway.
 async fn flush_pending_to_synth_batch(
-    pending: &Arc<Mutex<Vec<CheckpointMessage>>>,
+    pending: &Mutex<Vec<CheckpointMessage>>,
+    commits: &Mutex<PhaseCommits>,
     schema_for_synth: &SchemaRef,
     tx: &tokio::sync::mpsc::Sender<DataFusionResult<RecordBatch>>,
     meter: &ReservedMeter,
     reference_name: &str,
-) -> Option<CheckpointEpoch> {
-    let drained: Vec<CheckpointMessage> = {
-        let mut g = pending.lock().expect("pending markers mutex poisoned");
-        std::mem::take(&mut *g)
+    positions: &PhasePositions,
+) {
+    let mut pending = std::mem::take(&mut *pending.lock().expect("pending markers mutex poisoned"));
+    let Some(mut batch) = checkpoint_batch(&mut pending, schema_for_synth) else {
+        return;
     };
-    if drained.is_empty() {
-        return None;
+    let messages = commits
+        .lock()
+        .expect("phase commits mutex poisoned")
+        .sending(&mut batch);
+    if messages.is_empty() {
+        return;
     }
-    // Dedup by epoch within the flush: the terminal path can buffer the same
-    // Finalizer twice (once forwarded from the checkpoint channel by the
-    // forwarder task, once pushed inline by `emit_terminal_checkpoint`).
-    // Consumers are idempotent for duplicate Finalizers, but there is no
-    // reason to make them exercise that property. Note the dedup is
-    // PER-CALL only — a marker flushed here and again by a later call is
-    // not caught, so consumer idempotency stays the contract; this filter
-    // is a courtesy, not a delivery guarantee.
-    let mut seen_marker = HashSet::new();
-    let mut seen_finalizer = HashSet::new();
-    let to_flush: Vec<CheckpointMessage> = drained
-        .into_iter()
-        .filter(|msg| match msg {
-            CheckpointMessage::Marker { epoch, .. } => seen_marker.insert(epoch.0),
-            CheckpointMessage::Finalizer(epoch) => seen_finalizer.insert(epoch.0),
-            _ => true,
-        })
-        .collect();
     debug!(
-        "Hybrid source '{}': flushing {} unattached marker(s) on a synthetic empty batch",
+        "Hybrid source '{}': flushing {} unattached message(s) on a synthetic empty batch",
         reference_name,
-        to_flush.len()
+        messages.len()
     );
-    let mut md = HashMap::new();
-    enrich_batch_metadata_with_checkpoints(&mut md, &to_flush);
-    let synth_schema = Arc::new(Schema::new_with_metadata(
-        schema_for_synth.fields().clone(),
-        md,
-    ));
-    let synth = RecordBatch::new_empty(synth_schema);
-    if meter.send(tx.send(Ok(synth))).await.is_err() {
-        // Downstream already gone. On teardown paths this is expected; on the
-        // terminal-checkpoint path it means the Marker/Finalizer batch was
-        // dropped and the epoch will not finalize (at-least-once replay covers
-        // the data). Either way, make it visible instead of silent.
+    positions.record(&messages);
+    if meter.send(tx.send(Ok(batch))).await.is_err() {
+        // Downstream already gone. On teardown paths this is expected, but make
+        // it visible instead of silent.
         warn!(
             "Hybrid source '{}': downstream closed; dropped a synthetic batch \
              carrying {} checkpoint message(s)",
             reference_name,
-            to_flush.len()
+            messages.len()
         );
     }
-    last_marker_epoch(&to_flush)
 }
 
 struct ClickHouseSchemaAdapter {
@@ -2259,7 +2179,9 @@ mod tests {
     use super::*;
     use arrow_schema::{DataType, Schema};
     use std::sync::LazyLock;
+    use std::time::Duration;
     use streamling_config::StateBackendConfig;
+    use streamling_core::checkpoints::checkpoint_management::CheckpointEpoch;
     use streamling_core::dynamic_table::DynamicTableRegistry;
     use streamling_core::session::SessionManager;
 
@@ -2270,65 +2192,73 @@ mod tests {
         ]))
     }
 
-    /// The terminal path can buffer the same Finalizer twice: once forwarded
-    /// from the checkpoint channel by the forwarder task, once pushed inline by
-    /// `emit_terminal_checkpoint` after the finalize wait. The synthetic flush
-    /// must collapse duplicates so inline consumers never see the same epoch's
-    /// Marker/Finalizer twice on one batch — making the "duplicate Finalizers
-    /// are idempotent" contract a defence-in-depth property instead of a
-    /// load-bearing one.
+    /// A phase that ended can still have batches on their way when the finalizer
+    /// comes. It won't send it, so the source must.
+    #[test]
+    fn what_the_phase_never_sent_is_kept_for_its_end() {
+        let marker = |epoch| CheckpointMessage::Marker {
+            epoch: CheckpointEpoch(epoch),
+            created_at_ms: 0,
+        };
+        let finalizer = |epoch| CheckpointMessage::Finalizer(CheckpointEpoch(epoch));
+        let pending = Mutex::new(vec![marker(1), finalizer(1), marker(2)]);
+        let kept = |mut on_batch: Vec<CheckpointMessage>| {
+            let schema = create_test_schema();
+            let batch = checkpoint_batch(&mut on_batch, &schema)
+                .unwrap_or_else(|| RecordBatch::new_empty(schema));
+            hold_for_the_phase(&batch, &pending);
+            format!("{:?}", pending.lock().unwrap())
+        };
+        let left = |messages: &[CheckpointMessage]| format!("{messages:?}");
+
+        assert_eq!(kept(vec![marker(1)]), left(&[finalizer(1), marker(2)]));
+        assert_eq!(kept(vec![]), left(&[finalizer(1), marker(2)]));
+        assert_eq!(kept(vec![finalizer(1), marker(2)]), left(&[]));
+    }
+
+    /// An aligner downstream counts one marker per input.
     #[tokio::test]
-    async fn test_flush_pending_dedups_duplicate_markers_and_finalizers() {
-        use streamling_core::checkpoints::checkpoint_management::now_ms;
-
-        let pending: Arc<Mutex<Vec<CheckpointMessage>>> = Arc::new(Mutex::new(vec![
-            CheckpointMessage::Marker {
-                epoch: streamling_core::checkpoints::checkpoint_management::CheckpointEpoch(7),
-                created_at_ms: now_ms(),
-            },
-            CheckpointMessage::Marker {
-                epoch: streamling_core::checkpoints::checkpoint_management::CheckpointEpoch(7),
-                created_at_ms: now_ms(),
-            },
-            CheckpointMessage::Finalizer(
-                streamling_core::checkpoints::checkpoint_management::CheckpointEpoch(7),
-            ),
-            CheckpointMessage::Finalizer(
-                streamling_core::checkpoints::checkpoint_management::CheckpointEpoch(7),
-            ),
-        ]));
+    async fn a_marker_that_a_phase_sent_is_not_sent_again() {
+        let marker = |epoch| CheckpointMessage::Marker {
+            epoch: CheckpointEpoch(epoch),
+            created_at_ms: 0,
+        };
+        let epochs = |batch: &RecordBatch| -> Vec<u64> {
+            extract_checkpoint_messages(batch.schema().metadata())
+                .iter()
+                .map(|message| match message {
+                    CheckpointMessage::Marker { epoch, .. } => epoch.0,
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
         let schema = create_test_schema();
+        let commits = Mutex::new(PhaseCommits::default());
+        let mut sent = checkpoint_batch(&mut vec![marker(1), marker(2)], &schema).unwrap();
+        commits.lock().unwrap().sending(&mut sent);
+        assert_eq!(epochs(&sent), [1, 2]);
+
+        // The next phase subscribed while epoch 2 was in flight.
+        let mut again = checkpoint_batch(&mut vec![marker(2)], &schema).unwrap();
+        assert!(commits.lock().unwrap().sending(&mut again).is_empty());
+        assert!(epochs(&again).is_empty());
+
+        // The hybrid source got it after the phase that sent it.
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-
-        flush_pending_to_synth_batch(
-            &pending,
-            &schema,
-            &tx,
-            &ReservedMeter::default(),
-            "dedup_test",
-        )
-        .await;
-
-        let batch = rx
-            .recv()
-            .await
-            .expect("a synthetic batch should be flushed")
-            .expect("synthetic batch should not be an error");
-        let messages = extract_checkpoint_messages(batch.schema().metadata());
-        let markers = messages
-            .iter()
-            .filter(|m| matches!(m, CheckpointMessage::Marker { .. }))
-            .count();
-        let finalizers = messages
-            .iter()
-            .filter(|m| matches!(m, CheckpointMessage::Finalizer(_)))
-            .count();
-        assert_eq!(markers, 1, "duplicate Markers for one epoch must collapse");
-        assert_eq!(
-            finalizers, 1,
-            "duplicate Finalizers for one epoch must collapse"
-        );
-        assert!(pending.lock().unwrap().is_empty(), "pending fully drained");
+        for pending in [vec![marker(2)], vec![marker(2), marker(3)]] {
+            flush_pending_to_synth_batch(
+                &Mutex::new(pending),
+                &commits,
+                &schema,
+                &tx,
+                &ReservedMeter::default(),
+                "sent_again",
+                &PhasePositions::default(),
+            )
+            .await;
+        }
+        assert_eq!(epochs(&rx.try_recv().unwrap().unwrap()), [3]);
+        assert!(rx.try_recv().is_err());
     }
 
     /// A synthetic checkpoint batch is a send along the edge: time waiting on a
@@ -2336,7 +2266,6 @@ mod tests {
     #[tokio::test]
     async fn test_flush_pending_send_wait_is_blocked() {
         use datafusion::prelude::SessionContext;
-        use streamling_core::checkpoints::checkpoint_management::CheckpointEpoch;
         use streamling_core::telemetry::node_time::NodeTime;
         use streamling_core::telemetry::recorder::get_metrics_recorder;
 
@@ -2363,8 +2292,18 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             rx.recv().await
         };
+        let positions = PhasePositions::default();
+        let commits = Mutex::default();
         let (_, _) = tokio::join!(
-            flush_pending_to_synth_batch(&pending, &schema, &tx, &meter, "blocked_test"),
+            flush_pending_to_synth_batch(
+                &pending,
+                &commits,
+                &schema,
+                &tx,
+                &meter,
+                "blocked_test",
+                &positions
+            ),
             drain
         );
 
@@ -3839,6 +3778,77 @@ mod tests {
         );
     }
 
+    /// Restarted, it is still complete: it reads neither source again.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_job_mode_source_that_ends_beside_a_live_one_completes_with_a_periodic_checkpoint() {
+        use datafusion::arrow::array::{Int32Array, StringArray};
+        use streamling_core::checkpoints::checkpoint_management::{
+            CheckpointCoordinator, send_checkpoint_ack,
+        };
+        const NAME: &str = "test_job_mode_beside_live";
+        let batch = RecordBatch::try_new(
+            create_test_schema(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["row"])),
+            ],
+        )
+        .unwrap();
+        let rows = vec![vec![batch]];
+        let bounded = datafusion::datasource::MemTable::try_new(create_test_schema(), rows);
+        let bounded: Arc<dyn TableProvider> = Arc::new(bounded.unwrap());
+        let unbounded = FiniteMockTableProvider::new();
+        let unbounded_reads = unbounded.executions.clone();
+        let unbounded: Arc<dyn TableProvider> = Arc::new(unbounded);
+        let state_backend = create_state_backend(NAME).await;
+        let mut coordinator = CheckpointCoordinator::with_timeout(300);
+        coordinator.start(1, vec!["sink".to_string()]);
+        let control = coordinator.control();
+        let _live = control.source_scan(1);
+
+        for rows_read in [1, 0] {
+            let config = HybridSourceConfig {
+                bounded_sources: vec![bounded.clone()],
+                unbounded_source: unbounded.clone(),
+                offset_provider: None,
+                job_mode: true,
+            };
+            let provider = HybridTableProvider::new(
+                NAME.to_string(),
+                config,
+                create_test_schema(),
+                state_backend.clone(),
+                SESSION_MANAGER.clone(),
+            )
+            .unwrap()
+            .with_checkpoint_control(control.clone());
+            let plan = provider
+                .scan(&SESSION_MANAGER.session_state(), None, &[], None)
+                .await
+                .unwrap();
+            let mut stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+            let mut rows = 0;
+            while let Some(batch) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+                .await
+                .expect("the stream must end with a periodic checkpoint")
+            {
+                let batch = batch.unwrap();
+                rows += batch.num_rows();
+                for message in extract_checkpoint_messages(batch.schema().metadata()) {
+                    if let CheckpointMessage::Marker { epoch, .. } = message {
+                        send_checkpoint_ack(epoch, "sink");
+                    }
+                }
+            }
+            assert_eq!(rows, rows_read);
+            let saved = state_backend.get(state_key(NAME)).await.unwrap().unwrap();
+            assert_eq!(saved.current_phase, 1);
+            assert_eq!(unbounded_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+        coordinator.stop().await;
+    }
+
     /// The wrapper decides once, at `execute`, whether it or the operator
     /// measures `starved`. Phases claim the meter later, inside the spawned
     /// task, so the hybrid source must reserve it up front.
@@ -4152,10 +4162,9 @@ mod tests {
         );
     }
 
-    /// The bounded ClickHouse provider ignores the pushed-down projection and
-    /// emits full-width batches in ITS OWN column order. The hybrid exec must
-    /// still deliver batches shaped exactly like its declared (projected)
-    /// schema, aligning columns by name.
+    /// A phase may emit full-width batches in ITS OWN column order. The hybrid
+    /// exec must still deliver batches shaped exactly like its declared
+    /// (projected) schema, aligning columns by name.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_execute_with_projection_aligns_reordered_phase_batches() {
         let config = HybridSourceConfig {
@@ -4381,6 +4390,65 @@ mod tests {
         );
     }
 
+    /// The phase's position at a marker covers every row it read before it. Sent
+    /// ahead of rows still on their way, the marker is acked before they are
+    /// written, and a restart from that position skips them.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_marker_is_not_sent_ahead_of_the_running_phase() {
+        use datafusion::arrow::array::{AsArray, Int32Array};
+        use datafusion::arrow::datatypes::Int32Type;
+        use streamling_core::checkpoints::channels::send;
+
+        // Far above the epochs other tests broadcast on the shared channel.
+        let ours = CheckpointEpoch(9_000_001);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let provider = HybridTableProvider::new(
+            "test_marker_of_the_phase".to_string(),
+            HybridSourceConfig {
+                bounded_sources: vec![Arc::new(ShutdownGatedMockProvider {
+                    schema: create_test_schema(),
+                    shutdown: shutdown_rx,
+                })],
+                unbounded_source: Arc::new(FiniteMockTableProvider::new()),
+                offset_provider: None,
+                job_mode: true,
+            },
+            create_test_schema(),
+            create_state_backend("test_marker_of_the_phase").await,
+            SESSION_MANAGER.clone(),
+        )
+        .unwrap();
+        let plan = provider
+            .scan(&SESSION_MANAGER.session_state(), None, &[], None)
+            .await
+            .unwrap();
+        let mut stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+
+        let mut sent = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            for message in extract_checkpoint_messages(batch.schema().metadata()) {
+                if matches!(&message, CheckpointMessage::Marker { epoch, .. } if *epoch == ours) {
+                    sent.push("marker".to_string());
+                }
+            }
+            let ids: &Int32Array = batch.column(0).as_primitive::<Int32Type>();
+            sent.extend(ids.iter().flatten().map(|id| id.to_string()));
+            if sent == ["1"] {
+                let marker = CheckpointMessage::Marker {
+                    epoch: ours.clone(),
+                    created_at_ms: 0,
+                };
+                send(CHECKPOINT_COORDINATOR_CHANNEL, marker).unwrap();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                shutdown_tx.send(true).unwrap();
+            }
+        }
+        // This phase never sends it, so the source does once the phase ended.
+        assert_eq!(sent, ["1", "2", "3", "marker"]);
+    }
+
     /// The Kafka schema may carry a nullable field the ClickHouse dataset
     /// dropped (Arbitrum's `after_evm_transfers`). Building the hybrid source
     /// must succeed and bounded-phase batches must carry that column as nulls,
@@ -4478,10 +4546,10 @@ mod tests {
     /// unacked tail, so it is persisted only on a Finalizer for a Marker that
     /// rode a batch after the tail.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
     async fn test_phase_advance_persists_only_after_post_tail_finalizer() {
         use datafusion::arrow::array::{Int32Array, StringArray};
         use streamling_core::checkpoints::channels::send;
-        use streamling_core::checkpoints::checkpoint_management::CheckpointEpoch;
 
         // Far above the epochs other tests broadcast on the shared channel.
         let pre_tail = CheckpointEpoch(7_000_001);
@@ -4490,7 +4558,7 @@ mod tests {
             &mut md,
             &[CheckpointMessage::Marker {
                 epoch: pre_tail.clone(),
-                created_at_ms: now_ms(),
+                created_at_ms: 0,
             }],
         );
         let bounded_schema = Arc::new(create_test_schema().as_ref().clone().with_metadata(md));
@@ -4504,6 +4572,7 @@ mod tests {
         .unwrap();
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let state_backend = create_state_backend("test_advance_after_finalizer").await;
+        let state_backend = Arc::new(FailableStateBackend::new(state_backend));
         let provider = HybridTableProvider::new(
             "test_advance_after_finalizer".to_string(),
             HybridSourceConfig {
@@ -4575,6 +4644,14 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+
+        let puts = state_backend.puts();
+        for epoch in 7_000_003..7_000_006 {
+            let finalizer = CheckpointMessage::Finalizer(CheckpointEpoch(epoch));
+            send(CHECKPOINT_COORDINATOR_CHANNEL, finalizer).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        assert_eq!(state_backend.puts(), puts, "an advance is persisted once");
     }
 
     #[tokio::test(flavor = "multi_thread")]

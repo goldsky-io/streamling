@@ -20,6 +20,7 @@ pub trait SourcePlugin: SupportsGracefulShutdown + Send + Sync {
     async fn generate_batch(&self) -> Result<RecordBatch, PluginError>;
     async fn process_checkpoint_marker(&self, epoch: CheckpointEpoch) -> Result<(), PluginError>;
     async fn process_checkpoint_finalizer(&self, epoch: CheckpointEpoch) -> Result<(), PluginError>;
+    fn restorable(&self) -> Option<&dyn RestorableSource> { None } // resumes beside durable tables, see "Source positions" in docs/reference.md
 }
 ```
 

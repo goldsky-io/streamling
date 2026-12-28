@@ -13,7 +13,7 @@
 use arrow::array::{Array, BooleanArray, Int64Array, LargeBinaryArray, StringArray};
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
-use datafusion::execution::{FunctionRegistry, SessionStateBuilder, SessionStateDefaults};
+use datafusion::execution::{SessionStateBuilder, SessionStateDefaults};
 use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl};
 use datafusion::prelude::SessionContext;
@@ -23,9 +23,9 @@ use streamling_common::functions::CommonFunctions;
 use streamling_common::functions::decimal_arb_aggregates::{
     DecimalArbArrayAggUdaf, DecimalArbAvgUdaf, DecimalArbExtremeUdaf, DecimalArbSumUdaf,
 };
+use streamling_common::functions::decimal_arb_analyzer::DecimalArbAnalyzer;
 use streamling_common::functions::decimal_arb_coercion::DecimalArbExprPlanner;
 use streamling_common::functions::decimal_arb_ops::DecimalArbRescaleFunc;
-use streamling_common::functions::decimal_arb_predicate_optimizer::DecimalArbExprRewrite;
 use streamling_common::functions::decimal_arb_scale_unify::DecimalArbScaleUnifyRule;
 use streamling_common::functions::decimal_arb_sort_optimizer::DecimalArbSortRewriteRule;
 use streamling_common::types::decimal_arb::{
@@ -43,10 +43,13 @@ fn session() -> SessionContext {
         .with_default_features()
         // Our planner must run ahead of DataFusion's for array literals.
         .with_expr_planners(decimal_arb_planners())
+        .with_analyzer_rules(
+            DecimalArbAnalyzer::new(DecimalArbScaleUnifyRule::new()).ahead_of_default(),
+        )
         .with_optimizer_rule(Arc::new(DecimalArbSortRewriteRule::new()))
         .with_optimizer_rule(Arc::new(DecimalArbScaleUnifyRule::new()))
         .build();
-    let mut ctx = SessionContext::new_with_state(state);
+    let ctx = SessionContext::new_with_state(state);
     for udf in CommonFunctions::functions() {
         ctx.register_udf(udf);
     }
@@ -55,8 +58,6 @@ fn session() -> SessionContext {
     ctx.register_udaf(DecimalArbExtremeUdaf::min_udaf());
     ctx.register_udaf(DecimalArbExtremeUdaf::max_udaf());
     ctx.register_udaf(DecimalArbArrayAggUdaf::into_udaf());
-    ctx.register_function_rewrite(Arc::new(DecimalArbExprRewrite::new()))
-        .unwrap();
     ctx
 }
 

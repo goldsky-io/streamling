@@ -2,22 +2,25 @@
 //! https://github.com/ArroyoSystems/arroyo/blob/master/crates/arroyo-formats/src/avro/ser.rs
 
 use apache_avro::Schema;
+use apache_avro::schema::{Name, Namespace};
 use apache_avro::types::{Record, Value};
 use arrow_schema::{DataType, Field, Fields, TimeUnit};
 use datafusion::arrow::array::cast::AsArray;
 use datafusion::arrow::array::types::{
-    Date64Type, Decimal128Type, Float16Type, Float32Type, Float64Type, Int8Type, Int32Type,
-    Int64Type, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
+    Date32Type, Date64Type, Decimal128Type, Float16Type, Float32Type, Float64Type, Int8Type,
+    Int32Type, Int64Type, Time32MillisecondType, Time32SecondType, Time64MicrosecondType,
     Time64NanosecondType, TimestampMicrosecondType, TimestampMillisecondType,
     TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt32Type, UInt64Type,
 };
 use datafusion::arrow::array::{Array, ArrayRef, RecordBatch};
+use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{Decimal256Type, i256};
 use num_bigint::{BigInt, Sign};
 use regex::Regex;
-use serde_json::json;
+use serde_json::{Value as Json, json};
 
 use crate::error::{Result, StreamlingError};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 trait SerializeTarget {
@@ -47,31 +50,126 @@ impl SerializeTarget for Vec<Value> {
     }
 }
 
+/// Where a type is in a row. A record there takes its name from it.
+struct Place {
+    /// The name that a record here has in the schemas of topics. Not each place has its own: the
+    /// items of all lists are `item_item`.
+    name: String,
+    /// The topic and every column, field and list on the way here.
+    path: String,
+    /// That of the record around it, for a `name` without one.
+    namespace: Namespace,
+}
+
+impl Place {
+    fn topic(name: &str) -> Place {
+        Place {
+            name: name.to_string(),
+            path: name.to_string(),
+            namespace: None,
+        }
+    }
+
+    fn field(&self, name: &str) -> Place {
+        Place {
+            name: format!("{}_{name}", self.name),
+            path: format!("{}_{name}", self.path),
+            namespace: self.namespace.clone(),
+        }
+    }
+
+    fn item(&self, name: &str) -> Place {
+        Place {
+            name: format!("item_{name}"),
+            ..self.field(name)
+        }
+    }
+
+    /// The first name for a record here that is not `taken`. Only the records before it have taken
+    /// theirs, so a column that is added at the end changes no name.
+    fn take_name(&self, taken: &mut HashSet<Name>) -> Name {
+        let numbered = (2..).map(|n| format!("{}_{n}", self.path));
+        [self.name.clone(), self.path.clone()]
+            .into_iter()
+            .chain(numbered)
+            .map(|name| record_name(&name).fully_qualified_name(&self.namespace))
+            .find(|name| taken.insert(name.clone()))
+            .expect("there is always another number")
+    }
+}
+
+/// The Avro name for `name`, which comes from a topic and its columns: they can have dashes, or parts
+/// that start with a digit.
+fn record_name(name: &str) -> Name {
+    Name::new(name).unwrap_or_else(|_| {
+        let mut parts: Vec<_> = name.split('.').map(sanitize_field).collect();
+        for part in &mut parts {
+            if !part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                part.insert(0, '_');
+            }
+        }
+        let name = parts.pop().unwrap_or_default();
+        Name {
+            name,
+            namespace: (!parts.is_empty()).then(|| parts.join(".")),
+        }
+    })
+}
+
 /// Build the Avro record-schema JSON for a struct's `fields`, preserving nested
-/// `logicalType` attributes (decimal, date, timestamp, …).
+/// `logicalType` attributes (decimal, date, timestamp, …). Fails with the name of the field that has
+/// a type Avro doesn't have, and that type.
 ///
 /// This must be assembled as JSON directly: Avro's Parsing Canonical Form
 /// (`Schema::canonical_form`) *strips* `logicalType`, so round-tripping a nested
 /// struct schema through it silently demotes nested decimals to plain `bytes`
 /// (the F7 cause — the value encoder then emits `Decimal` against a `Bytes`
 /// schema and fails).
-fn record_schema_json(name: &str, fields: &Fields) -> serde_json::value::Value {
-    let avro_fields: Vec<_> = fields.iter().map(|f| field_to_avro(name, f)).collect();
-    json!({
+fn record_to_avro(
+    place: Place,
+    fields: &Fields,
+    names: &mut HashSet<Name>,
+) -> std::result::Result<Json, (String, DataType)> {
+    let name = place.take_name(names);
+    let record = Place {
+        name: name.fullname(None),
+        path: place.path,
+        namespace: name.namespace,
+    };
+    let avro_fields = fields
+        .iter()
+        .map(|field| {
+            field_to_avro(record.field(field.name()), field, names)
+                .map_err(|unsupported| (field.name().clone(), unsupported))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(json!({
         "type": "record",
-        "name": name,
+        "name": record.name,
         "fields": avro_fields,
-    })
+    }))
 }
 
-/// Computes an avro schema from an arrow schema
-pub fn to_avro(name: &str, fields: &Fields) -> Schema {
-    // TODO: make it a Result
-    Schema::parse_str(&record_schema_json(name, fields).to_string()).unwrap()
+/// Computes an avro schema from an arrow schema. A column that Avro has no type for is a user
+/// error that names it.
+pub fn to_avro(name: &str, fields: &Fields) -> Result<Schema> {
+    let schema = record_to_avro(Place::topic(name), fields, &mut HashSet::new()).map_err(
+        |(column, dt)| {
+            crate::streamling_user_err!(
+                "column '{column}' cannot be written as Avro, which has no type for {dt}"
+            )
+        },
+    )?;
+    Schema::parse_str(&schema.to_string())
+        .map_err(|e| crate::streamling_user_err!("the columns do not make an Avro record: {e}"))
 }
 
-fn field_to_avro(name: &str, field: &Field) -> serde_json::value::Value {
-    let next_name = format!("{}_{}", name, &field.name());
+/// The Avro field for `field`, or the type in it that Avro doesn't have.
+fn field_to_avro(
+    place: Place,
+    field: &Field,
+    names: &mut HashSet<Name>,
+) -> std::result::Result<Json, DataType> {
     // decimal_arb fields are LargeBinary at the DataType level but
     // carry extension metadata that promotes them to Avro's `decimal`
     // logical type with the user-declared (precision, scale). Detect and
@@ -87,7 +185,7 @@ fn field_to_avro(name: &str, field: &Field) -> serde_json::value::Value {
             "precision": precision,
         })
     } else {
-        arrow_to_avro(&next_name, field.data_type())
+        arrow_to_avro(place, field.data_type(), names)?
     };
 
     if field.is_nullable() {
@@ -96,128 +194,139 @@ fn field_to_avro(name: &str, field: &Field) -> serde_json::value::Value {
         })
     }
 
-    json!({
+    Ok(json!({
         "name": sanitize_field(field.name()),
         "type": schema
+    }))
+}
+
+/// The plain type that `data_type` stands for, if it only stores the same values another way.
+fn plain_type(data_type: &DataType) -> Option<DataType> {
+    Some(match data_type {
+        DataType::Int16 | DataType::UInt16 => DataType::Int32,
+        DataType::BinaryView => DataType::LargeBinary,
+        DataType::Dictionary(_, value) => value.as_ref().clone(),
+        DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+            DataType::List(item.clone())
+        }
+        DataType::Decimal32(precision, scale) | DataType::Decimal64(precision, scale) => {
+            DataType::Decimal128(*precision, *scale)
+        }
+        _ => return None,
     })
 }
 
-fn arrow_to_avro(name: &str, dt: &DataType) -> serde_json::value::Value {
+fn arrow_to_avro(
+    place: Place,
+    dt: &DataType,
+    names: &mut HashSet<Name>,
+) -> std::result::Result<Json, DataType> {
     let typ = match dt {
-        DataType::Null => unreachable!("null fields are not supported"),
         DataType::Boolean => "boolean",
-        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::UInt8 | DataType::UInt16 => {
-            "int"
-        }
+        DataType::Int8 | DataType::Int32 | DataType::UInt8 => "int",
         // TODO: not all values of u64 can be represented as a long in avro
         DataType::Int64 | DataType::UInt32 | DataType::UInt64 => "long",
         DataType::Float16 | DataType::Float32 => "float",
         DataType::Float64 => "double",
-        DataType::Timestamp(t, tz) => {
-            let logical = match (t, tz) {
-                (TimeUnit::Microsecond | TimeUnit::Nanosecond, None) => "timestamp-micros",
-                (TimeUnit::Microsecond | TimeUnit::Nanosecond, Some(_)) => "local-timestamp-micros",
-                (TimeUnit::Millisecond | TimeUnit::Second, None) => "timestamp-millis",
-                (TimeUnit::Millisecond | TimeUnit::Second, Some(_)) => "local-timestamp-millis",
+        // With or without a zone it is an instant, which is how `serialize_column` writes it.
+        DataType::Timestamp(t, _) => {
+            let logical = match t {
+                TimeUnit::Microsecond | TimeUnit::Nanosecond => "timestamp-micros",
+                TimeUnit::Millisecond | TimeUnit::Second => "timestamp-millis",
             };
 
-            return json!({
+            return Ok(json!({
                 "type": "long",
                 "logicalType": logical
-            });
+            }));
         }
         DataType::Date32 | DataType::Date64 => {
-            return json!({
+            return Ok(json!({
                 "type": "int",
                 "logicalType": "date"
-            });
+            }));
         }
         DataType::Time32(_) => {
-            return json!({
+            return Ok(json!({
                 "type": "int",
                 "logicalType": "time-millis"
-            });
+            }));
         }
         DataType::Time64(_) => {
-            return json!({
+            return Ok(json!({
                 "type": "long",
                 "logicalType": "time-micros"
-            });
+            }));
         }
-        DataType::Duration(_) => todo!("duration is not supported"),
-        DataType::Interval(_) => todo!("interval is not supported"),
         DataType::Binary | DataType::FixedSizeBinary(_) | DataType::LargeBinary => "bytes",
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "string",
-        DataType::List(t) | DataType::FixedSizeList(t, _) | DataType::LargeList(t) => {
-            return json!({
+        DataType::List(t) => {
+            return Ok(json!({
                 "type": "array",
-                "items": field_to_avro("item", t),
-            });
+                "items": field_to_avro(place.item(t.name()), t, names)?,
+            }));
         }
+        // The keys of an Avro map are strings.
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(entry) if entry[0].data_type().is_string() => {
+                return Ok(json!({
+                    "type": "map",
+                    "values": field_to_avro(place.field(entry[1].name()), &entry[1], names)?,
+                }));
+            }
+            _ => return Err(dt.clone()),
+        },
         DataType::Struct(fields) => {
             // Build the nested record JSON directly — NOT via canonical_form,
             // which strips nested logicalType (decimal/date/timestamp) and breaks
             // nested decimal encoding (F7).
-            return record_schema_json(name, fields);
+            return record_to_avro(place, fields, names).map_err(|(_, unsupported)| unsupported);
         }
-        DataType::Union(_, _) => unimplemented!("unions are not supported"),
-        DataType::Dictionary(_, _) => unimplemented!("dictionaries are not supported"),
-        DataType::Decimal32(precision, scale)
-        | DataType::Decimal64(precision, scale)
-        | DataType::Decimal128(precision, scale) => {
-            return json!({
+        // An Avro decimal has no negative scale.
+        DataType::Decimal128(_, scale) | DataType::Decimal256(_, scale) if *scale < 0 => {
+            return Err(dt.clone());
+        }
+        DataType::Decimal128(precision, scale) => {
+            return Ok(json!({
                 "type": "bytes",
                 "logicalType": "decimal",
                 "scale": scale,
                 "precision": precision,
-            });
+            }));
         }
         DataType::Decimal256(precision, scale) => {
-            return json!({
+            return Ok(json!({
                 "type": "bytes",
                 "logicalType": "decimal",
                 "scale": scale,
                 "precision": precision,
-            });
+            }));
         }
-        DataType::Map(_, _) => unimplemented!("maps are not supported"),
-        DataType::RunEndEncoded(_, _) => unimplemented!("run end encoded is not supported"),
-        DataType::BinaryView => unimplemented!("binary view is not supported"),
-        // Utf8View handled above alongside Utf8/LargeUtf8
-        DataType::ListView(_) => unimplemented!("list view is not supported"),
-        DataType::LargeListView(_) => unimplemented!("large list view is not suported"),
+        other => match plain_type(other) {
+            Some(plain) => return arrow_to_avro(place, &plain, names),
+            None => return Err(other.clone()),
+        },
     };
 
-    json!({
+    Ok(json!({
         "type": typ
-    })
+    }))
 }
 
-fn get_field_schema<'a>(schema: &'a Schema, name: &str, nullable: bool) -> &'a Schema {
-    let Schema::Record(record_schema) = schema else {
-        panic!("invalid avro schema -- struct field {name} should correspond to record schema");
+/// The Avro type of the values of a column, and whether its schema has null too: a value of such a
+/// schema has to name its branch. `schema` is that of the record with the field `name`, or for the
+/// items of a list, which have no name, their own. `None` for a column the record doesn't have.
+fn value_schema<'a>(schema: &'a Schema, name: &str) -> Option<(&'a Schema, bool)> {
+    let schema = match schema {
+        Schema::Record(record) if !name.is_empty() => {
+            &record.fields[*record.lookup.get(name)?].schema
+        }
+        schema => schema,
     };
-
-    // For lists the name is empty, but the schema argument is already the item schema
-    if name.is_empty() {
-        return schema;
-    }
-
-    let record_field_number = record_schema.lookup.get(name).unwrap();
-    let schema = &record_schema.fields[*record_field_number].schema;
-
-    if nullable {
-        let Schema::Union(__union_schema) = schema else {
-            panic!(
-                "invalid avro schema -- struct field {name} is nullable and should be represented by a union"
-            );
-        };
-        __union_schema.variants().get(1).unwrap_or_else(|| {
-            panic!("invalid avro schema -- struct field {name} should be a union with two variants")
-        })
-    } else {
-        schema
-    }
+    Some(match schema {
+        Schema::Union(union) => (union.variants().get(1)?, true),
+        schema => (schema, false),
+    })
 }
 
 fn sanitize_field(s: &str) -> String {
@@ -259,9 +368,38 @@ fn serialize_column<T: SerializeTarget>(
     values: &mut T,
     name: &str,
     column: &ArrayRef,
-    nullable: bool,
     field: Option<&Field>,
 ) -> Result<()> {
+    if let Some(plain) = plain_type(column.data_type()) {
+        let column = cast(column, &plain)?;
+        return serialize_column(schema, values, name, &column, field);
+    }
+
+    // Not the nullability of `field`: that of a batch can differ from the schema's.
+    let Some((schema, nullable)) = value_schema(schema, name) else {
+        return Ok(());
+    };
+    let null = || {
+        crate::streamling_user_err!(
+            "column '{}' has a null, but its Avro type has none",
+            field.map_or(name, |f| f.name().as_str())
+        )
+    };
+    macro_rules! put {
+        ($i:expr, $value:expr) => {{
+            let value: Option<Value> = $value;
+            let value = if nullable {
+                Value::Union(
+                    value.is_some() as u32,
+                    Box::new(value.unwrap_or(Value::Null)),
+                )
+            } else {
+                value.ok_or_else(null)?
+            };
+            values.add($i, name, value);
+        }};
+    }
+
     // decimal_arb columns store canonical bytes in a LargeBinary
     // array but must surface as Avro's `decimal` logical type. We
     // detect via the field's extension metadata before falling through
@@ -274,26 +412,13 @@ fn serialize_column<T: SerializeTarget>(
             if !values.is_some(i) {
                 continue;
             }
-            let avro_value = v.map(|bytes| {
-                let avro_bytes = decimal_arb_canonical_to_avro_bytes(bytes);
-                Value::Decimal(apache_avro::Decimal::from(avro_bytes))
-            });
-            if nullable {
-                values.add(
-                    i,
-                    name,
-                    Value::Union(
-                        avro_value.is_some() as u32,
-                        Box::new(avro_value.unwrap_or(Value::Null)),
-                    ),
-                );
-            } else {
-                values.add(
-                    i,
-                    name,
-                    avro_value.expect("non-nullable decimal_arb column has null cell"),
-                );
-            }
+            put!(
+                i,
+                v.map(|bytes| {
+                    let avro_bytes = decimal_arb_canonical_to_avro_bytes(bytes);
+                    Value::Decimal(apache_avro::Decimal::from(avro_bytes))
+                })
+            );
         }
         return Ok(());
     }
@@ -314,19 +439,7 @@ fn serialize_column<T: SerializeTarget>(
                 if !values.is_some(i) {
                     continue;
                 }
-                let value = v.map($to_value).transpose()?;
-                if nullable {
-                    values.add(
-                        i,
-                        name,
-                        Value::Union(
-                            value.is_some() as u32,
-                            Box::new(value.unwrap_or(Value::Null)),
-                        ),
-                    );
-                } else {
-                    values.add(i, name, value.expect("cannot be none"));
-                }
+                put!(i, v.map($to_value).transpose()?);
             }
         }};
     }
@@ -442,7 +555,7 @@ fn serialize_column<T: SerializeTarget>(
         ),
 
         DataType::Date32 => {
-            write_arrow_value!(ArrayRef::as_primitive::<Int32Type>, Value::Date, |v| v)
+            write_arrow_value!(ArrayRef::as_primitive::<Date32Type>, Value::Date, |v| v)
         }
         DataType::Date64 => write_values!(ArrayRef::as_primitive::<Date64Type>, |v: i64| {
             i32::try_from(v.div_euclid(86_400_000))
@@ -469,118 +582,72 @@ fn serialize_column<T: SerializeTarget>(
         }
 
         DataType::List(item) => {
-            let schema = get_field_schema(schema, name, nullable);
             let Schema::Array(item_schema) = schema else {
                 panic!(
                     "invalid avro schema -- list field {name} should correspond to array schema but is {schema:?}"
                 );
             };
 
-            let item_values: Vec<Option<Vec<Value>>> = if let Some(nulls) = column.nulls() {
-                nulls
-                    .iter()
-                    .map(|null| null.then(std::vec::Vec::new))
-                    .collect()
-            } else {
-                (0..column.len()).map(|_| Some(vec![])).collect()
+            for (i, items) in column.as_list::<i32>().iter().enumerate() {
+                if !values.is_some(i) {
+                    continue;
+                }
+                let items = items.map(|items| {
+                    let mut v = vec![];
+                    serialize_column(&item_schema.items, &mut v, "", &items, Some(item))?;
+                    Ok::<_, StreamlingError>(Value::Array(v))
+                });
+                put!(i, items.transpose()?);
+            }
+        }
+
+        DataType::Map(entries, _) => {
+            let (Schema::Map(map_schema), DataType::Struct(entry)) = (schema, entries.data_type())
+            else {
+                return Err(crate::streamling_err!(
+                    "map column '{name}' has the Avro type {schema:?}"
+                ));
             };
 
-            for ((i, mut v), column) in item_values
-                .into_iter()
-                .enumerate()
-                .zip(column.as_list::<i32>().iter())
-            {
-                if let Some(v) = &mut v {
-                    serialize_column(
-                        &item_schema.items,
-                        v,
-                        "",
-                        &column.expect("unmasked null in list"),
-                        item.is_nullable(),
-                        Some(item.as_ref()),
-                    )?;
+            let map = column.as_map();
+            for i in 0..map.len() {
+                if !values.is_some(i) {
+                    continue;
                 }
-
-                if nullable {
-                    values.add(
-                        i,
-                        name,
-                        Value::Union(
-                            v.is_some() as u32,
-                            Box::new(v.map(Value::Array).unwrap_or_else(|| Value::Null)),
-                        ),
-                    );
-                } else {
-                    values.add(
-                        i,
-                        name,
-                        Value::Array(v.expect("null found in non-nullable list column")),
-                    );
-                }
+                let entries = map.is_valid(i).then(|| {
+                    let entries = map.value(i);
+                    let keys = cast(entries.column(0), &DataType::Utf8)?;
+                    let mut v = vec![];
+                    let column = entries.column(1);
+                    serialize_column(&map_schema.types, &mut v, "", column, Some(&entry[1]))?;
+                    let keys = keys.as_string::<i32>().iter().flatten().map(str::to_string);
+                    Ok::<_, StreamlingError>(Value::Map(keys.zip(v).collect()))
+                });
+                put!(i, entries.transpose()?);
             }
         }
 
         DataType::Struct(fields) => {
-            let schema = get_field_schema(schema, name, nullable);
-            if nullable {
-                let mut struct_values: Vec<_> = if let Some(nulls) = column.nulls() {
-                    nulls
-                        .iter()
-                        .map(|null| null.then(|| Record::new(schema).unwrap()))
-                        .collect()
-                } else {
-                    (0..column.len())
-                        .map(|_| Some(Record::new(schema).unwrap()))
-                        .collect()
-                };
+            let mut struct_values: Vec<_> = (0..column.len())
+                .map(|i| {
+                    (values.is_some(i) && column.is_valid(i)).then(|| Record::new(schema).unwrap())
+                })
+                .collect();
 
-                for (field, column) in fields.iter().zip(column.as_struct().columns()) {
-                    let name = sanitize_field(field.name());
+            for (field, column) in fields.iter().zip(column.as_struct().columns()) {
+                let name = sanitize_field(field.name());
+                serialize_column(
+                    schema,
+                    &mut struct_values,
+                    &name,
+                    column,
+                    Some(field.as_ref()),
+                )?;
+            }
 
-                    serialize_column(
-                        schema,
-                        &mut struct_values,
-                        &name,
-                        column,
-                        field.is_nullable(),
-                        Some(field.as_ref()),
-                    )?;
-                }
-
-                for (i, struct_v) in struct_values.into_iter().enumerate() {
-                    values.add(
-                        i,
-                        name,
-                        Value::Union(
-                            struct_v.is_some() as u32,
-                            Box::new(if let Some(struct_v) = struct_v {
-                                struct_v.into()
-                            } else {
-                                Value::Null
-                            }),
-                        ),
-                    );
-                }
-            } else {
-                let mut struct_values = (0..column.len())
-                    .map(|_| Some(Record::new(schema).unwrap()))
-                    .collect::<Vec<_>>();
-
-                for (field, column) in fields.iter().zip(column.as_struct().columns()) {
-                    let name = sanitize_field(field.name());
-
-                    serialize_column(
-                        schema,
-                        &mut struct_values,
-                        &name,
-                        column,
-                        field.is_nullable(),
-                        Some(field.as_ref()),
-                    )?;
-                }
-
-                for (i, struct_v) in struct_values.into_iter().enumerate() {
-                    values.add(i, name, Into::<Value>::into(struct_v.expect("not null")));
+            for (i, v) in struct_values.into_iter().enumerate() {
+                if values.is_some(i) {
+                    put!(i, v.map(Into::into));
                 }
             }
         }
@@ -602,14 +669,7 @@ pub fn serialize(schema: &Schema, batch: &RecordBatch) -> Result<Vec<Value>> {
         let field = &batch.schema().fields[i];
 
         let name = sanitize_field(field.name());
-        serialize_column(
-            schema,
-            &mut values,
-            &name,
-            column,
-            field.is_nullable(),
-            Some(field.as_ref()),
-        )?;
+        serialize_column(schema, &mut values, &name, column, Some(field.as_ref()))?;
     }
 
     Ok(values.into_iter().flatten().map(|r| r.into()).collect())
@@ -677,7 +737,7 @@ mod tests {
             Field::new("inner", DataType::Struct(inner.into()), false),
         ]);
 
-        let avro = to_avro("R", &arrow_schema.fields);
+        let avro = to_avro("R", &arrow_schema.fields).unwrap();
         let json = serde_json::to_string(&avro).unwrap();
 
         // Both nested decimals must surface their decimal logicalType, not bytes.
@@ -807,7 +867,7 @@ mod tests {
         numbers.append_null();
         numbers.append_value([Some(4), Some(5)]);
 
-        let avro_schema = to_avro("User", &arrow_schema.fields);
+        let avro_schema = to_avro("User", &arrow_schema.fields).unwrap();
 
         let batch = RecordBatch::try_new(
             arrow_schema,
@@ -955,7 +1015,7 @@ mod tests {
         let batch =
             RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(builder.finish())]).unwrap();
 
-        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
@@ -992,7 +1052,7 @@ mod tests {
         )
         .unwrap();
 
-        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         let row = |s, ms, us, ns: Value| {
@@ -1036,7 +1096,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = serialize(&to_avro("Test", &arrow_schema.fields), &batch).unwrap_err();
+        let err = serialize(&to_avro("Test", &arrow_schema.fields).unwrap(), &batch).unwrap_err();
         assert!(
             err.to_string().contains(
                 "column 't': Time32(s) value 2147483647 does not fit the Avro time-millis type"
@@ -1049,7 +1109,7 @@ mod tests {
     fn test_pre_1970_timestamps_and_dates() {
         use apache_avro::types::Value::*;
         use datafusion::arrow::array::{
-            Date64Array, TimestampMicrosecondArray, TimestampMillisecondArray,
+            Date32Array, Date64Array, TimestampMicrosecondArray, TimestampMillisecondArray,
             TimestampNanosecondArray, TimestampSecondArray,
         };
         const S_1900: i64 = -2_208_988_800;
@@ -1068,6 +1128,7 @@ mod tests {
             ),
             Field::new("ns", DataType::Timestamp(TimeUnit::Nanosecond, None), false),
             Field::new("d", DataType::Date64, false),
+            Field::new("d32", DataType::Date32, false),
         ]));
         let batch = RecordBatch::try_new(
             arrow_schema.clone(),
@@ -1089,11 +1150,12 @@ mod tests {
                     -500_000_000,
                 ])),
                 Arc::new(Date64Array::from(vec![-1, S_1900 * 1_000, -86_400_001])),
+                Arc::new(Date32Array::from(vec![-1, -25_567, -2])),
             ],
         )
         .unwrap();
 
-        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         let row = |s, ms, us, ns, d| {
@@ -1103,6 +1165,7 @@ mod tests {
                 ("us".to_string(), TimestampMicros(us)),
                 ("ns".to_string(), TimestampMicros(ns)),
                 ("d".to_string(), Date(d)),
+                ("d32".to_string(), Date(d)),
             ])
         };
         assert_eq!(
@@ -1154,7 +1217,7 @@ mod tests {
             let name = field.name().clone();
             let arrow_schema = Arc::new(Schema::new(vec![field]));
             let batch = RecordBatch::try_new(arrow_schema.clone(), vec![array]).unwrap();
-            let avro_schema = to_avro("Test", &arrow_schema.fields);
+            let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
             let err = serialize(&avro_schema, &batch).unwrap_err().to_string();
             assert!(
                 err.contains(&format!("'{name}'")) && err.contains(raw),
@@ -1183,7 +1246,7 @@ mod tests {
         let batch =
             RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(builder.finish())]).unwrap();
 
-        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         // Seconds are converted to millis for Avro's timestamp-millis logical type
@@ -1194,6 +1257,290 @@ mod tests {
                 TimestampMillis(ts_seconds * 1_000)
             )])]
         );
+    }
+
+    #[test]
+    fn the_schema_decides_whether_a_value_names_its_branch() {
+        use datafusion::arrow::array::Int64Array;
+
+        let schema = |nullable| {
+            to_avro(
+                "t",
+                &vec![Field::new("x", DataType::Int64, nullable)].into(),
+            )
+            .unwrap()
+        };
+        let batch = |values: Vec<Option<i64>>| {
+            let column: ArrayRef = Arc::new(Int64Array::from(values));
+            RecordBatch::try_from_iter([("x", column)]).unwrap()
+        };
+        let row = |value| Value::Record(vec![("x".into(), value)]);
+
+        let named = Value::Union(1, Box::new(Value::Long(7)));
+        assert_eq!(
+            serialize(&schema(true), &batch(vec![Some(7)])).unwrap(),
+            [row(named)]
+        );
+        assert_eq!(
+            serialize(&schema(false), &batch(vec![Some(7)])).unwrap(),
+            [row(Value::Long(7))]
+        );
+        let error = serialize(&schema(false), &batch(vec![Some(7), None])).unwrap_err();
+        assert!(
+            error.to_string().contains("column 'x' has a null"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn timestamps_of_every_unit_and_zone_fit_their_schema() {
+        use datafusion::arrow::{
+            array::{Int64Array, ListArray, StructArray},
+            buffer::OffsetBuffer,
+        };
+
+        let instants = Int64Array::from(vec![Some(1_710_720_000), None]);
+        for unit in [
+            TimeUnit::Second,
+            TimeUnit::Millisecond,
+            TimeUnit::Microsecond,
+            TimeUnit::Nanosecond,
+        ] {
+            for zone in [None, Some("UTC"), Some("+02:00")] {
+                let data_type = DataType::Timestamp(unit, zone.map(Into::into));
+                let column = datafusion::arrow::compute::cast(&instants, &data_type).unwrap();
+                let item = Arc::new(Field::new("item", data_type.clone(), true));
+                let list = ListArray::new(
+                    item.clone(),
+                    OffsetBuffer::from_lengths([1, 1]),
+                    column.clone(),
+                    None,
+                );
+                let nested = StructArray::from(vec![(item, column.clone())]);
+                let batch = RecordBatch::try_from_iter([
+                    ("ts", column),
+                    ("list", Arc::new(list) as ArrayRef),
+                    ("nested", Arc::new(nested)),
+                ])
+                .unwrap();
+
+                let schema = to_avro("Test", batch.schema().fields()).unwrap();
+                for value in serialize(&schema, &batch).unwrap() {
+                    assert!(value.validate(&schema), "{data_type}: {value:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_column_is_written_like_the_plain_type_it_stands_for() {
+        use datafusion::arrow::{
+            array::{BinaryArray, Int64Array, ListArray, StringArray, StructArray},
+            buffer::OffsetBuffer,
+        };
+
+        let numbers: ArrayRef = Arc::new(Int64Array::from(vec![Some(7), None, Some(300)]));
+        let text: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None, Some("a")]));
+        let bytes: ArrayRef = Arc::new(BinaryArray::from(vec![
+            Some(b"a".as_ref()),
+            None,
+            Some(b"\xff"),
+        ]));
+        let item = || Arc::new(Field::new("item", DataType::Int64, true));
+        let dictionary = |value| DataType::Dictionary(Box::new(DataType::Int32), Box::new(value));
+        let rows = |column: &ArrayRef, data_type: &DataType| {
+            let column = cast(column, data_type).unwrap();
+            let item = Arc::new(Field::new("item", data_type.clone(), true));
+            let list = ListArray::new(
+                item.clone(),
+                OffsetBuffer::from_lengths([2, 0, 1]),
+                column.clone(),
+                None,
+            );
+            let nested = StructArray::from(vec![(item, column.clone())]);
+            let batch = RecordBatch::try_from_iter([
+                ("plain", column),
+                ("list", Arc::new(list) as ArrayRef),
+                ("nested", Arc::new(nested)),
+            ])
+            .unwrap();
+            let schema = to_avro("rows", batch.schema().fields()).unwrap();
+            let rows = serialize(&schema, &batch).unwrap();
+            (schema, rows)
+        };
+
+        for (column, data_type, plain) in [
+            (&numbers, DataType::Int16, DataType::Int32),
+            (&numbers, DataType::UInt16, DataType::Int32),
+            (&bytes, DataType::BinaryView, DataType::Binary),
+            (&text, dictionary(DataType::Utf8), DataType::Utf8),
+            (&numbers, dictionary(DataType::Int64), DataType::Int64),
+            (
+                &numbers,
+                DataType::Decimal32(9, 2),
+                DataType::Decimal128(9, 2),
+            ),
+            (
+                &numbers,
+                DataType::Decimal64(18, 2),
+                DataType::Decimal128(18, 2),
+            ),
+            (
+                &numbers,
+                DataType::LargeList(item()),
+                DataType::List(item()),
+            ),
+            (
+                &numbers,
+                DataType::FixedSizeList(item(), 1),
+                DataType::List(item()),
+            ),
+        ] {
+            assert_eq!(
+                rows(column, &data_type),
+                rows(column, &plain),
+                "{data_type}"
+            );
+        }
+    }
+
+    fn structure(fields: Vec<Field>) -> DataType {
+        DataType::Struct(fields.into())
+    }
+
+    /// The full names of the records of a topic, in the order of its schema.
+    fn record_names(topic: &str, fields: &[Field]) -> Vec<String> {
+        fn visit(schema: &apache_avro::Schema, names: &mut Vec<String>) {
+            match schema {
+                apache_avro::Schema::Record(record) => {
+                    names.push(record.name.fullname(None));
+                    record.fields.iter().for_each(|f| visit(&f.schema, names));
+                }
+                apache_avro::Schema::Union(union) => {
+                    union.variants().iter().for_each(|s| visit(s, names));
+                }
+                apache_avro::Schema::Array(array) => visit(&array.items, names),
+                _ => {}
+            }
+        }
+        let schema = to_avro(topic, &fields.to_vec().into()).unwrap();
+        let mut names = vec![];
+        visit(&schema, &mut names);
+        names
+    }
+
+    #[test]
+    fn a_topic_and_a_column_can_have_a_name_that_avro_does_not_allow() {
+        let record = structure(vec![Field::new("z", DataType::Int64, true)]);
+        for (topic, column, names) in [
+            // The names that topics have.
+            ("a.b_c", "x", ["a.b_c", "a.b_c_x"]),
+            ("t", "x.y", ["t", "t_x.y"]),
+            ("a-b.7c", "x", ["a_b._7c", "a_b._7c_x"]),
+            ("t", "x-y", ["t", "t_x_y"]),
+        ] {
+            let fields = [Field::new(column, record.clone(), true)];
+            assert_eq!(record_names(topic, &fields), names);
+        }
+    }
+
+    fn list(item: DataType) -> DataType {
+        DataType::List(Arc::new(Field::new("item", item, true)))
+    }
+
+    #[test]
+    fn a_record_changes_its_name_only_when_another_has_it() {
+        let long = |name: &str| Field::new(name, DataType::Int64, true);
+        let field = |name: &str, data_type| Field::new(name, data_type, true);
+        let record = || structure(vec![long("z")]);
+        let nested = || structure(vec![field("a", record())]);
+
+        for (fields, names) in [
+            // The names of the schemas that topics have.
+            (
+                vec![
+                    field("x", nested()),
+                    field("l", list(nested())),
+                    field("y", record()),
+                ],
+                vec!["t", "t_x", "t_x_a", "item_item", "item_item_a", "t_y"],
+            ),
+            (
+                vec![field("a.b", structure(vec![field("l", list(record()))]))],
+                vec!["t", "t_a.b", "t_a.item_item"],
+            ),
+            (
+                vec![
+                    field("a.b", structure(vec![field("l", list(record()))])),
+                    field("l", list(record())),
+                ],
+                vec!["t", "t_a.b", "t_a.item_item", "item_item"],
+            ),
+            // The names of the others.
+            (
+                vec![
+                    field("x", list(nested())),
+                    field("y", list(nested())),
+                    field("z", list(list(record()))),
+                ],
+                vec![
+                    "t",
+                    "item_item",
+                    "item_item_a",
+                    "t_y_item",
+                    "t_y_item_a",
+                    "t_z_item_item",
+                ],
+            ),
+            (
+                vec![field(
+                    "x",
+                    list(structure(vec![field("l", list(record()))])),
+                )],
+                vec!["t", "item_item", "t_x_item_l_item"],
+            ),
+            (
+                vec![field("x", nested()), field("x_a", nested())],
+                vec!["t", "t_x", "t_x_a", "t_x_a_2", "t_x_a_2_a"],
+            ),
+            (
+                vec![field("x_a", record()), field("x", nested())],
+                vec!["t", "t_x_a", "t_x", "t_x_a_2"],
+            ),
+        ] {
+            assert_eq!(record_names("t", &fields), names);
+            for n in 0..fields.len() {
+                let fewer = record_names("t", &fields[..n]);
+                assert_eq!(fewer, names[..fewer.len()], "without the last columns");
+            }
+        }
+    }
+
+    /// Without a schema for one column there is none to register for the others.
+    #[test]
+    fn a_column_without_an_avro_type_is_an_error_that_names_it() {
+        let duration = DataType::Duration(TimeUnit::Second);
+        let nested = |data_type| Arc::new(Field::new("nested", data_type, true));
+        for data_type in [
+            duration.clone(),
+            DataType::Null,
+            DataType::Interval(arrow_schema::IntervalUnit::MonthDayNano),
+            DataType::Decimal128(10, -2),
+            DataType::List(nested(duration.clone())),
+            DataType::Struct(vec![nested(duration)].into()),
+        ] {
+            let fields = vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("bad", data_type.clone(), true),
+            ];
+            let error = to_avro("rows", &fields.into()).unwrap_err().to_string();
+            assert!(error.contains("column 'bad'"), "{data_type}: {error}");
+        }
+
+        // Avro names have neither a dash nor a dot.
+        let fields = ["a-b", "a_b"].map(|name| Field::new(name, DataType::Int64, true));
+        let error = to_avro("rows", &fields.to_vec().into()).unwrap_err();
+        assert!(error.to_string().contains("a_b"), "{error}");
     }
 
     #[test]
@@ -1216,7 +1563,7 @@ mod tests {
         let batch =
             RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(builder.finish())]).unwrap();
 
-        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
@@ -1260,7 +1607,7 @@ mod tests {
         )
         .unwrap();
 
-        let avro_schema = to_avro("StellarLedger", &arrow_schema.fields);
+        let avro_schema = to_avro("StellarLedger", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
@@ -1369,7 +1716,7 @@ mod tests {
         let outer_array: ArrayRef = Arc::new(outer_list_builder.finish());
         let arrow_schema = Arc::new(Schema::new(root_fields));
 
-        let avro_schema = to_avro("Outer", &arrow_schema.fields);
+        let avro_schema = to_avro("Outer", &arrow_schema.fields).unwrap();
         println!("Avro schema: {}", avro_schema.canonical_form());
 
         let batch = RecordBatch::try_new(arrow_schema, vec![outer_array]).unwrap();
@@ -1446,7 +1793,7 @@ mod tests {
         let array = FixedSizeBinaryArray::try_from_iter(vec![row0, row1].into_iter()).unwrap();
 
         let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(array)]).unwrap();
-        let avro_schema = to_avro("U256Record", &arrow_schema.fields);
+        let avro_schema = to_avro("U256Record", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
@@ -1476,7 +1823,7 @@ mod tests {
         .unwrap();
 
         let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(array)]).unwrap();
-        let avro_schema = to_avro("MaybeHash", &arrow_schema.fields);
+        let avro_schema = to_avro("MaybeHash", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
@@ -1510,7 +1857,7 @@ mod tests {
             LargeBinaryArray::from(vec![Some(b"hello".as_ref()), None, Some(b"world".as_ref())]);
 
         let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(array)]).unwrap();
-        let avro_schema = to_avro("Payload", &arrow_schema.fields);
+        let avro_schema = to_avro("Payload", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
@@ -1548,7 +1895,7 @@ mod tests {
         let array = LargeStringArray::from(vec!["0xdeadbeef", ""]);
 
         let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(array)]).unwrap();
-        let avro_schema = to_avro("LogData", &arrow_schema.fields);
+        let avro_schema = to_avro("LogData", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
@@ -1574,7 +1921,7 @@ mod tests {
         let array = LargeStringArray::from(vec![Some("0x00"), None, Some("0xffff")]);
 
         let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(array)]).unwrap();
-        let avro_schema = to_avro("TxInput", &arrow_schema.fields);
+        let avro_schema = to_avro("TxInput", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         assert_eq!(
@@ -1603,7 +1950,8 @@ mod tests {
         // "bytes") would have lost numeric semantics on the consumer side.
         let field =
             crate::types::decimal_arb::DecimalArbType::field("amount", 100, 18, false).unwrap();
-        let avro_field = field_to_avro("payload", &field);
+        let avro_field =
+            field_to_avro(Place::topic("payload"), &field, &mut HashSet::new()).unwrap();
         // The schema is: { "name": "amount", "type": { ... decimal logical ... } }
         let type_field = avro_field.get("type").unwrap();
         assert_eq!(type_field.get("type").unwrap(), "bytes");
@@ -1621,7 +1969,8 @@ mod tests {
         // key).
         let field =
             crate::types::decimal_arb::DecimalArbType::field("amount", 80, 30, true).unwrap();
-        let avro_field = field_to_avro("payload", &field);
+        let avro_field =
+            field_to_avro(Place::topic("payload"), &field, &mut HashSet::new()).unwrap();
         let nested_type = avro_field.get("type").unwrap();
         // {"type": ["null", { ... decimal ... }]}
         let outer = nested_type.get("type").unwrap();
@@ -1640,7 +1989,8 @@ mod tests {
         // {"type": "bytes"} (the avro schema for primitive types is itself
         // wrapped in an object by arrow_to_avro).
         let field = Field::new("blob", DataType::LargeBinary, false);
-        let avro_field = field_to_avro("payload", &field);
+        let avro_field =
+            field_to_avro(Place::topic("payload"), &field, &mut HashSet::new()).unwrap();
         let nested_type = avro_field.get("type").unwrap();
         // No logicalType key — stays as plain bytes.
         assert!(nested_type.get("logicalType").is_none());
@@ -1701,7 +2051,7 @@ mod tests {
         // precision/scale chosen to exercise the > Decimal256 (76) regime.
         let (arrow_schema, batch) = build_decimal_arb_batch(80, 4, false, &[Some("123.4500")]);
 
-        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         let Value::Record(fields) = &result[0] else {
@@ -1724,7 +2074,7 @@ mod tests {
     fn decimal_arb_round_trips_negative_value() {
         let (arrow_schema, batch) = build_decimal_arb_batch(80, 6, false, &[Some("-0.000123")]);
 
-        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         let Value::Record(fields) = &result[0] else {
@@ -1746,7 +2096,7 @@ mod tests {
         let (arrow_schema, batch) =
             build_decimal_arb_batch(80, 4, true, &[Some("1.0000"), None, Some("-2.5000")]);
 
-        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         // Row 0: positive
@@ -1790,7 +2140,7 @@ mod tests {
         let big = "1".to_string() + &"0".repeat(99); // 1e99 (100-digit integer)
         let (arrow_schema, batch) = build_decimal_arb_batch(120, 0, false, &[Some(&big)]);
 
-        let avro_schema = to_avro("Test", &arrow_schema.fields);
+        let avro_schema = to_avro("Test", &arrow_schema.fields).unwrap();
         let result = serialize(&avro_schema, &batch).unwrap();
 
         let Value::Record(fields) = &result[0] else {

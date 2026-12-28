@@ -6,12 +6,12 @@ use datafusion::datasource::TableProvider;
 use datafusion::datasource::{ViewTable, provider_as_source};
 use datafusion::logical_expr::{Extension, LogicalPlan, LogicalPlanBuilder, dml::InsertOp};
 use datafusion::physical_plan::{ExecutionPlan, displayable, execute_stream};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use streamling_config::AppConfig;
+use streamling_config::{AppConfig, TableBackendType, TableConfig};
 use streamling_connectors::table_providers::blackhole::BlackholeTableProvider;
 use streamling_connectors::table_providers::clickhouse::ClickHouseTableProvider;
 use streamling_connectors::table_providers::file::{FileSourceReadMode, FileSourceTableProvider};
@@ -27,7 +27,9 @@ use streamling_connectors::table_providers::print::PrintTableProvider;
 use streamling_core::checkpoints::checkpoint_management::{
     CheckpointControl, CheckpointCoordinator,
 };
+use streamling_core::data::COLUMN_NAME_OP;
 use streamling_core::error::{Result, ResultExt};
+use streamling_core::functions::lookup::LOOKUP_NAMES;
 use streamling_core::node_context::{NodeContext, TopologyNodeType, init_node_registry};
 use streamling_core::operators::broadcast::{MultiSinkEntry, MultiSinkLogicalNode};
 use streamling_core::operators::checkpointable::CheckpointableNode;
@@ -36,9 +38,17 @@ use streamling_core::operators::external_handlers::{
 };
 use streamling_core::operators::wasm_runner::WasmRunnerNode;
 use streamling_core::session::{SessionManager, SubqueryHandling};
+use streamling_core::table::aggregate as table_aggregate;
+use streamling_core::table::checkpoints::TableCheckpoints;
+use streamling_core::table::plugin::create_plugin_tables;
+use streamling_core::table::side_output::TableSideOutput;
+use streamling_core::table::source::TableSource;
+use streamling_core::table::{JournalTrim, OnSchemaChange, TableStore, WindowConfig};
 use streamling_core::topology::PipelineTopology;
 use streamling_core::utils::pg::PgTypeOptions;
 use streamling_core::{streamling_bail, streamling_err, streamling_user_bail, streamling_user_err};
+use streamling_plugin::api::table::TableBackendContext;
+use streamling_plugin::table_store::{DEFAULT_MAX_DEAD_RATIO, InMemoryBackend};
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
 // Re-export for convenience
@@ -49,23 +59,25 @@ pub use streamling_core::topology;
 // Re-export modules that tests need access to
 pub use streamling_connectors::table_providers;
 use streamling_core::dynamic_table::{DynamicTableBackendFactory, validate_dynamic_table_usage};
-use streamling_core::dynamic_table::{
-    DynamicTableRegistry, DynamicTableSideOutput, extract_expressions_from_sql_query,
-};
+use streamling_core::dynamic_table::{DynamicTableRegistry, DynamicTableSideOutput};
 pub use streamling_core::operators;
 use streamling_core::operators::pg_aggregation::PostgresAggregator;
 use streamling_core::operators::rebatch::{RebatchConfig, RebatchNode};
 use streamling_core::operators::repartition::{Placement, RepartitionNode};
-use streamling_core::operators::scan_sharing::SharedSourceRegistry;
-use streamling_core::operators::wrapping::{WrappingNode, WrappingSourceTableProvider};
+use streamling_core::operators::table_output::TableOutputNode;
+use streamling_core::operators::wrapping::{
+    WrappingNode, WrappingSourceTableProvider, wrapping_node,
+};
 
 use streamling_core::telemetry::PipelineMetricMetadata;
 use streamling_core::telemetry::provider::{
-    metric_key, metric_key_hybrid_src_bounded, metric_key_hybrid_src_unbounded, metric_tags,
+    get_reference_name_from_metric_key, metric_key, metric_key_hybrid_src_bounded,
+    metric_key_hybrid_src_unbounded, metric_tags,
 };
 
 pub mod error_format;
 pub mod plugin_manager;
+mod table_definition;
 mod topology_sort;
 pub mod validate;
 use streamling_core::plugin::operator::PluginNode;
@@ -73,16 +85,102 @@ use streamling_core::plugin::partitioned::{PartitionedPlugin, PluginInstances, P
 use streamling_core::plugin::side_output::{
     register_plugin_side_outputs, shutdown_plugin_side_outputs,
 };
-use streamling_core::plugin::table_provider::{PluginSinkProvider, PluginSourceProvider};
+use streamling_core::plugin::table_provider::{
+    PluginSinkProvider, PluginSourceProvider, SourceTables,
+};
 use streamling_core::plugin::{
     DEFAULT_PLUGIN_METRICS_CHANNEL_CAPACITY, ExecutionFuture, InitializedPlugin,
     create_sink_plugin, create_source_plugin, create_transform_plugin, terminate_all_plugins,
 };
 use streamling_core::side_output::SupportsSideOutputs;
-use streamling_core::sql_parse::extract_table_references_from_sql;
+use streamling_core::sql_parse::{extract_table_references_from_sql, referenced_tables};
 use streamling_core::telemetry::recorder::{get_metrics_recorder, initialize_metrics_recorder};
 use streamling_core::telemetry::startup::{self, ProcessStartup};
-use streamling_state::{StateBackendFactories, StateOperatorBackendFactory};
+use streamling_state::{
+    StateBackendFactories, StateKey, StateOperatorBackend, StateOperatorBackendFactory,
+};
+use table_definition::{sources_of_aggregates, sources_of_tables, table_definition};
+
+/// The one setting of `table.backends.in_memory`.
+fn in_memory_max_dead_ratio(config: &TableConfig) -> Result<f64> {
+    let mut ratio = DEFAULT_MAX_DEAD_RATIO;
+    for (name, value) in config.backends.get("in_memory").into_iter().flatten() {
+        if name != "max_dead_ratio" {
+            streamling_user_bail!("table.backends.in_memory has no setting '{name}'");
+        }
+        ratio = value.parse().map_err(|_| {
+            streamling_user_err!(
+                "table.backends.in_memory.max_dead_ratio must be a number, got '{value}'"
+            )
+        })?;
+    }
+    Ok(ratio)
+}
+
+/// The table backend plugin the pipeline's tables use, if any. In-memory tables
+/// can stand beside it.
+fn plugin_table_backend(topology: &PipelineTopology) -> Result<Option<&str>> {
+    let ids: BTreeSet<&str> = topology
+        .transforms
+        .values()
+        .filter_map(|transform| match transform {
+            topology::Transform::table(table) => match &table.backend_type {
+                TableBackendType::Plugin(id) => Some(id.as_str()),
+                TableBackendType::InMemory => None,
+            },
+            _ => None,
+        })
+        .collect();
+    if ids.len() > 1 {
+        streamling_user_bail!(
+            "tables use the backends [{}]; besides in_memory, a pipeline can use one",
+            Vec::from_iter(ids).join(", ")
+        );
+    }
+    Ok(ids.into_iter().next())
+}
+
+/// After a crash, the sources replay the input since the last checkpoint onto
+/// the rows of a durable table backend. Refuses what can't be replayed: a
+/// transform with state of its own, and a sink that would repeat its output.
+fn check_replayable(topology: &PipelineTopology) -> Result<()> {
+    for (name, transform) in &topology.transforms {
+        match transform {
+            topology::Transform::table(table)
+                if table.backend_type != TableBackendType::InMemory
+                    && table.on_schema_change == OnSchemaChange::Reset =>
+            {
+                streamling_user_bail!(
+                    "table '{}': on_schema_change: reset would lose the rows before the last checkpoint on a durable backend; use a new application ID to replay the input",
+                    name
+                )
+            }
+            // Whether a plugin keeps state is known once it runs.
+            topology::Transform::table(_)
+            | topology::Transform::table_agg(_)
+            | topology::Transform::sql(_)
+            | topology::Transform::plugin(_) => {}
+            _ => streamling_user_bail!(
+                "transform '{}' can't be restored with tables on a durable backend; use table, table_agg and sql transforms, or a plugin that keeps no state",
+                name
+            ),
+        }
+    }
+    for (name, sink) in &topology.sinks {
+        match sink {
+            topology::Sink::blackhole(_) => {}
+            // Keeps every write, which is what the restart tests compare.
+            #[cfg(test)]
+            topology::Sink::memory(_) => {}
+            topology::Sink::postgres(postgres) if postgres.on_conflict == "update" => {}
+            _ => streamling_user_bail!(
+                "sink '{}' can't be replayed with tables on a durable backend; use a postgres sink with on_conflict: update, or blackhole",
+                name
+            ),
+        }
+    }
+    Ok(())
+}
 
 /// Drive a root physical plan to completion, dropping each emitted batch
 /// immediately rather than accumulating the entire stream into a `Vec` like
@@ -439,7 +537,7 @@ enum PreparedSource {
     Kafka(Box<KafkaSourceTableProvider>),
     Clickhouse(Box<ClickHouseTableProvider>),
     Hybrid(Box<HybridTableProvider>),
-    File(Arc<dyn TableProvider>),
+    File(Arc<FileSourceTableProvider>),
 }
 
 impl PreparedSource {
@@ -464,12 +562,46 @@ impl PreparedSource {
         }
     }
 
-    fn into_file(self) -> Option<Arc<dyn TableProvider>> {
+    fn into_file(self) -> Option<Arc<FileSourceTableProvider>> {
         match self {
             PreparedSource::File(provider) => Some(provider),
             _ => None,
         }
     }
+
+    /// Whether a checkpoint saved a position of this source.
+    async fn has_saved_position(&self) -> Result<bool> {
+        Ok(match self {
+            PreparedSource::Kafka(provider) => provider.has_any_persisted_offset().await,
+            PreparedSource::Clickhouse(provider) => provider.has_persisted_source_state(),
+            PreparedSource::Hybrid(provider) => provider.has_saved_position().await,
+            PreparedSource::File(provider) => provider.has_saved_position().await?,
+        })
+    }
+}
+
+/// Copies the source positions of the tables' last commit to the state backend,
+/// where the sources look for them. What it holds itself may be of a different
+/// checkpoint.
+async fn restore_positions(
+    tables: &TableCheckpoints,
+    state_backend: Arc<dyn StateOperatorBackend<serde_json::Value>>,
+) -> Result<()> {
+    let positions = tables.restored().positions.iter();
+    let entries = positions
+        .map(|position| {
+            let value = serde_json::from_slice(&position.position)?;
+            Ok((StateKey::from(position.key.as_str()), value))
+        })
+        .collect::<serde_json::Result<Vec<_>>>()
+        .streamling_context("reading the source positions of the tables")?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    state_backend
+        .put_many(entries)
+        .await
+        .streamling_context("copying the source positions of the tables to the state backend")
 }
 
 /// Runs a synchronous source constructor on the blocking pool.
@@ -508,6 +640,7 @@ async fn build_source_providers(
     session_manager: &SessionManager,
     shutdown_controller: &streamling_core::shutdown::ShutdownController,
     checkpoint_control: &CheckpointControl,
+    table_sources: &HashSet<String>,
 ) -> Result<HashMap<String, PreparedSource>> {
     use futures::StreamExt as _;
 
@@ -516,6 +649,13 @@ async fn build_source_providers(
     // Name order, so the synchronous validation below also fails predictably.
     let mut source_names: Vec<&String> = topology.sources.keys().collect();
     source_names.sort();
+
+    let aggregate_sources = sources_of_aggregates(topology);
+    let table_source = |name: &str| {
+        let tables = checkpoint_control.tables()?;
+        let feeds_table = table_sources.contains(name);
+        Some(TableSource::new(Arc::clone(tables), name, feeds_table))
+    };
 
     let mut builds: Vec<(String, BuildFuture)> = Vec::new();
     for reference_name in source_names {
@@ -541,6 +681,7 @@ async fn build_source_providers(
                     state_backend_factory.create(app_config.state_backend_namespace());
                 let session_manager = session_manager.clone();
                 let internal_buffer_size = app_config.internal_buffer_size;
+                let tables = table_source(reference_name);
                 Box::pin(build_source_blocking(ctx.clone(), move || {
                     KafkaSourceTableProvider::new(
                         name,
@@ -573,7 +714,7 @@ async fn build_source_providers(
                         streamling_core::error::StreamlingError::from(e)
                             .context(format!("{}: failed to create Kafka source", ctx))
                     })
-                    .map(|provider| PreparedSource::Kafka(Box::new(provider)))
+                    .map(|provider| PreparedSource::Kafka(Box::new(provider.with_tables(tables))))
                 }))
             }
             topology::Source::clickhouse(clickhouse) => {
@@ -593,6 +734,10 @@ async fn build_source_providers(
                     state_backend_factory.create(app_config.state_backend_namespace());
                 let internal_buffer_size = app_config.internal_buffer_size.as_usize();
                 let record_batch_size = app_config.record_batch_size as usize;
+                let tables = table_source(reference_name);
+                // `start_at` would override the position of the tables.
+                let resumes = tables.as_ref().is_some_and(|t| t.restored_keys().is_some());
+                let start_at = start_at.filter(|_| !resumes);
                 Box::pin(build_source_blocking(ctx, move || {
                     let provider = ClickHouseTableProvider::new_source(
                         name,
@@ -605,7 +750,8 @@ async fn build_source_providers(
                         state_backend,
                         internal_buffer_size,
                         record_batch_size,
-                    )?;
+                    )?
+                    .with_tables(tables);
                     Ok(PreparedSource::Clickhouse(Box::new(provider)))
                 }))
             }
@@ -617,6 +763,7 @@ async fn build_source_providers(
                 // Out here because the controller is not shared with the build
                 // tasks; a scope is just an `Arc` handle.
                 let scope = shutdown_controller.scope(format!("hybrid-source:{reference_name}"));
+                let tables = table_source(reference_name);
                 Box::pin(build_source_blocking(ctx, move || {
                     let provider = HybridTableProvider::new_from_topology(
                         name,
@@ -635,6 +782,7 @@ async fn build_source_providers(
                         // One scope for the hybrid driver, forwarder,
                         // watcher, and both inner phases' helper tasks.
                         scope,
+                        tables,
                     )?;
                     Ok(PreparedSource::Hybrid(Box::new(provider)))
                 }))
@@ -649,6 +797,11 @@ async fn build_source_providers(
                 let internal_buffer_size = app_config.internal_buffer_size;
                 let file_source_config = app_config.file_source.clone();
                 let checkpoint_control = checkpoint_control.clone();
+                let feeds_table = table_sources.contains(reference_name);
+                let tables = table_source(reference_name);
+                // Tables and aggregates both add up the rows they get.
+                let counts_rows =
+                    feeds_table && tables.is_some() || aggregate_sources.contains(reference_name);
                 Box::pin(async move {
                     let mode = match &file.mode {
                         // A bounded file source is bounded work, so the drain
@@ -682,12 +835,15 @@ async fn build_source_providers(
                             }
                         }
                     };
-                    let provider: Arc<dyn TableProvider> = FileSourceTableProvider::try_new(
+                    let provider = FileSourceTableProvider::try_new(
                         &name,
                         metric_id,
                         &file.path,
                         file.format,
                         mode,
+                        feeds_table,
+                        counts_rows,
+                        tables,
                         &session_manager,
                         num_records_before_stop,
                         internal_buffer_size,
@@ -957,38 +1113,48 @@ fn wrap_multi_sink_with_repartition(
     }
 }
 
-/// Inserts a transform's exchange at its *input* — directly above every scan of
-/// an upstream node it reads, so each branch of a `UNION` is widened too.
+/// Inserts a transform's exchange at its *input* — directly above every upstream
+/// node it reads, so each branch of a `UNION` is widened too.
 ///
 /// `upstream_keys` maps each pipeline node the SQL may read to that node's key.
+/// The transforms `widened`, sorted by what they read, run at the same width: the
+/// exchange goes to their inputs instead.
+///
 /// `key_columns` is the transform's own key, which names its OUTPUT columns. A
 /// column the SQL computes is not in the scan, so the placement is chosen per
 /// scan by [`transform_input_placement`].
 fn wrap_transform_input_with_repartition(
     sql_plan: LogicalPlan,
     upstream_keys: &HashMap<String, Option<Vec<String>>>,
+    widened: &[&WrappingNode],
     key_columns: &[String],
     parallelism: usize,
     name: &str,
 ) -> Result<LogicalPlan> {
-    let mut wrapped = 0;
-    let plan = sql_plan
-        .transform_up(|node| {
-            let upstream_key = match &node {
-                LogicalPlan::TableScan(scan) => match upstream_keys.get(scan.table_name.table()) {
-                    Some(key) => key.as_deref(),
-                    None => return Ok(Transformed::no(node)),
-                },
-                _ => return Ok(Transformed::no(node)),
+    let mut widened_plans: HashMap<&str, LogicalPlan> = HashMap::new();
+    let wrap_inputs = |plan: LogicalPlan, widened_plans: &HashMap<&str, LogicalPlan>| {
+        let transformed = plan.transform_up(|plan| {
+            let read = match (&plan, wrapping_node(&plan)) {
+                (LogicalPlan::TableScan(scan), _) => scan.table_name.table().to_string(),
+                (_, Some(node)) => {
+                    if let Some(plan) = widened_plans.get(node.reference_name.as_str()) {
+                        return Ok(Transformed::yes(plan.clone()));
+                    }
+                    get_reference_name_from_metric_key(&node.reference_name)
+                }
+                _ => return Ok(Transformed::no(plan)),
             };
-            wrapped += 1;
-            let input_field_names: Vec<String> = node
+            let Some(upstream_key) = upstream_keys.get(&read) else {
+                return Ok(Transformed::no(plan));
+            };
+            let input_field_names: Vec<String> = plan
                 .schema()
                 .fields()
                 .iter()
                 .map(|f| f.name().clone())
                 .collect();
-            let chosen = transform_input_placement(key_columns, upstream_key, &input_field_names);
+            let chosen =
+                transform_input_placement(key_columns, upstream_key.as_deref(), &input_field_names);
             if !chosen.generated_columns.is_empty() {
                 warn!(
                     "{name}: primary key column(s) {:?} are produced by the SQL and are not in \
@@ -997,21 +1163,28 @@ fn wrap_transform_input_with_repartition(
                 );
             }
             Ok(Transformed::yes(wrap_with_repartition(
-                node,
+                plan,
                 &chosen.placement,
                 Some(parallelism),
                 name.to_string(),
             )))
-        })
-        .map(|transformed| transformed.data)?;
-
-    if wrapped == 0 {
-        streamling_user_bail!(
-            "{name}: cannot apply parallelism {parallelism}, the transform's SQL \
-             has no scan of an upstream node"
-        );
+        })?;
+        if !transformed.transformed {
+            streamling_user_bail!(
+                "{name}: cannot apply parallelism {parallelism}, the transform's SQL \
+                 has no scan of an upstream node"
+            );
+        }
+        Ok(transformed.data)
+    };
+    for node in widened {
+        let input = wrap_inputs(node.input.clone(), &widened_plans)?;
+        let plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(node.with_input(input)),
+        });
+        widened_plans.insert(&node.reference_name, plan);
     }
-    Ok(plan)
+    wrap_inputs(sql_plan, &widened_plans)
 }
 
 fn pk_columns(pk_metadata: &Option<PrimaryKeyMetadata>) -> Vec<String> {
@@ -1195,9 +1368,17 @@ impl Streamling {
             pipeline_topology.redacted_for_logging()
         );
 
-        // Analyze topology to determine which sources and transforms have multiple consumers
-        let node_consumers = Self::find_source_consumers(&pipeline_topology);
-        debug!("Node consumer analysis: {:?}", node_consumers);
+        let readers = Self::readers_by_node(&pipeline_topology);
+        for (name, transform) in &pipeline_topology.transforms {
+            if matches!(transform, topology::Transform::table_agg(_)) && readers.contains_key(name)
+            {
+                streamling_user_bail!(
+                    "'{}' is a table_agg; read it with {}",
+                    name,
+                    LOOKUP_NAMES.join(", ")
+                );
+            }
+        }
 
         // Unless explicitly configured, derive the state backend's pool
         // acquire timeout from the shutdown budget so the two cannot be
@@ -1243,12 +1424,6 @@ impl Streamling {
         // physical planning; their execution futures are collected after it.
         let mut partitioned_plugins: Vec<Arc<PartitionedPlugin>> = Vec::new();
 
-        let mut checkpoint_coordinator =
-            CheckpointCoordinator::with_timeout(app_config.checkpoint_timeout_sec);
-        // Control handle shared with bounded sources (to begin the terminal
-        // checkpoint) and sink futures (to signal completion). Valid before the
-        // coordinator is started since it shares the coordinator's state.
-        let checkpoint_control = checkpoint_coordinator.control();
         // Process-wide shutdown signal (streamling_core::shutdown). A single
         // SIGTERM/SIGINT handler flips it (installed below); every source
         // observes it and drains front-to-back, and deep call sites (sink
@@ -1267,21 +1442,87 @@ impl Streamling {
         }
 
         let mut pipeline_plans: HashMap<String, LogicalPlan> = HashMap::new();
+        // (table name, plan) for each table's driver future.
+        let mut table_drivers: Vec<(String, LogicalPlan)> = Vec::new();
+        let mut table_stores: Vec<Arc<TableStore>> = Vec::new();
 
         let node_contexts = Self::build_node_contexts(&pipeline_topology);
-        let metric_metadata_mapping = Self::build_pipeline_metric_metadata(
+        let mut metric_metadata_mapping = Self::build_pipeline_metric_metadata(
             &node_contexts,
             &pipeline_topology,
             &application_id,
         );
+        let table_backend = plugin_table_backend(&pipeline_topology)?;
+        let table_backend_name = format!("table_backend.{}", table_backend.unwrap_or_default());
+        let table_backend_metrics = metric_key(&application_id, &table_backend_name);
+        if table_backend.is_some() {
+            metric_metadata_mapping.insert(
+                table_backend_metrics.clone(),
+                PipelineMetricMetadata {
+                    node_context: NodeContext::new(
+                        TopologyNodeType::Transform,
+                        "table_backend",
+                        &table_backend_name,
+                    ),
+                    service_instance_id: application_id.clone(),
+                    additional_tags: BTreeMap::new(),
+                    children_metadata_ids: Vec::new(),
+                },
+            );
+        }
         initialize_metrics_recorder(metric_metadata_mapping);
         process_startup.attach(get_metrics_recorder());
 
-        let scan_sharing_registry = SharedSourceRegistry::new();
+        // Forwards a plugin table backend's metrics until the plugins terminate.
+        let table_backend_scope = shutdown_controller.scope_at(
+            "plugin-table-backend",
+            streamling_core::shutdown::DrainStage::PostPlugin,
+        );
+        let mut checkpoint_coordinator =
+            CheckpointCoordinator::with_timeout(app_config.checkpoint_timeout_sec);
+        let mut durable_tables = false;
+        if let Some(id) = table_backend {
+            let tables = create_plugin_tables(
+                id,
+                TableBackendContext {
+                    application_id: application_id.clone(),
+                    definition: table_definition(&pipeline_topology)?,
+                },
+                app_config
+                    .table
+                    .backends
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_default(),
+                table_backend_metrics,
+                DEFAULT_PLUGIN_METRICS_CHANNEL_CAPACITY,
+                &table_backend_scope,
+            )?;
+            durable_tables = tables.durable();
+            if durable_tables {
+                check_replayable(&pipeline_topology)?;
+            }
+            // Opening connects, and takes the tables from a running pipeline.
+            if !dry_run {
+                let timeout = Duration::from_secs(app_config.checkpoint_timeout_sec);
+                let tables = TableCheckpoints::open(tables, timeout).await?;
+                let namespace = app_config.state_backend_namespace();
+                restore_positions(&tables, state_backend_factory.create(namespace)).await?;
+                checkpoint_coordinator.set_tables(tables)?;
+            }
+        }
+        // Control handle shared with bounded sources (to begin the terminal
+        // checkpoint) and sink futures (to signal completion). Valid before the
+        // coordinator is started since it shares the coordinator's state.
+        let checkpoint_control = checkpoint_coordinator.control();
+
+        let scan_sharing = session_manager.scan_sharing();
         // Shared-scan broadcast drivers spawn through this scope; they end
         // when their source stream ends, which shutdown forces.
-        scan_sharing_registry.set_scope(shutdown_controller.scope("shared-scans"));
-
+        scan_sharing.set_scope(shutdown_controller.scope("shared-scans"));
+        // Table drivers poll each partition in a task of this scope; the
+        // tasks end when their streams end, which shutdown forces.
+        let table_scope = shutdown_controller.scope("tables");
         // Whether a graceful shutdown drains and terminally checkpoints the
         // in-flight tail, or exits fast and lets it replay. Derived from the
         // topology (or forced via STREAMLING__DRAIN_POLICY); logged inside so
@@ -1292,7 +1533,10 @@ impl Streamling {
             &pipeline_topology,
         );
 
-        let mut sink_futures = Vec::new();
+        // Sinks and table drivers share the run loop's error, completion and
+        // shutdown handling.
+        type SinkFuture = Pin<Box<dyn Future<Output = datafusion::error::Result<()>>>>;
+        let mut sink_futures: Vec<SinkFuture> = Vec::new();
         let mut sources_to_sinks: SourceToSinkMapping = SourceToSinkMapping::new();
         let mut hybrid_providers: Vec<(
             Arc<HybridTableProvider>,
@@ -1306,6 +1550,7 @@ impl Streamling {
         // catalog, primary-key registry, side outputs) and is cheap, so it
         // stays sequential, in name order.
         let build_sources_at = std::time::Instant::now();
+        let table_sources = sources_of_tables(&pipeline_topology);
         let mut prepared_sources = build_source_providers(
             &pipeline_topology_clone,
             &node_contexts,
@@ -1315,29 +1560,29 @@ impl Streamling {
             &session_manager,
             &shutdown_controller,
             &checkpoint_control,
+            &table_sources,
         )
         .await?;
         process_startup.end_phase(startup::BUILD_SOURCES, build_sources_at);
+        if durable_tables
+            && let Some(tables) = checkpoint_control.tables()
+            && tables.epoch()? == 0
+        {
+            for (name, source) in &prepared_sources {
+                if table_sources.contains(name) && source.has_saved_position().await? {
+                    warn!(
+                        "The tables are empty, but source '{name}' resumes from a saved position: \
+                         the tables miss all rows before it. Use a new application ID to read them"
+                    );
+                }
+            }
+        }
         let plan_at = std::time::Instant::now();
 
         let mut source_names: Vec<&String> = pipeline_topology_clone.sources.keys().collect();
         source_names.sort();
         for reference_name in source_names {
             let source = &pipeline_topology_clone.sources[reference_name];
-            // MultiSink already accounted for in consumer count
-            let consumer_count = node_consumers.get(reference_name).copied().unwrap_or(0);
-            let scan_sharing = if consumer_count > 1 {
-                let metric_name = metric_key(&application_id, reference_name.as_str());
-                info!(
-                    "Source '{}' (metric: '{}') has {} consumers - enabling scan sharing",
-                    reference_name, metric_name, consumer_count
-                );
-                scan_sharing_registry.set_expected_consumers(metric_name, consumer_count);
-                Some(scan_sharing_registry.clone())
-            } else {
-                None
-            };
-
             match source {
                 topology::Source::kafka(kafka) => {
                     let ctx = node_contexts
@@ -1372,12 +1617,15 @@ impl Streamling {
                     );
                     let extracted_pk = kafka_source_provider.get_extracted_primary_key();
 
-                    let provider_with_telemetry = Arc::new(WrappingSourceTableProvider::new(
-                        kafka_source_provider,
-                        metric_key(&application_id, reference_name.as_str()),
-                        scan_sharing.clone(),
-                        kafka.telemetry.as_ref(),
-                    ));
+                    let provider_with_telemetry = Arc::new(
+                        WrappingSourceTableProvider::new(
+                            kafka_source_provider,
+                            metric_key(&application_id, reference_name.as_str()),
+                            Some(scan_sharing.clone()),
+                            kafka.telemetry.as_ref(),
+                        )
+                        .with_checkpoint_control(checkpoint_control.clone()),
+                    );
 
                     self.register_operator_for_side_outputs(
                         reference_name.as_str(),
@@ -1450,10 +1698,11 @@ impl Streamling {
                         WrappingSourceTableProvider::new(
                             clickhouse_source_provider,
                             metric_key(&application_id, reference_name.as_str()),
-                            scan_sharing.clone(),
+                            Some(scan_sharing.clone()),
                             clickhouse.telemetry.as_ref(),
                         )
-                        .with_input_rows_id(None),
+                        .with_input_rows_id(None)
+                        .with_checkpoint_control(checkpoint_control.clone()),
                     );
 
                     self.register_operator_for_side_outputs(
@@ -1524,14 +1773,15 @@ impl Streamling {
                         WrappingSourceTableProvider::new(
                             hybrid_source_provider.clone(),
                             metric_key(&application_id, reference_name.as_str()),
-                            scan_sharing.clone(),
+                            Some(scan_sharing.clone()),
                             // Outer wrapping passes None — telemetry is handled
                             // by the per-phase inner providers above; emitting
                             // here would double-count.
                             None,
                         )
                         // The phases count the rows they pull in as this node's input.
-                        .with_input_rows_id(None),
+                        .with_input_rows_id(None)
+                        .with_checkpoint_control(checkpoint_control.clone()),
                     );
                     hybrid_providers
                         .push((hybrid_source_provider, provider_with_telemetry.clone()));
@@ -1576,12 +1826,15 @@ impl Streamling {
                             streamling_err!("{}: file source was not prepared", ctx.format())
                         })?;
 
-                    let provider_with_telemetry = Arc::new(WrappingSourceTableProvider::new(
-                        provider,
-                        metric_key(&application_id, reference_name.as_str()),
-                        scan_sharing.clone(),
-                        file.telemetry.as_ref(),
-                    ));
+                    let provider_with_telemetry = Arc::new(
+                        WrappingSourceTableProvider::new(
+                            provider,
+                            metric_key(&application_id, reference_name.as_str()),
+                            Some(scan_sharing.clone()),
+                            file.telemetry.as_ref(),
+                        )
+                        .with_checkpoint_control(checkpoint_control.clone()),
+                    );
 
                     self.register_operator_for_side_outputs(
                         reference_name.as_str(),
@@ -1618,6 +1871,17 @@ impl Streamling {
                     let opts =
                         Self::convert_plugin_options(plugin.options.clone().unwrap_or_default());
                     let primary_key_opt = &plugin.primary_key;
+                    let tables = checkpoint_control.tables().map(|tables| SourceTables {
+                        // `false`: a plugin may have saved its position itself.
+                        source: TableSource::new(tables.clone(), reference_name, false),
+                        feeds_table: table_sources.contains(reference_name),
+                        control: checkpoint_control.clone(),
+                    });
+                    // A dry run has no tables open.
+                    let committed = match &tables {
+                        Some(tables) => Some(tables.source.restored_by_key()?),
+                        None => durable_tables.then(Default::default),
+                    };
 
                     let described = PartitionedPlugin::describe(
                         &app_config,
@@ -1627,6 +1891,7 @@ impl Streamling {
                         None,
                         opts.clone(),
                         plugin.parallelism,
+                        committed.clone(),
                     )
                     .map_err(|e| {
                         e.context(format!("{}: failed to describe plugin", ctx.format()))
@@ -1651,6 +1916,7 @@ impl Streamling {
                                     reference_name.clone(),
                                     plugin.r#type.clone(),
                                     opts,
+                                    committed,
                                 )
                                 .map_err(|e| {
                                     e.context(format!(
@@ -1680,7 +1946,8 @@ impl Streamling {
                             format!("plugin-forwarders:{reference_name}"),
                             streamling_core::shutdown::DrainStage::PostPlugin,
                         ),
-                    );
+                    )
+                    .with_tables(tables);
                     // Same terminal checkpointing as the Kafka source: under
                     // the drain policy a SIGTERM checkpoints the shutdown point.
                     let plugin_source_provider = Arc::new(if drain_on_shutdown {
@@ -1689,12 +1956,15 @@ impl Streamling {
                         plugin_source_provider
                     });
 
-                    let provider_with_telemetry = Arc::new(WrappingSourceTableProvider::new(
-                        plugin_source_provider,
-                        metric_key(&application_id, reference_name.as_str()),
-                        scan_sharing.clone(),
-                        plugin.telemetry.as_ref(),
-                    ));
+                    let provider_with_telemetry = Arc::new(
+                        WrappingSourceTableProvider::new(
+                            plugin_source_provider,
+                            metric_key(&application_id, reference_name.as_str()),
+                            Some(scan_sharing.clone()),
+                            plugin.telemetry.as_ref(),
+                        )
+                        .with_checkpoint_control(checkpoint_control.clone()),
+                    );
 
                     self.register_operator_for_side_outputs(
                         reference_name.as_str(),
@@ -1764,31 +2034,17 @@ impl Streamling {
         }
 
         // Process transforms in topological dependency order to avoid race conditions
-        let transform_order =
-            topology_sort::sort_transforms(&pipeline_topology.transforms, &pipeline_plans);
+        let transform_order = topology_sort::sort_transforms(&pipeline_topology.transforms)?;
 
         debug!("Transform order: {:?}", transform_order);
 
-        for reference_name in transform_order {
+        for reference_name in transform_order.clone() {
             let transform = pipeline_topology
                 .transforms
                 .get(&reference_name)
                 .unwrap()
                 .clone();
             let transform_telemetry = transform.telemetry().cloned();
-
-            // Check if this transform has multiple consumers and needs scan sharing
-            let consumer_count = node_consumers.get(&reference_name).copied().unwrap_or(0);
-            let enable_scan_sharing = consumer_count > 1;
-
-            if enable_scan_sharing {
-                let metric_name = metric_key(&application_id, reference_name.as_str());
-                info!(
-                    "Transform '{}' (metric: '{}') has {} consumers - enabling scan sharing",
-                    reference_name, metric_name, consumer_count
-                );
-                scan_sharing_registry.set_expected_consumers(metric_name, consumer_count);
-            }
 
             match transform {
                 topology::Transform::dynamic_table(dt) => {
@@ -1840,25 +2096,14 @@ impl Streamling {
                             SubqueryHandling::Return,
                         )?;
 
-                        let (projection, filter) = extract_expressions_from_sql_query(&plan)?;
-
-                        let schema = pipeline_plans.get(&source_name).unwrap().schema();
-                        // Recreating the same schema with field_qualifiers of the source_name
-                        // It's needed in order to support transforms
-                        // By default, transforms are just SubqueryAlias nodes and they return the schema
-                        // of the underlying source (with field qualifiers of that source)
-                        let schema = Arc::new(DFSchema::try_from_qualified_schema(
-                            source_name.clone(),
-                            schema.inner().as_ref(),
-                        )?);
-
-                        let side_output = DynamicTableSideOutput::new(
+                        let side_output = DynamicTableSideOutput::try_new(
                             dynamic_table_backend,
-                            projection,
-                            filter,
+                            plan,
                             &session_manager.session_state(),
-                            &schema,
-                        )?;
+                        )
+                        .streamling_with_context(|| {
+                            format!("{}: unsupported dynamic table SQL", ctx.format())
+                        })?;
 
                         if let Some(handle) = self.get_side_output_operator(&source_name) {
                             handle.add_side_output(Arc::new(side_output));
@@ -1869,6 +2114,181 @@ impl Streamling {
                             );
                         }
                     }
+                }
+                topology::Transform::table(table) => {
+                    let ctx = node_contexts
+                        .get(&reference_name)
+                        .expect("node context must exist");
+                    let sql = &table.sql;
+                    let (sql_plan, source_name) = session_manager
+                        .create_supported_logical_plan(sql.clone())
+                        .await
+                        .streamling_with_context(|| {
+                            format!(
+                                "{}: failed to parse SQL\n--- SQL ---\n{}\n-----------",
+                                ctx.format(),
+                                sql.trim()
+                            )
+                        })?;
+
+                    let sql_plan = if let Some(reduction) = &table.reduce_list {
+                        streamling_core::table::list_reduction::project(sql_plan, reduction).await?
+                    } else {
+                        sql_plan
+                    };
+
+                    let pk_metadata_opt = pk_registry.track_primary_key_for_transform_or_sink(
+                        &Some(table.primary_key.clone()),
+                        source_name,
+                        reference_name.clone(),
+                        sql_plan.schema().inner(),
+                    )?;
+                    let primary_key = pk_columns(&pk_metadata_opt);
+                    if primary_key.is_empty() {
+                        streamling_user_bail!(
+                            "{}: primary_key must name at least one column",
+                            ctx.format()
+                        );
+                    }
+
+                    let metric_metadata_id = metric_key(&application_id, reference_name.as_str());
+                    let session_state = session_manager.session_state();
+                    let window = table.window.as_deref().map(|predicate| WindowConfig {
+                        predicate,
+                        session_state: &session_state,
+                        gc_interval: app_config.table.window_gc_interval,
+                    });
+
+                    // The table is applied by a side output of the node its SQL
+                    // reads, so every node downstream of that node reads the
+                    // table as of the batch it is processing. A node on a
+                    // sibling branch, even one reading the same source, reads
+                    // the latest rows.
+                    let upstream = SessionManager::validate_plan_and_extract_source_name(
+                        &sql_plan,
+                        SubqueryHandling::Return,
+                    )?;
+                    let Some(upstream_operator) = self.get_side_output_operator(&upstream) else {
+                        streamling_user_bail!(
+                            "{}: '{}' cannot feed a table",
+                            ctx.format(),
+                            upstream
+                        );
+                    };
+                    // `None` for an in_memory table, and in a dry run, which
+                    // only needs the table's schema.
+                    let checkpoints = match &table.backend_type {
+                        TableBackendType::InMemory => {
+                            if table.journal_trim == JournalTrim::Never {
+                                warn!(
+                                    "{}: journal_trim: never keeps every version of an in_memory table in memory, so its memory grows without bound",
+                                    ctx.format()
+                                );
+                            }
+                            None
+                        }
+                        TableBackendType::Plugin(_) => checkpoint_control.tables(),
+                    };
+                    let backend = match checkpoints {
+                        Some(checkpoints) => checkpoints.table(&reference_name).await?,
+                        None => Arc::new(InMemoryBackend::try_new(
+                            &reference_name,
+                            in_memory_max_dead_ratio(&app_config.table)?,
+                        )?),
+                    };
+                    let store = Arc::new(TableStore::try_new(
+                        &reference_name,
+                        sql_plan.schema().inner(),
+                        &primary_key,
+                        metric_metadata_id.clone(),
+                        window,
+                        table.lookup_versions,
+                        table.journal_trim,
+                        table.on_schema_change,
+                        backend,
+                    )?);
+                    session_manager.tables().register_store(Arc::clone(&store));
+                    table_stores.push(Arc::clone(&store));
+
+                    let mut side_output =
+                        TableSideOutput::try_new(store, &sql_plan, &session_state)
+                            .streamling_with_context(|| {
+                                format!("{}: unsupported table SQL", ctx.format())
+                            })?;
+                    if let Some(checkpoints) = checkpoints {
+                        side_output = side_output.with_checkpoints(Arc::clone(checkpoints));
+                    }
+                    // The side output evaluates the table's SQL, and the table's
+                    // node emits the rows it applied.
+                    let output = LogicalPlan::Extension(Extension {
+                        node: Arc::new(TableOutputNode::new(sql_plan, side_output.rows())),
+                    });
+                    upstream_operator.add_side_output(Arc::new(side_output));
+
+                    let logical_plan = LogicalPlan::Extension(Extension {
+                        node: Arc::new(CheckpointableNode::new(
+                            output,
+                            app_config.internal_buffer_size,
+                            reference_name.clone(),
+                        )),
+                    });
+
+                    let wrapping_node = Arc::new(WrappingNode::new_with_non_null_cols(
+                        logical_plan,
+                        metric_metadata_id,
+                        primary_key,
+                        transform_telemetry.clone(),
+                    ));
+
+                    self.register_operator_for_side_outputs(
+                        reference_name.as_str(),
+                        wrapping_node.clone(),
+                    );
+
+                    let logical_plan_with_telemetry = LogicalPlan::Extension(Extension {
+                        node: wrapping_node,
+                    });
+
+                    let view = ViewTable::new(logical_plan_with_telemetry.clone(), None);
+                    session_manager.register_table(reference_name.as_str(), Arc::new(view))?;
+
+                    // The table acks checkpoints as itself, through its driver.
+                    checkpoint_sink_names.push(reference_name.clone());
+                    table_drivers
+                        .push((reference_name.clone(), logical_plan_with_telemetry.clone()));
+
+                    if let Some(_existing_plan) =
+                        pipeline_plans.insert(reference_name.clone(), logical_plan_with_telemetry)
+                    {
+                        streamling_user_bail!("{}: duplicate node name", ctx.format());
+                    }
+                }
+                topology::Transform::table_agg(aggregate) => {
+                    let ctx = node_contexts
+                        .get(&reference_name)
+                        .expect("node context must exist");
+                    let sql = &aggregate.sql;
+                    let plan = session_manager
+                        .create_logical_plan(sql.clone())
+                        .await
+                        .streamling_with_context(|| {
+                            format!(
+                                "{}: failed to parse SQL\n--- SQL ---\n{}\n-----------",
+                                ctx.format(),
+                                sql.trim()
+                            )
+                        })?;
+                    // Updated inside its table's apply, so it has no plan of its
+                    // own, no driver and no checkpoint acks: the table's driver
+                    // acks the batches that update it.
+                    table_aggregate::register(
+                        &reference_name,
+                        sql,
+                        &plan,
+                        session_manager.tables(),
+                        &session_manager.session_state(),
+                        metric_key(&application_id, &reference_name),
+                    )?;
                 }
                 topology::Transform::sql(sql_transform) => {
                     let ctx = node_contexts
@@ -1924,9 +2344,20 @@ impl Streamling {
                                         (node.clone(), pk_registry.get(node).map(|m| m.columns))
                                     })
                                     .collect();
+                            let widened = Self::read_only_by(
+                                &reference_name,
+                                &readers,
+                                &transform_order,
+                                &pipeline_topology,
+                            );
+                            let widened: Vec<&WrappingNode> = widened
+                                .into_iter()
+                                .filter_map(|node| wrapping_node(pipeline_plans.get(node)?))
+                                .collect();
                             wrap_transform_input_with_repartition(
                                 sql_plan,
                                 &upstream_keys,
+                                &widened,
                                 &pk_columns,
                                 parallelism,
                                 &reference_name,
@@ -1946,7 +2377,6 @@ impl Streamling {
                     let wrapping_node = Arc::new(WrappingNode::new_with_non_null_cols(
                         logical_plan,
                         metric_key(&application_id, reference_name.as_str()),
-                        enable_scan_sharing,
                         pk_columns,
                         transform_telemetry.clone(),
                     ));
@@ -1985,6 +2415,7 @@ impl Streamling {
                             streamling_user_err!("{}: source '{}' not found", ctx.format(), from)
                         })?
                         .clone();
+                    Self::check_op_column(&reference_name, from, &source_plan)?;
 
                     let headers = if let Some(secret_name) =
                         secret_name_to_resolve(handler.secret_name.as_deref(), dry_run)
@@ -2047,14 +2478,15 @@ impl Streamling {
                         reference_name.clone(),
                     );
 
+                    let handler_node = ExternalHandlerNode::new(handler_input, handler_config);
+                    let rows_schema = handler_node.rows_schema()?;
                     let logical_plan = LogicalPlan::Extension(Extension {
-                        node: Arc::new(ExternalHandlerNode::new(handler_input, handler_config)),
+                        node: Arc::new(handler_node),
                     });
 
                     let wrapping_node = Arc::new(WrappingNode::new_with_non_null_cols(
                         logical_plan,
                         metric_key(&application_id, reference_name.as_str()),
-                        enable_scan_sharing,
                         pk_columns,
                         transform_telemetry.clone(),
                     ));
@@ -2064,12 +2496,14 @@ impl Streamling {
                         wrapping_node.clone(),
                     );
 
+                    // also register this as a view in case another transform (e.g. SQL) refers to it
+                    let view = LogicalPlan::Extension(Extension {
+                        node: Arc::new(wrapping_node.with_rows_schema(rows_schema)?),
+                    });
+                    let view = ViewTable::new(view, None);
                     let logical_plan_with_telemetry = LogicalPlan::Extension(Extension {
                         node: wrapping_node,
                     });
-
-                    // also register this as a view in case another transform (e.g. SQL) refers to it
-                    let view = ViewTable::new(logical_plan_with_telemetry.clone(), None);
                     session_manager.register_table(reference_name.as_str(), Arc::new(view))?;
 
                     if let Some(_existing_plan) =
@@ -2205,7 +2639,6 @@ impl Streamling {
                     let wrapping_node = Arc::new(WrappingNode::new_with_non_null_cols(
                         logical_plan,
                         metric_key(&application_id, reference_name.as_str()),
-                        enable_scan_sharing,
                         pk_columns,
                         transform_telemetry.clone(),
                     ));
@@ -2258,6 +2691,7 @@ impl Streamling {
                         Some(source_plan.schema().inner().clone()),
                         options.clone(),
                         plugin_transform.parallelism,
+                        durable_tables.then(Default::default),
                     )
                     .map_err(|e| {
                         e.context(format!("{}: failed to describe plugin", ctx.format()))
@@ -2319,6 +2753,7 @@ impl Streamling {
                                 r#type.clone(),         // plugin_type
                                 options,
                                 transform_input.schema().inner().clone(),
+                                durable_tables,
                             )
                             .map_err(|e| {
                                 e.context(format!("{}: failed to initialize plugin", ctx.format()))
@@ -2367,7 +2802,6 @@ impl Streamling {
                     let wrapping_node = Arc::new(WrappingNode::new_with_non_null_cols(
                         logical_plan,
                         metric_key(&application_id, reference_name.as_str()),
-                        enable_scan_sharing,
                         pk_columns,
                         transform_telemetry.clone(),
                     ));
@@ -2405,7 +2839,7 @@ impl Streamling {
                     let skip_on_error = webhook.skip_on_error;
                     let primary_key_opt = &webhook.primary_key;
                     let (source_plan, source_schema) =
-                        Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                        Self::find_plan_with_op(&pipeline_plans, from, &reference_name)?;
 
                     let headers = if let Some(secret_name) =
                         secret_name_to_resolve(webhook.secret_name.as_deref(), dry_run)
@@ -2469,7 +2903,7 @@ impl Streamling {
                     let num_records_before_stop = print_sink.num_records_before_stop;
                     let primary_key_opt = &print_sink.primary_key;
                     let (source_plan, source_schema) =
-                        Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                        Self::find_plan_with_op(&pipeline_plans, from, &reference_name)?;
 
                     pk_registry.track_primary_key_for_transform_or_sink(
                         primary_key_opt,
@@ -2553,7 +2987,7 @@ impl Streamling {
                     let primary_key_opt = &postgres.primary_key;
                     let on_conflict = &postgres.on_conflict;
                     let (source_plan, source_schema) =
-                        Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                        Self::find_plan_with_op(&pipeline_plans, from, &reference_name)?;
                     let (update_where, dedup_version_column) = apply_conditional_upsert_column(
                         postgres.update_where.as_ref(),
                         postgres.conditional_upsert_column.as_deref(),
@@ -2580,6 +3014,12 @@ impl Streamling {
                         &source_schema,
                     )?;
 
+                    if durable_tables && pk_columns(&pk_metadata_opt).is_empty() {
+                        streamling_user_bail!(
+                            "sink '{}' needs a primary_key to be replayed with tables on a durable backend",
+                            reference_name
+                        );
+                    }
                     if let Some(uw) = &update_where {
                         validate_update_where(uw, &source_schema, &reference_name)?;
                     }
@@ -2679,7 +3119,7 @@ impl Streamling {
                     let batch_size = postgres.batch_size;
                     let primary_key_opt = &postgres.primary_key;
                     let (source_plan, source_schema) =
-                        Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                        Self::find_plan_with_op(&pipeline_plans, from, &reference_name)?;
 
                     let pk_metadata_opt = pk_registry.track_primary_key_for_transform_or_sink(
                         primary_key_opt,
@@ -2862,7 +3302,7 @@ impl Streamling {
                     let batch_flush_interval_ms =
                         batch_flush_interval.map(|d| d.as_millis() as u64);
                     let (source_plan, source_schema) =
-                        Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                        Self::find_plan_with_op(&pipeline_plans, from, &reference_name)?;
 
                     // STRM-6281: a Kafka sink without a usable primary key crashloops at
                     // runtime (`primary key column '' not found in batch`) or silently
@@ -2884,16 +3324,22 @@ impl Streamling {
                         _ => streamling_common::types::decimal_arb_capability::ConnectorKind::KafkaJson,
                     };
                     validate_sink_decimal_arb(&source_schema, kafka_kind, None, &reference_name)?;
-                    if kafka_sink.compact_decimals
-                        && matches!(
-                            kafka_kind,
-                            streamling_common::types::decimal_arb_capability::ConnectorKind::KafkaAvro { .. }
-                        )
-                    {
-                        streamling_user_bail!(
-                            "sink '{}': compact_decimals applies to data_format json only; an Avro decimal keeps the scale declared in its schema",
-                            reference_name
-                        );
+                    if matches!(
+                        kafka_kind,
+                        streamling_common::types::decimal_arb_capability::ConnectorKind::KafkaAvro { .. }
+                    ) {
+                        if kafka_sink.compact_decimals {
+                            streamling_user_bail!(
+                                "sink '{}': compact_decimals applies to data_format json only; an Avro decimal keeps the scale declared in its schema",
+                                reference_name
+                            );
+                        }
+                        if let Err(e) = streamling_common::formats::avro::to_avro(
+                            topic,
+                            source_schema.fields(),
+                        ) {
+                            streamling_user_bail!("sink '{}': {}", reference_name, e);
+                        }
                     }
 
                     let kafka_sink_provider = Arc::new(KafkaSinkTableProvider::new(
@@ -2943,7 +3389,7 @@ impl Streamling {
                     let batch_flush_interval = &clickhouse_sink.batch_flush_interval;
                     let batch_size = clickhouse_sink.batch_size;
                     let (source_plan, source_schema) =
-                        Self::find_plan_and_schema(&pipeline_plans, from.as_str())?;
+                        Self::find_plan_with_op(&pipeline_plans, from, &reference_name)?;
 
                     let pk_metadata_opt = pk_registry.track_primary_key_for_transform_or_sink(
                         &Some(clickhouse_sink.primary_key),
@@ -3074,6 +3520,7 @@ impl Streamling {
                         Some(source_schema.clone()),
                         plugin_opts.clone(),
                         plugin_sink.parallelism,
+                        None,
                     )
                     .map_err(|e| {
                         e.context(format!("{}: failed to describe plugin", ctx.format()))
@@ -3159,6 +3606,9 @@ impl Streamling {
         // label set instead of an orphan pre-merge series.
         get_metrics_recorder().seed_elapsed_compute_series();
 
+        // Every sink and table: what feeds it, and what it is.
+        let mut queries: Vec<(String, LogicalPlan)> = Vec::new();
+        let mut sinks_of_queries: Vec<(String, Vec<String>)> = Vec::new();
         // A plain `for` loop, NOT `.for_each`: plan-build failures below must
         // propagate as typed, contextualized errors via `?` — inside a
         // closure they could only unwrap, panicking the run loop on a
@@ -3240,25 +3690,34 @@ impl Streamling {
                 })?
             };
 
-            // Planned here rather than inside the sink future: physical
-            // planning creates partitioned plugins' instances (one per
-            // stream, once the widths are known), and every instance must be
-            // in `plugin_set` below so teardown terminates and drains it —
-            // dry runs included. Planning also catches type coercion and
-            // other SQL errors that only manifest at physical planning time.
-            let df = session_manager.new_df(sink_plan);
-            let task_ctx = Arc::new(df.task_ctx());
-            let physical_plan = df
-                .create_physical_plan()
-                .await
-                .streamling_with_context(|| {
-                    format!(
-                        "failed to plan sink [{future_name}]: the query plan would fail at runtime"
-                    )
-                })?;
-            if dry_run {
-                continue;
+            queries.push((format!("sink [{future_name}]"), sink_plan));
+            sinks_of_queries.push((future_name, sink_names));
+        }
+        for (table_name, table_plan) in &table_drivers {
+            queries.push((format!("table [{table_name}]"), table_plan.clone()));
+        }
+
+        // Planned here rather than inside the futures: physical
+        // planning creates partitioned plugins' instances (one per
+        // stream, once the widths are known), and every instance must be
+        // in `plugin_set` below so teardown terminates and drains it —
+        // dry runs included. Planning also catches type coercion and
+        // other SQL errors that only manifest at physical planning time.
+        // Besides, the coordinator must know of every source before the first
+        // one ends.
+        let mut plans = session_manager.plan_pipeline(&queries).await?;
+        if dry_run {
+            plans.clear();
+        } else {
+            // Start every table store before data starts flowing.
+            for store in &table_stores {
+                store.start().await?;
             }
+        }
+        let mut plans = plans.into_iter();
+        for ((future_name, sink_names), (physical_plan, task_ctx)) in
+            sinks_of_queries.into_iter().zip(plans.by_ref())
+        {
             info!(
                 "Pipeline physical plan:\n{}",
                 displayable(physical_plan.as_ref()).indent(true)
@@ -3286,16 +3745,31 @@ impl Streamling {
                         // Removing it would let those epochs (including
                         // the terminal one) finalize as if the data had
                         // been written. The pipeline is failing anyway —
-                        // let the epochs stall and the error propagate.
+                        // let the epochs stall and the error propagate. The
+                        // sources must not wait for them, though.
                         error!(
                             "Sink future [{}] completed with error: {}",
                             future_name, err
                         );
+                        for sink_name in &sink_names {
+                            checkpoint_control.sink_failed(sink_name);
+                        }
                     }
                 }
-                result
+                result.map(|_batches| ())
             };
-            sink_futures.push(sink_future);
+            sink_futures.push(Box::pin(sink_future));
+        }
+        for ((table_name, _), (physical_plan, task_ctx)) in table_drivers.into_iter().zip(plans) {
+            let metric_metadata_id = metric_key(&application_id, &table_name);
+            sink_futures.push(Box::pin(streamling_core::table::driver::run(
+                physical_plan,
+                task_ctx,
+                table_name,
+                metric_metadata_id,
+                checkpoint_control.clone(),
+                Arc::clone(&table_scope),
+            )));
         }
         process_startup.end_phase(startup::PLAN, plan_at);
 
@@ -3416,6 +3890,9 @@ impl Streamling {
             };
             while !sink_set.is_empty() {
                 tokio::select! {
+                    error = checkpoint_control.table_failure(), if first_error.is_none() => {
+                        fail_drain(streamling_err!("table checkpoint failed: {error}"), &mut first_error);
+                    }
                     Some(sink_res) = sink_set.next() => {
                         if let Err(e) = sink_res {
                             debug!("A sink future completed with error");
@@ -3474,9 +3951,14 @@ impl Streamling {
             // it. No-op in the streaming case where no terminal checkpoint was
             // begun, and skipped on error (none will arrive).
             if app_result.is_ok()
-                && timeout(remaining(), checkpoint_control.await_terminal_finalized())
-                    .await
-                    .is_err()
+                && timeout(remaining(), async {
+                    tokio::select! {
+                        _ = checkpoint_control.await_terminal_finalized() => {}
+                        _ = checkpoint_control.table_failure() => {}
+                    }
+                })
+                .await
+                .is_err()
             {
                 warn!(
                     "Terminal checkpoint did not finalize within budget; proceeding with shutdown"
@@ -3521,8 +4003,8 @@ impl Streamling {
         // Terminate plugins, then AWAIT their dispatchers finishing their drain
         // (bounded) so the last buffered batches are flushed durably before the
         // runtime is dropped. This is the fix for the plugin/pubsub tail loss.
-        // The whole plugin phase (Terminate sends, per-plugin sliced, plus the
-        // dispatcher drain) is bounded by the global plugin drain budget
+        // The whole plugin phase (Terminate sends plus the dispatcher drain)
+        // is bounded by the global plugin drain budget
         // (STREAMLING__PLUGIN_DRAIN_BUDGET_SECS, default 60s — §5.4 Q2),
         // additionally capped by the watchdog's remaining time so it can
         // never outlive the hard exit. Under the fast-exit drain policy the
@@ -3536,7 +4018,7 @@ impl Streamling {
             streamling_core::shutdown::plugin_drain_budget().min(FAST_EXIT_PLUGIN_FLUSH_CAP)
         };
         let plugin_budget = remaining().min(configured_plugin_budget);
-        terminate_all_plugins(Some(plugin_budget))?;
+        let terminate = terminate_all_plugins(plugin_budget);
         // A plugin error surfacing HERE can, by construction, surface nowhere
         // else: a failed dispatcher holds its error until Terminate arrives
         // (the drain-discard contract), and Terminate is only sent during
@@ -3547,7 +4029,9 @@ impl Streamling {
         // does — otherwise the two chaos twins disagree: a wedged engine sink
         // exits 1 while the identical wedged PLUGIN sink exits 0.
         let mut teardown_plugin_error: Option<streamling_core::error::StreamlingError> = None;
-        if !plugin_set.is_empty() {
+        if plugin_set.is_empty() {
+            terminate.await;
+        } else {
             use futures::StreamExt as _;
             let pending = &mut pending_plugins;
             let first_error = &mut teardown_plugin_error;
@@ -3576,9 +4060,10 @@ impl Streamling {
             // `teardown_plugin_error` (via `first_error`), and the Err arm
             // below writes to it — the future must be dropped before the arm
             // runs, which a match on the awaited result guarantees.
+            let drain = futures::future::join(terminate, drain);
             let drained = timeout(plugin_budget.min(remaining()), drain).await;
             match drained {
-                Ok(()) => info!("All plugin dispatchers drained cleanly"),
+                Ok(_) => info!("All plugin dispatchers drained cleanly"),
                 Err(_) => {
                     let culprits =
                         streamling_core::plugin::diagnostics::describe_pending(&pending_plugins);
@@ -3637,6 +4122,18 @@ impl Streamling {
         }
 
         app_result?;
+        if let Some(tables) = checkpoint_control.tables() {
+            let epoch = tables.epoch()?;
+            if checkpoint_control.is_terminal_finalized() {
+                info!("The tables hold every row, at checkpoint {epoch}");
+            } else if tables.is_closed() || interrupted_by_signal {
+                info!("The tables stay at checkpoint {epoch}; a restart replays the rows after it");
+            } else {
+                return Err(streamling_err!(
+                    "table checkpoint did not finalize before shutdown"
+                ));
+            }
+        }
         // Only reached when the run itself succeeded: a plugin that failed
         // during the teardown drain still fails the pipeline (see the note at
         // the teardown drain above), without masking an earlier app error.
@@ -3937,6 +4434,37 @@ impl Streamling {
         Ok((plan, schema))
     }
 
+    /// [`Self::find_plan_and_schema`] for the sink `reader`, which tells inserts,
+    /// updates and deletes apart.
+    fn find_plan_with_op(
+        pipeline_plans: &HashMap<String, LogicalPlan>,
+        name: &str,
+        reader: &str,
+    ) -> Result<(LogicalPlan, SchemaRef)> {
+        let (plan, schema) = Self::find_plan_and_schema(pipeline_plans, name)?;
+        Self::check_op_column(reader, name, &plan)?;
+        Ok((plan, schema))
+    }
+
+    fn check_op_column(reader: &str, name: &str, plan: &LogicalPlan) -> Result<()> {
+        let handler = wrapping_node(plan).and_then(|node| match &node.input {
+            LogicalPlan::Extension(Extension { node }) => {
+                node.as_any().downcast_ref::<ExternalHandlerNode>()
+            }
+            _ => None,
+        });
+        let schema = match handler {
+            Some(handler) => handler.rows_schema()?,
+            None => Arc::clone(plan.schema().inner()),
+        };
+        if schema.field_with_name(COLUMN_NAME_OP).is_err() {
+            streamling_user_bail!(
+                "'{reader}' reads '{name}', which has no `{COLUMN_NAME_OP}` column. It tells inserts, updates and deletes apart: keep it in the output of '{name}'"
+            );
+        }
+        Ok(())
+    }
+
     fn update_source_to_sink_mapping(
         sources_to_sinks: &mut SourceToSinkMapping,
         source_name: String,
@@ -3950,57 +4478,38 @@ impl Streamling {
         }
     }
 
-    /// Analyze the topology to determine which sources and transforms have multiple consumers
-    /// Returns a HashMap mapping reference names (sources and transforms) to their consumer count
-    fn find_source_consumers(pipeline_topology: &PipelineTopology) -> HashMap<String, usize> {
-        let mut node_consumers: HashMap<String, usize> = HashMap::new();
-
-        // Initialize all sources with 0 consumers
-        for source_name in pipeline_topology.sources.keys() {
-            node_consumers.insert(source_name.clone(), 0);
-        }
-
-        // Initialize all transforms with 0 consumers
-        for transform_name in pipeline_topology.transforms.keys() {
-            node_consumers.insert(transform_name.clone(), 0);
-        }
-
-        // Count consumers from transforms
-        for transform in pipeline_topology.transforms.values() {
-            match transform {
-                topology::Transform::sql(sql_transform) => {
-                    // Extract table references from SQL
-                    if let Ok(table_names) = extract_table_references_from_sql(&sql_transform.sql) {
-                        for table_name in table_names {
-                            if let Some(count) = node_consumers.get_mut(&table_name) {
-                                *count += 1;
-                            }
-                        }
-                    }
+    /// The transforms that read each node, other than by a lookup, and `None` for
+    /// each sink that does.
+    fn readers_by_node(
+        pipeline_topology: &PipelineTopology,
+    ) -> HashMap<String, Vec<Option<String>>> {
+        let nodes = pipeline_topology.transforms.keys();
+        let nodes = nodes.chain(pipeline_topology.sources.keys());
+        let mut readers: HashMap<String, Vec<Option<String>>> = HashMap::new();
+        for (name, transform) in &pipeline_topology.transforms {
+            let tables = match transform {
+                topology::Transform::sql(topology::SqlTransform {
+                    sql,
+                    preserve_identifier_case,
+                    ..
+                }) => referenced_tables(sql, *preserve_identifier_case).unwrap_or_default(),
+                topology::Transform::table(topology::TableTransform { sql, .. }) => {
+                    referenced_tables(sql, false).unwrap_or_default()
                 }
-                topology::Transform::handler(handler) => {
-                    if let Some(count) = node_consumers.get_mut(&handler.from) {
-                        *count += 1;
-                    }
+                topology::Transform::handler(handler) => vec![handler.from.clone()],
+                topology::Transform::script(script) => vec![script.from.clone()],
+                topology::Transform::plugin(plugin) => vec![plugin.from.clone()],
+                topology::Transform::dynamic_table(_) | topology::Transform::table_agg(_) => {
+                    vec![]
                 }
-                topology::Transform::script(script) => {
-                    if let Some(count) = node_consumers.get_mut(&script.from) {
-                        *count += 1;
-                    }
-                }
-                topology::Transform::plugin(plugin) => {
-                    if let Some(count) = node_consumers.get_mut(&plugin.from) {
-                        *count += 1;
-                    }
-                }
-                topology::Transform::dynamic_table(_) => {
-                    // Dynamic tables don't directly consume from sources in the same way
+            };
+            for node in nodes.clone() {
+                if tables.iter().any(|table| table.eq_ignore_ascii_case(node)) {
+                    let readers = readers.entry(node.clone()).or_default();
+                    readers.push(Some(name.clone()));
                 }
             }
         }
-
-        // Count sink consumers (MultiSink groups count as 1)
-        let mut sink_sources = HashSet::new();
         for sink in pipeline_topology.sinks.values() {
             let from = match sink {
                 topology::Sink::webhook(webhook) => &webhook.from,
@@ -4013,16 +4522,38 @@ impl Streamling {
                 topology::Sink::clickhouse(clickhouse) => &clickhouse.from,
                 topology::Sink::plugin(plugin) => &plugin.from,
             };
-            sink_sources.insert(from.clone());
+            readers.entry(from.clone()).or_default().push(None);
         }
+        readers
+    }
 
-        for from in sink_sources {
-            if let Some(count) = node_consumers.get_mut(&from) {
-                *count += 1;
+    /// The transforms that nothing but `reader` reads, or another of them, in the
+    /// order of `transform_order`. Not a table, which has a driver as well, nor a
+    /// node that sets its own width, nor a script or handler: theirs is how many
+    /// calls they make at once.
+    fn read_only_by<'a>(
+        reader: &str,
+        readers: &HashMap<String, Vec<Option<String>>>,
+        transform_order: &'a [String],
+        pipeline_topology: &PipelineTopology,
+    ) -> Vec<&'a str> {
+        let mut only: Vec<&str> = vec![];
+        for node in transform_order.iter().rev() {
+            let inherits_width = matches!(
+                pipeline_topology.transforms.get(node),
+                Some(transform @ (topology::Transform::sql(_) | topology::Transform::plugin(_)))
+                    if transform.parallelism().is_none()
+            );
+            let is_only = |name: &Option<String>| {
+                let name = name.as_deref();
+                name.is_some_and(|name| name == reader || only.contains(&name))
+            };
+            if inherits_width && readers.get(node).is_some_and(|all| all.iter().all(is_only)) {
+                only.push(node);
             }
         }
-
-        node_consumers
+        only.reverse();
+        only
     }
 
     fn build_node_contexts(pipeline_topology: &PipelineTopology) -> HashMap<String, NodeContext> {
@@ -4045,6 +4576,8 @@ impl Streamling {
         for (reference_name, transform) in &pipeline_topology.transforms {
             let operator_type = match transform {
                 topology::Transform::dynamic_table(_) => "dynamic_table",
+                topology::Transform::table(_) => "table",
+                topology::Transform::table_agg(_) => "table_agg",
                 topology::Transform::sql(_) => "sql",
                 topology::Transform::handler(_) => "handler",
                 topology::Transform::script(_) => "script",
@@ -4174,13 +4707,15 @@ impl Streamling {
                 .expect("node context must exist")
                 .clone();
             let (mut additional_tags, upstream_table_refs) = match transform {
-                topology::Transform::sql(sql_transform) => {
-                    let table_names = match extract_table_references_from_sql(&sql_transform.sql) {
+                topology::Transform::sql(topology::SqlTransform { sql, .. })
+                | topology::Transform::table(topology::TableTransform { sql, .. })
+                | topology::Transform::table_agg(topology::TableAggTransform { sql, .. }) => {
+                    let table_names = match extract_table_references_from_sql(sql) {
                         Ok(names) => names,
                         Err(e) => {
                             warn!(
                                 "Cannot extract upstream references from sql query: {}. This may impact telemetry for this transform and children. Error: {}",
-                                sql_transform.sql, e
+                                sql, e
                             );
                             continue;
                         }
@@ -4508,6 +5043,7 @@ mod tests {
         let sql_plan = wrap_transform_input_with_repartition(
             sql_plan,
             &HashMap::from([("blocks".to_string(), None)]),
+            &[],
             &names(&["id"]),
             4,
             "filter_blocks",
@@ -4539,6 +5075,116 @@ mod tests {
                 rendered.contains(expected),
                 "expected {expected:?} in plan:\n{rendered}"
             );
+        }
+    }
+
+    /// A transform that only the parallel one reads runs at its width, so the
+    /// exchange is below both. One with other readers is not to change.
+    #[tokio::test]
+    async fn transform_parallelism_widens_what_only_it_reads() {
+        use arrow_schema::{DataType, Field, Schema};
+        use datafusion::physical_plan::displayable;
+        use streamling_core::dynamic_table::DynamicTableRegistry;
+        use streamling_core::session::SessionManager;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("vid", DataType::Int64, false),
+            Field::new("_gs_op", DataType::Utf8, false),
+        ]));
+        let source = datafusion::datasource::MemTable::try_new(schema, vec![vec![]]).unwrap();
+        let session_manager = SessionManager::new(100, 10, DynamicTableRegistry::new(), 4).unwrap();
+        session_manager
+            .register_table("blocks", Arc::new(source))
+            .unwrap();
+        let read = async |sql: &str| {
+            let plan = session_manager.create_supported_logical_plan(sql.to_string());
+            plan.await.unwrap().0
+        };
+        let blocks_of_vid = WrappingNode::new(
+            read("select * from blocks where vid = 100").await,
+            metric_key("app", "blocks_of_vid"),
+            None,
+        );
+        let view = LogicalPlan::Extension(Extension {
+            node: Arc::new(blocks_of_vid.clone()),
+        });
+        session_manager
+            .register_table("blocks_of_vid", Arc::new(ViewTable::new(view, None)))
+            .unwrap();
+
+        const EXCHANGE: &str = "StreamingRepartitionExec: partitions=4, keys=[id@0]";
+        const FILTER: &str = "FilterExec: vid@1 = 100, partitions=";
+        let upstream_keys = HashMap::from([
+            ("blocks".to_string(), Some(names(&["id"]))),
+            ("blocks_of_vid".to_string(), Some(names(&["id"]))),
+        ]);
+        for (widened, lines) in [
+            (vec![&blocks_of_vid], [FILTER, EXCHANGE]),
+            (vec![], [EXCHANGE, FILTER]),
+        ] {
+            let plan = wrap_transform_input_with_repartition(
+                read("select id from blocks_of_vid").await,
+                &upstream_keys,
+                &widened,
+                &names(&["id"]),
+                4,
+                "wide",
+            )
+            .unwrap();
+            let queries = [("wide".to_string(), plan)];
+            let plans = session_manager.plan_pipeline(&queries).await.unwrap();
+            let plan = &plans[0].0;
+            let plan = displayable(plan.as_ref()).indent(true).to_string();
+            let [upper, lower] = lines.map(|line| plan.find(line));
+            assert!(upper.is_some() && upper < lower, "{widened:?}:\n{plan}");
+            assert_eq!(plan.matches(EXCHANGE).count(), 1, "{plan}");
+        }
+    }
+
+    #[test]
+    fn a_transform_is_read_only_by_what_all_its_readers_feed() {
+        let only = |sinks: &str| {
+            let sql = |from: &str| format!("{{ type: sql, primary_key: id, sql: {from} }}");
+            let topology = topology::PipelineTopology::load_from_string(&format!(
+                "sources:\n  src: {{ type: kafka, topic: t, primary_key: id }}\ntransforms:\n  stored: {{ type: table, backend_type: in_memory, primary_key: id, sql: SELECT id FROM src }}\n  a: {}\n  b: {}\n  c: {}\n  wide: {}\nsinks:\n  out: {{ type: print, from: wide }}\n{sinks}",
+                sql("SELECT id FROM stored"),
+                sql("SELECT id FROM a"),
+                sql("SELECT id FROM A"),
+                sql("SELECT id FROM b UNION ALL SELECT id FROM c"),
+            ))
+            .unwrap();
+            let order = topology_sort::sort_transforms(&topology.transforms).unwrap();
+            let readers = Streamling::readers_by_node(&topology);
+            let only = Streamling::read_only_by("wide", &readers, &order, &topology);
+            let mut only: Vec<String> = only.into_iter().map(str::to_string).collect();
+            only.sort();
+            only
+        };
+        assert_eq!(only(""), ["a", "b", "c"]);
+        assert_eq!(only("  b_out: { type: print, from: b }\n"), ["c"]);
+    }
+
+    /// Whoever reads such a node gets what the node put out, at its own width.
+    #[test]
+    fn a_node_of_its_own_width_is_not_widened_for_its_reader() {
+        for node in [
+            "type: sql, parallelism: 2, sql: SELECT id FROM src",
+            "type: script, from: src, language: javascript, script: x",
+            "type: handler, from: src, url: http://localhost/",
+            "type: plugin, plugin: p, parallelism: 2, from: src",
+        ] {
+            let topology = topology::PipelineTopology::load_from_string(&format!(
+                "sources:\n  src: {{ type: kafka, topic: t, primary_key: id }}\ntransforms:\n  up: {{ type: sql, primary_key: id, sql: SELECT id FROM src }}\n  a: {{ primary_key: id, {} }}\n  b: {{ type: sql, primary_key: id, sql: SELECT id FROM a }}\nsinks: {{}}\n",
+                node.replace("src", "up"),
+            ))
+            .unwrap();
+            let order = topology_sort::sort_transforms(&topology.transforms).unwrap();
+            let readers = Streamling::readers_by_node(&topology);
+            let only = Streamling::read_only_by("wide", &readers, &order, &topology);
+            assert!(only.is_empty(), "{only:?}");
+            let only = Streamling::read_only_by("b", &readers, &order, &topology);
+            assert!(only.is_empty(), "{node}: {only:?}");
         }
     }
 
@@ -4586,6 +5232,7 @@ mod tests {
         let sql_plan = wrap_transform_input_with_repartition(
             sql_plan,
             &upstream_keys,
+            &[],
             &names(&["chain", "id"]),
             4,
             "clean",
@@ -5895,6 +6542,7 @@ mod source_build_tests {
             &session_manager,
             &shutdown_controller,
             &checkpoint_control,
+            &sources_of_tables(&topology),
         )
         .await
     }
@@ -6010,6 +6658,605 @@ mod source_build_tests {
             message.contains("some_table"),
             "expected the blocking-pool source, first in name order, got: {message}"
         );
+    }
+}
+
+#[cfg(test)]
+mod scan_sharing_tests;
+
+#[cfg(test)]
+mod table_restart_tests;
+
+#[cfg(test)]
+mod table_sql_tests;
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use streamling_config::StateBackendConfig;
+    use streamling_core::table::plugin::store_plugin_table_backends;
+    use streamling_plugin::PluginOptions;
+    use streamling_plugin::r#async::PluginAsyncRuntimeObj;
+    use streamling_plugin::ffi::PluginMetricsRecorder;
+    use streamling_plugin::table_backend::{
+        PluginTableBackendContext, PluginTableBackendDescriptor, TableBackendPluginFfiObj,
+        TableResult, create_table_backend,
+    };
+    use streamling_plugin::table_store::testing::{
+        FAIL_OPEN, LOCKED_OPENS, MemoryDatabase, MemoryTables, VOLATILE,
+    };
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    const TOKENS: &str = "  tokens:\n    type: table\n    backend_type: in_memory\n    primary_key: id\n    sql: SELECT id, num FROM src\n";
+
+    fn csv_source() -> String {
+        csv_source_of(&["1,10".to_string()])
+    }
+
+    /// `src`, a bounded CSV source with the `rows` of `id,num`.
+    pub(super) fn csv_source_of(rows: &[String]) -> String {
+        let dir = std::env::temp_dir().join(format!(
+            "streamling-table-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("src.csv");
+        let mut file = std::fs::File::create(&path).unwrap();
+        writeln!(file, "id,num\n{}", rows.join("\n")).unwrap();
+        format!(
+            "  src:\n    type: file\n    path: {}\n    format: csv\n    mode:\n      type: bounded\n    primary_key: id\n",
+            path.display()
+        )
+    }
+
+    /// Plans `transforms_and_sinks` over a bounded CSV source `src` (`id`,
+    /// `num`) without running it.
+    async fn dry_run(transforms_and_sinks: &str) -> Result<()> {
+        // Scan-sharing handles live in a process-wide registry keyed by metric key.
+        let application_id = format!("table_test_{}", SEQ.fetch_add(1, Ordering::SeqCst));
+        // A dry run never opens a table backend.
+        pipeline(
+            &application_id,
+            transforms_and_sinks,
+            &[(FAIL_OPEN, "panic")],
+        )?
+        .start_with(true)
+        .await
+    }
+
+    fn pipeline(
+        application_id: &str,
+        transforms_and_sinks: &str,
+        options: &[(&str, &str)],
+    ) -> Result<Streamling> {
+        let yaml = format!("sources:\n{}{transforms_and_sinks}", csv_source());
+        pipeline_of(application_id, &yaml, options)
+    }
+
+    /// A pipeline whose table backend `memory` is a [`MemoryTables`] with
+    /// `options`.
+    pub(super) fn pipeline_of(
+        application_id: &str,
+        yaml: &str,
+        options: &[(&str, &str)],
+    ) -> Result<Streamling> {
+        extern "C" fn create(
+            context: PluginTableBackendContext,
+            options: PluginOptions,
+            _: PluginAsyncRuntimeObj,
+            metrics: PluginMetricsRecorder,
+        ) -> TableResult<TableBackendPluginFfiObj> {
+            create_table_backend::<MemoryTables>(context, options, metrics)
+        }
+        let descriptor = PluginTableBackendDescriptor {
+            id: "memory".into(),
+            create,
+        };
+        store_plugin_table_backends(vec![descriptor].into());
+
+        let topology = PipelineTopology::load_from_string(yaml)?;
+        let mut app_config = AppConfig::load().expect("embedded config must load");
+        app_config.state_backend = StateBackendConfig::default();
+        app_config.application_id = application_id.to_string();
+        let options = options
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()));
+        app_config
+            .table
+            .backends
+            .insert("memory".to_string(), options.collect());
+        Ok(Streamling::new(app_config, topology))
+    }
+
+    async fn dry_run_error(transforms_and_sinks: &str) -> String {
+        match dry_run(transforms_and_sinks).await {
+            Ok(()) => panic!("expected the pipeline to be rejected"),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    #[test]
+    fn the_sources_of_tables_are_those_whose_rows_reach_one() {
+        let source = "{ type: kafka, topic: t, primary_key: id }";
+        let topology = PipelineTopology::load_from_string(&format!(
+            "sources:\n  src: {source}\n  other: {source}\ntransforms:\n{}{}{VOLUMES}  reader:\n    type: sql\n    primary_key: id\n    sql: SELECT id, lookup_eq('tokens', 'id', id, 'num') AS num FROM other\nsinks:\n  out: {{ type: print, from: reader }}\n",
+            "  clean:\n    type: sql\n    primary_key: id\n    sql: SELECT id, num FROM src WHERE num > 0\n",
+            TOKENS.replace("FROM src", "FROM clean"),
+        ))
+        .unwrap();
+        assert_eq!(
+            sources_of_tables(&topology),
+            HashSet::from(["src".to_string()])
+        );
+    }
+
+    #[test]
+    fn the_sources_of_aggregates_are_those_whose_rows_reach_one() {
+        let source = "{ type: kafka, topic: t, primary_key: id }";
+        let topology = PipelineTopology::load_from_string(&format!(
+            "sources:\n  src: {source}\n  other: {source}\ntransforms:\n  clean:\n    type: sql\n    primary_key: id\n    sql: SELECT id, num FROM src WHERE num > 0\nsinks:\n  out: {{ type: print, from: other }}\n  totals: {{ type: postgres_aggregate, from: clean, schema: s, landing_table: l, agg_table: a, primary_key: id, group_by: {{}}, aggregate: {{ n: {{ fn: count }} }} }}\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            sources_of_aggregates(&topology),
+            HashSet::from(["src".to_string()])
+        );
+    }
+
+    const VOLUMES: &str = "  volumes:\n    type: table_agg\n    sql: SELECT num, count(*) AS n FROM tokens GROUP BY num\n";
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plans_a_table_agg_read_by_lookups() {
+        for lookup in [
+            "lookup_eq('volumes', 'num', num, 'n')",
+            "lookup_row('volumes', 'num', num)",
+            "lookup_exists('volumes', 'num', num)",
+        ] {
+            dry_run(&format!(
+                "transforms:\n{TOKENS}{VOLUMES}  reader:\n    type: sql\n    primary_key: id\n    sql: SELECT id, {lookup} AS looked_up FROM src\nsinks:\n  out:\n    type: print\n    from: reader\n"
+            ))
+            .await
+            .unwrap_or_else(|err| panic!("a table_agg read by {lookup} must plan: {err}"));
+        }
+    }
+
+    /// Binding lookups to their batch's position changes no schema: `SELECT
+    /// *` over a reader, a transform reading it and a sink all plan.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plans_readers_of_lookups_bound_to_positions() {
+        dry_run(&format!(
+            "transforms:\n{TOKENS}{VOLUMES}  reader:\n    type: sql\n    primary_key: id\n    sql: SELECT *, lookup_eq('tokens', 'id', id, 'num') AS token_num FROM src WHERE lookup_eq('volumes', 'num', num, 'n') > 0\n  downstream:\n    type: sql\n    primary_key: id\n    sql: SELECT * FROM reader\nsinks:\n  out:\n    type: print\n    from: reader\n  downstream_out:\n    type: print\n    from: downstream\n"
+        ))
+        .await
+        .expect("readers of position-bound lookups must plan");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_reading_a_table_agg_by_name() {
+        for readers in [
+            "  reader:\n    type: sql\n    primary_key: num\n    sql: SELECT num, n FROM volumes\nsinks:\n  out:\n    type: print\n    from: reader\n",
+            "sinks:\n  out:\n    type: print\n    from: volumes\n",
+        ] {
+            let err = dry_run_error(&format!("transforms:\n{TOKENS}{VOLUMES}{readers}")).await;
+            assert!(
+                err.contains(
+                    "'volumes' is a table_agg; read it with lookup_eq, lookup_row, lookup_exists"
+                ),
+                "{readers}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plans_a_table_read_by_a_sql_transform_and_a_sink() {
+        dry_run(&format!(
+            "transforms:\n{TOKENS}  big:\n    type: sql\n    primary_key: id\n    sql: SELECT id FROM tokens WHERE num > 5\nsinks:\n  out:\n    type: print\n    from: tokens\n  big_out:\n    type: print\n    from: big\n"
+        ))
+        .await
+        .expect("a table with direct-scan readers must plan");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plans_a_lookup_reader_before_its_table_in_name_order() {
+        dry_run(
+            "transforms:\n  m_prep:\n    type: sql\n    primary_key: id\n    sql: SELECT id, num FROM src\n  z_rates:\n    type: table\n    backend_type: in_memory\n    primary_key: id\n    sql: SELECT id, num FROM m_prep\n  a_reader:\n    type: sql\n    primary_key: id\n    sql: SELECT id, lookup_eq('z_rates', 'id', id, 'num') AS rate FROM src\nsinks:\n  out:\n    type: print\n    from: a_reader\n",
+        )
+        .await
+        .expect("a lookup reader must plan after its table");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plans_a_table_without_readers() {
+        dry_run(&format!("transforms:\n{TOKENS}sinks: {{}}\n"))
+            .await
+            .expect("a reader-less table must plan");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_stateful_table_sql() {
+        for (sql, expected) in [
+            (
+                "SELECT id, count(*) AS n FROM src GROUP BY id",
+                "unsupported plan",
+            ),
+            (
+                "SELECT a.id FROM src a JOIN src b ON a.id = b.id",
+                "JOIN queries not supported",
+            ),
+        ] {
+            let err = dry_run_error(&format!(
+                "transforms:\n  tokens:\n    type: table\n    backend_type: in_memory\n    primary_key: id\n    sql: {sql}\nsinks: {{}}\n"
+            ))
+            .await;
+            assert!(err.contains(expected), "{sql}: {err}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_table_sql_beyond_projection_and_filter() {
+        for sql in [
+            "SELECT id, num FROM src UNION ALL SELECT id, num FROM src",
+            "SELECT unnest(make_array(id, num)) AS id, _gs_op FROM src",
+        ] {
+            let err = dry_run_error(&format!(
+                "transforms:\n  tokens:\n    type: table\n    backend_type: in_memory\n    primary_key: id\n    sql: {sql}\nsinks: {{}}\n"
+            ))
+            .await;
+            assert!(
+                err.contains("only Projection and Filter SQL queries are supported"),
+                "{sql}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_a_primary_key_missing_from_the_table_sql() {
+        let err = dry_run_error(
+            "transforms:\n  tokens:\n    type: table\n    backend_type: in_memory\n    primary_key: address\n    sql: SELECT id, num FROM src\nsinks: {}\n",
+        )
+        .await;
+        assert!(err.contains("not found in schema"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_a_blank_primary_key() {
+        let err = dry_run_error(
+            "transforms:\n  tokens:\n    type: table\n    backend_type: in_memory\n    primary_key: \"\"\n    sql: SELECT id, num FROM src\nsinks: {}\n",
+        )
+        .await;
+        assert!(
+            err.contains("primary_key must name at least one column"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_a_node_without_gs_op_where_it_is_read() {
+        let handler = "  out: { type: handler, from: src, url: 'http://127.0.0.1:1/', primary_key: id, schema_override: { _gs_op: null } }\n";
+        for (reader, sink) in [
+            ("o", "type: print"),
+            ("o", "type: webhook, url: 'http://127.0.0.1:1/'"),
+            (
+                "o",
+                "type: kafka, topic: t, topic_partitions: 1, data_format: json",
+            ),
+            (
+                "o",
+                "type: postgres, schema: public, table: t, primary_key: id",
+            ),
+            ("o", "type: clickhouse, table: t, primary_key: id"),
+            ("next", "type: blackhole"),
+        ] {
+            let next = match reader {
+                "next" => {
+                    "  next: { type: handler, from: out, url: 'http://127.0.0.1:1/', primary_key: id }\n"
+                }
+                _ => "",
+            };
+            let err = dry_run_error(&format!(
+                "transforms:\n{handler}{next}sinks:\n  o: {{ from: {}, {sink} }}\n",
+                if next.is_empty() { "out" } else { "next" }
+            ))
+            .await;
+            assert!(
+                err.contains(&format!(
+                    "'{reader}' reads 'out', which has no `_gs_op` column"
+                )),
+                "{sink}: {err}"
+            );
+        }
+        dry_run(&format!(
+            "transforms:\n{handler}sinks:\n  o: {{ type: blackhole, from: out }}\n"
+        ))
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sql_reads_any_transform() {
+        for node in [
+            "type: sql, parallelism: 2, sql: SELECT * FROM src",
+            "type: script, from: src, language: javascript, script: 'function(row) { return row; }'",
+            "type: script, parallelism: 2, batch_size: 5, from: src, language: javascript, script: 'function(row) { return row; }'",
+            "type: handler, from: src, url: 'http://127.0.0.1:1/'",
+            "type: handler, parallelism: 2, batch_size: 5, from: src, url: 'http://127.0.0.1:1/'",
+        ] {
+            for parallelism in ["", "parallelism: 4, "] {
+                dry_run(&format!(
+                    "transforms:\n  a: {{ primary_key: id, {node} }}\n  out: {{ type: sql, primary_key: id, {parallelism}sql: 'SELECT id, num + 1 AS num FROM a' }}\nsinks:\n  o: {{ type: print, from: out }}\n"
+                ))
+                .await
+                .unwrap_or_else(|err| panic!("{node} {parallelism}: {err}"));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sql_reads_the_columns_that_a_handler_returns() {
+        let read = |sql: &str, overrides: &str| {
+            format!(
+                "transforms:\n  a: {{ type: handler, from: src, url: 'http://127.0.0.1:1/', primary_key: id, schema_override: {overrides} }}\n  out: {{ type: sql, primary_key: id, sql: '{sql}' }}\nsinks:\n  o: {{ type: print, from: out }}\n"
+            )
+        };
+        let overrides = "{ num: null, name: Utf8 }";
+        dry_run(&read("SELECT id, upper(name) AS name FROM a", overrides))
+            .await
+            .unwrap();
+        let err = dry_run_error(&read("SELECT id, num FROM a", overrides)).await;
+        assert!(err.contains("No field named num"), "{err}");
+        let err = dry_run_error(&read("SELECT id FROM a", "{ name: Text }")).await;
+        assert!(err.contains("unknown type 'Text' of 'name'"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_a_sql_transform_joining_a_table() {
+        let err = dry_run_error(&format!(
+            "transforms:\n{TOKENS}  joined:\n    type: sql\n    primary_key: id\n    sql: SELECT s.id FROM src s JOIN tokens t ON s.id = t.id\nsinks:\n  out:\n    type: print\n    from: joined\n"
+        ))
+        .await;
+        assert!(err.contains("JOIN queries not supported"), "{err}");
+    }
+
+    fn table(name: &str, backend: &str, fields: &str) -> String {
+        format!(
+            "  {name}:\n    type: table\n    backend_type: {backend}\n    primary_key: id\n    sql: SELECT id, num FROM src\n{fields}"
+        )
+    }
+
+    const BLACKHOLE: &str = "sinks:\n  out:\n    type: blackhole\n    from: tokens\n";
+    const PRINT: &str = "sinks:\n  out:\n    type: print\n    from: tokens\n";
+    const RESET: &str = "    on_schema_change: reset\n";
+
+    /// `dry_run` configures the backend to panic if it is opened.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dry_run_checks_the_table_backend_without_opening_it() {
+        let durable = table("tokens", "memory", "");
+        let mixed = table("extra", "in_memory", RESET);
+        dry_run(&format!(
+            "transforms:\n{durable}{mixed}{VOLUMES}{BLACKHOLE}"
+        ))
+        .await
+        .expect("in_memory tables can stand beside one plugin backend");
+
+        let other = table("extra", "other", "");
+        let missing = table("tokens", "missing", "");
+        for (transforms_and_sinks, expected) in [
+            (
+                format!("{missing}{BLACKHOLE}"),
+                "no table backend 'missing'",
+            ),
+            (
+                format!("{durable}{other}{BLACKHOLE}"),
+                "tables use the backends [memory, other]",
+            ),
+        ] {
+            let err = dry_run_error(&format!("transforms:\n{transforms_and_sinks}")).await;
+            assert!(err.contains(expected), "{err}");
+        }
+
+        for (setting, value, expected) in [
+            (
+                "max_dead_ratio",
+                "low",
+                "max_dead_ratio must be a number, got 'low'",
+            ),
+            (
+                "max_dead_ratio",
+                "0",
+                "max_dead_ratio must be a positive number",
+            ),
+            ("dead_ratio", "0.1", "in_memory has no setting 'dead_ratio'"),
+        ] {
+            let transforms = format!(
+                "transforms:\n{}{BLACKHOLE}",
+                table("tokens", "in_memory", "")
+            );
+            let mut run = pipeline("invalid", &transforms, &[]).unwrap();
+            let settings = [(setting.to_string(), value.to_string())];
+            let backends = &mut run.app_config.table.backends;
+            backends.insert("in_memory".to_string(), settings.into());
+            let err = run.start_with(true).await.unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+
+        let invalid = [(LOCKED_OPENS, "many")];
+        let invalid = pipeline(
+            "invalid",
+            &format!("transforms:\n{durable}{BLACKHOLE}"),
+            &invalid,
+        );
+        let err = invalid.unwrap().start_with(true).await.unwrap_err();
+        assert!(
+            err.to_string().contains("locked_opens must be a number"),
+            "{err}"
+        );
+    }
+
+    /// What can't be replayed is only refused beside a durable backend.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn durable_tables_need_a_pipeline_that_can_be_replayed() {
+        let durable = table("tokens", "memory", "");
+        let seen = "  seen:\n    type: dynamic_table\n    backend_type: InMemory\n    backend_entity_name: seen\n";
+        for (transforms, sinks, expected) in [
+            (durable.clone(), PRINT, "sink 'out' can't be replayed"),
+            (
+                format!("{durable}{seen}"),
+                BLACKHOLE,
+                "transform 'seen' can't be restored",
+            ),
+            (
+                table("tokens", "memory", RESET),
+                BLACKHOLE,
+                "on_schema_change: reset",
+            ),
+        ] {
+            let transforms_and_sinks = format!("transforms:\n{transforms}{sinks}");
+            let err = dry_run_error(&transforms_and_sinks).await;
+            assert!(err.contains(expected), "{err}");
+            pipeline("volatile", &transforms_and_sinks, &[(VOLATILE, "")])
+                .unwrap()
+                .start_with(true)
+                .await
+                .expect("a volatile backend has nothing to replay onto");
+            dry_run(
+                &transforms_and_sinks.replace("backend_type: memory", "backend_type: in_memory"),
+            )
+            .await
+            .expect("neither has an in_memory table");
+        }
+    }
+
+    /// The end of a run shuts its process down, so it gets one of its own: runs
+    /// `test` in a child process and returns whether this is the child.
+    pub(super) fn in_a_child_process(test: &str) -> bool {
+        in_child_processes(test, 1).is_some()
+    }
+
+    /// Like [`in_a_child_process`] for several `runs`, a few at a time. Returns
+    /// which of them this child is.
+    pub(super) fn in_child_processes(test: &str, runs: usize) -> Option<usize> {
+        const CHILD: &str = "STREAMLING_TABLE_TEST_CHILD";
+        if let Ok(run) = std::env::var(CHILD) {
+            return Some(run.parse().unwrap());
+        }
+        let next = AtomicUsize::new(0);
+        let run_children = || {
+            loop {
+                let run = next.fetch_add(1, Ordering::SeqCst);
+                if run >= runs {
+                    return;
+                }
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "--nocapture"])
+                    .arg(test)
+                    .env(CHILD, run.to_string())
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..runs.min(4) {
+                scope.spawn(run_children);
+            }
+        });
+        None
+    }
+
+    #[test]
+    fn a_table_emits_the_rows_it_stored() {
+        if !in_a_child_process("table_tests::a_table_emits_the_rows_it_stored") {
+            return;
+        }
+        let rows: Vec<String> = (0..64).map(|id| format!("{id},{id}")).collect();
+        let yaml = format!(
+            "sources:
+{}transforms:
+  other:
+    type: table
+    backend_type: in_memory
+    primary_key: id
+    sql: SELECT id, random() AS r FROM src
+  tokens:
+    type: table
+    backend_type: memory
+    primary_key: id
+    sql: SELECT id, random() AS r, lookup_eq('other', 'id', id, 'r') AS other_r FROM src WHERE random() < 0.5
+  read:
+    type: sql
+    primary_key: id
+    sql: SELECT id, r = lookup_eq('tokens', 'id', id, 'r') AS same, other_r = lookup_eq('other', 'id', id, 'r') AS other_same FROM tokens
+sinks:
+  out: {{ type: memory, from: read }}
+",
+            csv_source_of(&rows)
+        );
+        let pipeline = pipeline_of("emitted_rows", &yaml, &[]).unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(pipeline.start())
+            .unwrap();
+        let emitted: Vec<String> = table_restart_tests::sink_json("out");
+        assert!(!emitted.is_empty());
+        for row in &emitted {
+            assert!(
+                row.contains(r#""same":true,"other_same":true"#),
+                "{row} isn't the stored row: {emitted:?}"
+            );
+        }
+        assert_eq!(
+            emitted.len(),
+            MemoryDatabase::of("emitted_rows").rows("tokens").len()
+        );
+    }
+
+    #[test]
+    fn a_run_commits_the_rows_of_durable_tables() {
+        if !in_a_child_process("table_tests::a_run_commits_the_rows_of_durable_tables") {
+            return;
+        }
+        let tables = [
+            table("tokens", "memory", ""),
+            table("extra", "in_memory", ""),
+        ]
+        .concat();
+        let transforms_and_sinks = format!("transforms:\n{tables}{VOLUMES}{BLACKHOLE}");
+        let options = [(LOCKED_OPENS, "1")];
+        let run = pipeline("durable_run", &transforms_and_sinks, &options).unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(run.start())
+            .unwrap();
+        let database = MemoryDatabase::of("durable_run");
+        assert!(database.epoch() > 0);
+        let rows = database.rows("tokens");
+        assert_eq!(
+            rows.len(),
+            3,
+            "the row, and its group's state and output: {rows:?}"
+        );
+        assert!(database.rows("extra").is_empty());
+        let commits = database.commits.lock();
+        assert!(commits.last().unwrap().2, "{commits:?}");
+        drop(commits);
+
+        let changed = transforms_and_sinks.replacen("num FROM src", "num + 1 AS num FROM src", 1);
+        let changed = pipeline("durable_run", &changed, &[]).unwrap();
+        let err = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(changed.start())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("transforms.tokens.sql was"), "{err}");
     }
 }
 

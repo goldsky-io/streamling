@@ -477,6 +477,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8506ad465ebb9483bb6efa1e2e78a313549122c6dd67dc2f7087297b762eaede"
 dependencies = [
  "bitflags 2.11.0",
+ "serde",
  "serde_core",
  "serde_json",
 ]
@@ -6895,7 +6896,9 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 name = "streamling"
 version = "0.6.0"
 dependencies = [
+ "abi_stable",
  "arrow-schema",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "cc",
@@ -6908,6 +6911,7 @@ dependencies = [
  "humantime",
  "libc",
  "libmimalloc-sys",
+ "rdkafka",
  "reqwest 0.12.28",
  "semver",
  "serde",
@@ -6918,6 +6922,7 @@ dependencies = [
  "streamling-config",
  "streamling-connectors",
  "streamling-core",
+ "streamling-plugin",
  "streamling-state",
  "tar",
  "tempfile",
@@ -6961,6 +6966,7 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "rdkafka",
+ "recursive",
  "regex",
  "serde_json",
  "sha3",
@@ -7038,6 +7044,7 @@ version = "0.6.0"
 dependencies = [
  "abi_stable",
  "anyhow",
+ "apache-avro",
  "arrow",
  "arrow-schema",
  "async-ffi",
@@ -7066,6 +7073,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "paste",
  "rand 0.8.8",
+ "recursive",
  "regex",
  "reqwest 0.12.28",
  "serde",
@@ -7073,6 +7081,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "serial_test",
+ "sha2 0.10.9",
  "sqlx",
  "streamling-common",
  "streamling-config",
@@ -7142,25 +7151,30 @@ dependencies = [
 
 [[package]]
 name = "streamling-plugin"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "abi_stable",
  "arrow",
  "arrow-data",
+ "arrow-schema",
  "async-ffi",
  "async-trait",
  "crossbeam-channel",
  "datafusion",
  "datafusion-ffi",
  "futures",
+ "hashlink 0.10.0",
+ "parking_lot 0.12.5",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "streamling-common",
  "streamling-config",
  "streamling-plugin-derive",
  "streamling-retry",
  "streamling-state",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
@@ -7197,6 +7211,7 @@ dependencies = [
  "serial_test",
  "sqlx",
  "streamling-config",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

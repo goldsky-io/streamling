@@ -15,10 +15,15 @@ use crate::formats::ipc::FromArrowToIpcConverter;
 use crate::formats::json::JsonToArrowConverter;
 use crate::operators::wasm_runner::transpiler::TsToJSTranspiler;
 use crate::telemetry::task_wait::TaskWaitMeter;
+use crate::types::decimal_arb::DecimalArbType;
+use crate::types::decimal_arb_legacy::legacy_wide_int_kind;
 use crate::utils::batch::enrich_batch_with_metadata;
 use arrow_schema::SchemaRef;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use async_trait::async_trait;
+use datafusion::arrow::array::{ArrayData, AsArray, RecordBatchOptions};
+use datafusion::arrow::compute::interleave;
+use datafusion::arrow::datatypes::{ArrowNativeType, ArrowPrimitiveType, Float16Type, UInt32Type};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DFSchema, DFSchemaRef, Statistics};
 use datafusion::error::DataFusionError;
@@ -432,6 +437,142 @@ impl ExecutionPlan for WasmRunnerExec {
     }
 }
 
+/// With the name of a kept column: the column of the script output that has the input rows to copy from.
+const KEPT_PREFIX: &str = "_gs_kept_";
+
+/// The schema metadata that names the kept columns of a batch to the runtime.
+const KEPT_COLUMNS: &str = "_gs_kept";
+
+/// The columns a script can return as they came, but whose values in this batch JSON or a JavaScript
+/// number does not hold exactly. The runtime tells which values the script left unchanged, and those
+/// are copied from the input.
+fn kept_columns(input: &RecordBatch, output: &Schema) -> Vec<String> {
+    let input_schema = input.schema();
+    output
+        .fields()
+        .iter()
+        .filter(|field| {
+            input_schema
+                .column_with_name(field.name())
+                .is_some_and(|(index, input_field)| {
+                    input_field.data_type() == field.data_type()
+                        && (!is_exact_in_json(input_field) && !is_exact_in_json(field)
+                            || has_float_unlike_json(&input.column(index).to_data()))
+                })
+        })
+        .map(|field| field.name().clone())
+        .collect()
+}
+
+/// Whether a float in `data` is NaN, infinite or a negative zero. They are rare, and to keep a column
+/// has a cost for each of its rows.
+fn has_float_unlike_json(data: &ArrayData) -> bool {
+    fn any<T: ArrowNativeType + Into<f64>>(data: &ArrayData) -> bool {
+        data.buffer::<T>(0)[..data.len()].iter().any(|value| {
+            let value: f64 = (*value).into();
+            !value.is_finite() || (value == 0.0 && value.is_sign_negative())
+        })
+    }
+    match data.data_type() {
+        DataType::Float16 => any::<<Float16Type as ArrowPrimitiveType>::Native>(data),
+        DataType::Float32 => any::<f32>(data),
+        DataType::Float64 => any::<f64>(data),
+        _ => data.child_data().iter().any(has_float_unlike_json),
+    }
+}
+
+fn is_exact_in_json(field: &Field) -> bool {
+    match field.data_type() {
+        // These are text in a script.
+        _ if DecimalArbType::is_decimal_arb_metadata(field.metadata())
+            || legacy_wide_int_kind(field).is_some() =>
+        {
+            true
+        }
+        DataType::Null
+        | DataType::Boolean
+        | DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Date64
+        | DataType::Time32(_)
+        | DataType::Time64(_)
+        | DataType::Timestamp(TimeUnit::Millisecond, _) => true,
+        DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+            is_exact_in_json(item)
+        }
+        DataType::Struct(fields) => fields.iter().all(|field| is_exact_in_json(field)),
+        DataType::Dictionary(_, value) => {
+            is_exact_in_json(&Field::new("value", value.as_ref().clone(), true))
+        }
+        number => number.is_integer() || number.is_floating(),
+    }
+}
+
+/// The schema of the script output: a value to copy from the input is null, and its input row is in a
+/// column of its own.
+fn schema_with_kept(output_schema: &SchemaRef, kept: &[String]) -> SchemaRef {
+    if kept.is_empty() {
+        return Arc::clone(output_schema);
+    }
+    let mut fields: Vec<Field> = Vec::with_capacity(output_schema.fields().len() + kept.len());
+    for field in output_schema.fields() {
+        let field = field.as_ref().clone();
+        let nullable = field.is_nullable() || kept.contains(field.name());
+        fields.push(field.with_nullable(nullable));
+    }
+    for name in kept {
+        fields.push(Field::new(
+            format!("{KEPT_PREFIX}{name}"),
+            DataType::UInt32,
+            true,
+        ));
+    }
+    Arc::new(Schema::new(fields))
+}
+
+/// Puts the values that the script left unchanged back into `output`, from the rows of `input`.
+fn copy_kept(
+    output: RecordBatch,
+    input: &RecordBatch,
+    output_schema: &SchemaRef,
+) -> Result<RecordBatch> {
+    if output.schema_ref() == output_schema {
+        return Ok(output);
+    }
+    let mut columns = Vec::with_capacity(output_schema.fields().len());
+    for (field, column) in output_schema.fields().iter().zip(output.columns()) {
+        let (Some(rows), Some(values)) = (
+            output.column_by_name(&format!("{KEPT_PREFIX}{}", field.name())),
+            input.column_by_name(field.name()),
+        ) else {
+            columns.push(Arc::clone(column));
+            continue;
+        };
+        let indices: Vec<_> = rows
+            .as_primitive::<UInt32Type>()
+            .iter()
+            .enumerate()
+            .map(
+                |(row, input_row)| match input_row.map(|input_row| input_row as usize) {
+                    Some(input_row) if input_row < values.len() => (1, input_row),
+                    _ => (0, row),
+                },
+            )
+            .collect();
+        columns.push(interleave(&[column.as_ref(), values.as_ref()], &indices)?);
+    }
+    let options = RecordBatchOptions::new().with_row_count(Some(output.num_rows()));
+    RecordBatch::try_new_with_options(Arc::clone(output_schema), columns, &options).map_err(
+        |error| {
+            DataFusionError::from(crate::streamling_user_err!(
+                "script transform output does not match the output schema: {}",
+                error
+            ))
+        },
+    )
+}
+
 impl WasmRunnerExec {
     fn create_wasm_plugin(
         runtime_wasm_file_path: Option<String>,
@@ -478,8 +619,14 @@ impl WasmRunnerExec {
             return enrich_batch_with_metadata(empty_batch, input_metadata).map_err(Into::into);
         }
 
+        let kept = kept_columns(batch, output_schema);
+        let mut script_input = batch.clone();
+        script_input.schema_metadata_mut().insert(
+            KEPT_COLUMNS.to_string(),
+            serde_json::json!(kept).to_string(),
+        );
         let ipc_bytes = FromArrowToIpcConverter::new()
-            .convert_from_batch(batch)?
+            .convert_from_batch(&script_input)?
             .into_iter()
             .next();
 
@@ -504,8 +651,14 @@ impl WasmRunnerExec {
         // number in a string column) cast into the declared type instead of
         // erroring, since JS scripts commonly return numbers and strings
         // interchangeably.
-        let output_batch = JsonToArrowConverter::try_new(output_schema.clone(), true, None, true)?
-            .decode_ndjson(&output_bytes)?;
+        let output_batch = JsonToArrowConverter::try_new(
+            schema_with_kept(output_schema, &kept),
+            true,
+            None,
+            true,
+        )?
+        .decode_ndjson(&output_bytes)?;
+        let output_batch = copy_kept(output_batch, batch, output_schema)?;
         enrich_batch_with_metadata(output_batch, input_metadata).map_err(Into::into)
     }
 }
@@ -816,7 +969,7 @@ mod tests {
         let err = df.collect().await.unwrap_err();
         let message = err.to_string();
         assert!(
-            message.contains("unsupported type in script transform schema")
+            message.contains("unsupported type in output schema")
                 && message.contains("offending fields: window"),
             "expected a user error naming the offending field, got: {message}"
         );
@@ -2843,6 +2996,361 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .unwrap();
         assert_eq!(count_col.value(0), 9_007_199_254_740_993);
+    }
+
+    #[test]
+    fn test_wasm_script_can_change_and_copy_its_input() {
+        let nested = |name: &str, fields: Vec<Field>| {
+            Field::new(name, DataType::Struct(fields.into()), true)
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("x", DataType::Utf8, true),
+            nested(
+                "point",
+                vec![
+                    Field::new("a", DataType::Int64, true),
+                    Field::new("b", DataType::Utf8, true),
+                ],
+            ),
+            Field::new_list(
+                "items",
+                nested("item", vec![Field::new("n", DataType::Int64, true)]),
+                true,
+            ),
+            Field::new_list("tags", Field::new_list_field(DataType::Utf8, true), true),
+            Field::new_list("nums", Field::new_list_field(DataType::Int32, true), true),
+            Field::new("_gs_op", DataType::Utf8, false),
+        ]));
+        let row = serde_json::json!({
+            "id": 7, "x": null, "point": {"a": 1, "b": "p"}, "items": [{"n": 1}, {"n": 2}],
+            "tags": ["t"], "nums": [1, 2], "_gs_op": "u",
+        });
+        let input = JsonToArrowConverter::try_new(schema.clone(), true, None, true)
+            .unwrap()
+            .decode_ndjson(row.to_string().as_bytes())
+            .unwrap();
+
+        let with = |changes: serde_json::Value| {
+            let mut row = row.clone();
+            for (key, value) in changes.as_object().unwrap() {
+                row[key] = value.clone();
+            }
+            row
+        };
+        let x = |value: &str| vec![with(serde_json::json!({ "x": value }))];
+        for (body, expected) in [
+            ("return input", vec![row.clone()]),
+            ("return {...input}", vec![row.clone()]),
+            ("return Object.assign({}, input)", vec![row.clone()]),
+            (
+                "input.point = JSON.parse(JSON.stringify(input.point)); return input",
+                vec![row.clone()],
+            ),
+            ("input.x = 'new'; return input", x("new")),
+            (
+                "input.x = 'new'; input.x += input.x; return input",
+                x("newnew"),
+            ),
+            ("return {...input, x: 'new'}", x("new")),
+            ("input.x = 'new'; return {...input}", x("new")),
+            (
+                "input.x = Object.keys(input).join(); return input",
+                x("id,x,point,items,tags,nums,_gs_op"),
+            ),
+            (
+                "let keys = []; for (const key in input) keys.push(key); return { ...input, x: keys.join() }",
+                x("id,x,point,items,tags,nums,_gs_op"),
+            ),
+            (
+                "input.x = `${'id' in input} ${'no' in input}`; return input",
+                x("true false"),
+            ),
+            (
+                "const { id, ...rest } = input; return { id, ...rest }",
+                vec![row.clone()],
+            ),
+            (
+                "return [input, {...input, x: 'new'}]",
+                vec![row.clone(), x("new").remove(0)],
+            ),
+            (
+                "delete input.point; return input",
+                vec![with(serde_json::json!({ "point": null }))],
+            ),
+            (
+                "input.point.a = 5; return input",
+                vec![with(serde_json::json!({ "point": {"a": 5, "b": "p"} }))],
+            ),
+            (
+                "input.point.a = 5; return { ...input, point: { ...input.point } }",
+                vec![with(serde_json::json!({ "point": {"a": 5, "b": "p"} }))],
+            ),
+            (
+                "input.items[1].n += 1; input.tags.push('u'); input.nums[0] = 9; return input",
+                vec![with(serde_json::json!({
+                    "items": [{"n": 1}, {"n": 3}], "tags": ["t", "u"], "nums": [9, 2],
+                }))],
+            ),
+            // The operation of the input row stays.
+            ("input._gs_op = 'd'; return input", vec![row.clone()]),
+        ] {
+            let script = format!("function process(input) {{ {body}; }}");
+            let output = run_process_batch(&input, &script, &schema)
+                .unwrap_or_else(|error| panic!("{body}: {error}"));
+            assert_eq!(to_json_rows(&output), expected, "{body}");
+        }
+    }
+
+    /// JSON, or a JavaScript number, does not hold the values of most of these columns exactly.
+    #[test]
+    fn test_wasm_keeps_the_values_that_a_script_does_not_change() {
+        use arrow::array::{ArrayRef, AsArray, ListArray, MapBuilder, StringBuilder, StructArray};
+        use arrow::compute::cast;
+        use arrow::datatypes::{Date32Type, Float64Type, Int32Type, TimestampSecondType};
+        use arrow_schema::TimeUnit;
+
+        let text = |values: [Option<&str>; 3], data_type: DataType| -> ArrayRef {
+            cast(&StringArray::from(values.to_vec()), &data_type).unwrap()
+        };
+        let time = |unit, tz: Option<&str>| {
+            text(
+                [
+                    Some("2024-02-03T04:05:06.123456789"),
+                    None,
+                    Some("1960-02-03T04:05:06.987654321"),
+                ],
+                DataType::Timestamp(unit, tz.map(Into::into)),
+            )
+        };
+        let binary = text([Some("ab"), None, Some("\u{e9}")], DataType::Binary);
+        let mut map = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+        map.keys().append_value("k");
+        map.values().append_value("v");
+        map.append(true).unwrap();
+        map.append(false).unwrap();
+        map.append(true).unwrap();
+        let inner = StructArray::from(vec![
+            (
+                Arc::new(Field::new(
+                    "at",
+                    DataType::Timestamp(TimeUnit::Microsecond, None),
+                    true,
+                )),
+                time(TimeUnit::Microsecond, None),
+            ),
+            (
+                Arc::new(Field::new("bytes", DataType::Binary, true)),
+                binary.clone(),
+            ),
+        ]);
+        let nums = ListArray::from_iter_primitive::<Int32Type, _, _>([
+            Some([Some(1), Some(2)]),
+            None,
+            Some([Some(3), Some(4)]),
+        ]);
+        let small = text(
+            [Some("1.25"), None, Some("-1.25")],
+            DataType::Decimal128(10, 2),
+        );
+        let priced = StructArray::from(vec![
+            (
+                Arc::new(Field::new("nums", nums.data_type().clone(), true)),
+                Arc::new(nums) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("price", small.data_type().clone(), true)),
+                small.clone(),
+            ),
+        ]);
+        // JSON has no NaN and no infinity, and the runtime writes a negative zero as 0.
+        let floats = [Some(f64::NAN), None, Some(-0.0)];
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            ("id", Arc::new(Int64Array::from(vec![1, 2, 3]))),
+            (
+                "text",
+                text([Some("\u{feff}a"), None, Some("b")], DataType::Utf8),
+            ),
+            ("float", Arc::new(Float64Array::from(floats.to_vec()))),
+            (
+                "floats",
+                Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>([
+                    Some(vec![Some(f64::INFINITY), Some(0.1)]),
+                    None,
+                    Some(floats.to_vec()),
+                ])),
+            ),
+            ("second", time(TimeUnit::Second, None)),
+            ("milli", time(TimeUnit::Millisecond, None)),
+            ("micro", time(TimeUnit::Microsecond, None)),
+            ("nano", time(TimeUnit::Nanosecond, None)),
+            ("zoned", time(TimeUnit::Microsecond, Some("UTC"))),
+            (
+                "date",
+                text(
+                    [Some("2024-02-03"), None, Some("1960-02-03")],
+                    DataType::Date32,
+                ),
+            ),
+            ("small", small),
+            (
+                "large",
+                text(
+                    [Some("12345678901234567890.12"), None, Some("-0.01")],
+                    DataType::Decimal256(50, 2),
+                ),
+            ),
+            (
+                "fixed",
+                cast(
+                    &text([Some("ab"), None, Some("cd")], DataType::Binary),
+                    &DataType::FixedSizeBinary(2),
+                )
+                .unwrap(),
+            ),
+            ("bytes", binary),
+            ("map", Arc::new(map.finish())),
+            ("inner", Arc::new(inner)),
+            ("priced", Arc::new(priced)),
+        ];
+        let input = RecordBatch::try_from_iter_with_nullable(
+            columns
+                .into_iter()
+                .map(|(name, column)| (name, column, true)),
+        )
+        .unwrap();
+        let mut fields = input.schema().fields().to_vec();
+        fields.push(Arc::new(Field::new("extra", DataType::Float64, true)));
+        let schema = Arc::new(Schema::new(fields));
+        let run = |body: &str| {
+            let script = format!("function process(input) {{ {body}; }}");
+            run_process_batch(&input, &script, &schema).unwrap_or_else(|e| panic!("{body}: {e}"))
+        };
+        let columns_of = |batch: &RecordBatch| batch.columns()[..input.num_columns()].to_vec();
+
+        for body in [
+            "return input",
+            "return {...input}",
+            "input.extra = 1; return input",
+            "input.inner = {...input.inner}; return {...input}",
+        ] {
+            assert_eq!(columns_of(&run(body)), columns_of(&input), "{body}");
+        }
+
+        // Each row keeps its own values when the script drops and multiplies rows.
+        let output = run("return input.id === 2 ? null : [input, {...input, extra: 1}]");
+        let expected = arrow::compute::take_record_batch(
+            &input,
+            &datafusion::arrow::array::UInt32Array::from(vec![0, 0, 2, 2]),
+        )
+        .unwrap();
+        assert_eq!(columns_of(&output), columns_of(&expected));
+
+        // A value that the script writes replaces the one of the input.
+        let output = run("input.second = 1; input.small = 2.5; input.date = null; \
+             input.map = { a: 'b' }; if (input.priced.nums) input.priced.nums[0] = 9; input.extra = input.micro; return input");
+        let second = output["second"].as_primitive::<TimestampSecondType>();
+        assert_eq!(second.values(), &[1, 1, 1]);
+        assert_eq!(output["date"].as_primitive::<Date32Type>().null_count(), 3);
+        let small = cast(&output["small"], &DataType::Float64).unwrap();
+        assert_eq!(
+            small.as_primitive::<Float64Type>().values(),
+            &[2.5, 2.5, 2.5]
+        );
+        assert_eq!(
+            output["map"].as_map().values().as_string::<i32>().value(2),
+            "b"
+        );
+        let nums = output["priced"]
+            .as_struct()
+            .column(0)
+            .as_list::<i32>()
+            .values();
+        assert_eq!(nums.as_primitive::<Int32Type>().values(), &[9, 2, 9, 4]);
+        // `input` has a timestamp in milliseconds.
+        let extra = output["extra"].as_primitive::<Float64Type>();
+        assert_eq!(extra.value(0), 1_706_933_106_123.456);
+    }
+
+    /// To compare the keys of these arrays takes longer than a script may run.
+    #[test]
+    fn test_wasm_returns_large_binary_values_fast() {
+        use arrow::array::BinaryArray;
+
+        let blob = vec![7; 32 << 20];
+        let blobs = Arc::new(BinaryArray::from(vec![blob.as_slice(), &blob[1..]]));
+        let input = RecordBatch::try_from_iter([("blob", blobs as _)]).unwrap();
+        let script = "function process(input) { return input; }";
+        let output = run_process_batch(&input, script, &input.schema()).unwrap();
+        assert!(output == input);
+    }
+
+    /// A script gets a 64-bit integer as a number when a number holds it exactly, else as a BigInt.
+    #[test]
+    fn test_wasm_reads_every_64_bit_integer_exactly() {
+        use arrow::array::{Int32Array, ListArray, StructArray, UInt64Array};
+        use arrow::buffer::OffsetBuffer;
+
+        const SAFE: i64 = 9_007_199_254_740_991;
+        let signed = Int64Array::from(vec![
+            Some(0),
+            Some(-1),
+            Some(5),
+            Some(SAFE),
+            Some(-SAFE),
+            Some(SAFE + 1),
+            Some(-SAFE - 1),
+            Some(SAFE + 2),
+            Some(-SAFE - 2),
+            Some(i64::MAX),
+            Some(i64::MIN),
+            None,
+        ]);
+        let unsigned: UInt64Array = signed.iter().map(|v| v.map(|v| v as u64)).collect();
+        let kinds = |fits: fn(i64) -> bool| -> StringArray {
+            let kind = |v: Option<i64>| match v {
+                Some(v) if fits(v) => "number",
+                Some(_) => "bigint",
+                None => "object",
+            };
+            signed.iter().map(|v| Some(kind(v))).collect()
+        };
+        let fits = |v: i64| (-SAFE..=SAFE).contains(&v);
+        let fits_unsigned = |v: i64| (0..=SAFE).contains(&v);
+
+        let item = Arc::new(Field::new_list_field(DataType::Int64, true));
+        let list = ListArray::new(
+            item,
+            OffsetBuffer::from_lengths(vec![1; signed.len()]),
+            Arc::new(signed.clone()),
+            None,
+        );
+        let inner = StructArray::from(vec![(
+            Arc::new(Field::new("i", DataType::Int64, true)),
+            Arc::new(signed.clone()) as _,
+        )]);
+        let ids: Int32Array = (0..signed.len() as i32).collect();
+        let input = RecordBatch::try_from_iter_with_nullable([
+            ("id", Arc::new(ids) as _, false),
+            ("signed", Arc::new(signed.clone()) as _, true),
+            ("unsigned", Arc::new(unsigned.clone()) as _, true),
+            ("list", Arc::new(list) as _, true),
+            ("inner", Arc::new(inner) as _, true),
+            ("signed_kind", Arc::new(kinds(fits)) as _, true),
+            ("unsigned_kind", Arc::new(kinds(fits_unsigned)) as _, true),
+        ])
+        .unwrap();
+
+        let script = r#"
+        function invoke({ id, signed, unsigned, list, inner }) {
+            return {
+                id, signed, unsigned, list, inner: { i: inner.i },
+                signed_kind: typeof signed, unsigned_kind: typeof unsigned,
+            };
+        }
+        "#;
+        let output = run_process_batch(&input, script, &input.schema()).unwrap();
+        assert_eq!(to_json_rows(&output), to_json_rows(&input));
     }
 
     #[tokio::test]

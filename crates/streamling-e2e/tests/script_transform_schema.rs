@@ -490,3 +490,89 @@ async fn test_script_transform_schema_coercion() {
         );
     }
 }
+
+/// The form that `docs/reference.md` shows: a script changes its input and returns it. The columns it
+/// leaves alone arrive as they came, also where JSON or a JavaScript number does not hold them.
+#[tokio::test]
+async fn test_script_transform_returns_its_changed_input() {
+    streamling_e2e::init_tracing();
+
+    let ctx = TestContext::new().await.expect("create test context");
+    ctx.kafka
+        .register_schema(TRACES_AVRO_SCHEMA)
+        .await
+        .expect("register avro schema");
+    ctx.kafka
+        .produce_avro_records(&[
+            msg("same_1", "0xblockhash", "0xhash", None),
+            msg("same_2", "0xblockhash", "0xhash", None),
+        ])
+        .await
+        .expect("produce avro records");
+
+    let pipeline = format!(
+        r#"
+sources:
+  kafka_source:
+    type: kafka
+    topic: {topic}
+    starting_offsets: earliest
+    primary_key: id
+transforms:
+  typed:
+    type: sql
+    primary_key: id
+    sql: >-
+      SELECT id, block_hash, -block_number AS negative, -9007199254740993 AS large,
+      to_timestamp_micros(block_timestamp * 1000000 + 123456) AS at,
+      arrow_cast('12345678901234567890.12', 'Decimal128(30, 2)') AS amount FROM kafka_source
+  script_transform:
+    type: script
+    from: typed
+    language: javascript
+    primary_key: id
+    script: |
+      function process(input) {{
+        input.block_hash = input.block_hash + '_processed';
+        return input;
+      }}
+sinks:
+  pg_sink:
+    type: postgres
+    from: script_transform
+    table: script_changed_input
+    schema: public
+    primary_key: id
+    on_conflict: update
+    batch_size: 1
+"#,
+        topic = ctx.kafka_topic
+    );
+    let status = ctx
+        .run_pipeline_with_opts(&pipeline, small_batch_opts(2))
+        .await
+        .expect("run pipeline");
+    assert!(status.success(), "pipeline exited with {status:?}");
+
+    let rows = ctx
+        .postgres
+        .query_rows_as_text(
+            "SELECT id, block_hash, negative::text, large::text, amount::text, \
+             to_char(at, 'YYYY-MM-DD HH24:MI:SS.US') FROM public.script_changed_input ORDER BY id",
+        )
+        .await
+        .expect("query rows");
+    let expected = |id| {
+        [
+            id,
+            "0xblockhash_processed",
+            "-51666906",
+            "-9007199254740993",
+            "12345678901234567890.12",
+            "2026-09-23 00:25:59.123456",
+        ]
+        .map(String::from)
+        .to_vec()
+    };
+    assert_eq!(rows, [expected("same_1"), expected("same_2")]);
+}

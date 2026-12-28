@@ -173,11 +173,66 @@ async fn handle_checkpoint_ack(
         .await
 }
 
+/// Keeps a marker between the rows the source's position covers and later ones.
+struct MarkerCut {
+    /// Markers that arrived while a batch waited for room. The position covers
+    /// that batch already, so they go out after it.
+    held: RMutex<Vec<PluginCheckpointEpoch>>,
+    /// A marker went out after the last batch.
+    marked: AtomicBool,
+    /// The host never got a batch that the position covers.
+    lost: AtomicBool,
+    /// The host puts the position into the commits of the pipeline's tables, so
+    /// each marker comes with it.
+    reports_position: bool,
+}
+
+/// Sends the position right behind the last batch.
+async fn send_position(
+    channels: &PluginChannels,
+    source_plugin: &Arc<dyn SourcePlugin>,
+    runtime: &PluginAsyncRuntimeObj,
+) -> Result<(), PluginError> {
+    let Some(source) = source_plugin.restorable() else {
+        return Ok(());
+    };
+    let position = source.position().await?;
+    channels
+        .output
+        .send_with_retry(runtime, "Source position", || {
+            let data = SafeArrowArray::of_position(&position);
+            NonExhaustive::new(PluginMsg::NextBatch { data })
+        })
+        .await
+}
+
+/// Records the source's position for `epoch`, then sends the marker behind the
+/// batches that position covers.
+async fn checkpoint_source(
+    channels: &PluginChannels,
+    source_plugin: &Arc<dyn SourcePlugin>,
+    runtime: &PluginAsyncRuntimeObj,
+    epoch: PluginCheckpointEpoch,
+    cut: &MarkerCut,
+) -> Result<(), PluginError> {
+    source_plugin
+        .process_checkpoint_marker(epoch.into())
+        .await?;
+    if cut.reports_position {
+        send_position(channels, source_plugin, runtime).await?;
+    }
+    handle_checkpoint_marker(channels, epoch, runtime).await?;
+    cut.marked.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
 async fn handle_control_messages(
     channels: &PluginChannels,
     source_plugin: &Arc<dyn SourcePlugin>,
     runtime: &PluginAsyncRuntimeObj,
     host_terminated: &AtomicBool,
+    cut: &MarkerCut,
+    batch_pending: bool,
 ) -> Result<(), PluginError> {
     while !channels.input.receiver.is_empty() {
         match channels.input.receiver.recv().map(|m| m.into_enum()) {
@@ -186,11 +241,11 @@ async fn handle_control_messages(
                     "Received Init message after plugin was initialized".to_string(),
                 ));
             }
+            Ok(Ok(PluginMsg::CheckpointMarker { epoch })) if batch_pending => {
+                cut.held.lock().push(epoch);
+            }
             Ok(Ok(PluginMsg::CheckpointMarker { epoch })) => {
-                source_plugin
-                    .process_checkpoint_marker(epoch.into())
-                    .await?;
-                handle_checkpoint_marker(channels, epoch, runtime).await?;
+                checkpoint_source(channels, source_plugin, runtime, epoch, cut).await?;
             }
             Ok(Ok(PluginMsg::CheckpointFinalizer { epoch })) => {
                 source_plugin
@@ -305,6 +360,7 @@ where
 pub struct SourcePluginDispatcher {
     channels: PluginChannels,
     source_plugin: Arc<dyn SourcePlugin>,
+    reports_position: bool,
 }
 
 impl SourcePluginDispatcher {
@@ -312,7 +368,35 @@ impl SourcePluginDispatcher {
         SourcePluginDispatcher {
             channels,
             source_plugin,
+            reports_position: false,
         }
+    }
+
+    pub(crate) fn reporting_position(mut self, reports_position: bool) -> Self {
+        self.reports_position = reports_position;
+        self
+    }
+
+    /// Runs between batches: the held markers first, then the queued messages.
+    async fn handle_markers_and_messages(
+        &self,
+        runtime: &PluginAsyncRuntimeObj,
+        host_terminated: &AtomicBool,
+        cut: &MarkerCut,
+    ) -> Result<(), PluginError> {
+        let held = std::mem::take(&mut *cut.held.lock());
+        for epoch in held {
+            checkpoint_source(&self.channels, &self.source_plugin, runtime, epoch, cut).await?;
+        }
+        handle_control_messages(
+            &self.channels,
+            &self.source_plugin,
+            runtime,
+            host_terminated,
+            cut,
+            false,
+        )
+        .await
     }
 
     pub async fn start(&self, runtime: PluginAsyncRuntimeObj) -> Result<(), PluginError> {
@@ -336,6 +420,12 @@ impl SourcePluginDispatcher {
         let mut beacon = LivenessBeacon::new(&self.channels);
         let host_terminated = Arc::new(AtomicBool::new(false));
         let control_failure: Arc<RMutex<Option<PluginError>>> = Arc::new(RMutex::new(None));
+        let cut = Arc::new(MarkerCut {
+            held: RMutex::new(Vec::new()),
+            marked: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
+            reports_position: self.reports_position,
+        });
 
         loop {
             beacon.beat();
@@ -355,6 +445,7 @@ impl SourcePluginDispatcher {
             let source_plugin_clone = self.source_plugin.clone();
             let host_terminated_clone = host_terminated.clone();
             let control_failure_clone = control_failure.clone();
+            let cut_clone = cut.clone();
             let generate_batch_future = async move {
                 match source_plugin.generate_batch().await {
                     Ok(batch) => {
@@ -364,31 +455,48 @@ impl SourcePluginDispatcher {
                             let runtime = runtime_clone.clone();
                             let host_terminated = host_terminated_clone.clone();
                             let control_failure = control_failure_clone.clone();
+                            let cut = cut_clone.clone();
                             Box::pin(async move {
                                 // Handle control messages in case the output channel is full
-                                if let Err(e) = handle_control_messages(&channels, &source_plugin, &runtime, &host_terminated).await {
+                                if let Err(e) = handle_control_messages(&channels, &source_plugin, &runtime, &host_terminated, &cut, true).await {
                                     // The control message is already consumed, so the error is the
                                     // only trace of it; stop sending and let the loop fail.
                                     *control_failure.lock() = Some(e);
                                     return false;
                                 }
-                                // Check if plugin is still running
+                                // A source that finished with this batch isn't running, but
+                                // the host still reads.
                                 source_plugin.is_running()
+                                    || !host_terminated.load(Ordering::SeqCst)
                             })
                         };
 
-                        let _ = channels_clone.output.send_with_retry_callback(
-                            &runtime_clone,
-                            "Source plugin",
-                            || {
-                                let batch_data: SafeArrowArray = batch.clone().into();
-                                NonExhaustive::new(PluginMsg::NextBatch { data: batch_data })
-                            },
-                            Some(retry_callback),
-                            Duration::from_millis(50),
-                        )
-                        .await;
-                        // Send errors are dropped; a control-message failure is in `control_failure`.
+                        // The host puts a marker on the batch behind it; an empty one keeps
+                        // rows the source's position does not cover out of the epoch.
+                        let marked = cut_clone.marked.swap(false, Ordering::SeqCst);
+                        let empty = (marked && batch.num_rows() > 0)
+                            .then(|| RecordBatch::new_empty(batch.schema()));
+                        for batch in empty.into_iter().chain([batch]) {
+                            let sent = channels_clone.output.send_with_retry_callback(
+                                &runtime_clone,
+                                "Source plugin",
+                                || {
+                                    let batch_data: SafeArrowArray = batch.clone().into();
+                                    NonExhaustive::new(PluginMsg::NextBatch { data: batch_data })
+                                },
+                                Some(retry_callback),
+                                Duration::from_millis(50),
+                            )
+                            .await;
+                            // A control-message failure is in `control_failure`.
+                            if sent.is_err() {
+                                // The host must not get a marker whose position covers a
+                                // batch it never got.
+                                cut_clone.held.lock().clear();
+                                cut_clone.lost.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
                     }
                     Err(e) => {
                         error!("Error generating batch: {:?}", e);
@@ -397,7 +505,14 @@ impl SourcePluginDispatcher {
             }
             .into_ffi();
 
-            runtime.spawn(generate_batch_future).await;
+            // No checkpoint holds the rows behind the marker of a shutdown, so a
+            // restart reads them again. A batch may take long, and the host waits
+            // for the answers to its messages.
+            if cut.marked.load(Ordering::SeqCst) && crate::shutdown::is_shutting_down() {
+                runtime.sleep(crate::ffi::IDLE_POLL_INTERVAL.into()).await;
+            } else {
+                runtime.spawn(generate_batch_future).await;
+            }
 
             // A failing checkpoint hook must not exit with a possibly-full
             // input channel behind it — the host-side control writer would
@@ -407,13 +522,8 @@ impl SourcePluginDispatcher {
             let result = match failure {
                 Some(e) => Err(e),
                 None => {
-                    handle_control_messages(
-                        &self.channels,
-                        &self.source_plugin,
-                        &runtime,
-                        &host_terminated,
-                    )
-                    .await
+                    self.handle_markers_and_messages(&runtime, &host_terminated, &cut)
+                        .await
                 }
             };
             if let Err(e) = result {
@@ -438,6 +548,14 @@ impl SourcePluginDispatcher {
         // this message to tell a clean exit from an unexpected one.
         if host_terminated.load(Ordering::SeqCst) && crate::shutdown::is_shutting_down() {
             return Ok(());
+        }
+
+        if self.reports_position {
+            // Without the completion signal, a host that still reads fails.
+            if cut.lost.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            send_position(&self.channels, &self.source_plugin, &runtime).await?;
         }
 
         // The source stopped on its own (`is_running()` went false — bounded
@@ -1275,6 +1393,151 @@ mod tests {
             matches!(last, Some(Ok(PluginMsg::Terminate))),
             "bounded source must signal completion with output Terminate, got {last:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_last_batch_of_a_finished_source_waits_for_a_full_output() {
+        let channels = make_channels();
+        let source = Arc::new(SelfCompletingSource {
+            running: AtomicBool::new(true),
+        });
+        fill_output(&channels);
+        let init = NonExhaustive::new(PluginMsg::Init);
+        channels.input.sender.send(init).unwrap();
+        let dispatcher = SourcePluginDispatcher::new(channels.clone(), source.clone());
+        let runtime = DirectTokioProxy::new().into_async_runtime_obj();
+        let running = tokio::spawn(async move { dispatcher.start(runtime).await });
+        while source.is_running() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Long enough for a few retries of the send.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let mut batches = 0;
+        loop {
+            match channels.output.receiver.try_recv().map(|m| m.into_enum()) {
+                Ok(Ok(PluginMsg::NextBatch { .. })) => batches += 1,
+                Ok(Ok(PluginMsg::Terminate)) => break,
+                Ok(_) => {}
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+        assert_eq!(batches, 1, "the source completed without its last batch");
+        running.await.unwrap().unwrap();
+    }
+
+    /// Endless source of one-row batches; its position is the last row it returned.
+    struct CountingSource {
+        running: AtomicBool,
+        generated: AtomicUsize,
+        positions: std::sync::Mutex<Vec<(u64, usize)>>,
+    }
+
+    fn counting_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![arrow_schema::Field::new(
+            "n",
+            arrow_schema::DataType::UInt64,
+            false,
+        )]))
+    }
+
+    #[async_trait]
+    impl SupportsGracefulShutdown for CountingSource {
+        fn is_running(&self) -> bool {
+            self.running.load(Ordering::SeqCst)
+        }
+        async fn terminate(&self) -> Result<(), PluginError> {
+            self.running.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl SourcePlugin for CountingSource {
+        async fn initialize(&self) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn output_schema(&self) -> Result<SchemaRef, PluginError> {
+            Ok(counting_schema())
+        }
+        async fn generate_batch(&self) -> Result<RecordBatch, PluginError> {
+            let n = self.generated.fetch_add(1, Ordering::SeqCst) as u64;
+            let column = Arc::new(arrow::array::UInt64Array::from(vec![n]));
+            Ok(RecordBatch::try_new(counting_schema(), vec![column]).unwrap())
+        }
+        async fn process_checkpoint_marker(
+            &self,
+            epoch: crate::api::CheckpointEpoch,
+        ) -> Result<(), PluginError> {
+            let position = self.generated.load(Ordering::SeqCst);
+            self.positions.lock().unwrap().push((epoch.0, position));
+            Ok(())
+        }
+        async fn process_checkpoint_finalizer(
+            &self,
+            _epoch: crate::api::CheckpointEpoch,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+
+    /// The host reads slowly, so every marker arrives while a batch waits for
+    /// room. A marker must come after exactly the rows its position covers, and
+    /// an empty batch must follow it for the host to put it on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn source_markers_cut_the_rows_at_the_recorded_position() {
+        let channels = make_channels();
+        let source = Arc::new(CountingSource {
+            running: AtomicBool::new(true),
+            generated: AtomicUsize::new(0),
+            positions: std::sync::Mutex::new(Vec::new()),
+        });
+        let plugin: Arc<dyn SourcePlugin> = source.clone();
+        let dispatcher = SourcePluginDispatcher::new(channels.clone(), plugin);
+        let runtime = DirectTokioProxy::new().into_async_runtime_obj();
+        let running = tokio::spawn(async move { dispatcher.start(runtime).await });
+        let send = |msg| channels.input.sender.send(NonExhaustive::new(msg)).unwrap();
+        send(PluginMsg::Init);
+
+        let mut rows = 0;
+        let mut cuts = Vec::new();
+        let mut unmarked = None;
+        for epoch in 1..=3u64 {
+            while !channels.output.sender.is_full() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            send(PluginMsg::CheckpointMarker {
+                epoch: crate::ffi::PluginCheckpointEpoch(epoch),
+            });
+            while !channels.input.receiver.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            while cuts.len() < epoch as usize || unmarked.is_some() {
+                match channels.output.receiver.try_recv().map(|m| m.into_enum()) {
+                    Ok(Ok(PluginMsg::NextBatch { data })) => {
+                        let batch: RecordBatch = data.into();
+                        if let Some(epoch) = unmarked.take() {
+                            assert_eq!(batch.num_rows(), 0, "epoch {epoch} rides on later rows");
+                        }
+                        rows += batch.num_rows();
+                    }
+                    Ok(Ok(PluginMsg::CheckpointMarker { epoch })) => {
+                        cuts.push((epoch.0, rows));
+                        unmarked = Some(epoch.0);
+                    }
+                    Ok(other) => panic!("unexpected {other:?}"),
+                    Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        }
+        assert_eq!(cuts, *source.positions.lock().unwrap());
+
+        send(PluginMsg::Terminate);
+        tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("the dispatcher must exit on Terminate")
+            .unwrap()
+            .unwrap();
     }
 
     /// Endless source whose checkpoint finalizer (and optionally terminate)

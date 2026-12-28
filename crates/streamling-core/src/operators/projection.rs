@@ -19,6 +19,8 @@ use datafusion::physical_plan::{
 };
 use delegate::delegate;
 
+use crate::table::read::bind_table_marks;
+
 use futures::stream::{Stream, StreamExt};
 use tracing::log::trace;
 
@@ -43,7 +45,7 @@ pub struct StreamingProjectionExec {
     original_projection: ProjectionExec,
     /// True when this projection belongs to an upstream source node and was
     /// re-applied above the source's `WrappingExec` (see
-    /// `wrap_with_side_outputs_before_filter`). Marks a topology boundary for
+    /// `wrap_with_side_outputs`). Marks a topology boundary for
     /// downstream metric aggregation.
     source_owned: bool,
 }
@@ -52,14 +54,17 @@ impl StreamingProjectionExec {
     /// NOTE: always resets `source_owned` to `false`. A rebuild path that
     /// routes a source-owned projection through here silently drops the
     /// topology boundary mark — callers must re-apply it via
-    /// [`Self::with_source_owned`] (see `wrap_with_side_outputs_before_filter`).
+    /// [`Self::with_source_owned`] (see `wrap_with_side_outputs`).
     pub fn from_original(original_projection: ProjectionExec) -> Result<Self> {
         Ok(Self {
             expr: original_projection
                 .expr()
                 .iter()
-                .map(|pe| (pe.expr.clone(), pe.alias.clone()))
-                .collect(),
+                .map(|pe| {
+                    let expr = bind_table_marks(pe.expr.clone())?;
+                    Ok((expr, pe.alias.clone()))
+                })
+                .collect::<Result<_>>()?,
             schema: original_projection.schema(),
             input: original_projection.input().clone(),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -69,12 +74,23 @@ impl StreamingProjectionExec {
         })
     }
 
+    /// The columns of `input` at `indices`.
+    pub fn of_columns(input: Arc<dyn ExecutionPlan>, indices: &[usize]) -> Result<Self> {
+        let schema = input.schema();
+        let columns = indices.iter().map(|&index| {
+            let name = schema.field(index).name();
+            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(name, index));
+            (column, name.clone())
+        });
+        Self::from_original(ProjectionExec::try_new(columns.collect::<Vec<_>>(), input)?)
+    }
+
     /// Whether this projection is owned by an upstream source node
     /// (re-applied above the source's `WrappingExec`); see the
     /// `source_owned` field.
     ///
     /// Crate-internal: the mark is only set by
-    /// `wrap_with_side_outputs_before_filter` (and tests that model that path).
+    /// `wrap_with_side_outputs` (and tests that model that path).
     pub(crate) fn is_source_owned(&self) -> bool {
         self.source_owned
     }
@@ -82,7 +98,7 @@ impl StreamingProjectionExec {
     /// Consume `self`, returning it marked as owned by an upstream source
     /// node (see the `source_owned` field).
     ///
-    /// Crate-internal: only `wrap_with_side_outputs_before_filter` should set
+    /// Crate-internal: only `wrap_with_side_outputs` should set
     /// this mark (tests may model that path).
     pub(crate) fn with_source_owned(mut self) -> Self {
         self.source_owned = true;
@@ -244,31 +260,39 @@ struct StreamingProjectionStream {
     baseline_metrics: BaselineMetrics,
 }
 
+/// Evaluates `exprs` over `batch`, whose schema metadata the result keeps.
+pub fn batch_project(
+    batch: &RecordBatch,
+    exprs: &[Arc<dyn PhysicalExpr>],
+    schema: &SchemaRef,
+) -> Result<RecordBatch> {
+    let arrays = exprs
+        .iter()
+        .map(|expr| {
+            expr.evaluate(batch)
+                .and_then(|v| v.into_array(batch.num_rows()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let enriched_schema = crate::utils::arrow::build_schema_from_columns(
+        schema,
+        &arrays,
+        batch.schema().metadata().clone(),
+    );
+
+    if arrays.is_empty() {
+        let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+        RecordBatch::try_new_with_options(enriched_schema, arrays, &options).map_err(Into::into)
+    } else {
+        RecordBatch::try_new(enriched_schema, arrays).map_err(Into::into)
+    }
+}
+
 impl StreamingProjectionStream {
     fn batch_project(&self, batch: &RecordBatch) -> Result<RecordBatch> {
         // Records time on drop
         let _timer = self.baseline_metrics.elapsed_compute().timer();
-        let arrays = self
-            .expr
-            .iter()
-            .map(|expr| {
-                expr.evaluate(batch)
-                    .and_then(|v| v.into_array(batch.num_rows()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let enriched_schema = crate::utils::arrow::build_schema_from_columns(
-            &self.schema,
-            &arrays,
-            batch.schema().metadata().clone(),
-        );
-
-        if arrays.is_empty() {
-            let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-            RecordBatch::try_new_with_options(enriched_schema, arrays, &options).map_err(Into::into)
-        } else {
-            RecordBatch::try_new(enriched_schema, arrays).map_err(Into::into)
-        }
+        batch_project(batch, &self.expr, &self.schema)
     }
 }
 

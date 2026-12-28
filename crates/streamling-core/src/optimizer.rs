@@ -44,8 +44,7 @@ impl PhysicalOptimizerRule for StreamingFilterRewritePhysicalOptimizerRule {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         plan.transform_down(|input_plan| {
             if let Some(original_filter) = input_plan.downcast_ref::<FilterExec>() {
-                let streaming_filter =
-                    StreamingFilterExec::from_original(original_filter.clone()).unwrap();
+                let streaming_filter = StreamingFilterExec::from_original(original_filter.clone())?;
                 Ok(Transformed::yes(Arc::new(streaming_filter)))
             } else {
                 Ok(Transformed::no(input_plan))
@@ -88,7 +87,7 @@ impl PhysicalOptimizerRule for StreamingProjectionRewritePhysicalOptimizerRule {
         plan.transform_down(|input_plan| {
             if let Some(original_projection) = input_plan.downcast_ref::<ProjectionExec>() {
                 let streaming_projection =
-                    StreamingProjectionExec::from_original(original_projection.clone()).unwrap();
+                    StreamingProjectionExec::from_original(original_projection.clone())?;
                 Ok(Transformed::yes(Arc::new(streaming_projection)))
             } else {
                 Ok(Transformed::no(input_plan))
@@ -512,7 +511,6 @@ mod attribution_tests {
             inner,
             metric_key_name.to_string(),
             vec![],
-            vec![],
             None,
         ))
     }
@@ -693,17 +691,14 @@ mod attribution_tests {
     /// A filtered source: `SourceOutput` above its filter, `SourceInput` below it,
     /// both under the source's id.
     fn filtered_source(metric_key_name: &str) -> Arc<dyn ExecutionPlan> {
-        let source_input =
-            WrappingExec::new(leaf(), metric_key_name.to_string(), vec![], vec![], None).with_role(
-                WrappingRole::SourceInput {
-                    input_rows_id: None,
-                },
-            );
+        let source_input = WrappingExec::new(leaf(), metric_key_name.to_string(), vec![], None)
+            .with_role(WrappingRole::SourceInput {
+                input_rows_id: None,
+            });
         Arc::new(
             WrappingExec::new(
                 mid(Arc::new(source_input)),
                 metric_key_name.to_string(),
-                vec![],
                 vec![],
                 None,
             )
@@ -789,7 +784,6 @@ mod attribution_tests {
             schema(),
             leaf(),
             1,
-            1,
             Some(Arc::from("app::kafka_source")),
             crate::shutdown::ComponentScope::detached("test"),
         ));
@@ -816,7 +810,6 @@ mod attribution_tests {
         let handle = Arc::new(SharedSourceHandle::new(
             schema(),
             leaf(),
-            1,
             1,
             Some(Arc::from("app::kafka_source")),
             crate::shutdown::ComponentScope::detached("test"),
@@ -873,7 +866,7 @@ mod attribution_tests {
     #[test]
     fn construction_time_suppression_is_preserved() {
         let suppressed = Arc::new(
-            WrappingExec::new(leaf(), "app::shared".to_string(), vec![], vec![], None)
+            WrappingExec::new(leaf(), "app::shared".to_string(), vec![], None)
                 .suppress_backpressure(),
         ) as Arc<dyn ExecutionPlan>;
         // DataSinkExec(pg_sink) <- mid <- W(shared) [already FanOutProducer]
@@ -978,7 +971,6 @@ mod attribution_tests {
                 mid(wrap(leaf(), "app::source")),
                 "app::producer".to_string(),
                 vec![],
-                vec![],
                 None,
             )
             .suppress_backpressure(),
@@ -1010,7 +1002,6 @@ mod attribution_tests {
             WrappingExec::new(
                 wrap(leaf(), "app::source"),
                 "app::producer".to_string(),
-                vec![],
                 vec![],
                 None,
             )

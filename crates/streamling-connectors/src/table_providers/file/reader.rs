@@ -26,7 +26,7 @@ use tracing::{debug, info};
 use streamling_core::checkpoints::checkpoint_management::CheckpointEpoch;
 use streamling_core::telemetry::task_wait::TaskWaitHandle;
 
-use super::checkpoint::CheckpointInbox;
+use super::checkpoint::{CheckpointInbox, send_checkpoint_messages};
 use super::{ScanProjection, build_output_batch};
 
 /// What a read plan hands the read loop next.
@@ -47,10 +47,20 @@ pub(super) trait ReadPlan: Send {
     async fn next_round(&mut self) -> DataFusionResult<RoundOutcome>;
     /// Records a round as fully emitted.
     fn advance(&mut self, round: &[PartitionedFile]);
+    /// Starts counting the rows of `file`, and returns how many of them the
+    /// persisted progress holds already.
+    fn open(&mut self, file: &PartitionedFile) -> u64;
+    /// Counts `rows` emitted of the open file.
+    fn emitted(&mut self, rows: usize);
     /// Captures the current progress for `epoch` on its `Marker`.
     fn snapshot(&mut self, epoch: &CheckpointEpoch);
     /// Durably persists the progress captured for `epoch`, on its `Finalizer`.
     async fn persist(&mut self, epoch: &CheckpointEpoch) -> DataFusionResult<()>;
+}
+
+/// Whether a partition sent every row its progress counts.
+pub(super) fn ended_clean(end: &DataFusionResult<ReadEnd>) -> bool {
+    matches!(end, Ok(ReadEnd::Exhausted | ReadEnd::Stopped))
 }
 
 /// Why a partition's read loop ended.
@@ -76,6 +86,10 @@ pub(super) struct PartitionReader {
     pub(super) limit: Option<usize>,
     pub(super) num_records_before_stop: Option<u64>,
     pub(super) records_emitted: Arc<AtomicU64>,
+    /// Whether a checkpoint has to hold exactly the rows sent before it: progress
+    /// then counts rows, and a marker goes between two batches instead of on the
+    /// later one.
+    pub(super) counts_rows: bool,
     pub(super) shutdown_rx: watch::Receiver<bool>,
     pub(super) context: Arc<TaskContext>,
     /// Reading files is the source's own work (`busy`); only the idle wait
@@ -180,9 +194,14 @@ pub(super) async fn read_rounds<P: ReadPlan>(
             }
         };
 
+        // A round is one file then.
+        let mut skip = match round.as_slice() {
+            [file] if reader.counts_rows => plan.open(file) as usize,
+            _ => 0,
+        };
         let round_limit = reader
             .limit
-            .map(|limit| limit.saturating_sub(partition_emitted));
+            .map(|limit| limit.saturating_sub(partition_emitted) + skip);
         let mut stream = reader.open_round(round.clone(), round_limit)?;
         // Wire bytes: each file's full size when the round opens it. Like its rows,
         // a round re-read after a stop or restart counts again.
@@ -193,16 +212,29 @@ pub(super) async fn read_rounds<P: ReadPlan>(
             &reader.metric_metadata_id,
         );
         while let Some(batch) = stream.next().await {
+            let mut batch = batch?;
+            if skip > 0 {
+                let skipped = skip.min(batch.num_rows());
+                skip -= skipped;
+                batch = batch.slice(skipped, batch.num_rows() - skipped);
+            }
             let source_complete = inbox.drain(plan).await?;
-            let batch = inbox.attach(build_output_batch(
-                batch?,
-                &reader.projection.columns,
-                &reader.output_schema,
-            )?);
+            let mut batch =
+                build_output_batch(batch, &reader.projection.columns, &reader.output_schema)?;
+            if reader.counts_rows {
+                let messages = std::mem::take(&mut inbox.buffer);
+                let markers = send_checkpoint_messages(tx, &reader.output_schema, messages);
+                if !reader.task_wait.send(markers).await {
+                    return Ok(ReadEnd::Disconnected);
+                }
+            } else {
+                batch = inbox.attach(batch);
+            }
             let rows = batch.num_rows();
             if reader.task_wait.send(tx.send(Ok(batch))).await.is_err() {
                 return Ok(ReadEnd::Disconnected);
             }
+            plan.emitted(rows);
             partition_emitted += rows;
             reader
                 .records_emitted

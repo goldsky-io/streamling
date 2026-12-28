@@ -1,29 +1,36 @@
 use crate::checkpoints::checkpoint_management::{
-    CheckpointEpoch, CheckpointMessage, extract_checkpoint_messages, now_ms,
+    CheckpointControl, CheckpointEpoch, CheckpointMessage, extract_checkpoint_messages,
+    last_marker_epoch, now_ms,
 };
+use crate::checkpoints::sources::SourceScan;
+use crate::operators::external_handlers::HandlerRowsExec;
 use crate::operators::filter::StreamingFilterExec;
 use crate::operators::inspect::LiveDataInspect;
 use crate::operators::projection::StreamingProjectionExec;
-use crate::operators::scan_sharing::{BroadcastingExec, SharedSourceHandle, SharedSourceRegistry};
+use crate::operators::scan_sharing::{BroadcastingExec, SharedSourceRegistry};
 use crate::session::{get_streamling_config, get_streamling_config_from_session};
-use crate::side_output::{SourceSideOutput, SupportsSideOutputs};
+use crate::side_output::{
+    SideOutputPlacement, SourceSideOutput, SupportsSideOutputs, with_metadata,
+};
 use crate::telemetry::EventTimeReader;
 use crate::telemetry::delivery::{self, DeliveryStamp, SinkDeliveries};
 use crate::telemetry::node_time::{BankedCount, NodeTime, OwnWork};
 use crate::telemetry::provider::get_reference_name_from_metric_key;
 use crate::telemetry::recorder::{MetricsRecorder, get_metrics_recorder};
+use crate::telemetry::side_output_time::SideOutputTime;
 use crate::telemetry::startup;
 use crate::telemetry::task_wait::TaskWaitMeter;
 use crate::telemetry::types::RowCountMeasurementType;
 use crate::telemetry::wake_timed::WakeTimed;
 use crate::topology::Telemetry;
+use crate::types::decimal_arb::DecimalArbType;
 use crate::utils::dedup::{deduplicate_record_batch, deduplicate_record_batch_by_version};
-use arrow_schema::{Field as ArrowField, Schema as ArrowSchema, SchemaRef};
+use arrow_schema::{Field as ArrowField, FieldRef, Schema as ArrowSchema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::Session;
-use datafusion::common::not_impl_err;
-use datafusion::common::{DFSchemaRef, DataFusionError, Result};
+use datafusion::common::{DFSchema, DFSchemaRef, DataFusionError, Result};
+use datafusion::common::{internal_err, not_impl_err};
 use datafusion::datasource::sink::DataSink;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
@@ -31,20 +38,20 @@ use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{
     Expr, LogicalPlan, UserDefinedLogicalNode, UserDefinedLogicalNodeCore,
 };
-use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{Distribution, OrderingRequirements};
 use datafusion::physical_plan::execution_plan::{CardinalityEffect, InvariantLevel};
 use datafusion::physical_plan::metrics::MetricsSet;
-use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, Statistics, execute_input_stream,
 };
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use delegate::delegate;
+use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fmt::Debug;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -52,7 +59,7 @@ use tracing::{debug, trace, warn};
 
 /// Per-source event-time instrumentation state, propagated through every
 /// `WrappingExec` reconstruction (`with_new_children`,
-/// `wrap_with_side_outputs_before_filter`) so optimizer rewrites cannot
+/// `wrap_with_side_outputs`) so optimizer rewrites cannot
 /// silently drop the freshness signal.
 ///
 /// Cloning is shallow: the watermark `Arc<Mutex<_>>` is shared across all
@@ -204,6 +211,8 @@ pub struct WrappingSourceTableProvider {
     /// The node the rows entering this source count as input for: the source itself, a
     /// hybrid source for its phases, or `None` for a hybrid source, whose phases count them.
     input_rows_id: Option<String>,
+    /// Counts this source among those that read. `None` for a hybrid phase.
+    checkpoint_control: Option<CheckpointControl>,
 }
 
 impl WrappingSourceTableProvider {
@@ -220,7 +229,14 @@ impl WrappingSourceTableProvider {
             event_time_instrumentation: EventTimeInstrumentation::from_telemetry(telemetry),
             input_rows_id: Some(reference_name.clone()),
             reference_name,
+            checkpoint_control: None,
         }
+    }
+
+    /// Let the coordinator know when this source ends, see [`SourceScan`].
+    pub fn with_checkpoint_control(mut self, control: CheckpointControl) -> Self {
+        self.checkpoint_control = Some(control);
+        self
     }
 
     /// Count the rows entering this source as input of `id` instead of this source: a
@@ -241,25 +257,29 @@ impl WrappingSourceTableProvider {
             .unwrap_or_default()
     }
 
-    /// When the inner plan is a `StreamingFilterExec`, place the `WrappingExec` (with side
-    /// outputs like `BlockReporter`) around the unfiltered source, then re-apply the filter
-    /// on top. This ensures side outputs observe **all** rows before filtering, giving
-    /// accurate lag calculations even when a source-level filter is configured. Same
-    /// rationale applies to event-time instrumentation: the `WrappingExec` sits below
-    /// the source filter so freshness metrics see the pre-filter row stream.
+    /// When the inner plan is a `StreamingFilterExec`, place a `SourceInput` wrapper around the
+    /// unfiltered source, then re-apply the filter on top. Side outputs placed before the
+    /// filter (like `BlockReporter`) run right above that wrapper, so they observe
+    /// **all** rows before filtering, giving accurate lag calculations even when a
+    /// source-level filter is configured. Same rationale applies to event-time
+    /// instrumentation: the wrapper sits below the source filter so freshness
+    /// metrics see the pre-filter row stream. Side outputs placed after the filter run
+    /// right above it, below any projection, so they see the rows every consumer sees.
+    /// The `SourceOutput` wrapper is on top of them all.
     ///
     /// `suppress_backpressure` marks the `WrappingExec` as a
     /// [`BackpressureRole::FanOutProducer`] — set it for a scan-shared source,
     /// which is stashed in `SharedSourceHandle` before the optimizer runs (so
     /// the attribution rule can't reach it) and whose per-edge backpressure is
     /// emitted by the `BroadcastStream` instead.
-    fn wrap_with_side_outputs_before_filter(
+    fn wrap_with_side_outputs(
         inner_exec: Arc<dyn ExecutionPlan>,
         reference_name: &str,
         side_outputs: Vec<Arc<dyn SourceSideOutput>>,
         event_time_instrumentation: Option<EventTimeInstrumentation>,
         input_rows_id: Option<String>,
         suppress_backpressure: bool,
+        checkpoint_control: Option<&CheckpointControl>,
     ) -> Arc<dyn ExecutionPlan> {
         // A bounded scan (hybrid backfill phase, table scan) is not live delivery.
         let delivery_stamp = event_time_instrumentation
@@ -268,7 +288,7 @@ impl WrappingSourceTableProvider {
             .map(|instrumentation| {
                 DeliveryStamp::new(reference_name, instrumentation.reader.clone())
             });
-        let below_filter = Self::wrap_below_filter(
+        let source = Self::wrap_input_and_side_outputs(
             inner_exec,
             reference_name,
             side_outputs,
@@ -276,72 +296,55 @@ impl WrappingSourceTableProvider {
             input_rows_id,
             suppress_backpressure,
         );
+        let scan = checkpoint_control.map(|control| {
+            control.source_scan(source.properties().output_partitioning().partition_count())
+        });
         // The rows the source node outputs, after its filter: what downstream nodes receive.
-        Arc::new(
-            WrappingExec::new(
-                below_filter,
-                reference_name.to_string(),
-                Vec::new(),
-                Vec::new(),
-                None,
-            )
+        let mut output = WrappingExec::new(source, reference_name.to_string(), Vec::new(), None)
             .with_role(WrappingRole::SourceOutput)
-            .with_delivery_stamp(delivery_stamp),
+            .with_delivery_stamp(delivery_stamp);
+        output.source_scan = scan;
+        Arc::new(output)
+    }
+
+    fn attached_side_outputs(&self) -> Vec<Arc<dyn SourceSideOutput>> {
+        self.side_outputs
+            .read()
+            .map(|side_outputs| side_outputs.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether the scan has to yield every row with every column: its readers
+    /// alone don't decide what a side output needs.
+    fn scans_whole_rows(&self) -> bool {
+        self.attached_side_outputs()
+            .iter()
+            .any(|side_output| side_output.needs_whole_rows())
+    }
+
+    /// What to scan for the `requested` columns, `None` for all of them. All when
+    /// a side output needs them, else those and the event-time column, which the
+    /// source's freshness and delivery stamps read.
+    fn scanned_columns(&self, requested: &[usize]) -> Option<Vec<usize>> {
+        if self.scans_whole_rows() {
+            return None;
+        }
+        let event_time = self.event_time_instrumentation.as_ref().and_then(|event| {
+            self.inner
+                .schema()
+                .index_of(event.reader.column_name())
+                .ok()
+        });
+        Some(
+            event_time
+                .and_then(|event_time| projection_with(requested, event_time))
+                .unwrap_or_else(|| requested.to_vec()),
         )
     }
 
-    /// `projection` with the event-time column added when it would leave it
-    /// out, so the source's freshness and delivery stamps can read it, and the
-    /// names of the requested columns to restore on top.
-    fn with_event_time_column(
-        &self,
-        projection: Option<&Vec<usize>>,
-    ) -> (Option<Vec<usize>>, Option<Vec<String>>) {
-        let (Some(instrumentation), Some(requested)) =
-            (&self.event_time_instrumentation, projection)
-        else {
-            return (projection.cloned(), None);
-        };
-        let schema = self.inner.schema();
-        let Ok(event_time) = schema.index_of(instrumentation.reader.column_name()) else {
-            return (Some(requested.clone()), None);
-        };
-        match projection_with(requested, event_time) {
-            Some(extended) => {
-                let names = requested
-                    .iter()
-                    .map(|&i| schema.field(i).name().clone())
-                    .collect();
-                (Some(extended), Some(names))
-            }
-            None => (Some(requested.clone()), None),
-        }
-    }
-
-    /// The `columns` of `plan` by name, keeping batch metadata. By name, since
-    /// a provider may ignore the pushed projection and return every column.
-    fn project_columns(
-        plan: Arc<dyn ExecutionPlan>,
-        columns: &[String],
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let schema = plan.schema();
-        let exprs = columns
-            .iter()
-            .map(|name| {
-                let column: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
-                    Arc::new(Column::new(name, schema.index_of(name)?));
-                Ok((column, name.clone()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let projection = ProjectionExec::try_new(exprs, plan)?;
-        Ok(Arc::new(
-            StreamingProjectionExec::from_original(projection)?.with_source_owned(),
-        ))
-    }
-
-    /// The source's `SourceInput` wrapper measures its `node_wait` states, so it
-    /// carries the fan-out stamp.
-    fn wrap_below_filter(
+    /// `inner_exec` with its `SourceInput` wrapper and side outputs. That wrapper
+    /// measures the source's `node_wait` states, so it carries the fan-out stamp.
+    fn wrap_input_and_side_outputs(
         inner_exec: Arc<dyn ExecutionPlan>,
         reference_name: &str,
         side_outputs: Vec<Arc<dyn SourceSideOutput>>,
@@ -349,16 +352,16 @@ impl WrappingSourceTableProvider {
         input_rows_id: Option<String>,
         suppress_backpressure: bool,
     ) -> Arc<dyn ExecutionPlan> {
-        let source_input = |inner: Arc<dyn ExecutionPlan>,
-                            side_outputs: Vec<Arc<dyn SourceSideOutput>>,
-                            instrumentation: Option<EventTimeInstrumentation>|
-         -> Arc<dyn ExecutionPlan> {
+        let (after_filter, before_filter): (Vec<_>, Vec<_>) =
+            side_outputs.into_iter().partition(|side_output| {
+                side_output.placement() == SideOutputPlacement::AfterSourceFilter
+            });
+        let source_input = |inner: Arc<dyn ExecutionPlan>| -> Arc<dyn ExecutionPlan> {
             let exec = WrappingExec::new(
                 inner,
                 reference_name.to_string(),
-                side_outputs,
                 Vec::new(),
-                instrumentation,
+                event_time_instrumentation.clone(),
             )
             .with_role(WrappingRole::SourceInput {
                 input_rows_id: input_rows_id.clone(),
@@ -381,11 +384,10 @@ impl WrappingSourceTableProvider {
                 .input()
                 .downcast_ref::<StreamingFilterExec>()
         {
-            let source_exec = filter_exec.input().clone();
-            let wrapped_source = source_input(
-                source_exec,
-                side_outputs.clone(),
-                event_time_instrumentation.clone(),
+            let wrapped_source = with_side_outputs(
+                source_input(filter_exec.input().clone()),
+                reference_name,
+                before_filter.clone(),
             );
             // Mark the re-applied filter/projection as source-owned: they sit
             // ABOVE this source's `WrappingExec`, i.e. inside the downstream
@@ -394,8 +396,9 @@ impl WrappingSourceTableProvider {
             let rebuilt = Arc::new(filter_exec.clone().with_source_owned())
                 .with_new_children(vec![wrapped_source])
                 .and_then(|new_filter| {
-                    Arc::new(projection_exec.clone().with_source_owned())
-                        .with_new_children(vec![new_filter])
+                    Arc::new(projection_exec.clone().with_source_owned()).with_new_children(vec![
+                        with_side_outputs(new_filter, reference_name, after_filter.clone()),
+                    ])
                 });
             match rebuilt {
                 Ok(plan) => return plan,
@@ -411,11 +414,10 @@ impl WrappingSourceTableProvider {
         }
 
         if let Some(filter_exec) = inner_exec.downcast_ref::<StreamingFilterExec>() {
-            let source_exec = filter_exec.input().clone();
-            let wrapped_source = source_input(
-                source_exec,
-                side_outputs.clone(),
-                event_time_instrumentation.clone(),
+            let wrapped_source = with_side_outputs(
+                source_input(filter_exec.input().clone()),
+                reference_name,
+                before_filter.clone(),
             );
             // Source-owned for the same reason as the projection+filter
             // branch above: this filter is re-applied above the source's
@@ -423,19 +425,21 @@ impl WrappingSourceTableProvider {
             match Arc::new(filter_exec.clone().with_source_owned())
                 .with_new_children(vec![wrapped_source])
             {
-                Ok(plan) => plan,
+                Ok(plan) => return with_side_outputs(plan, reference_name, after_filter),
                 Err(e) => {
                     warn!(
                         "Failed to rebuild filter around WrappingExec for '{}': {}. \
                          Falling back to wrapping the filtered plan.",
                         reference_name, e
                     );
-                    source_input(inner_exec, side_outputs, event_time_instrumentation)
                 }
             }
-        } else {
-            source_input(inner_exec, side_outputs, event_time_instrumentation)
         }
+
+        // No filter, or one that couldn't be rebuilt: every side output sees
+        // the rows `inner_exec` yields.
+        let side_outputs = before_filter.into_iter().chain(after_filter).collect();
+        with_side_outputs(source_input(inner_exec), reference_name, side_outputs)
     }
 }
 
@@ -463,6 +467,10 @@ impl SupportsSideOutputs for WrappingSourceTableProvider {
             warn!("Failed to acquire write lock for side outputs");
         }
     }
+
+    fn reference_name(&self) -> &str {
+        &self.reference_name
+    }
 }
 
 #[async_trait]
@@ -477,12 +485,16 @@ impl TableProvider for WrappingSourceTableProvider {
 
     /// A shared scan is built once from the first consumer's arguments and
     /// broadcast to every consumer, so a pushed filter would drop rows the other
-    /// consumers need. Only an unshared source may push filters.
+    /// consumers need, as it would for a side output. Only an unshared source
+    /// without one may push filters.
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
     ) -> Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
-        if self.scan_sharing_registry.is_some() {
+        let sharing = self.scan_sharing_registry.as_ref();
+        if sharing.is_some_and(|registry| registry.is_shared(&self.reference_name))
+            || self.scans_whole_rows()
+        {
             return Ok(vec![
                 datafusion::logical_expr::TableProviderFilterPushDown::Unsupported;
                 filters.len()
@@ -498,122 +510,75 @@ impl TableProvider for WrappingSourceTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        // If scan sharing is enabled, use lazy initialization to ensure inner.scan is called only once
-        if let Some(registry) = &self.scan_sharing_registry {
-            let schema = self.inner.schema();
-            let reference_name = self.reference_name.clone();
-
-            // Check if handle already exists (scan already happened)
-            {
-                let sources = registry.sources.read().unwrap();
-                if let Some(handle) = sources.get(&reference_name) {
-                    trace!(
-                        "Reusing existing shared source handle for: {}",
-                        reference_name
+        let sharing = self.scan_sharing_registry.as_ref();
+        if let Some(registry) = sharing.filter(|registry| registry.is_shared(&self.reference_name))
+        {
+            let handle = match registry.handle(&self.reference_name) {
+                Some(handle) => handle,
+                // The shared source broadcasts full rows so each consumer can apply its own
+                // projection independently (see `project_broadcast`); pass `None` here so the
+                // first consumer's projection isn't baked into the shared scan. The same
+                // goes for its filters and limit, which would cut rows the other consumers need.
+                None => {
+                    let inner_exec = self.inner.scan(state, None, &[], None).await?;
+                    // Suppress the source's own `blocked` emission: the BroadcastStream
+                    // emits one per-edge series per consumer instead.
+                    let wrapped_exec = Self::wrap_with_side_outputs(
+                        inner_exec,
+                        &self.reference_name,
+                        self.attached_side_outputs(),
+                        self.event_time_instrumentation.clone(),
+                        self.input_rows_id.clone(),
+                        true,
+                        self.checkpoint_control.as_ref(),
                     );
-                    return Ok(Arc::new(BroadcastingExec::new(
-                        handle.clone(),
-                        projection.cloned(),
-                    )?));
-                }
-            }
-
-            // First scan - call inner.scan and create the handle.
-            // The shared source broadcasts full rows so each consumer can apply its own
-            // projection independently (see `project_broadcast`); pass `None` here so the
-            // first consumer's projection isn't baked into the shared scan. The same
-            // goes for its limit, which would cut rows the other consumers need.
-            debug!(
-                "First scan for source: {}, calling inner.scan",
-                reference_name
-            );
-            let inner_exec = self.inner.scan(state, None, filters, None).await?;
-
-            let side_outputs: Vec<Arc<dyn SourceSideOutput>> = self
-                .side_outputs
-                .read()
-                .map(|g| g.iter().cloned().collect())
-                .unwrap_or_default();
-
-            // Scan-shared source: stashed as the SharedSourceHandle's base_exec
-            // before the optimizer runs, so unreachable by the attribution rule.
-            // Suppress its own emission — the BroadcastStream emits one per-edge
-            // series per consumer instead.
-            let wrapped_exec = Self::wrap_with_side_outputs_before_filter(
-                inner_exec,
-                &reference_name,
-                side_outputs,
-                self.event_time_instrumentation.clone(),
-                self.input_rows_id.clone(),
-                true,
-            );
-
-            // This sub-plan is stashed in the SharedSourceHandle below and is
-            // unreachable by the main DownstreamAttributionRule pass. Attribute
-            // its upstream edges now (e.g. source -> this producer) so they carry
-            // a `downstream_id` instead of emitting an untagged `blocked` series;
-            // the producer's own WrappingExec stays suppressed (its per-consumer
-            // edges are emitted by the BroadcastStream).
-            let wrapped_exec =
-                crate::optimizer::attribute_scan_shared_producer_base_exec(wrapped_exec)?;
-
-            // Get internal_buffer_size from Session config
-            let internal_buffer_size =
-                get_streamling_config_from_session(state)?.internal_buffer_size;
-
-            // Store in registry
-            let handle = {
-                let mut sources = registry.sources.write().unwrap();
-                // Double-check in case another thread created it
-                if let Some(existing_handle) = sources.get(&reference_name) {
-                    trace!("Another thread created the handle first, using that");
-                    existing_handle.clone()
-                } else {
-                    let expected_count =
-                        SharedSourceRegistry::get_expected_consumers(&reference_name).unwrap_or(0);
-                    let handle = Arc::new(SharedSourceHandle::new(
-                        schema.clone(),
+                    registry.share(
+                        &self.reference_name,
+                        self.inner.schema(),
                         wrapped_exec,
-                        internal_buffer_size,
-                        expected_count,
-                        Some(Arc::from(reference_name.as_str())),
-                        registry.scope(),
-                    ));
-                    sources.insert(reference_name.clone(), handle.clone());
-                    handle
+                        get_streamling_config_from_session(state)?.internal_buffer_size,
+                    )?
                 }
             };
-
             Ok(Arc::new(BroadcastingExec::new(
                 handle,
                 projection.cloned(),
             )?))
         } else {
-            // No scan sharing - use the old behavior
-            let (projection, requested_columns) = self.with_event_time_column(projection);
+            let scanned = projection.and_then(|requested| self.scanned_columns(requested));
+            // Of a scan of whole rows, `supports_filters_pushdown` took no filter.
+            let limit = limit.filter(|_| !self.scans_whole_rows());
             let inner_exec = self
                 .inner
-                .scan(state, projection.as_ref(), filters, limit)
+                .scan(state, scanned.as_ref(), filters, limit)
                 .await?;
-
-            let side_outputs: Vec<Arc<dyn SourceSideOutput>> = self
-                .side_outputs
-                .read()
-                .map(|g| g.iter().cloned().collect())
-                .unwrap_or_default();
 
             // No scan sharing: single linear downstream — the optimizer rule
             // stamps Edge(downstream_id), so don't suppress here.
-            let wrapped = Self::wrap_with_side_outputs_before_filter(
+            let wrapped = Self::wrap_with_side_outputs(
                 inner_exec,
                 &self.reference_name,
-                side_outputs,
+                self.attached_side_outputs(),
                 self.event_time_instrumentation.clone(),
                 self.input_rows_id.clone(),
                 false,
+                self.checkpoint_control.as_ref(),
             );
-            match requested_columns {
-                Some(columns) => Self::project_columns(wrapped, &columns),
+            let schema = self.inner.schema();
+            let requested = projection.filter(|requested| match &scanned {
+                Some(scanned) => scanned != *requested,
+                None => !requested.iter().copied().eq(0..schema.fields().len()),
+            });
+            match requested {
+                Some(requested) => {
+                    let scanned = wrapped.schema();
+                    let indices = requested
+                        .iter()
+                        .map(|&i| scanned.index_of(schema.field(i).name()))
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    let projection = StreamingProjectionExec::of_columns(wrapped, &indices)?;
+                    Ok(Arc::new(projection.with_source_owned()))
+                }
                 None => Ok(wrapped),
             }
         }
@@ -673,12 +638,11 @@ pub enum BackpressureRole {
 }
 
 /// Wrapper around `ExecutionPlan` that injects additional functionality like telemetry related
-/// attributes and dynamic tables
+/// attributes. Side outputs run in a `SideOutputExec` above it.
 #[derive(Debug, Clone)]
 pub struct WrappingExec {
     inner: Arc<dyn ExecutionPlan>,
     reference_name: String,
-    side_outputs: Vec<Arc<dyn SourceSideOutput>>,
     forced_non_null_columns: Vec<String>,
     adjusted_schema: SchemaRef,
     /// Per-source event-time instrumentation. `None` when the source has no
@@ -689,6 +653,8 @@ pub struct WrappingExec {
     /// A live source's `SourceOutput` wrapper stamps its batches with their
     /// delivery token.
     delivery_stamp: Option<DeliveryStamp>,
+    /// A source's `SourceOutput` wrapper marks when each partition ends.
+    source_scan: Option<Arc<SourceScan>>,
     role: WrappingRole,
     /// Downstream-attribution role for `node_wait{state="blocked"}`. Defaults to
     /// `Unattributed`; the optimizer rule stamps `Edge`/`FanOutProducer`.
@@ -705,7 +671,6 @@ impl WrappingExec {
     pub fn new(
         inner: Arc<dyn ExecutionPlan>,
         reference_name: String,
-        side_outputs: Vec<Arc<dyn SourceSideOutput>>,
         forced_non_null_columns: Vec<String>,
         event_time_instrumentation: Option<EventTimeInstrumentation>,
     ) -> WrappingExec {
@@ -738,11 +703,11 @@ impl WrappingExec {
         Self {
             inner,
             reference_name,
-            side_outputs,
             forced_non_null_columns,
             adjusted_schema,
             event_time_instrumentation,
             delivery_stamp: None,
+            source_scan: None,
             role: WrappingRole::Node,
             backpressure_role: BackpressureRole::Unattributed,
         }
@@ -860,7 +825,6 @@ impl ExecutionPlan for WrappingExec {
         let mut rebuilt = WrappingExec::new(
             new_inner,
             self.reference_name.clone(),
-            self.side_outputs.clone(),
             self.forced_non_null_columns.clone(),
             self.event_time_instrumentation.clone(),
         )
@@ -869,6 +833,7 @@ impl ExecutionPlan for WrappingExec {
         // optimizer rewrite after the attribution pass cannot drop the stamp.
         rebuilt.backpressure_role = self.backpressure_role.clone();
         rebuilt.delivery_stamp = self.delivery_stamp.clone();
+        rebuilt.source_scan = self.source_scan.clone();
         Ok(Arc::new(rebuilt))
     }
 
@@ -907,6 +872,11 @@ impl ExecutionPlan for WrappingExec {
                 downstream_id,
             )
         };
+        // The node's `SideOutputExec`s run above this wrapper and count their
+        // work in its states.
+        let side_output_time = measures_node_time
+            .then(|| SideOutputTime::take(&context))
+            .flatten();
         // A hybrid source's inner phases share its reserved meter; only the
         // hybrid node's own wrapper times its first batch.
         let mut first_batch_from = (matches!(role, WrappingRole::SourceInput { .. })
@@ -930,6 +900,13 @@ impl ExecutionPlan for WrappingExec {
                 (inner_context, meter, blocked_time)
             }
         };
+        let (inner_context, live_partition) = match &self.source_scan {
+            Some(scan) => {
+                let (context, live) = scan.start(&inner_context);
+                (context, Some(live))
+            }
+            None => (inner_context, None),
+        };
         let data = execute_input_stream(
             Arc::clone(&self.inner),
             Arc::clone(&self.schema()),
@@ -950,7 +927,6 @@ impl ExecutionPlan for WrappingExec {
         // transform's own work is its DataFusion subtree compute. A
         // passthrough transform with no subtree metrics has none to measure.
         let is_sql_node = metrics_recorder.resolve_is_sql_node(&metric_metadata_id);
-        let side_outputs = self.side_outputs.clone();
         let event_time_instrumentation = self.event_time_instrumentation.clone();
         let delivery_stamp = self.delivery_stamp.clone();
 
@@ -1010,6 +986,13 @@ impl ExecutionPlan for WrappingExec {
             (blocked_time, None)
         };
 
+        if let Some(side_output_time) = side_output_time {
+            side_output_time.set_node(
+                wrapper_busy.clone(),
+                task_blocked.clone().or_else(|| blocked_time.clone()),
+            );
+        }
+
         let mut input = WakeTimed::new(data, starved_time.clone(), blocked_time.clone());
         let empty_batches = BankedCount::new(
             Arc::clone(&metrics_recorder),
@@ -1018,10 +1001,12 @@ impl ExecutionPlan for WrappingExec {
         );
 
         let schema = self.schema();
+        let stream_schema = Arc::clone(&schema);
 
         let measured_stream = async_stream::stream! {
             // Lives as long as the stream: it accrues without spans.
             let _busy_time = busy_time;
+            let _live_partition = live_partition;
             loop {
                 // Resume point: the downstream asked for the next batch. Kept even
                 // when that poll turns out to be EOF: the downstream spent the gap
@@ -1051,6 +1036,7 @@ impl ExecutionPlan for WrappingExec {
 
                 match batch_result {
                     Ok(batch) => {
+                        let batch = with_nulls_of(batch, &stream_schema);
                         if batch.num_rows() > 0 && let Some(started) = first_batch_from.take() {
                             metrics_recorder.record_node_startup_phase(
                                 startup::FIRST_BATCH,
@@ -1127,21 +1113,6 @@ impl ExecutionPlan for WrappingExec {
                             );
                         }
 
-                        // Process side outputs
-                        for side_output in &side_outputs {
-                            if let Err(e) = side_output.process(&batch).await {
-                                if let Some(wrapper_busy) = &wrapper_busy {
-                                    wrapper_busy.discard();
-                                }
-                                debug!("WrappingExec [{}]: Side output error, stream will terminate: {}", metric_metadata_id, e);
-                                yield Err(DataFusionError::from(crate::streamling_err!(
-                                    "side output error for '{}': {e}",
-                                    metric_metadata_id
-                                )));
-                                return;
-                            }
-                        }
-
                         live_data_inspect.process(metric_metadata_id.as_str(), &batch).await;
 
                         if let Some(task_blocked) = &task_blocked {
@@ -1189,6 +1160,180 @@ impl Drop for WrappingExec {
             "Running drop for WrappingExec with inner_plan_node_name: {}",
             inner_plan_node_name
         );
+    }
+}
+
+/// `input` itself when there are no side outputs, so plans without any are unchanged.
+fn with_side_outputs(
+    input: Arc<dyn ExecutionPlan>,
+    reference_name: &str,
+    side_outputs: Vec<Arc<dyn SourceSideOutput>>,
+) -> Arc<dyn ExecutionPlan> {
+    if side_outputs.is_empty() {
+        input
+    } else {
+        Arc::new(SideOutputExec::new(
+            input,
+            reference_name.to_string(),
+            side_outputs,
+        ))
+    }
+}
+
+/// Runs side outputs on each batch of `input` before yielding it, so every
+/// consumer receives a batch only after the side outputs processed it, with
+/// the metadata entries they returned, such as the marks of the tables they
+/// applied.
+#[derive(Debug)]
+pub struct SideOutputExec {
+    input: Arc<dyn ExecutionPlan>,
+    /// The node whose output the side outputs observe.
+    reference_name: String,
+    side_outputs: Vec<Arc<dyn SourceSideOutput>>,
+}
+
+impl SideOutputExec {
+    pub fn new(
+        input: Arc<dyn ExecutionPlan>,
+        reference_name: String,
+        side_outputs: Vec<Arc<dyn SourceSideOutput>>,
+    ) -> Self {
+        Self {
+            input,
+            reference_name,
+            side_outputs,
+        }
+    }
+
+    pub fn reference_name(&self) -> &str {
+        &self.reference_name
+    }
+}
+
+// Like `WrappingExec`, the optimizer hooks that return a rewritten subtree
+// (`try_swapping_with_projection`, `with_fetch`, `repartitioned`) keep their
+// no-op defaults, so no rewrite can drop the side outputs.
+impl ExecutionPlan for SideOutputExec {
+    fn name(&self) -> &str {
+        "SideOutputExec"
+    }
+
+    /// The input's, which differs from `properties().schema()` under a
+    /// `WrappingExec` with forced non-null columns.
+    fn schema(&self) -> SchemaRef {
+        self.input.schema()
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.input.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![false]
+    }
+
+    fn cardinality_effect(&self) -> CardinalityEffect {
+        CardinalityEffect::Equal
+    }
+
+    fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
+        self.input.partition_statistics(partition)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if children.len() != 1 {
+            return internal_err!(
+                "SideOutputExec expects exactly one child, got {}",
+                children.len()
+            );
+        }
+        Ok(Arc::new(SideOutputExec::new(
+            children.swap_remove(0),
+            self.reference_name.clone(),
+            self.side_outputs.clone(),
+        )))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let (context, side_output_time) = SideOutputTime::install(&context);
+        let mut input = self.input.execute(partition, context)?;
+        let reference_name = self.reference_name.clone();
+        let side_outputs = self.side_outputs.clone();
+        let width = self.properties().output_partitioning().partition_count();
+        let processed = async_stream::stream! {
+            while let Some(batch) = input.next().await {
+                let batch = match batch {
+                    Ok(batch) => batch,
+                    Err(e) => {
+                        yield Err(e);
+                        return;
+                    }
+                };
+                let work = side_output_time.start();
+                let mut batch = batch;
+                for side_output in &side_outputs {
+                    // Stamped at once: a table's SQL can look up a table that an
+                    // earlier side output applied.
+                    let stamped = match side_output.process(&batch).await {
+                        Ok(entries) if entries.is_empty() => continue,
+                        Ok(entries) => with_metadata(batch, entries).map_err(DataFusionError::from),
+                        Err(e) => Err(e),
+                    };
+                    batch = match stamped {
+                        Ok(batch) => batch,
+                        Err(e) => {
+                            debug!("SideOutputExec [{}]: Side output error, stream will terminate: {}", reference_name, e);
+                            yield Err(DataFusionError::from(crate::streamling_err!(
+                                "side output error for '{}': {e}",
+                                reference_name
+                            )));
+                            return;
+                        }
+                    }
+                }
+                if let Some(epoch) = last_marker_epoch(&extract_checkpoint_messages(batch.schema_ref().metadata())) {
+                    for output in &side_outputs {
+                        if let Err(err) = output.checkpoint_partition(partition, width, epoch.0).await {
+                            yield Err(err.context(format!("checkpointing side output for '{reference_name}'")));
+                            return;
+                        }
+                    }
+                }
+                work.finish();
+                yield Ok(batch);
+            }
+            for side_output in &side_outputs {
+                if let Err(err) = side_output.finish_partition(partition, width).await {
+                    yield Err(err.context(format!("finishing side output for '{reference_name}'")));
+                    return;
+                }
+            }
+        };
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            processed,
+        )))
+    }
+}
+
+impl DisplayAs for SideOutputExec {
+    fn fmt_as(&self, _format: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SideOutputExec: {}", self.reference_name)
     }
 }
 
@@ -1409,19 +1554,35 @@ lazy_static::lazy_static! {
     // Registry to store side outputs for WrappingNode instances
     static ref SIDE_OUTPUTS_REGISTRY: Mutex<HashMap<String, Vec<Arc<dyn SourceSideOutput>>>> =
         Mutex::new(HashMap::new());
-
-    // Registry to store scan sharing configuration for transforms
-    static ref SCAN_SHARING_REGISTRY: Mutex<HashMap<String, Arc<SharedSourceHandle>>> =
-        Mutex::new(HashMap::new());
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Hash, Clone)]
+/// A node of the pipeline.
+///
+/// It is a leaf to the optimizer, which would push a reader's predicate without
+/// columns into it, while all readers share one plan of it. Its `input` is
+/// optimized when the node is planned. [`inputs_through_nodes`] sees it.
+#[derive(PartialEq, Eq, Clone)]
 pub struct WrappingNode {
     pub input: LogicalPlan,
+    /// The schema of the rows, where it isn't the one that `input` declares.
+    rows_schema: Option<DFSchemaRef>,
     pub reference_name: String,
-    pub enable_scan_sharing: bool,
     pub forced_non_null_columns: Vec<String>,
     pub telemetry: Option<Telemetry>,
+}
+
+// Without the input: the optimizer hashes a plan often, and one where every
+// node reads another twice takes exponential time.
+impl Hash for WrappingNode {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.reference_name.hash(state);
+    }
+}
+
+impl PartialOrd for WrappingNode {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        (&self.input, &self.reference_name).partial_cmp(&(&other.input, &other.reference_name))
+    }
 }
 
 impl SupportsSideOutputs for WrappingNode {
@@ -1436,37 +1597,45 @@ impl SupportsSideOutputs for WrappingNode {
             warn!("Failed to acquire lock for side outputs registry");
         }
     }
+
+    fn reference_name(&self) -> &str {
+        &self.reference_name
+    }
 }
 
 impl WrappingNode {
-    pub fn new(
-        input: LogicalPlan,
-        reference_name: String,
-        enable_scan_sharing: bool,
-        telemetry: Option<Telemetry>,
-    ) -> Self {
-        Self {
-            input,
-            reference_name,
-            enable_scan_sharing,
-            forced_non_null_columns: Vec::new(),
-            telemetry,
-        }
+    pub fn new(input: LogicalPlan, reference_name: String, telemetry: Option<Telemetry>) -> Self {
+        Self::new_with_non_null_cols(input, reference_name, Vec::new(), telemetry)
     }
 
     pub fn new_with_non_null_cols(
         input: LogicalPlan,
         reference_name: String,
-        enable_scan_sharing: bool,
         forced_non_null_columns: Vec<String>,
         telemetry: Option<Telemetry>,
     ) -> Self {
         Self {
             input,
+            rows_schema: None,
             reference_name,
-            enable_scan_sharing,
             forced_non_null_columns,
             telemetry,
+        }
+    }
+
+    /// This node, declaring the schema that its rows have.
+    pub fn with_rows_schema(&self, schema: SchemaRef) -> Result<Self> {
+        Ok(Self {
+            rows_schema: Some(Arc::new(DFSchema::try_from(schema)?)),
+            ..self.clone()
+        })
+    }
+
+    /// This node with another `input` of the same schema.
+    pub fn with_input(&self, input: LogicalPlan) -> Self {
+        Self {
+            input,
+            ..self.clone()
         }
     }
 
@@ -1495,11 +1664,11 @@ impl UserDefinedLogicalNodeCore for WrappingNode {
     }
 
     fn inputs(&self) -> Vec<&LogicalPlan> {
-        vec![&self.input]
+        vec![]
     }
 
     fn schema(&self) -> &DFSchemaRef {
-        self.input.schema()
+        self.rows_schema.as_ref().unwrap_or(self.input.schema())
     }
 
     fn expressions(&self) -> Vec<Expr> {
@@ -1510,25 +1679,93 @@ impl UserDefinedLogicalNodeCore for WrappingNode {
         write!(f, "Wrapper id: {}", self.reference_name)
     }
 
-    fn with_exprs_and_inputs(
-        &self,
-        _exprs: Vec<Expr>,
-        mut inputs: Vec<LogicalPlan>,
-    ) -> Result<Self> {
-        assert_eq!(inputs.len(), 1, "input size inconsistent");
+    fn with_exprs_and_inputs(&self, _exprs: Vec<Expr>, inputs: Vec<LogicalPlan>) -> Result<Self> {
+        if !inputs.is_empty() {
+            return internal_err!("WrappingNode is a leaf, got {} inputs", inputs.len());
+        }
+        Ok(self.clone())
+    }
+}
 
-        Ok(Self {
-            input: inputs.swap_remove(0),
-            reference_name: self.reference_name.clone(),
-            enable_scan_sharing: self.enable_scan_sharing,
-            forced_non_null_columns: self.forced_non_null_columns.clone(),
-            telemetry: self.telemetry.clone(),
+/// The inputs of `plan`, and of a pipeline node what it wraps.
+pub fn inputs_through_nodes(plan: &LogicalPlan) -> Vec<&LogicalPlan> {
+    match wrapping_node(plan) {
+        Some(node) => vec![&node.input],
+        None => plan.inputs(),
+    }
+}
+
+/// The pipeline node that `plan` is, if it is one.
+pub fn wrapping_node(plan: &LogicalPlan) -> Option<&WrappingNode> {
+    match plan {
+        LogicalPlan::Extension(extension) => extension.node.as_any().downcast_ref(),
+        _ => None,
+    }
+}
+
+/// Marks as nullable the columns of `batch` that are nullable in `schema`. The branches of a UNION
+/// each keep their own, while whoever merges the batches of a stream takes one's for all.
+fn with_nulls_of(batch: RecordBatch, schema: &ArrowSchema) -> RecordBatch {
+    let own = batch.schema();
+    let widens = |(i, own): (usize, &FieldRef)| {
+        !own.is_nullable() && schema.fields().get(i).is_some_and(|f| f.is_nullable())
+    };
+    if !own.fields().iter().enumerate().any(widens) {
+        return batch;
+    }
+    let fields: Vec<_> = own
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, field)| match widens((i, field)) {
+            true => Arc::new(field.as_ref().clone().with_nullable(true)),
+            false => Arc::clone(field),
         })
-    }
+        .collect();
+    let schema = ArrowSchema::new_with_metadata(fields, own.metadata().clone());
+    batch
+        .with_schema(Arc::new(schema))
+        .expect("the schema only allows more nulls")
+}
 
-    fn supports_limit_pushdown(&self) -> bool {
-        false
+/// Optimizes the plan that a node wraps.
+pub(crate) fn optimize_node_input(
+    state: &SessionState,
+    input: &LogicalPlan,
+) -> Result<LogicalPlan> {
+    node_input_state(state).optimize(input)
+}
+
+/// The state to analyze and optimize the plan in that a node wraps. It isn't
+/// the root of a query, whose view types DataFusion casts.
+pub(crate) fn node_input_state(state: &SessionState) -> SessionState {
+    let mut state = state.clone();
+    state
+        .config_mut()
+        .options_mut()
+        .optimizer
+        .expand_views_at_output = false;
+    state
+}
+
+/// The readers of `node` are planned with the schema it declares, so its plan
+/// has to produce that. Only nullability may differ.
+fn check_schema(node: &WrappingNode, produced: &SchemaRef) -> Result<()> {
+    let same = |(declared, produced): (&FieldRef, &FieldRef)| {
+        declared.name() == produced.name()
+            && declared.data_type().equals_datatype(produced.data_type())
+            && DecimalArbType::precision_scale_from_field(declared)
+                == DecimalArbType::precision_scale_from_field(produced)
+    };
+    let declared = node.input.schema().fields();
+    let produced = produced.fields();
+    if declared.len() != produced.len() || !declared.iter().zip(produced).all(same) {
+        return internal_err!(
+            "'{}' declares the columns {declared:?}, but its plan has {produced:?}",
+            node.reference_name
+        );
     }
+    Ok(())
 }
 
 pub struct WrappingExtensionPlanner {}
@@ -1545,24 +1782,37 @@ impl ExtensionPlanner for WrappingExtensionPlanner {
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         Ok(
             if let Some(wrapping_node) = node.as_any().downcast_ref::<WrappingNode>() {
+                if let Some(schema) = &wrapping_node.rows_schema {
+                    // All readers share the plan of the node itself.
+                    let node = WrappingNode {
+                        rows_schema: None,
+                        ..wrapping_node.clone()
+                    };
+                    let node = self.plan_extension(planner, &node, &[], &[], session_state);
+                    let rows = |node| HandlerRowsExec::new(node, Arc::clone(schema.inner()));
+                    return Ok(node.await?.map(|node| Arc::new(rows(node)) as _));
+                }
+
                 let reference_name = wrapping_node.reference_name.clone();
 
-                // Check if this transform should use scan sharing (handle already exists)
-                {
-                    let registry = SCAN_SHARING_REGISTRY.lock().unwrap();
-                    if let Some(handle) = registry.get(&reference_name) {
-                        debug!(
-                            "Transform '{}' using scan sharing (reusing existing handle)",
-                            reference_name
-                        );
-                        return Ok(Some(Arc::new(BroadcastingExec::new(handle.clone(), None)?)));
+                let sharing = session_state
+                    .config()
+                    .get_extension::<SharedSourceRegistry>();
+                let is_shared = sharing
+                    .as_ref()
+                    .is_some_and(|registry| registry.is_shared(&reference_name));
+                if let Some(registry) = &sharing {
+                    if let Some(handle) = registry.handle(&reference_name) {
+                        return Ok(Some(Arc::new(BroadcastingExec::new(handle, None)?)));
+                    }
+                    if let Some(plan) = registry.unshared(&reference_name) {
+                        return Ok(Some(plan));
                     }
                 }
 
-                // Create the physical plan
-                let input_physical = planner
-                    .create_physical_plan(&wrapping_node.input, session_state)
-                    .await?;
+                let input = optimize_node_input(session_state, &wrapping_node.input)?;
+                let input_physical = planner.create_physical_plan(&input, session_state).await?;
+                check_schema(wrapping_node, &input_physical.schema())?;
 
                 let side_outputs = wrapping_node.get_side_outputs();
 
@@ -1586,87 +1836,38 @@ impl ExtensionPlanner for WrappingExtensionPlanner {
                     }
                 }
 
-                let exec = {
-                    let wrapping_exec = WrappingExec::new(
-                        input_physical,
-                        reference_name.clone(),
-                        side_outputs,
-                        wrapping_node.forced_non_null_columns.clone(),
-                        EventTimeInstrumentation::from_telemetry(wrapping_node.telemetry.as_ref()),
-                    );
-                    // A scan-shared transform is stashed as a SharedSourceHandle
-                    // base_exec before the optimizer runs (unreachable by the
-                    // rule), so suppress its own emission — the BroadcastStream
-                    // emits one per-edge series per consumer instead.
-                    if wrapping_node.enable_scan_sharing {
-                        Arc::new(wrapping_exec.suppress_backpressure())
-                    } else {
-                        Arc::new(wrapping_exec)
-                    }
+                let wrapping_exec = WrappingExec::new(
+                    input_physical,
+                    reference_name.clone(),
+                    wrapping_node.forced_non_null_columns.clone(),
+                    EventTimeInstrumentation::from_telemetry(wrapping_node.telemetry.as_ref()),
+                );
+                // The BroadcastStream of a shared transform emits one `blocked`
+                // series per consumer instead of the transform's own.
+                let wrapping_exec = if is_shared {
+                    wrapping_exec.suppress_backpressure()
+                } else {
+                    wrapping_exec
                 };
+                let exec =
+                    with_side_outputs(Arc::new(wrapping_exec), &reference_name, side_outputs);
 
-                // Check if we should store this in the scan sharing registry for future reuse
-                if wrapping_node.enable_scan_sharing {
-                    let mut registry = SCAN_SHARING_REGISTRY.lock().unwrap();
-
-                    // Double-check in case another thread created it first
-                    return if let Some(existing_handle) = registry.get(&reference_name) {
-                        debug!(
-                            "Transform '{}' - another thread created the handle first",
-                            reference_name
-                        );
-                        Ok(Some(Arc::new(BroadcastingExec::new(
-                            existing_handle.clone(),
-                            None,
-                        )?)))
-                    } else {
-                        // Create and store the handle for this transform.
-                        // `exec` (the suppressed producer WrappingExec plus its
-                        // whole upstream sub-plan) is stashed as the handle's
-                        // base_exec BEFORE the DownstreamAttributionRule runs, so
-                        // the main pass can't reach it. Attribute its upstream
-                        // edges now (e.g. `up_source -> this producer`) so they
-                        // carry a `downstream_id` instead of emitting an untagged
-                        // `blocked` series; the producer's own WrappingExec stays
-                        // suppressed (its per-consumer edges come from the
-                        // BroadcastStream). Mirrors the source path in
-                        // `WrappingSourceTableProvider::scan`.
-                        let attributed_exec =
-                            crate::optimizer::attribute_scan_shared_producer_base_exec(
-                                exec.clone(),
-                            )?;
-                        let schema = attributed_exec.schema();
-                        let internal_buffer_size =
-                            get_streamling_config(session_state)?.internal_buffer_size;
-                        let expected_count =
-                            SharedSourceRegistry::get_expected_consumers(&reference_name)
-                                .unwrap_or(0);
-                        let handle = Arc::new(SharedSourceHandle::new(
-                            schema,
-                            attributed_exec,
-                            internal_buffer_size,
-                            expected_count,
-                            Some(Arc::from(reference_name.as_str())),
-                            // Transform scan sharing goes through the global
-                            // SCAN_SHARING_REGISTRY, which no run loop owns, so
-                            // there is no controller scope to thread here yet.
-                            // Detached = the pre-port behavior (driver ends when
-                            // the transform stream ends); thread a real scope
-                            // when this registry moves off the global.
-                            crate::shutdown::ComponentScope::detached("shared-scans:transform"),
-                        ));
-                        registry.insert(reference_name.clone(), handle.clone());
-
-                        debug!(
-                            "Transform '{}' has {} consumers - created shared handle",
-                            reference_name, expected_count
-                        );
-                        Ok(Some(Arc::new(BroadcastingExec::new(handle, None)?)))
-                    };
-                }
-
-                // No scan sharing needed - return the exec directly
-                Some(exec)
+                Some(match sharing {
+                    Some(registry) if is_shared => {
+                        let handle = registry.share(
+                            &reference_name,
+                            exec.schema(),
+                            exec,
+                            get_streamling_config(session_state)?.internal_buffer_size,
+                        )?;
+                        Arc::new(BroadcastingExec::new(handle, None)?)
+                    }
+                    Some(registry) => {
+                        registry.keep_unshared(&reference_name, &exec);
+                        exec
+                    }
+                    None => exec,
+                })
             } else {
                 None
             },
@@ -1682,67 +1883,92 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::datasource::MemTable;
+    use datafusion::logical_expr::{TableProviderFilterPushDown, lit};
     use datafusion::physical_expr::expressions::Column;
     use datafusion::physical_plan::filter::FilterExec;
     use datafusion::prelude::SessionContext;
-    use futures::StreamExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The projection and the limit of a scan.
+    type Pushed = (Option<Vec<usize>>, Option<usize>);
+
+    /// The columns `a`, `b` and `c`. Takes any filter.
+    #[derive(Debug)]
+    struct Pushdown {
+        rows: MemTable,
+        scans: Mutex<Vec<Pushed>>,
+    }
+
+    impl Pushdown {
+        fn new() -> Arc<Self> {
+            let column = |name: &str| Field::new(name, DataType::Int64, false);
+            let schema = Arc::new(Schema::new(vec![column("a"), column("b"), column("c")]));
+            let columns = (0..3).map(|_| Arc::new(Int64Array::from(vec![1, 2])) as _);
+            let batch = RecordBatch::try_new(schema.clone(), columns.collect()).unwrap();
+            Arc::new(Self {
+                rows: MemTable::try_new(schema, vec![vec![batch]]).unwrap(),
+                scans: Mutex::default(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl TableProvider for Pushdown {
+        fn schema(&self) -> SchemaRef {
+            self.rows.schema()
+        }
+
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+
+        async fn scan(
+            &self,
+            state: &dyn Session,
+            projection: Option<&Vec<usize>>,
+            filters: &[Expr],
+            limit: Option<usize>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            self.scans
+                .lock()
+                .unwrap()
+                .push((projection.cloned(), limit));
+            self.rows.scan(state, projection, filters, limit).await
+        }
+
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&Expr],
+        ) -> Result<Vec<TableProviderFilterPushDown>> {
+            Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
+        }
+    }
 
     /// A shared scan is built once from the first consumer's arguments, so only
     /// an unshared source may push filters into its inner provider.
     #[test]
     fn filter_pushdown_is_delegated_only_without_scan_sharing() {
-        use datafusion::logical_expr::{TableProviderFilterPushDown, lit};
-
-        #[derive(Debug)]
-        struct InexactFilters;
-
-        #[async_trait]
-        impl TableProvider for InexactFilters {
-            fn schema(&self) -> SchemaRef {
-                Arc::new(Schema::empty())
-            }
-
-            fn table_type(&self) -> TableType {
-                TableType::Base
-            }
-
-            async fn scan(
-                &self,
-                _state: &dyn Session,
-                _projection: Option<&Vec<usize>>,
-                _filters: &[Expr],
-                _limit: Option<usize>,
-            ) -> Result<Arc<dyn ExecutionPlan>> {
-                unimplemented!("pushdown negotiation never scans")
-            }
-
-            fn supports_filters_pushdown(
-                &self,
-                filters: &[&Expr],
-            ) -> Result<Vec<TableProviderFilterPushDown>> {
-                Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
-            }
-        }
-
         let filter = lit(true);
-        let unshared = WrappingSourceTableProvider::new(
-            Arc::new(InexactFilters),
-            "src".to_string(),
-            None,
-            None,
-        );
+        let unshared =
+            WrappingSourceTableProvider::new(Pushdown::new(), "src".to_string(), None, None);
         assert_eq!(
             unshared.supports_filters_pushdown(&[&filter]).unwrap(),
             vec![TableProviderFilterPushDown::Inexact]
         );
 
+        let registry = SharedSourceRegistry::default();
         let shared = WrappingSourceTableProvider::new(
-            Arc::new(InexactFilters),
+            Pushdown::new(),
             "src".to_string(),
-            Some(SharedSourceRegistry::new()),
+            Some(registry.clone()),
             None,
         );
+        assert_eq!(
+            shared.supports_filters_pushdown(&[&filter]).unwrap(),
+            vec![TableProviderFilterPushDown::Inexact],
+            "not shared yet"
+        );
+        registry.mark_shared("src");
         assert_eq!(
             shared.supports_filters_pushdown(&[&filter]).unwrap(),
             vec![TableProviderFilterPushDown::Unsupported]
@@ -1750,17 +1976,134 @@ mod tests {
     }
 
     #[derive(Debug)]
+    struct ColumnsSeen {
+        whole_rows: bool,
+        columns: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl SourceSideOutput for ColumnsSeen {
+        async fn process(&self, batch: &RecordBatch) -> Result<HashMap<String, String>> {
+            let fields = batch.schema().fields().clone();
+            *self.columns.lock().unwrap() = fields.iter().map(|f| f.name().clone()).collect();
+            Ok(HashMap::new())
+        }
+
+        fn needs_whole_rows(&self) -> bool {
+            self.whole_rows
+        }
+    }
+
+    /// The readers of a source don't decide which of its rows and columns a side
+    /// output gets, and still get what they asked for.
+    #[tokio::test]
+    async fn a_side_output_gets_whole_rows_whatever_the_reader_selects() {
+        let all = ["a", "b", "c"];
+        for (requested, columns) in [
+            (None, &all[..]),
+            (Some(vec![2]), &["c"][..]),
+            (Some(vec![0, 1, 2]), &all[..]),
+            (Some(vec![]), &[][..]),
+        ] {
+            for whole_rows in [true, false] {
+                let inner = Pushdown::new();
+                let source =
+                    WrappingSourceTableProvider::new(inner.clone(), "src".to_string(), None, None);
+                let side_output = Arc::new(ColumnsSeen {
+                    whole_rows,
+                    columns: Mutex::default(),
+                });
+                source.add_side_output(side_output.clone());
+
+                let pushdown = source.supports_filters_pushdown(&[&lit(true)]).unwrap();
+                let ctx = SessionContext::new();
+                let plan = source
+                    .scan(&ctx.state(), requested.as_ref(), &[], Some(1))
+                    .await
+                    .unwrap();
+                let batches = datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx())
+                    .await
+                    .unwrap();
+
+                let names = |schema: SchemaRef| -> Vec<String> {
+                    schema.fields().iter().map(|f| f.name().clone()).collect()
+                };
+                assert_eq!(names(plan.schema()), columns);
+                assert_eq!(names(batches[0].schema()), columns);
+                let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                assert_eq!(rows, 2, "a memory table ignores the limit");
+                let (scans, seen) = (
+                    inner.scans.lock().unwrap().clone(),
+                    side_output.columns.lock().unwrap().clone(),
+                );
+                if whole_rows {
+                    assert_eq!(pushdown, [TableProviderFilterPushDown::Unsupported]);
+                    assert_eq!(scans, [(None, None)]);
+                    assert_eq!(seen, all);
+                } else {
+                    assert_eq!(pushdown, [TableProviderFilterPushDown::Inexact]);
+                    assert_eq!(scans, [(requested.clone(), Some(1))]);
+                    assert_eq!(seen, columns);
+                }
+            }
+        }
+    }
+
+    #[derive(Debug)]
     struct CountingSideOutput {
-        rows_seen: Arc<AtomicUsize>,
+        rows_seen: AtomicUsize,
+        placement: SideOutputPlacement,
+    }
+
+    impl CountingSideOutput {
+        fn new(placement: SideOutputPlacement) -> Arc<Self> {
+            Arc::new(Self {
+                rows_seen: AtomicUsize::new(0),
+                placement,
+            })
+        }
+
+        fn rows_seen(&self) -> usize {
+            self.rows_seen.load(Ordering::Relaxed)
+        }
     }
 
     #[async_trait]
     impl SourceSideOutput for CountingSideOutput {
-        async fn process(&self, batch: &RecordBatch) -> Result<()> {
+        async fn process(&self, batch: &RecordBatch) -> Result<HashMap<String, String>> {
             self.rows_seen
                 .fetch_add(batch.num_rows(), Ordering::Relaxed);
-            Ok(())
+            Ok(HashMap::new())
         }
+
+        fn placement(&self) -> SideOutputPlacement {
+            self.placement
+        }
+    }
+
+    /// One counting side output per placement.
+    fn side_outputs_on_both_sides() -> Vec<Arc<dyn SourceSideOutput>> {
+        vec![
+            CountingSideOutput::new(SideOutputPlacement::BeforeSourceFilter),
+            CountingSideOutput::new(SideOutputPlacement::AfterSourceFilter),
+        ]
+    }
+
+    /// The plan under a source's `SourceOutput` wrapper, asserted to be on top.
+    fn below_output_counter(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        let output_counter = plan
+            .downcast_ref::<WrappingExec>()
+            .expect("top-level plan is the source output counter");
+        assert_eq!(output_counter.role, WrappingRole::SourceOutput);
+        output_counter.inner.clone()
+    }
+
+    fn assert_side_output_exec(plan: &Arc<dyn ExecutionPlan>, position: &str) {
+        assert!(
+            plan.downcast_ref::<SideOutputExec>().is_some(),
+            "Expected {position} to be SideOutputExec, got: {}",
+            plan.name()
+        );
     }
 
     fn test_schema() -> SchemaRef {
@@ -1813,30 +2156,25 @@ mod tests {
             Arc::new(StreamingProjectionExec::from_original(projection).unwrap())
                 as Arc<dyn ExecutionPlan>;
 
-        let rows_seen = Arc::new(AtomicUsize::new(0));
-        let side_output = Arc::new(CountingSideOutput {
-            rows_seen: rows_seen.clone(),
-        });
-
-        let result = WrappingSourceTableProvider::wrap_with_side_outputs_before_filter(
+        let result = WrappingSourceTableProvider::wrap_with_side_outputs(
             streaming_projection,
             "test_source",
-            vec![side_output],
+            side_outputs_on_both_sides(),
             None,
             Some("test_source".to_string()),
             false,
+            None,
         );
 
         // The source's output counter sits on top, above its filter.
-        let output_counter = result
-            .downcast_ref::<WrappingExec>()
-            .expect("top-level plan is the source output counter");
-        assert_eq!(output_counter.role, WrappingRole::SourceOutput);
-        let result = output_counter.inner.clone();
+        let result = below_output_counter(&result);
 
-        // Order must be projection -> filter -> wrapper -> source, so side
-        // outputs / event-time observe every pre-filter row (R7). Both
-        // rebuilt nodes must keep the source-owned topology-boundary mark.
+        // Order must be projection -> side outputs after the filter -> filter
+        // -> side outputs before the filter -> wrapper -> source, so side
+        // outputs placed before the filter / event-time observe every
+        // pre-filter row (R7), and the others see every column of the rows
+        // the filter keeps. Both rebuilt nodes must keep the source-owned
+        // topology-boundary mark.
         let rebuilt_proj = result
             .downcast_ref::<StreamingProjectionExec>()
             .unwrap_or_else(|| {
@@ -1851,81 +2189,33 @@ mod tests {
         );
         let proj_children = result.children();
         assert_eq!(proj_children.len(), 1);
-        let rebuilt_filter = proj_children[0]
+        assert_side_output_exec(proj_children[0], "projection's child");
+        let after_children = proj_children[0].children();
+        let rebuilt_filter = after_children[0]
             .downcast_ref::<StreamingFilterExec>()
             .unwrap_or_else(|| {
                 panic!(
-                    "Expected projection's child to be StreamingFilterExec, got: {}",
-                    proj_children[0].name()
+                    "Expected side outputs' child to be StreamingFilterExec, got: {}",
+                    after_children[0].name()
                 )
             });
         assert!(
             rebuilt_filter.is_source_owned(),
             "rebuilt source filter must stay a topology boundary after with_new_children"
         );
-        let filter_children = proj_children[0].children();
+        let filter_children = after_children[0].children();
         assert_eq!(filter_children.len(), 1);
+        assert_side_output_exec(filter_children[0], "filter's child");
+        let before_children = filter_children[0].children();
         assert!(
-            filter_children[0].downcast_ref::<WrappingExec>().is_some(),
-            "Expected filter's child to be WrappingExec, got: {}",
-            filter_children[0].name()
+            before_children[0].downcast_ref::<WrappingExec>().is_some(),
+            "Expected side outputs' child to be WrappingExec, got: {}",
+            before_children[0].name()
         );
-    }
-
-    /// Side outputs at the source wrapper see every pre-filter row, while the
-    /// filter still drops rows above it. The row metrics are covered in
-    /// `recorder::pipeline_io_delta_tests`.
-    #[tokio::test]
-    async fn test_side_outputs_see_rows_before_source_filter() {
-        let schema = test_schema();
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(Int64Array::from((0..10).collect::<Vec<i64>>())),
-                Arc::new(Int64Array::from(
-                    (0..10).map(|i| i * 1000).collect::<Vec<i64>>(),
-                )),
-                Arc::new(BooleanArray::from(
-                    (0..10).map(|i| i < 3).collect::<Vec<bool>>(),
-                )),
-            ],
-        )
-        .unwrap();
-        let mem_table = MemTable::try_new(schema, vec![vec![batch]]).unwrap();
-        let ctx = SessionContext::new();
-        let source_exec = mem_table.scan(&ctx.state(), None, &[], None).await.unwrap();
-        let predicate: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
-            Arc::new(Column::new("active", 2));
-        let filter = FilterExec::try_new(predicate, source_exec).unwrap();
-        let streaming_filter =
-            Arc::new(StreamingFilterExec::from_original(filter).unwrap()) as Arc<dyn ExecutionPlan>;
-
-        let rows_seen = Arc::new(AtomicUsize::new(0));
-        let plan = WrappingSourceTableProvider::wrap_with_side_outputs_before_filter(
-            streaming_filter,
-            "test_source",
-            vec![Arc::new(CountingSideOutput {
-                rows_seen: rows_seen.clone(),
-            })],
-            None,
-            Some("test_source".to_string()),
-            false,
-        );
-
-        let output = datafusion::physical_plan::collect(plan, ctx.task_ctx())
-            .await
-            .unwrap();
-        let output_rows: usize = output.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(
-            rows_seen.load(Ordering::Relaxed),
-            10,
-            "pre-filter rows at the source wrapper"
-        );
-        assert_eq!(output_rows, 3, "filter still applied above the wrapper");
     }
 
     #[test]
-    fn test_wrap_with_side_outputs_before_filter_reorders_plan() {
+    fn test_wrap_with_side_outputs_reorders_plan() {
         let schema = test_schema();
         let mem_table = MemTable::try_new(schema.clone(), vec![vec![test_batch()]]).unwrap();
         let ctx = SessionContext::new();
@@ -1940,34 +2230,30 @@ mod tests {
         let streaming_filter =
             Arc::new(StreamingFilterExec::from_original(filter).unwrap()) as Arc<dyn ExecutionPlan>;
 
-        let rows_seen = Arc::new(AtomicUsize::new(0));
-        let side_output = Arc::new(CountingSideOutput {
-            rows_seen: rows_seen.clone(),
-        });
-
-        let result = WrappingSourceTableProvider::wrap_with_side_outputs_before_filter(
+        let result = WrappingSourceTableProvider::wrap_with_side_outputs(
             streaming_filter,
             "test_source",
-            vec![side_output],
+            side_outputs_on_both_sides(),
             None,
             Some("test_source".to_string()),
             false,
+            None,
         );
 
         // The source's output counter sits on top, above its filter.
-        let output_counter = result
-            .downcast_ref::<WrappingExec>()
-            .expect("top-level plan is the source output counter");
-        assert_eq!(output_counter.role, WrappingRole::SourceOutput);
-        let result = output_counter.inner.clone();
+        let result = below_output_counter(&result);
 
-        // The top-level plan should be a StreamingFilterExec (filter is on top)
-        let rebuilt_filter = result
+        // Side outputs placed after the filter are on top
+        assert_side_output_exec(&result, "top-level plan");
+
+        // Then the filter
+        let after_children = result.children();
+        let rebuilt_filter = after_children[0]
             .downcast_ref::<StreamingFilterExec>()
             .unwrap_or_else(|| {
                 panic!(
-                    "Expected top-level plan to be StreamingFilterExec, got: {}",
-                    result.name()
+                    "Expected side outputs' child to be StreamingFilterExec, got: {}",
+                    after_children[0].name()
                 )
             });
         assert!(
@@ -1975,13 +2261,16 @@ mod tests {
             "wrap reconstruction must keep the source-owned topology boundary"
         );
 
-        // Its child should be WrappingExec (side outputs run before the filter)
-        let filter_children = result.children();
+        // Its child should be the side outputs placed before the filter, over
+        // the WrappingExec
+        let filter_children = after_children[0].children();
         assert_eq!(filter_children.len(), 1);
+        assert_side_output_exec(filter_children[0], "filter's child");
+        let before_children = filter_children[0].children();
         assert!(
-            filter_children[0].downcast_ref::<WrappingExec>().is_some(),
-            "Expected filter's child to be WrappingExec, got: {}",
-            filter_children[0].name()
+            before_children[0].downcast_ref::<WrappingExec>().is_some(),
+            "Expected side outputs' child to be WrappingExec, got: {}",
+            before_children[0].name()
         );
     }
 
@@ -1995,30 +2284,38 @@ mod tests {
         let source_exec =
             futures::executor::block_on(mem_table.scan(&state, None, &[], None)).unwrap();
 
-        let rows_seen = Arc::new(AtomicUsize::new(0));
-        let side_output = Arc::new(CountingSideOutput {
-            rows_seen: rows_seen.clone(),
-        });
-
-        let result = WrappingSourceTableProvider::wrap_with_side_outputs_before_filter(
+        let result = WrappingSourceTableProvider::wrap_with_side_outputs(
             source_exec,
             "test_source",
-            vec![side_output],
+            side_outputs_on_both_sides(),
             None,
             Some("test_source".to_string()),
             false,
+            None,
         );
 
-        // Without a filter, the top-level plan should be WrappingExec directly
+        // The source's output counter sits on top, above its filter.
+        let result = below_output_counter(&result);
+
+        // Without a filter, every side output runs directly above WrappingExec
+        let side_output_exec = result.downcast_ref::<SideOutputExec>().unwrap_or_else(|| {
+            panic!(
+                "Expected top-level plan to be SideOutputExec, got: {}",
+                result.name()
+            )
+        });
+        assert_eq!(side_output_exec.side_outputs.len(), 2);
         assert!(
-            result.downcast_ref::<WrappingExec>().is_some(),
-            "Expected top-level plan to be WrappingExec, got: {}",
-            result.name()
+            result.children()[0]
+                .downcast_ref::<WrappingExec>()
+                .is_some(),
+            "Expected side outputs' child to be WrappingExec, got: {}",
+            result.children()[0].name()
         );
     }
 
     #[tokio::test]
-    async fn test_side_output_sees_all_rows_before_filter() {
+    async fn test_side_outputs_see_the_rows_on_their_side_of_the_filter() {
         let schema = test_schema();
         let mem_table = MemTable::try_new(schema.clone(), vec![vec![test_batch()]]).unwrap();
         let ctx = SessionContext::new();
@@ -2032,18 +2329,17 @@ mod tests {
         let streaming_filter =
             Arc::new(StreamingFilterExec::from_original(filter).unwrap()) as Arc<dyn ExecutionPlan>;
 
-        let rows_seen = Arc::new(AtomicUsize::new(0));
-        let side_output = Arc::new(CountingSideOutput {
-            rows_seen: rows_seen.clone(),
-        });
+        let before = CountingSideOutput::new(SideOutputPlacement::BeforeSourceFilter);
+        let after = CountingSideOutput::new(SideOutputPlacement::AfterSourceFilter);
 
-        let plan = WrappingSourceTableProvider::wrap_with_side_outputs_before_filter(
+        let plan = WrappingSourceTableProvider::wrap_with_side_outputs(
             streaming_filter,
             "test_source",
-            vec![side_output],
+            vec![before.clone(), after.clone()],
             None,
             Some("test_source".to_string()),
             false,
+            None,
         );
 
         let task_ctx = Arc::new(TaskContext::default());
@@ -2059,9 +2355,64 @@ mod tests {
 
         // Side output should have seen all 5 rows (before filter)
         assert_eq!(
-            rows_seen.load(Ordering::Relaxed),
+            before.rows_seen(),
             5,
             "Side output should see all 5 rows before filtering"
+        );
+        assert_eq!(
+            after.rows_seen(),
+            3,
+            "Side output placed after the filter should see the 3 rows it keeps"
+        );
+    }
+
+    /// Returns `key` → the number of batches it processed before.
+    #[derive(Debug)]
+    struct Stamper {
+        key: &'static str,
+        processed: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SourceSideOutput for Stamper {
+        async fn process(&self, _batch: &RecordBatch) -> Result<HashMap<String, String>> {
+            let processed = self.processed.fetch_add(1, Ordering::Relaxed);
+            Ok(HashMap::from([(
+                self.key.to_string(),
+                processed.to_string(),
+            )]))
+        }
+    }
+
+    #[tokio::test]
+    async fn side_output_exec_adds_each_side_outputs_metadata_to_the_batch() {
+        let mem_table =
+            MemTable::try_new(test_schema(), vec![vec![test_batch(), test_batch()]]).unwrap();
+        let source_exec = mem_table
+            .scan(&SessionContext::new().state(), None, &[], None)
+            .await
+            .unwrap();
+        let stampers: Vec<Arc<dyn SourceSideOutput>> = ["a", "b"]
+            .into_iter()
+            .map(|key| {
+                Arc::new(Stamper {
+                    key,
+                    processed: AtomicUsize::new(0),
+                }) as Arc<dyn SourceSideOutput>
+            })
+            .collect();
+        let plan = with_side_outputs(source_exec, "test_source", stampers);
+
+        let mut stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+        let mut yielded = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let metadata = batch.unwrap().schema_ref().metadata().clone();
+            yielded.push((metadata["a"].clone(), metadata["b"].clone()));
+        }
+
+        assert_eq!(
+            yielded,
+            [("0", "0"), ("1", "1")].map(|(a, b)| (a.to_string(), b.to_string()))
         );
     }
 
@@ -2125,13 +2476,8 @@ mod tests {
             ),
         });
 
-        let node_a = WrappingNode::new(
-            dummy_input.clone(),
-            "shared_ref".to_string(),
-            false,
-            Some(ts_a),
-        );
-        let node_b = WrappingNode::new(dummy_input, "shared_ref".to_string(), false, Some(ts_b));
+        let node_a = WrappingNode::new(dummy_input.clone(), "shared_ref".to_string(), Some(ts_a));
+        let node_b = WrappingNode::new(dummy_input, "shared_ref".to_string(), Some(ts_b));
 
         assert_eq!(
             node_a
@@ -2153,12 +2499,8 @@ mod tests {
         // `with_exprs_and_inputs` is DataFusion's node-rebuild hook. Dropping
         // the telemetry.clone() line there would silently lose the config
         // every time the optimizer reconstructs the node.
-        let rebuilt = UserDefinedLogicalNodeCore::with_exprs_and_inputs(
-            &node_a,
-            vec![],
-            vec![node_a.input.clone()],
-        )
-        .expect("rebuild should succeed");
+        let rebuilt = UserDefinedLogicalNodeCore::with_exprs_and_inputs(&node_a, vec![], vec![])
+            .expect("rebuild should succeed");
         assert_eq!(
             rebuilt
                 .telemetry
@@ -2172,8 +2514,17 @@ mod tests {
 
     mod delivery_stamps {
         use super::*;
+        use crate::dynamic_table::DynamicTableRegistry;
+        use crate::session::SessionManager;
+        use crate::table::read::latest_mark_stamps;
+        use crate::table::side_output::TableSideOutput;
+        use crate::table::testing::store;
+        use crate::table::{Mark, VersionRetention};
         use crate::telemetry::delivery::{Tokens, tokens};
+        use arrow::array::{ArrayRef, AsArray};
+        use arrow::datatypes::Int64Type;
         use datafusion::catalog::streaming::StreamingTable;
+        use datafusion::datasource::empty::EmptyTable;
         use datafusion::logical_expr::Operator;
         use datafusion::physical_expr::expressions::{binary, col, lit};
         use datafusion::physical_plan::filter::FilterExec;
@@ -2387,9 +2738,18 @@ mod tests {
             assert!(delivered(&batches).iter().all(Option::is_none));
         }
 
+        async fn filtered(seconds: &[i64], max_seconds: i64, epoch: u64) -> Vec<RecordBatch> {
+            filtered_into(Vec::new(), seconds, max_seconds, epoch).await
+        }
+
         /// A live scan, whose batch carries the marker of `epoch`, under a
         /// source filter `block_timestamp < max_seconds`.
-        async fn filtered(seconds: &[i64], max_seconds: i64, epoch: u64) -> Vec<RecordBatch> {
+        async fn filtered_into(
+            side_outputs: Vec<Arc<dyn SourceSideOutput>>,
+            seconds: &[i64],
+            max_seconds: i64,
+            epoch: u64,
+        ) -> Vec<RecordBatch> {
             let batch = blocks(seconds);
             let mut metadata = HashMap::new();
             crate::checkpoints::checkpoint_management::enrich_batch_metadata_with_checkpoints(
@@ -2420,16 +2780,15 @@ mod tests {
             let instrumentation = EventTimeInstrumentation::from_telemetry(Some(
                 &telemetry_event_time_seconds("block_timestamp"),
             ));
-            run(
-                WrappingSourceTableProvider::wrap_with_side_outputs_before_filter(
-                    filter,
-                    "app::blocks",
-                    Vec::new(),
-                    instrumentation,
-                    None,
-                    false,
-                ),
-            )
+            run(WrappingSourceTableProvider::wrap_with_side_outputs(
+                filter,
+                "app::blocks",
+                side_outputs,
+                instrumentation,
+                None,
+                false,
+                None,
+            ))
             .await
         }
 
@@ -2453,6 +2812,42 @@ mod tests {
                 delivered(&batches),
                 vec![Some(Tokens::from([("app::blocks".to_string(), 9_000)]))]
             );
+        }
+
+        #[tokio::test]
+        async fn a_table_stores_the_rows_a_source_filter_keeps_and_marks_their_batch() {
+            let session = SessionManager::new(100, 10, DynamicTableRegistry::new(), 1).unwrap();
+            let blocks_schema = blocks(&[]).schema();
+            session
+                .register_table("blocks", Arc::new(EmptyTable::new(blocks_schema)))
+                .unwrap();
+            let sql = "SELECT id, block_timestamp, 'i' AS _gs_op FROM blocks";
+            let (plan, _) = session
+                .create_supported_logical_plan(sql.to_string())
+                .await
+                .unwrap();
+            let output_schema = plan.schema().inner();
+            let retention = VersionRetention::Latest;
+            let store = store("latest", output_schema, &["id"], None, retention).unwrap();
+            store.start().await.unwrap();
+            let table = store.table();
+            let state = session.session_state();
+            let side_output = TableSideOutput::try_new(Arc::new(store), &plan, &state).unwrap();
+
+            let batches = filtered_into(vec![Arc::new(side_output)], &[5, 50, 9], 10, 7).await;
+
+            assert_eq!(markers(&batches), vec![7]);
+            assert_eq!(
+                delivered(&batches),
+                vec![Some(Tokens::from([("app::blocks".to_string(), 9_000)]))]
+            );
+            let marks = latest_mark_stamps([batches[0].schema().metadata()]).unwrap();
+            let mark = marks.values().next().expect("the batch is marked");
+            let mark = Mark(mark.parse().unwrap());
+            let ids: ArrayRef = Arc::new(Int64Array::from(vec![0, 1, 2]));
+            let stored = table.lookup(&[ids], "block_timestamp", Some(mark)).unwrap();
+            let expected = Int64Array::from(vec![Some(5), None, Some(9)]);
+            assert_eq!(stored.as_primitive::<Int64Type>(), &expected);
         }
 
         #[tokio::test]
@@ -2486,7 +2881,6 @@ mod tests {
         let original = Arc::new(WrappingExec::new(
             source_exec.clone(),
             "test_source".to_string(),
-            Vec::new(),
             Vec::new(),
             Some(inst),
         ));
@@ -2530,13 +2924,14 @@ mod tests {
         .unwrap();
         let watermark_arc = inst.watermark_state.clone();
 
-        let result = WrappingSourceTableProvider::wrap_with_side_outputs_before_filter(
+        let result = WrappingSourceTableProvider::wrap_with_side_outputs(
             streaming_filter,
             "test_source",
             Vec::new(),
             Some(inst),
             Some("test_source".to_string()),
             false,
+            None,
         );
 
         // result is StreamingFilterExec → child is WrappingExec with our instrumentation.
@@ -2635,7 +3030,6 @@ mod tests {
             source_exec,
             "bp_unregistered_node".to_string(),
             vec![],
-            vec![],
             None,
         ));
 
@@ -2664,7 +3058,7 @@ mod tests {
         use datafusion::physical_plan::empty::EmptyExec;
         let leaf: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(test_schema()));
 
-        let base = WrappingExec::new(leaf, "app::node".to_string(), vec![], vec![], None);
+        let base = WrappingExec::new(leaf, "app::node".to_string(), vec![], None);
         assert_eq!(base.backpressure_role(), &BackpressureRole::Unattributed);
 
         let edge = base.clone().with_downstream_id("consumer".to_string());
@@ -2832,7 +3226,6 @@ mod tests {
             }),
             node_id.to_string(),
             vec![],
-            vec![],
             None,
         ));
 
@@ -2880,7 +3273,7 @@ mod tests {
             let ctx = SessionContext::new();
             let source_exec = mem_table.scan(&ctx.state(), None, &[], None).await.unwrap();
             let wrapping = Arc::new(
-                WrappingExec::new(source_exec, node_id.to_string(), vec![], vec![], None)
+                WrappingExec::new(source_exec, node_id.to_string(), vec![], None)
                     .with_role(role.clone()),
             );
             let mut stream = wrapping.execute(0, ctx.task_ctx()).unwrap();
@@ -2930,7 +3323,7 @@ mod tests {
             let ctx = SessionContext::new();
             let source_exec = mem_table.scan(&ctx.state(), None, &[], None).await.unwrap();
             let wrapping = Arc::new(
-                WrappingExec::new(source_exec, node_id.to_string(), vec![], vec![], None)
+                WrappingExec::new(source_exec, node_id.to_string(), vec![], None)
                     .with_role(role.clone()),
             );
             let recorded =
@@ -2991,7 +3384,7 @@ mod tests {
         ) as Arc<dyn ExecutionPlan>;
 
         let output_counter = Arc::new(
-            WrappingExec::new(filter, node_id.to_string(), vec![], vec![], None)
+            WrappingExec::new(filter, node_id.to_string(), vec![], None)
                 .with_role(WrappingRole::SourceOutput),
         );
         let mut stream = output_counter.execute(0, ctx.task_ctx()).unwrap();
@@ -3040,13 +3433,14 @@ mod tests {
             StreamingFilterExec::from_original(FilterExec::try_new(predicate, source).unwrap())
                 .unwrap(),
         );
-        let plan = WrappingSourceTableProvider::wrap_with_side_outputs_before_filter(
+        let plan = WrappingSourceTableProvider::wrap_with_side_outputs(
             filter,
             node_id,
             vec![],
             None,
             None,
             false,
+            None,
         );
 
         let started = Instant::now();
@@ -3168,7 +3562,6 @@ mod tests {
             slow_input,
             node_id.to_string(),
             vec![],
-            vec![],
             None,
         ));
 
@@ -3210,7 +3603,6 @@ mod tests {
                 }),
                 node_id.to_string(),
                 vec![],
-                vec![],
                 None,
             )
             .with_downstream_id("slow_sink".to_string()),
@@ -3232,22 +3624,32 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct SlowSideOutput(Duration);
+    struct SlowSideOutput(Duration, SideOutputPlacement);
 
-    #[async_trait]
-    impl SourceSideOutput for SlowSideOutput {
-        async fn process(&self, _batch: &RecordBatch) -> Result<()> {
-            tokio::time::sleep(self.0).await;
-            Ok(())
+    impl SlowSideOutput {
+        fn before_filter(work: Duration) -> Arc<dyn SourceSideOutput> {
+            Arc::new(Self(work, SideOutputPlacement::BeforeSourceFilter))
         }
     }
 
-    /// The wrapper's own work on a batch (side outputs) keeps it from taking
+    #[async_trait]
+    impl SourceSideOutput for SlowSideOutput {
+        async fn process(&self, _batch: &RecordBatch) -> Result<HashMap<String, String>> {
+            tokio::time::sleep(self.0).await;
+            Ok(HashMap::new())
+        }
+
+        fn placement(&self) -> SideOutputPlacement {
+            self.1
+        }
+    }
+
+    /// The node's own work on a batch (side outputs) keeps it from taking
     /// the next one, so a task operator's send waits. That wait is not the
     /// downstream's doing, so it is not the edge's `blocked`.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // see note on wrapping_exec_emits_starved_when_input_is_slow
-    async fn a_task_operators_send_is_not_blocked_by_the_wrappers_own_work() {
+    async fn a_task_operators_send_is_not_blocked_by_the_nodes_own_work() {
         use crate::telemetry::recorder::test_support;
 
         let _guard = test_support::TEST_LOCK.lock().unwrap();
@@ -3258,19 +3660,22 @@ mod tests {
         let mem_table = MemTable::try_new(test_schema(), vec![batches]).unwrap();
         let ctx = SessionContext::new();
         let source_exec = mem_table.scan(&ctx.state(), None, &[], None).await.unwrap();
-        let wrapping = Arc::new(
-            WrappingExec::new(
-                Arc::new(BufferedWorkExec {
-                    inner: source_exec,
-                    work: Duration::ZERO,
-                    capacity: 1,
-                }),
-                node_id.to_string(),
-                vec![Arc::new(SlowSideOutput(Duration::from_millis(50)))],
-                vec![],
-                None,
-            )
-            .with_downstream_id("fast_sink".to_string()),
+        let wrapping = with_side_outputs(
+            Arc::new(
+                WrappingExec::new(
+                    Arc::new(BufferedWorkExec {
+                        inner: source_exec,
+                        work: Duration::ZERO,
+                        capacity: 1,
+                    }),
+                    node_id.to_string(),
+                    vec![],
+                    None,
+                )
+                .with_downstream_id("fast_sink".to_string()),
+            ),
+            node_id,
+            vec![SlowSideOutput::before_filter(Duration::from_millis(50))],
         );
 
         let mut stream = wrapping.execute(0, ctx.task_ctx()).unwrap();
@@ -3309,7 +3714,6 @@ mod tests {
                 capacity: 16,
             }),
             node_id.to_string(),
-            vec![],
             vec![],
             None,
         ));
@@ -3367,7 +3771,6 @@ mod tests {
             slow_input,
             node_id.to_string(),
             vec![],
-            vec![],
             None,
         ));
 
@@ -3419,15 +3822,13 @@ mod tests {
             per_batch_delay: input_delay,
         });
         let side_output_delay = Duration::from_millis(50);
-        let wrapping = Arc::new(
-            WrappingExec::new(
-                slow_input,
-                node_id.to_string(),
-                vec![Arc::new(SlowSideOutput(side_output_delay))],
-                vec![],
-                None,
-            )
-            .with_downstream_id("down".to_string()),
+        let wrapping = with_side_outputs(
+            Arc::new(
+                WrappingExec::new(slow_input, node_id.to_string(), vec![], None)
+                    .with_downstream_id("down".to_string()),
+            ),
+            node_id,
+            vec![SlowSideOutput::before_filter(side_output_delay)],
         );
         let start = std::time::Instant::now();
         let mut stream = wrapping.execute(0, ctx.task_ctx()).unwrap();
@@ -3452,6 +3853,53 @@ mod tests {
         assert!(
             attributed <= wall && wall - attributed < unattributed_limit,
             "starved {starved} + busy {busy} + blocked {blocked} = {attributed}ms must cover wall {wall}ms"
+        );
+    }
+
+    /// A table is applied after its source's filter, above the wrapper that
+    /// times the source, and a dynamic table before it. Both are the source's
+    /// work, not a wait for its downstream.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn side_outputs_on_both_sides_of_a_source_filter_are_busy() {
+        use crate::telemetry::recorder::test_support;
+
+        let _guard = test_support::TEST_LOCK.lock().unwrap();
+        let node_id = "source_side_outputs_are_busy";
+        test_support::init_recorder_with_node(node_id);
+        let batches: Vec<RecordBatch> = std::iter::repeat_with(test_batch).take(3).collect();
+        let mem_table = MemTable::try_new(test_schema(), vec![batches]).unwrap();
+        let ctx = SessionContext::new();
+        let source_exec = mem_table.scan(&ctx.state(), None, &[], None).await.unwrap();
+        let filter = FilterExec::try_new(Arc::new(Column::new("active", 2)), source_exec).unwrap();
+        let source = WrappingSourceTableProvider::wrap_with_side_outputs(
+            Arc::new(StreamingFilterExec::from_original(filter).unwrap()),
+            node_id,
+            vec![
+                SlowSideOutput::before_filter(Duration::from_millis(20)),
+                Arc::new(SlowSideOutput(
+                    Duration::from_millis(50),
+                    SideOutputPlacement::AfterSourceFilter,
+                )),
+            ],
+            None,
+            None,
+            false,
+            None,
+        );
+
+        let mut stream = source.execute(0, ctx.task_ctx()).unwrap();
+        while let Some(batch) = stream.next().await {
+            batch.unwrap();
+        }
+        drop(stream);
+
+        let busy = test_support::node_wait_ms(node_id, "busy", None);
+        assert!(busy >= 3 * 70, "side outputs took 210ms, got busy {busy}ms");
+        let blocked = test_support::node_wait_ms(node_id, "blocked", Some(""));
+        assert!(
+            blocked < 30,
+            "the downstream polled at once, got blocked {blocked}ms"
         );
     }
 
@@ -3489,7 +3937,6 @@ mod tests {
         let wrapping = Arc::new(WrappingExec::new(
             source_exec,
             node_id.to_string(),
-            vec![],
             vec![],
             None,
         ));
@@ -3534,7 +3981,6 @@ mod tests {
                 per_batch_delay: Duration::from_millis(5),
             }),
             node_id.to_string(),
-            vec![],
             vec![],
             None,
         ));
@@ -3586,7 +4032,6 @@ mod tests {
             source_exec,
             node_id.to_string(),
             vec![],
-            vec![],
             None,
         ));
 
@@ -3622,14 +4067,8 @@ mod tests {
         let source_exec = mem_table.scan(&ctx.state(), None, &[], None).await.unwrap();
 
         let wrapping = Arc::new(
-            WrappingExec::new(
-                Arc::clone(&source_exec),
-                node_id.to_string(),
-                vec![],
-                vec![],
-                None,
-            )
-            .clone_with_role_and_inner(role, source_exec),
+            WrappingExec::new(Arc::clone(&source_exec), node_id.to_string(), vec![], None)
+                .clone_with_role_and_inner(role, source_exec),
         );
 
         let mut stream = wrapping.execute(0, ctx.task_ctx()).unwrap();
@@ -4156,7 +4595,6 @@ mod tests {
             stalled_input,
             node_id.to_string(),
             vec![],
-            vec![],
             None,
         ));
         let mut stream = wrapping.execute(0, ctx.task_ctx()).unwrap();
@@ -4185,7 +4623,7 @@ mod tests {
         let ctx = SessionContext::new();
         let source_exec = mem_table.scan(&ctx.state(), None, &[], None).await.unwrap();
         let wrapping = Arc::new(
-            WrappingExec::new(source_exec, node_id.to_string(), vec![], vec![], None)
+            WrappingExec::new(source_exec, node_id.to_string(), vec![], None)
                 .with_downstream_id("stuck_sink".to_string()),
         );
         let mut stream = wrapping.execute(0, ctx.task_ctx()).unwrap();
@@ -4223,7 +4661,7 @@ mod tests {
             per_batch_delay: Duration::from_millis(1),
         });
         let wrapping = Arc::new(
-            WrappingExec::new(slow_input, node_id.to_string(), vec![], vec![], None)
+            WrappingExec::new(slow_input, node_id.to_string(), vec![], None)
                 .with_downstream_id("prefetching_sink".to_string()),
         );
 

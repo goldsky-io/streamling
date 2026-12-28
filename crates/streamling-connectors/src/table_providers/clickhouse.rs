@@ -30,12 +30,15 @@ use futures::Stream;
 use futures::StreamExt;
 use futures::executor::block_on;
 use reqwest;
-use streamling_core::checkpoints::channels::{subscribe_with_id, unsubscribe};
+use streamling_core::checkpoints::channels::{next_message, subscribe_with_id, unsubscribe};
 use streamling_core::checkpoints::checkpoint_management::{
     CHECKPOINT_COORDINATOR_CHANNEL, CheckpointControl, CheckpointMessage,
     enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages, now_ms,
     process_checkpoint_acks,
 };
+use streamling_core::checkpoints::positions::{SourcePositions, checkpoint_batch};
+use streamling_core::checkpoints::sources::LivePartition;
+use streamling_core::table::source::{TableSource, entry};
 use streamling_core::utils::batch::enrich_batch_with_metadata;
 
 use bytes::Bytes;
@@ -61,6 +64,7 @@ pub use streamling_config::{
 use streamling_core::data::{COLUMN_NAME_OP, RowKind};
 use streamling_core::node_context::get_node_context;
 use streamling_core::operators::parallel_sink::ParallelSinkExec;
+use streamling_core::operators::projection::StreamingProjectionExec;
 use streamling_core::operators::wrapping::WrappingDataSink;
 use streamling_core::retry::{RetryOutcome, retry_forever_with_backoff_until_cancelled};
 use streamling_core::telemetry::arrow_bytes::batch_data_bytes;
@@ -164,72 +168,6 @@ fn is_timeout_error(error: &DataFusionError) -> bool {
 /// `i32::MAX` guarantees no column can overflow. Half the limit leaves a 2x
 /// margin against offsets/null-bitmap overhead and measurement slack.
 const MAX_PAGE_BYTES: u64 = (i32::MAX as u64) / 2;
-
-/// Drain `buffer` and, if non-empty, build a synthetic empty batch carrying the
-/// checkpoint messages as schema metadata so they reach the sink before the
-/// source stream ends.
-///
-/// `attach_checkpoints` (the inline closure in `execute`) only drains the buffer
-/// onto an outgoing *data* batch. When the scan loop exits, a Marker buffered
-/// after the last data batch has no batch to ride — without this flush it is
-/// dropped when `tx` drops, the sink never ACKs that epoch, and the coordinator
-/// stalls on "missing sinks". On main's keyset pagination the last page was
-/// always an exhausted page that emitted an empty batch (draining the buffer);
-/// the new range pagination's last page has data and skips that drain, so this
-/// explicit flush restores parity.
-///
-/// Extracted as a free function so the drain logic is unit-testable without a
-/// ClickHouse connection or a multi-minute scan. Returns `None` when the buffer
-/// is empty (nothing to flush). Shared with the Kafka source, whose exit paths
-/// have the same buffered-message shape.
-pub(crate) fn build_checkpoint_flush_batch(
-    buffer: &mut Vec<CheckpointMessage>,
-    schema: SchemaRef,
-) -> Option<RecordBatch> {
-    if buffer.is_empty() {
-        return None;
-    }
-    debug!(
-        "Flushing {} buffered checkpoint message(s) on source completion",
-        buffer.len()
-    );
-    let batch = RecordBatch::new_empty(schema);
-    let mut metadata = batch.schema().metadata().clone();
-    enrich_batch_metadata_with_checkpoints(&mut metadata, buffer);
-    let enriched = enrich_batch_with_metadata(batch, metadata)
-        .expect("Failed to enrich final flush batch with checkpoint metadata");
-    buffer.clear();
-    Some(enriched)
-}
-
-/// The split as of each Marker's batch, keyed by epoch. The live cursor runs
-/// ahead of the sinks by every row still queued downstream, so a Finalizer must
-/// persist the cursor its epoch covers, not the current one.
-///
-/// Extracted from `execute`'s closures so the marker-time snapshot semantics
-/// are unit-testable without a ClickHouse connection.
-#[derive(Default)]
-pub(crate) struct MarkerSplits(std::collections::BTreeMap<u64, ClickHouseSourceSplit>);
-
-impl MarkerSplits {
-    /// Snapshot `split` under every Marker in `buffer` (the messages about to
-    /// ride one batch).
-    pub(crate) fn record(&mut self, buffer: &[CheckpointMessage], split: &ClickHouseSourceSplit) {
-        for message in buffer {
-            if let CheckpointMessage::Marker { epoch, .. } = message {
-                self.0.insert(epoch.0, split.clone());
-            }
-        }
-    }
-
-    /// Commits are cumulative, so older snapshots are dropped, and an epoch
-    /// without a snapshot (its Marker never rode a batch here) yields `None`.
-    pub(crate) fn take_for_finalizer(&mut self, epoch: u64) -> Option<ClickHouseSourceSplit> {
-        let snapshot = self.0.remove(&epoch);
-        self.0.retain(|e, _| *e > epoch);
-        snapshot
-    }
-}
 
 /// Drop the column at `drop_idx` and re-tag the batch with `target_schema`.
 /// Strips a dedup-only version column (force-included because the configured
@@ -389,6 +327,7 @@ pub struct ClickHouseTableProvider {
     /// Closes a standalone source with a terminal checkpoint. Left unset inside
     /// the hybrid source, which emits its own.
     checkpoint_control: Option<CheckpointControl>,
+    tables: Option<TableSource>,
 }
 
 #[derive(Clone, Debug)]
@@ -773,7 +712,9 @@ impl ClickHouseTableProvider {
                     "Starting ClickHouseTableProvider with user-provided start_at: {:?}",
                     start_at
                 );
-                query_builder.start_at_page(start_at.clone());
+                if !start_at.is_empty() {
+                    query_builder.start_at_page(start_at.clone());
+                }
                 (start_at, false)
             }
             None => {
@@ -854,6 +795,7 @@ impl ClickHouseTableProvider {
             metric_metadata_id,
             scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
             checkpoint_control: None,
+            tables: None,
         })
     }
 
@@ -867,6 +809,14 @@ impl ClickHouseTableProvider {
 
     pub fn with_checkpoint_control(mut self, control: CheckpointControl) -> Self {
         self.checkpoint_control = Some(control);
+        self
+    }
+
+    /// For a pipeline with a table backend: its commits hold this source's
+    /// split. The source then sends markers only between pages, where its cursor
+    /// covers exactly the rows it sent.
+    pub fn with_tables(mut self, tables: Option<TableSource>) -> Self {
+        self.tables = tables;
         self
     }
 
@@ -961,6 +911,7 @@ impl ClickHouseTableProvider {
             metric_metadata_id,
             scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
             checkpoint_control: None,
+            tables: None,
         })
     }
 
@@ -1004,7 +955,7 @@ impl TableProvider for ClickHouseTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        _projection: Option<&Vec<usize>>,
+        projection: Option<&Vec<usize>>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -1026,7 +977,14 @@ impl TableProvider for ClickHouseTableProvider {
                 args: source_params.initial_split_args.clone(),
             },
         });
-        Ok(clickhouse_source_exec)
+        // On top: the scan itself needs its sorting key and version columns.
+        Ok(match projection {
+            Some(indices) => Arc::new(StreamingProjectionExec::of_columns(
+                clickhouse_source_exec,
+                indices,
+            )?),
+            None => clickhouse_source_exec,
+        })
     }
 
     async fn insert_into(
@@ -1732,66 +1690,62 @@ impl ExecutionPlan for ClickHouseSourceExec {
         let checkpoint_buffer = Arc::new(Mutex::new(Vec::<CheckpointMessage>::new()));
         let checkpoint_buffer_for_checkpointing = checkpoint_buffer.clone();
         let checkpoint_buffer_for_data = checkpoint_buffer.clone();
-        let marker_splits = Arc::new(Mutex::new(MarkerSplits::default()));
-        let marker_splits_for_checkpointing = marker_splits.clone();
+        let positions = SourcePositions::<ClickHouseSourceSplit>::default();
+        if let Some(tables) = &self.provider.tables {
+            let positions = positions.clone();
+            let key = state_store.state_key().0;
+            tables.track(0, move |epoch| {
+                let split = positions.at(epoch);
+                split
+                    .map(|split| Ok(vec![entry(key.clone(), &split)?]))
+                    .transpose()
+            })?;
+        }
 
         let scope_for_checkpointing = self.provider.scope.clone();
         let checkpoint_control = self.provider.checkpoint_control.clone();
+        let live = LivePartition::of(&context);
+        let tables = self.provider.tables.clone();
+        // The tables need the position of a source at every marker.
+        let before_the_first_row = match &tables {
+            None => positions.before_the_first_row(&checkpoint_receiver, &empty_batch_schema),
+            Some(_) => None,
+        };
         builder.spawn(async move {
+            if let Some(batch) = before_the_first_row {
+                // The scan notices a receiver that is gone.
+                let _ = task_wait.send(tx.send(Ok(batch))).await;
+            }
             let checkpointing_task = scope_for_checkpointing.spawn({
                 let reference_name = reference_name.clone();
-                let marker_splits = marker_splits_for_checkpointing;
+                let positions = positions.clone();
                 let state_store_for_checkpointing = state_store.clone();
+                let checkpoint_receiver = checkpoint_receiver.clone();
                 debug!("Starting checkpointing task for {}", reference_name);
                 async move {
                     loop {
-                        // Clone receiver for each blocking operation as spawn_blocking requires 'static lifetime
-                        // or for the closure to own its data. Receiver is Clone.
-                        let receiver_for_blocking_call = checkpoint_receiver.clone();
-                        let recv_future = tokio::task::spawn_blocking(move || {
-                            // Use a timeout on the blocking recv operation to check for shutdown periodically
-                            match receiver_for_blocking_call.recv_timeout(std::time::Duration::from_millis(500)) {
-                                Ok(msg) => Ok(msg),
-                                Err(crossbeam::channel::RecvTimeoutError::Timeout) => Err(None), // Timeout, just check shutdown
-                                Err(crossbeam::channel::RecvTimeoutError::Disconnected) => Err(Some(crossbeam::channel::RecvError)), // Actual error
-                            }
-                        });
-
-                        tokio::select! {
+                        let message = tokio::select! {
                             biased;
                             _ = shutdown_rx.changed() => {
                                 trace!("Checkpointing task for {} received shutdown signal", reference_name);
                                 break;
                             }
-                            msg_result_from_blocking = recv_future => {
-                                match msg_result_from_blocking {
-                                    Ok(Ok(CheckpointMessage::Marker { epoch, created_at_ms })) => {
-                                        debug!("Buffering checkpoint marker with epoch {}", epoch.0);
-                                        checkpoint_buffer_for_checkpointing.lock().unwrap().push(CheckpointMessage::Marker { epoch, created_at_ms });
-                                    }
-                                    Ok(Ok(CheckpointMessage::Finalizer(epoch))) => {
-                                        debug!("Buffering checkpoint finalizer with epoch {}", epoch.0);
-                                        checkpoint_buffer_for_checkpointing.lock().expect("checkpoint buffer mutex poisoned").push(CheckpointMessage::Finalizer(epoch.clone()));
+                            message = next_message(&checkpoint_receiver) => message,
+                        };
+                        match message {
+                            Some(marker @ CheckpointMessage::Marker { .. }) => {
+                                checkpoint_buffer_for_checkpointing.lock().expect("checkpoint buffer mutex poisoned").push(marker);
+                            }
+                            Some(CheckpointMessage::Finalizer(epoch)) => {
+                                checkpoint_buffer_for_checkpointing.lock().expect("checkpoint buffer mutex poisoned").push(CheckpointMessage::Finalizer(epoch.clone()));
 
-                                        let snapshot = marker_splits
-                                            .lock()
-                                            .expect("marker splits mutex poisoned")
-                                            .take_for_finalizer(epoch.0);
-                                        if let Some(snapshot) = snapshot {
-                                            let result = state_store_for_checkpointing.save_split(snapshot).await;
-                                            trace!("ClickHouseSourceExec: saved split result: {:?} during checkpointing cycle", result);
-                                        }
-                                    }
-                                    Ok(Ok(_)) => {
-                                    }
-                                    Ok(Err(_recv_error)) => { // This is crossbeam::channel::RecvError, signifies disconnection
-                                    }
-                                    Err(join_error) => { // This is tokio::task::JoinError, signifies a panic in spawn_blocking
-                                        error!("ClickHouseSourceExec: spawn_blocking for recv panicked: {:?}", join_error);
-                                        break;
-                                    }
+                                if let Some(split) = positions.finalized(epoch.0) {
+                                    let result = state_store_for_checkpointing.save_split(split).await;
+                                    trace!("ClickHouseSourceExec: saved split result: {:?} during checkpointing cycle", result);
                                 }
                             }
+                            Some(_) => {}
+                            None => break,
                         }
                     }
                 trace!("Checkpointing task completed for {}", reference_name);
@@ -1884,6 +1838,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
 
             let mut page_count = 0;
             let mut scan_failed = false;
+            let mut stopped_mid_page = false;
             let mut query_retry_attempts: u32 = 0;
             let mut query_retry_backoff_ms: u64 = 100;
 
@@ -1902,6 +1857,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
             let attach_checkpoints = {
                 let buffer_arc = checkpoint_buffer_for_data.clone();
                 let split = split.clone();
+                let positions = positions.clone();
                 move |batch: RecordBatch| -> RecordBatch {
                     let mut buffer = buffer_arc.lock().expect("checkpoint buffer mutex poisoned");
                     if buffer.is_empty() {
@@ -1910,10 +1866,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
                     debug!("Attaching {} buffered checkpoint messages to batch", buffer.len());
                     // The cursor only advances after a page is fully emitted, so
                     // here it still points at (or before) this batch's page.
-                    marker_splits.lock().expect("marker splits mutex poisoned").record(
-                        &buffer,
-                        &split.lock().expect("split mutex poisoned"),
-                    );
+                    positions.record(&buffer, &split.lock().expect("split mutex poisoned"));
                     let mut metadata = batch.schema().metadata().clone();
                     enrich_batch_metadata_with_checkpoints(&mut metadata, &buffer);
                     let enriched = enrich_batch_with_metadata(batch, metadata)
@@ -2202,7 +2155,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                     &tx,
                                     &task_wait,
                                     &shutdown,
-                                    &attach_checkpoints,
+                                    |chunk| if tables.is_some() { chunk } else { attach_checkpoints(chunk) },
                                 )
                                 .await
                                 {
@@ -2216,6 +2169,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
                         }
                         if receiver_dropped {
                             warn!("ClickHouseSourceExec: receiver dropped during page {}", page_count);
+                            stopped_mid_page = true;
                             break;
                         }
                         if shutdown_mid_page {
@@ -2225,6 +2179,7 @@ impl ExecutionPlan for ClickHouseSourceExec {
                                 "[{}] shutdown requested; ending bounded scan mid-page {}",
                                 reference_name, page_count
                             );
+                            stopped_mid_page = true;
                             break;
                         }
 
@@ -2242,6 +2197,17 @@ impl ExecutionPlan for ClickHouseSourceExec {
                         controller.on_complete(total_rows_in_page, page_elapsed, total_page_bytes);
                         if let Ok(mut split_guard) = split.lock() {
                             split_guard.update_args(vec![i128_to_scalar_like(controller.range_start(), &template)]);
+                        }
+                        let messages_buffered = !checkpoint_buffer_for_data
+                            .lock()
+                            .expect("checkpoint buffer mutex poisoned")
+                            .is_empty();
+                        if tables.is_some() && messages_buffered {
+                            let empty = attach_checkpoints(RecordBatch::new_empty(empty_batch_schema.clone()));
+                            if task_wait.send(tx.send(Ok(empty))).await.is_err() {
+                                warn!("ClickHouseSourceExec: receiver dropped after page {}", page_count);
+                                break;
+                            }
                         }
                         if controller.is_done() {
                             info!("[{}] scanned past max_key {} — done", reference_name, max_key);
@@ -2319,69 +2285,44 @@ impl ExecutionPlan for ClickHouseSourceExec {
             }
             debug!("Checkpointing task completed for {}", reference_name);
 
-            // Unsubscribe from checkpoint channel before dropping the receiver
-            // to avoid SendError when the coordinator tries to send to this channel
-            unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, checkpoint_subscriber_id);
-            debug!("ClickHouseSourceExec: unsubscribed from checkpoint channel for {}", reference_name);
-
-            // With the checkpointing task gone, Finalizers for epochs still
-            // draining downstream never reach `save_split`. A terminal epoch whose
-            // Marker rides the flush below, after all data, covers them. As in the
-            // file source, a shutdown-stopped scan closes with one too (its cursor
-            // covers only fully emitted pages); a failed scan does not.
-            let terminal = checkpoint_control.filter(|_| !scan_failed).map(|control| {
-                let epoch = control.begin_terminal_checkpoint();
-                checkpoint_buffer_for_data
+            // A shutdown-stopped scan has a last position too: its cursor covers
+            // only fully emitted pages. A failed scan has none, and rows past the
+            // cursor may not enter a table's checkpoint either: without a last
+            // position none commits.
+            let covered = !(scan_failed || stopped_mid_page && tables.is_some());
+            if covered {
+                positions.finish(split.lock().expect("split mutex poisoned").clone());
+            }
+            let mut messages = std::mem::take(
+                &mut *checkpoint_buffer_for_data
                     .lock()
-                    .expect("checkpoint buffer mutex poisoned")
-                    .push(CheckpointMessage::Marker { epoch: epoch.clone(), created_at_ms: now_ms() });
-                (control, epoch, split.lock().expect("split mutex poisoned").clone())
-            });
-
-            // Flush any checkpoint messages buffered after the last data batch.
-            // attach_checkpoints only drains onto an outgoing data batch; a Marker
-            // that arrived during the final pages (or after the scan loop exited)
-            // has no batch to ride. Without this flush it is dropped when `tx`
-            // drops, the sink never ACKs the epoch, and the coordinator stalls on
-            // "missing sinks" — the production job-mode termination hang.
-            {
-                let flush_batch = build_checkpoint_flush_batch(
-                    &mut checkpoint_buffer_for_data.lock().expect("checkpoint buffer mutex poisoned"),
-                    empty_batch_schema.clone(),
-                );
-                if let Some(batch) = flush_batch
-                    && task_wait.send(tx.send(Ok(batch))).await.is_err()
-                {
-                    warn!(
-                        "ClickHouseSourceExec: receiver dropped before final checkpoint flush for {}",
-                        reference_name
-                    );
-                    return Ok(());
-                }
-            }
-
-            if let Some((control, epoch, final_split)) = terminal {
+                    .expect("checkpoint buffer mutex poisoned"),
+            );
+            if let Some(control) = checkpoint_control.filter(|_| covered) {
+                let mut last = control.last_checkpoint(&reference_name, live, checkpoint_receiver, messages);
                 // A wait on the sinks is neither input, work, nor a send.
-                if !task_wait.untimed(control.await_terminal_finalized_on_completion()).await {
-                    // Persisting would move the cursor past rows no sink confirmed.
-                    warn!(
-                        "[{}] terminal epoch {} did not finalize (sinks that never acked: {:?}); \
-                         SKIPPING the final split persist so the tail is re-read on restart",
-                        reference_name, epoch.0, control.pending_terminal_ack_sinks()
-                    );
-                    return Ok(());
+                while let Some(epoch) = task_wait
+                    .untimed(last.finalized(&tx, &empty_batch_schema))
+                    .await
+                {
+                    if let Some(split) = positions.finalized(epoch.0)
+                        && let Err(e) = state_store.save_split(split).await
+                    {
+                        error!("[{}] failed to persist the split of epoch {}: {} (the tail is re-read on restart)", reference_name, epoch.0, e);
+                    }
                 }
-                if let Err(e) = state_store.save_split(final_split).await {
-                    error!("[{}] failed to persist the final split: {} (the tail is re-read on restart)", reference_name, e);
-                }
-                let finalizer = build_checkpoint_flush_batch(
-                    &mut vec![CheckpointMessage::Finalizer(epoch)],
-                    empty_batch_schema.clone(),
+            } else if let Some(batch) = checkpoint_batch(&mut messages, &empty_batch_schema)
+                // A marker that came during the final pages has no batch to ride.
+                // Dropped, no sink would ack its epoch.
+                && task_wait.send(tx.send(Ok(batch))).await.is_err()
+            {
+                warn!(
+                    "ClickHouseSourceExec: receiver dropped before final checkpoint flush for {}",
+                    reference_name
                 );
-                if let Some(batch) = finalizer {
-                    let _ = task_wait.send(tx.send(Ok(batch))).await;
-                }
             }
+            // Before the receiver is dropped, or the coordinator's next send fails.
+            unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, checkpoint_subscriber_id);
 
             Ok(())
         });
@@ -4118,7 +4059,6 @@ impl ClickHouseClient {
 mod tests {
     use super::*;
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
-    use streamling_core::checkpoints::checkpoint_management::CheckpointEpoch;
 
     fn batch_with_operations(ops: Vec<&str>) -> RecordBatch {
         use arrow::array::{Int32Array, StringArray};
@@ -5862,19 +5802,16 @@ mod tests {
     }
 
     fn create_test_arrow_ipc_bytes(rows: &[i64]) -> Vec<u8> {
-        use arrow::array::Int64Array;
+        let ids: ArrayRef = Arc::new(arrow::array::Int64Array::from(rows.to_vec()));
+        arrow_ipc_bytes(&RecordBatch::try_from_iter([("id", ids)]).unwrap())
+    }
+
+    fn arrow_ipc_bytes(batch: &RecordBatch) -> Vec<u8> {
         use arrow::ipc::writer::FileWriter;
 
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(Int64Array::from(rows.to_vec()))],
-        )
-        .unwrap();
-
         let mut buf = Vec::new();
-        let mut writer = FileWriter::try_new(&mut buf, &schema).unwrap();
-        writer.write(&batch).unwrap();
+        let mut writer = FileWriter::try_new(&mut buf, &batch.schema()).unwrap();
+        writer.write(batch).unwrap();
         writer.finish().unwrap();
         buf
     }
@@ -6079,6 +6016,7 @@ mod tests {
             metric_metadata_id: "test_metric".to_string(),
             scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
             checkpoint_control: None,
+            tables: None,
         };
 
         let session = SessionContext::new();
@@ -6098,37 +6036,28 @@ mod tests {
         );
     }
 
-    /// A standalone source over a mock ClickHouse whose every query returns the
-    /// single key `5`: the max-key probe, the count probe and the one page.
-    async fn terminal_checkpoint_source(
+    /// A standalone source over a mock ClickHouse whose every query returns `row`,
+    /// its key first: the max-key probe, the count probe and the one page.
+    async fn source_of_one_row(
         server: &mut mockito::Server,
-        control: CheckpointControl,
-    ) -> (Arc<dyn ExecutionPlan>, Arc<ClickHouseSourceStateStore>) {
-        use datafusion::execution::context::SessionContext;
-        use streamling_state::StateOperatorBackendFactory;
-        use streamling_state::in_memory::InMemoryStateOperatorBackendFactory;
-
+        row: &RecordBatch,
+        state_store: Arc<ClickHouseSourceStateStore>,
+    ) -> ClickHouseTableProvider {
         server
             .mock("GET", "/")
             .match_query(mockito::Matcher::Any)
             .with_status(200)
-            .with_body(create_test_arrow_ipc_bytes(&[5]))
+            .with_body(arrow_ipc_bytes(row))
             .create_async()
             .await;
-        let state_store = Arc::new(ClickHouseSourceStateStore {
+        ClickHouseTableProvider {
             reference_name: "terminal_source".to_string(),
-            state_backend: InMemoryStateOperatorBackendFactory::new()
-                .expect("in-memory state backend factory")
-                .create::<ClickHouseSourceSplit>("terminal_ns"),
-        });
-        let provider = ClickHouseTableProvider {
-            reference_name: "terminal_source".to_string(),
-            schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            schema: row.schema(),
             client: create_test_client(&server.url()),
             source_params: Some(SourceParams {
                 query_builder: ClickHouseQueryBuilder::of(
                     "test_table".to_string(),
-                    vec!["id".to_string()],
+                    vec!["*".to_string()],
                     None,
                     Some(ClickHousePaginationConfig {
                         sorting_keys: vec!["id".to_string()],
@@ -6137,7 +6066,7 @@ mod tests {
                 ),
                 sorting_keys: vec!["id".to_string()],
                 initial_split_args: vec![],
-                state_store: state_store.clone(),
+                state_store,
                 datafusion_buffer_size: 16,
                 record_batch_size: 1000,
                 sort_key_range: Some(1_000_000),
@@ -6150,13 +6079,83 @@ mod tests {
             metric_metadata_id: "terminal_metric".to_string(),
             scope: streamling_core::shutdown::ComponentScope::detached("clickhouse"),
             checkpoint_control: None,
+            tables: None,
         }
-        .with_checkpoint_control(control);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_scan_has_the_requested_columns() {
+        use arrow::array::{Int64Array, StringArray};
+        use datafusion::prelude::SessionContext;
+        use streamling_state::StateOperatorBackendFactory;
+        use streamling_state::in_memory::InMemoryStateOperatorBackendFactory;
+
+        let row = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![5])) as ArrayRef),
+            ("name", Arc::new(StringArray::from(vec!["a"]))),
+            ("num", Arc::new(Int64Array::from(vec![7]))),
+        ])
+        .unwrap();
+        let state_store = Arc::new(ClickHouseSourceStateStore {
+            reference_name: "terminal_source".to_string(),
+            state_backend: InMemoryStateOperatorBackendFactory::new()
+                .expect("in-memory state backend factory")
+                .create::<ClickHouseSourceSplit>("projection_ns"),
+        });
+        let mut server = mockito::Server::new_async().await;
+        let source = source_of_one_row(&mut server, &row, state_store).await;
+        let ctx = SessionContext::new();
+
+        for columns in [vec![1], vec![2, 0], vec![0, 1, 2], vec![]] {
+            let plan = source
+                .scan(&ctx.state(), Some(&columns), &[], None)
+                .await
+                .unwrap();
+            let expected = row.project(&columns).unwrap();
+            assert_eq!(plan.schema().fields(), expected.schema().fields());
+            let batches = datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx())
+                .await
+                .unwrap();
+            let rows = arrow::compute::concat_batches(&plan.schema(), &batches).unwrap();
+            assert_eq!(rows.num_rows(), 1, "{columns:?}");
+            assert_eq!(rows.columns(), expected.columns());
+        }
+    }
+
+    /// A source that has only the key `5`.
+    async fn terminal_checkpoint_source(
+        server: &mut mockito::Server,
+        control: CheckpointControl,
+    ) -> (
+        Arc<dyn ExecutionPlan>,
+        Arc<ClickHouseSourceStateStore>,
+        Arc<streamling_state::testing::FailableStateBackend<ClickHouseSourceSplit>>,
+    ) {
+        use datafusion::execution::context::SessionContext;
+        use streamling_state::StateOperatorBackendFactory;
+        use streamling_state::in_memory::InMemoryStateOperatorBackendFactory;
+        use streamling_state::testing::FailableStateBackend;
+
+        let state_backend = Arc::new(FailableStateBackend::new(
+            InMemoryStateOperatorBackendFactory::new()
+                .expect("in-memory state backend factory")
+                .create::<ClickHouseSourceSplit>("terminal_ns"),
+        ));
+        let state_store = Arc::new(ClickHouseSourceStateStore {
+            reference_name: "terminal_source".to_string(),
+            state_backend: state_backend.clone(),
+        });
+        let ids: ArrayRef = Arc::new(arrow::array::Int64Array::from(vec![5]));
+        let row = RecordBatch::try_from_iter([("id", ids)]).unwrap();
+        let provider = source_of_one_row(server, &row, state_store.clone())
+            .await
+            .with_checkpoint_control(control);
         let plan = provider
             .scan(&SessionContext::new().state(), None, &[], None)
             .await
             .expect("scan should succeed");
-        (plan, state_store)
+        (plan, state_store, state_backend)
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -6170,7 +6169,8 @@ mod tests {
         coordinator.start(3600, vec![SINK.to_string()]);
         let control = coordinator.control();
         let mut server = mockito::Server::new_async().await;
-        let (plan, state_store) = terminal_checkpoint_source(&mut server, control.clone()).await;
+        let (plan, state_store, state_backend) =
+            terminal_checkpoint_source(&mut server, control.clone()).await;
         let mut stream = plan
             .execute(0, Arc::new(TaskContext::default()))
             .expect("execute should succeed");
@@ -6216,7 +6216,102 @@ mod tests {
             "the persisted cursor must be past max_key 5, got {:?}",
             persisted.range_start()
         );
+        assert_eq!(state_backend.puts(), 1);
         coordinator.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn a_scan_that_ends_beside_a_live_source_saves_its_split_with_a_periodic_checkpoint() {
+        use streamling_core::checkpoints::checkpoint_management::{
+            CheckpointCoordinator, send_checkpoint_ack,
+        };
+        const SINK: &str = "ch_periodic_sink";
+        let messages =
+            streamling_core::checkpoints::channels::subscribe(CHECKPOINT_COORDINATOR_CHANNEL);
+        let mut coordinator = CheckpointCoordinator::with_timeout(300);
+        coordinator.start(1, vec![SINK.to_string()]);
+        let control = coordinator.control();
+        let _live = control.source_scan(1);
+        let mut server = mockito::Server::new_async().await;
+        let (plan, state_store, _) = terminal_checkpoint_source(&mut server, control).await;
+        let mut stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+        while let Some(batch) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("the stream must end with a periodic checkpoint")
+        {
+            for message in extract_checkpoint_messages(batch.unwrap().schema().metadata()) {
+                if let CheckpointMessage::Marker { epoch, .. } = message {
+                    send_checkpoint_ack(epoch, SINK);
+                }
+            }
+        }
+        let saved = state_store.load_split().await.expect("a saved split");
+        assert!(saved.range_start().unwrap() > 5, "{saved:?}");
+
+        // No marker comes after a terminal one.
+        while messages.try_recv().is_ok() {}
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        // Sinks of other tests ack on this channel too.
+        let is_marker = |message| matches!(message, CheckpointMessage::Marker { .. });
+        assert!(messages.try_iter().any(is_marker));
+        coordinator.stop().await;
+    }
+
+    /// A phase of a hybrid source starts with the marker in flight, which the
+    /// phase before it may have sent. The position saved for it must not be one
+    /// of this phase.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    async fn the_marker_in_flight_comes_before_the_first_row_and_saves_no_position() {
+        use streamling_core::checkpoints::checkpoint_management::{
+            CheckpointCoordinator, send_checkpoint_ack,
+        };
+        const SINK: &str = "ch_late_sink";
+        let messages =
+            streamling_core::checkpoints::channels::subscribe(CHECKPOINT_COORDINATOR_CHANNEL);
+        let mut coordinator = CheckpointCoordinator::with_timeout(300);
+        coordinator.start(1, vec![SINK.to_string()]);
+        let control = coordinator.control();
+        let _live = control.source_scan(1);
+        let in_flight = loop {
+            let message = messages.recv_timeout(Duration::from_secs(10)).unwrap();
+            if matches!(message, CheckpointMessage::Marker { .. }) {
+                break message;
+            }
+        };
+        let mut server = mockito::Server::new_async().await;
+        let (plan, _, state) = terminal_checkpoint_source(&mut server, control).await;
+        let mut stream = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+
+        // The next marker waits for this one, so the scan ends before it comes.
+        let mut sent = Vec::new();
+        while let Ok(Some(batch)) =
+            tokio::time::timeout(Duration::from_millis(500), stream.next()).await
+        {
+            let batch = batch.unwrap();
+            let messages = extract_checkpoint_messages(batch.schema().metadata());
+            sent.push((batch.num_rows(), format!("{messages:?}")));
+        }
+        let marker = format!("{:?}", [&in_flight]);
+        assert_eq!(sent, [(0, marker), (1, "[]".to_string())]);
+
+        let CheckpointMessage::Marker { epoch, .. } = in_flight else {
+            panic!("{in_flight:?}");
+        };
+        send_checkpoint_ack(epoch, SINK);
+        while let Some(batch) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("the stream must end with a periodic checkpoint")
+        {
+            for message in extract_checkpoint_messages(batch.unwrap().schema().metadata()) {
+                if let CheckpointMessage::Marker { epoch, .. } = message {
+                    send_checkpoint_ack(epoch, SINK);
+                }
+            }
+        }
+        coordinator.stop().await;
+        assert_eq!(state.puts(), 1, "only the end of the scan");
     }
 
     #[tokio::test]
@@ -6674,92 +6769,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn checkpoint_flush_drains_buffered_markers_into_synthetic_batch() {
-        // Regression: after the scan loop exits, a Marker buffered in
-        // checkpoint_buffer has no data batch to ride. build_checkpoint_flush_batch
-        // must drain it into a synthetic empty batch carrying the markers as
-        // schema metadata so the sink ACKs the epoch before the stream ends.
-        // Without it the coordinator stalls on "missing sinks" (the production
-        // job-mode termination hang).
-        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
-
-        // Empty buffer -> nothing to flush.
-        let mut empty: Vec<CheckpointMessage> = vec![];
-        assert!(build_checkpoint_flush_batch(&mut empty, schema.clone()).is_none());
-        assert!(empty.is_empty(), "empty buffer stays empty");
-
-        // Buffered Marker -> synthetic empty batch carrying it, buffer drained.
-        let mut buffer = vec![CheckpointMessage::Marker {
-            epoch: CheckpointEpoch(42),
-            created_at_ms: 1234,
-        }];
-        let batch = build_checkpoint_flush_batch(&mut buffer, schema.clone())
-            .expect("non-empty buffer must produce a flush batch");
-        assert_eq!(batch.num_rows(), 0, "flush batch is synthetic/empty");
-        assert!(buffer.is_empty(), "buffer drained after flush");
-
-        // The Marker must be recoverable from the batch's schema metadata — that
-        // is how the sink extracts and ACKs it.
-        let extracted = extract_checkpoint_messages(batch.schema().metadata());
-        assert!(
-            !extracted.is_empty(),
-            "flush batch must carry the checkpoint marker in metadata"
-        );
-        assert!(
-            extracted.iter().any(|m| matches!(
-                m,
-                CheckpointMessage::Marker { epoch, .. } if epoch.0 == 42
-            )),
-            "flushed batch must carry epoch 42 marker"
-        );
-    }
-
-    #[test]
-    fn marker_splits_finalizer_persists_marker_time_split_not_live_cursor() {
-        fn split_at(start: i64) -> ClickHouseSourceSplit {
-            ClickHouseSourceSplit {
-                sorting_keys: vec!["block_number".to_string()],
-                args: vec![ScalarValue::Int64(Some(start))],
-            }
-        }
-        let marker = |e: u64| CheckpointMessage::Marker {
-            epoch: CheckpointEpoch(e),
-            created_at_ms: 0,
-        };
-        let mut splits = MarkerSplits::default();
-        let mut live = split_at(100);
-        splits.record(&[marker(1)], &live);
-        live.update_args(vec![ScalarValue::Int64(Some(300))]);
-        splits.record(
-            &[marker(2), CheckpointMessage::Finalizer(CheckpointEpoch(0))],
-            &live,
-        );
-        live.update_args(vec![ScalarValue::Int64(Some(500))]);
-        assert_eq!(live.range_start(), Some(500));
-
-        // The old code saved the live cursor (500) on Finalizer(1).
-        assert_eq!(
-            splits.take_for_finalizer(1).and_then(|s| s.range_start()),
-            Some(100)
-        );
-        assert!(
-            splits.take_for_finalizer(1).is_none(),
-            "snapshot is taken once"
-        );
-
-        // A Finalizer with no snapshot saves nothing and prunes older epochs.
-        assert!(splits.take_for_finalizer(7).is_none());
-        assert!(
-            splits.take_for_finalizer(2).is_none(),
-            "epoch 2 pruned by Finalizer(7)"
-        );
-
-        // Finalizers alone record nothing.
-        splits.record(&[CheckpointMessage::Finalizer(CheckpointEpoch(9))], &live);
-        assert!(splits.take_for_finalizer(9).is_none());
     }
 }
 

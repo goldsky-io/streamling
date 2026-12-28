@@ -8,6 +8,7 @@ use datafusion::arrow::array::{Array, Int64Array, RecordBatch};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use futures::StreamExt;
 use streamling_config::FileSourceConfig;
+use streamling_core::checkpoints::checkpoint_management::CheckpointControl;
 use streamling_core::dynamic_table::DynamicTableRegistry;
 use streamling_core::session::SessionManager;
 use streamling_core::topology::FileSourceFormat;
@@ -51,6 +52,15 @@ pub(super) async fn continuous_provider(
     name: &str,
     parallelism: usize,
 ) -> (SessionManager, Arc<FileSourceTableProvider>) {
+    continuous_provider_feeding(false, path, name, parallelism).await
+}
+
+pub(super) async fn continuous_provider_feeding(
+    feeds_table: bool,
+    path: &str,
+    name: &str,
+    parallelism: usize,
+) -> (SessionManager, Arc<FileSourceTableProvider>) {
     let session_manager = session_manager();
     let provider = FileSourceTableProvider::try_new(
         name,
@@ -64,6 +74,9 @@ pub(super) async fn continuous_provider(
                 .unwrap()
                 .create::<FileWatermark>(name),
         },
+        feeds_table,
+        false,
+        None,
         &session_manager,
         None,
         10,
@@ -81,6 +94,27 @@ pub(super) async fn bounded_provider(
     state_backend: Arc<dyn StateOperatorBackend<BoundedProgress>>,
     num_records_before_stop: Option<u64>,
 ) -> (SessionManager, Arc<FileSourceTableProvider>) {
+    bounded_provider_feeding(
+        false,
+        dir,
+        name,
+        parallelism,
+        state_backend,
+        None,
+        num_records_before_stop,
+    )
+    .await
+}
+
+pub(super) async fn bounded_provider_feeding(
+    feeds_table: bool,
+    dir: &std::path::Path,
+    name: &str,
+    parallelism: Option<usize>,
+    state_backend: Arc<dyn StateOperatorBackend<BoundedProgress>>,
+    checkpoint_control: Option<CheckpointControl>,
+    num_records_before_stop: Option<u64>,
+) -> (SessionManager, Arc<FileSourceTableProvider>) {
     let session_manager = session_manager();
     let provider = FileSourceTableProvider::try_new(
         name,
@@ -90,8 +124,11 @@ pub(super) async fn bounded_provider(
         FileSourceReadMode::Bounded {
             parallelism,
             state_backend,
-            checkpoint_control: None,
+            checkpoint_control,
         },
+        feeds_table,
+        false,
+        None,
         &session_manager,
         num_records_before_stop,
         10,

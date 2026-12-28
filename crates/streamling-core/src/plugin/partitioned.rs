@@ -6,7 +6,7 @@ use super::{
     COLUMN_NAME_OP, ExecutionFuture, InstanceExit, PLUGIN_INSTANCE_REGISTRY, PluginChannels,
     PluginId, PluginOptions, collect_labels, create_channels_for_plugin,
     create_plugin_async_runtime, create_plugin_state_backend_config, register_plugin_instance,
-    require_plugin, terminate_plugins, track_exit,
+    require_plugin, stateful_transform, terminate_plugins, track_exit,
 };
 use crate::app_config::AppConfig;
 use crate::error::{Result, StreamlingError};
@@ -24,7 +24,7 @@ use std::time::Duration;
 pub use streamling_plugin::InputPlacement;
 use streamling_plugin::{
     PluginInputPlacement, PluginInputPlacement_NE, PluginInstanceContext, PluginPartitionCount,
-    partition_instance_name,
+    SourcePositionsByKey, partition_instance_name,
 };
 use tokio::runtime::Handle;
 use tracing::warn;
@@ -152,6 +152,9 @@ pub struct PluginInstance {
     pub key: String,
     pub channels: Arc<PluginChannels>,
     pub exit: InstanceExit,
+    /// Beside tables on a durable backend: a source that reports its position with
+    /// every marker, or a transform without state.
+    pub restorable: bool,
 }
 
 /// The instances behind one plugin node.
@@ -196,6 +199,8 @@ pub struct PartitionedPlugin {
     /// The node's configured `parallelism`, if any.
     parallelism: Option<usize>,
     app_config: AppConfig,
+    /// See [`create_plugin_state_backend_config`].
+    committed: Option<SourcePositionsByKey>,
     /// Created at most once: shared scans and multiple consumers plan a node
     /// more than once, but it runs one instance per partition.
     instances: tokio::sync::Mutex<Option<Vec<PluginInstance>>>,
@@ -245,6 +250,7 @@ impl PartitionedPlugin {
         input_schema: Option<SchemaRef>,
         options: HashMap<String, String>,
         parallelism: Option<usize>,
+        committed: Option<SourcePositionsByKey>,
     ) -> Result<Option<Arc<Self>>> {
         let plugin_type: PluginId = plugin_type.to_string().into();
         let single_stream = || {
@@ -347,6 +353,7 @@ impl PartitionedPlugin {
             partitions,
             parallelism,
             app_config: app_config.clone(),
+            committed,
             instances: tokio::sync::Mutex::new(None),
             execution_futures: Mutex::new(Vec::new()),
         })))
@@ -539,7 +546,7 @@ impl PartitionedPlugin {
                 )
             })?;
         let channels = create_channels_for_plugin(&self.app_config, &self.plugin_type);
-        let result = create(
+        let mut result = create(
             self.plugin_type.to_string().into_c(),
             input_schema.map(Into::into).into_c(),
             PluginOptions::new(self.options.clone()),
@@ -549,13 +556,17 @@ impl PartitionedPlugin {
                 partition_count: partitions as u32,
             },
             create_plugin_async_runtime(Handle::current()),
-            create_plugin_state_backend_config(&self.app_config, &self.reference_name),
+            create_plugin_state_backend_config(
+                &self.app_config,
+                &self.reference_name,
+                self.committed.as_ref(),
+            ),
             channels.clone(),
         )
         .into_rust()
         .map_err(|e| streamling_err!("Plugin creation failed for {key}: {:?}", e))?;
+        let restorable = result.take_restorable();
 
-        register_plugin_instance(&key, channels.clone());
         let (execution, exit) = track_exit(Box::pin(
             result
                 .execution_future
@@ -563,12 +574,15 @@ impl PartitionedPlugin {
         ));
         let mut labels = collect_labels(result.labels);
         labels.sort();
+        let instance = PluginInstance {
+            key: key.clone(),
+            channels: Arc::new(channels),
+            exit,
+            restorable,
+        };
+        register_plugin_instance(instance.clone());
         Ok(CreatedInstance {
-            instance: PluginInstance {
-                key: key.clone(),
-                channels: Arc::new(channels),
-                exit,
-            },
+            instance,
             execution: (key, execution),
             output_schema: result.output_schema.into_option().map(Into::into),
             labels,
@@ -580,6 +594,12 @@ impl PartitionedPlugin {
     /// into the node's metrics.
     fn check_for_mismatch(&self, created: &CreatedInstance) -> Result<()> {
         let key = &created.instance.key;
+        if self.kind == PluginKind::Transform
+            && self.committed.is_some()
+            && !created.instance.restorable
+        {
+            return Err(stateful_transform(&self.reference_name, &self.plugin_type));
+        }
         let fields = |schema: &Option<SchemaRef>| schema.as_ref().map(|s| s.fields().clone());
         if fields(&created.output_schema) != fields(&self.output_schema) {
             return Err(streamling_err!(
@@ -616,13 +636,7 @@ async fn roll_back(instances: Vec<PluginInstance>, futures: Vec<(String, Executi
             registry.remove(&instance.key);
         }
     }
-    let to_terminate = instances
-        .iter()
-        .map(|i| (i.key.clone(), (*i.channels).clone()))
-        .collect();
-    if let Err(e) = terminate_plugins(to_terminate, Some(ROLLBACK_DRAIN_BOUND)) {
-        warn!("Failed to terminate rolled-back plugin instances: {e}");
-    }
+    terminate_plugins(instances, ROLLBACK_DRAIN_BOUND).await;
     let drained = futures::future::join_all(futures.into_iter().map(|(key, future)| async move {
         if let Err(e) = future.await {
             warn!("Rolled-back plugin instance {key} exited with an error: {e}");
@@ -681,6 +695,7 @@ mod tests {
             Some(test_plugins::source_schema()),
             options(node, extra),
             parallelism,
+            None,
         )
         .unwrap()
         .expect("the test plugin is partition-capable")
@@ -701,14 +716,14 @@ mod tests {
     /// Sends Terminate through the instance registry, the way teardown does,
     /// and waits for every dispatcher to exit.
     async fn terminate_and_drain(plugin: &PartitionedPlugin, instances: &[PluginInstance]) {
-        let entries: Vec<(String, PluginChannels)> = {
+        let registered = {
             let mut registry = PLUGIN_INSTANCE_REGISTRY.write().unwrap();
             instances
                 .iter()
-                .map(|i| (i.key.clone(), registry.remove(&i.key).unwrap()))
+                .map(|i| registry.remove(&i.key).unwrap())
                 .collect()
         };
-        terminate_plugins(entries, None).unwrap();
+        terminate_plugins(registered, Duration::from_secs(5)).await;
         for (key, future) in plugin.take_execution_futures() {
             future
                 .await
@@ -783,6 +798,7 @@ mod tests {
                 Some(test_plugins::source_schema()),
                 options("legacy", &[]),
                 parallelism,
+                None,
             )
         };
         assert!(describe(None).unwrap().is_none());
@@ -926,6 +942,7 @@ mod tests {
                 Some(test_plugins::source_schema()),
                 options("forward_widened", forward),
                 Some(parallelism),
+                None,
             )
             .unwrap_err()
             .to_string();
@@ -944,6 +961,7 @@ mod tests {
             PluginKind::Sink,
             Some(test_plugins::source_schema()),
             options("forward_sink", &[(PLACEMENT, "forward")]),
+            None,
             None,
         )
         .unwrap_err()
@@ -986,6 +1004,7 @@ mod tests {
             PluginKind::Source,
             None,
             options("described_source", &[(PREFERRED, "3")]),
+            None,
             None,
         )
         .unwrap()

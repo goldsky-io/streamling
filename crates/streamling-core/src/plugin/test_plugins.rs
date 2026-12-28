@@ -8,6 +8,7 @@ use crate::checkpoints::checkpoint_management::{
     CheckpointMessage, enrich_batch_metadata_with_checkpoints, now_ms,
 };
 use crate::operators::coalesce::test_util::MarkerSourceExec;
+use crate::table::plugin::{PluginTables, create_plugin_tables};
 use arrow::array::{Array, Int64Array, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
@@ -17,15 +18,18 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Once};
 use std::time::Duration;
+use streamling_plugin::api::table::TableBackendContext;
 use streamling_plugin::api::{PluginStateBackendFactory, SupportsGracefulShutdown};
 use streamling_plugin::ffi::PluginMetricsRecorder;
+use streamling_plugin::table_store::testing::MemoryTables;
 use streamling_plugin::{
     CheckpointEpoch, InputPlacement, PartitionCount, PartitionedSinkPlugin,
     PartitionedSourcePlugin, PartitionedTransformPlugin, PluginError, PluginInstanceContext,
-    PluginLabel, SinkDescription, SinkPlugin, SourceDescription, SourcePlugin,
-    TransformDescription, TransformPlugin, init_plugin, partition_instance_name,
-    register_partitioned_plugin_sink, register_partitioned_plugin_source,
-    register_partitioned_plugin_transform, register_plugin_sink, register_plugin_transform,
+    PluginLabel, PluginStateBackend, RestorableSource, SinkDescription, SinkPlugin,
+    SourceDescription, SourcePlugin, TransformDescription, TransformPlugin, init_plugin,
+    partition_instance_name, register_partitioned_plugin_sink, register_partitioned_plugin_source,
+    register_partitioned_plugin_transform, register_plugin_sink, register_plugin_table_backend,
+    register_plugin_transform,
 };
 
 pub(crate) const SOURCE: &str = "test.partitioned_source";
@@ -33,7 +37,7 @@ pub(crate) const TRANSFORM: &str = "test.partitioned_transform";
 pub(crate) const SINK: &str = "test.partitioned_sink";
 pub(crate) const LEGACY_TRANSFORM: &str = "test.legacy_transform";
 pub(crate) const LEGACY_SINK: &str = "test.legacy_sink";
-
+pub(crate) const TABLE_BACKEND: &str = "test.table_backend";
 /// Name the node's instances record their observations under.
 pub(crate) const NODE: &str = "node";
 /// Rows each source partition emits before it completes. Without it, a
@@ -112,13 +116,8 @@ pub(crate) fn install() {
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
         let app_config = AppConfig::load().expect("embedded config must load");
-        let library = super::initialize_plugin_module(
-            get_module(),
-            &app_config,
-            std::path::Path::new("in-process test plugins"),
-        )
-        .expect("test plugins must initialize");
-        super::register_plugin_library(library).expect("test plugins must register");
+        super::register_plugin_module(get_module(), &app_config)
+            .expect("test plugins must register");
     });
 }
 
@@ -325,6 +324,14 @@ struct TestSource {
     instance: Instance,
     rows: Option<usize>,
     emitted: AtomicUsize,
+    state: Arc<PluginStateBackend<usize>>,
+}
+
+#[async_trait]
+impl RestorableSource for TestSource {
+    async fn position(&self) -> Result<serde_json::Value, PluginError> {
+        Ok(self.emitted.load(Ordering::SeqCst).into())
+    }
 }
 
 #[async_trait]
@@ -342,7 +349,13 @@ impl SupportsGracefulShutdown for TestSource {
 impl SourcePlugin for TestSource {
     async fn initialize(&self) -> Result<(), PluginError> {
         self.instance.initialize();
+        if let Some(emitted) = self.state.get().await.map_err(PluginError::State)? {
+            self.emitted.store(emitted, Ordering::SeqCst);
+        }
         Ok(())
+    }
+    fn restorable(&self) -> Option<&dyn RestorableSource> {
+        Some(self)
     }
     fn output_schema(&self) -> Result<SchemaRef, PluginError> {
         Ok(source_schema())
@@ -398,7 +411,7 @@ impl PartitionedSourcePlugin for TestSource {
     fn create(
         context: PluginInstanceContext,
         _: PluginAsyncRuntimeObj,
-        _: PluginStateBackendFactory,
+        state: PluginStateBackendFactory,
         _: PluginMetricsRecorder,
         options: HashMap<String, String>,
     ) -> Result<Self, PluginInitializationError> {
@@ -407,6 +420,7 @@ impl PartitionedSourcePlugin for TestSource {
             instance: Instance::create(Some(context), &options)?,
             rows: options.number(ROWS),
             emitted: AtomicUsize::new(0),
+            state: state.create(),
         })
     }
 }
@@ -615,6 +629,27 @@ impl PartitionedSinkPlugin for TestSink {
     }
 }
 
+/// The test table backend of `application_id`.
+pub(crate) fn plugin_tables(application_id: &str, options: &[(&str, &str)]) -> PluginTables {
+    install();
+    create_plugin_tables(
+        TABLE_BACKEND,
+        TableBackendContext {
+            application_id: application_id.to_string(),
+            definition: String::new(),
+        },
+        options
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect(),
+        application_id.to_string(),
+        64,
+        &crate::shutdown::ComponentScope::detached("test"),
+    )
+    .unwrap()
+}
+
+register_plugin_table_backend!("test.table_backend", MemoryTables);
 register_partitioned_plugin_source!("test", "partitioned_source", TestSource);
 register_partitioned_plugin_transform!("test", "partitioned_transform", TestTransform);
 register_partitioned_plugin_sink!("test", "partitioned_sink", TestSink);
@@ -632,10 +667,10 @@ pub(crate) async fn shut_down(
         let mut registry = super::PLUGIN_INSTANCE_REGISTRY.write().unwrap();
         futures
             .iter()
-            .filter_map(|(key, _)| registry.remove(key).map(|channels| (key.clone(), channels)))
+            .filter_map(|(key, _)| registry.remove(key))
             .collect()
     };
-    super::terminate_plugins(entries, None).unwrap();
+    super::terminate_plugins(entries, Duration::from_secs(5)).await;
     let mut exits = Vec::new();
     for (key, future) in futures {
         let exit = tokio::time::timeout(Duration::from_secs(5), future)

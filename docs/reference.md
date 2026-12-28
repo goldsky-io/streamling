@@ -11,6 +11,7 @@ Run your first pipeline with the [quick start](../README.md#quick-start).
   - [Transforms](#transforms)
   - [Sinks](#sinks)
 - [Dynamic Tables](#dynamic-tables)
+- [Tables](#tables)
 - [Side Outputs](#side-outputs)
 - [Checkpointing](#checkpointing)
 - [State Backends](#state-backends)
@@ -257,7 +258,16 @@ Use the same source name (`raw_events`) and `kafka_source.consumer_group_id` on 
 [checkpoints independently](#checkpointing). To resume partitions on a new replica, point both replicas at the
 same durable state backend (for example, the same PostgreSQL state table) and use the same `application_id`.
 At startup, Streamling reads [offsets from that state](#usage-with-kafka-source-checkpoints) and ignores
-broker-committed group offsets. Partition reassignment can replay records, so make sink writes idempotent.
+broker-committed group offsets. When the group rebalances, a partition that stays in the process, on the same or
+another of its `parallelism` instances, is read on from where it stopped. A partition that moves to another replica is
+read from the offset that the group committed last, or from its saved offset if the group has none. That can replay
+records, so make sink writes idempotent.
+
+In a pipeline with [tables](#tables) on a plugin backend, the source assigns its partitions itself, a fixed share to
+each of its `parallelism` instances: a table holds the instance whose checkpoint marker arrives first until the others
+sent theirs, and a consumer group can't rebalance while one of its members is held. So a second pod reads all
+partitions too, instead of sharing them. Offsets are still committed to the group, and new partitions are found every 5
+minutes.
 
 ##### Kafka message formats and connection settings
 
@@ -386,6 +396,10 @@ sources:
 
 `parallelism` reads newly discovered files across that many output partitions (default 1), which transforms and sinks inherit. The partitions share one queue of discovered files and one listing per `poll_interval`; rows from different files interleave across partitions.
 
+**Sources of tables.** A [`table`](#tables) keeps the version of a key that arrives last. So a source whose rows reach one reads one file at a time, in path order in bounded mode and in `(last_modified, path)` order in continuous mode, and `parallelism` defaults to 1 in both. A higher `parallelism` logs a warning: its partitions read files at the same time, so an older file can overwrite the rows of a newer one, unless each key stays in one file.
+
+With tables on a plugin backend, or a [`postgres_aggregate`](#postgres-aggregation-sink) sink, a checkpoint can fall within a file. It then saves how many of the file's rows were sent before it, and a restart continues after them. If the file changed in the meantime, the restart reads it again from its start and logs a warning, so don't rewrite files in place.
+
 **Discovery semantics & caveats (continuous mode).** Discovery is **polling-based** and tracked with a **scalar `last_modified` watermark** plus a small set of paths already ingested at that exact timestamp. Understand these limits before relying on it:
 
 - Each poll lists the path and ingests every file whose object `last_modified` is **greater than** the watermark, plus any file **sharing the watermark's exact timestamp** that hasn't been ingested yet — so new files landing in the same second the watermark sits on are not lost (common with second-granularity object-store mtimes). The watermark then advances to the newest `last_modified` seen, and its boundary set resets when a newer timestamp appears.
@@ -419,6 +433,10 @@ The SQL transform allows executing SQL queries on input streams.
   - Input streams can be referenced by their reference names.
   - Allows filtering, projections, and column transformations. NOTE: stateful operations (e.g. joins and aggregations)
     have been explicitly disabled. They can be enabled when a proper distributed shuffle is supported.
+  - A subquery cannot read a source or a transform: not in `IN (SELECT ...)` or `EXISTS`, and not as a value with a
+    `LIMIT`. A subquery that gives one value from constants works. Write constants as a list (`k IN (1, 2)`), and keep the
+    values of another node in a [dynamic table](#dynamic-tables) for `dynamic_table_check`, or in a [table](#tables) for
+    the [lookups](#lookups).
 
 The transformation preserves the streaming nature of the data while allowing SQL-based modifications to the record
 contents. Each input batch is processed through the SQL query and produces a corresponding output batch.
@@ -455,6 +473,7 @@ following key features:
 - **Schema Management**:
   - Allows dynamic schema modification through overrides.
   - Can add new fields, modify existing field types, or remove fields.
+  - A SQL transform that reads the handler sees the columns after the overrides.
   - Preserves nullability constraints from the original schema.
 
 - **Response Handling**:
@@ -507,8 +526,8 @@ input stream. It's implemented as a custom DataFusion operator (`WasmRunnerExec`
   - TypeScript is transpiled to JavaScript in runtime using [swc](https://swc.rs/).
 
 The transformation preserves the schema of the input stream while allowing modifications to the record contents. Each
-record is passed to the JavaScript code as a parsed JSON object, and the code must return a new object that will be
-converted back to the Arrow format.
+record is passed to the JavaScript code as an object, and the code must return an object that will be converted back to
+the Arrow format: the changed input (`return input`), a copy of it (`return {...input, tier: 'premium'}`) or a new one.
 
 Sample configuration:
 
@@ -530,6 +549,15 @@ transforms:
 Note: `script` field accepts any valid **browser** JavaScript or TypeScript snippet inside a `process` function with a
 single `input` argument. The input record is passed as `input` argument, and the transformed record must be returned
 from the function.
+
+An integer that a JavaScript number does not hold exactly (beyond ±(2^53 - 1)) is a `BigInt` in `input`. A script can
+return a `BigInt` for any integer column.
+
+A value that the script returns unchanged, under the same column name and type, is the value of the input, also where
+the script sees less of it: a timestamp or a date is a number of milliseconds in `input`, a decimal a number, a map a
+list of `[key, value]` pairs, and binary data a `Uint8Array`. A number that the script itself writes to a timestamp
+column counts in the unit of that column (microseconds for `Timestamp(Microsecond)`), not in milliseconds, also inside a
+list or struct that it changes.
 
 **Batching**: `batch_size` accumulates that many rows per execution stream before invoking the script, and
 `batch_flush_interval` (e.g. `1s`) caps how long a partially filled batch waits before the script is invoked anyway.
@@ -690,16 +718,24 @@ The sink uses the same PostgreSQL connection parameters as the regular Postgres 
 
 **Deduplication and Data Management:**
 
-The landing table uses append-only mode with a composite primary key (`primary_key` + `_gs_op`). This enables:
+The landing table uses append-only mode with a composite primary key (`primary_key` + `_gs_op`). The trigger only counts inserts. This enables:
 
 - **Deduplication within checkpoint window**: Duplicate records (same primary key and operation type) arriving within the same checkpoint epoch are deduplicated via upsert (`ON CONFLICT DO UPDATE`). Records with the same key but different operations (e.g., insert and delete) are stored separately.
-- **Checkpoint-based truncation**: The landing table includes a `_gs_checkpoint_epoch` column. When checkpoint epoch N is finalized, all data from epoch N-1 is deleted, keeping the landing table small. Deduplication only works within this window.
+- **Checkpoint-based truncation**: When checkpoint N is finalized, the sink deletes the rows that came before it, keeping the landing table small. Deduplication only works within this window. `_gs_checkpoint_epoch` (`BIGINT`) holds the time at which the row's epoch began, in Unix nanoseconds. Its last six digits tell runs and sinks apart, because a sink deletes only the rows it wrote itself. Earlier versions wrote the epoch's number; their rows are treated as rows of another run.
+- **Replays**: After a crash or a kill, or when a partition moves to another process in a rolling update, a source reads the rows since its last saved position again. The landing table still holds those until the replay has written them, so they count once. What no replay reaches, such as the rows of a run that was killed while it deleted them, is deleted 10 minutes after the first rows of the new run. Until then, a repeated insert or delete of their keys does not count. A replay that takes longer than that counts rows twice. So can one from a plugin source built with `streamling-plugin` 0.2.5 or older, whose marker lets the next batch into the checkpoint: rebuild those.
+
+Rows that come again after the window count again:
+
+- A ClickHouse source, also that of a hybrid source, reads its unfinished page again after a restart. The rows of that page that a checkpoint had finalized count twice. The default page is 10 million rows; set `STREAMLING__CLICKHOUSE_SOURCE__PAGE_SIZE` lower to repeat fewer.
+- A file source continues within the file, because with this sink it saves how many rows of the file it sent. For that it reads one file at a time per partition and doesn't skip Parquet row groups by the pipeline's filters. If the file changed in the meantime, the restart reads it again from its start.
+- A new application ID or a deleted state backend starts the source over. Drop both tables to start over.
 
 **Limitations:**
 
 - **SUM/AVG do not support updates**: These functions cannot correctly handle updates because they would need the old value to compute the delta. Updates are treated as new values, causing incorrect results. Use `sum` and `avg` only with insert/delete streams.
 - **COUNT supports all operations**: Inserts add +1, updates add 0 (no change), deletes add -1.
 - **MIN/MAX do not support deletes or updates**: These functions cannot retract values without rescanning the entire landing table. Use only with insert-only streams.
+- **Quick repeats of a key don't count**: a key that is deleted and inserted again within about one checkpoint is not counted again. After a kill that can be up to 10 minutes.
 
 ##### Examples
 
@@ -781,6 +817,8 @@ The Kafka sink allows emitting data to Kafka topics using Avro serialization wit
 implemented as a custom DataFusion Table Provider (`TableProvider`) with the following key features:
 
 - **Schema Management**: Automatically converts Arrow schemas into Avro schemas, registers them with the Schema Registry.
+  The order of the columns with lists of structs gives the structs their Avro names. On an existing topic, don't change
+  this order, and add new columns of this kind after the others: the Schema Registry can refuse the schema otherwise.
 - **Message Processing**:
   - Converts Arrow `RecordBatch`es to Avro-encoded messages.
   - Adds operation type column (`_gs_op`) to track INSERT/UPDATE/DELETE operations (see `Upsert Semantics` section
@@ -1072,13 +1110,279 @@ This input can be a source or another transform.
 - **Backend Choice**: Choose backends based on your latency and persistence requirements
 - **Indexing**: PostgreSQL backend automatically creates an index for optimal lookup performance
 
+## Tables
+
+A `table` transform keeps the latest row per primary key, built from a stateless SQL query. Other nodes read the table's SQL output by name, and [lookups](#lookups) read its rows.
+
+```yaml
+transforms:
+  tokens:
+    type: table
+    backend_type: in_memory # required: in_memory, or a table backend's id from a plugin library
+    primary_key: address # required; comma-separated for composite keys
+    window: block_time >= watermark(block_time) - interval '1 hour' # optional
+    lookup_versions: journal # optional: journal (default) or latest
+    journal_trim: on_finalize # optional: on_finalize (default) or never
+    sql: SELECT address, symbol, decimals, block_time FROM token_events WHERE chain = 'eth'
+
+sinks:
+  tokens_pg:
+    type: postgres
+    from: tokens # reads the table's SQL output
+    table: tokens
+    on_conflict: update
+    schema: public
+    primary_key: address
+```
+
+| Field          | Notes                                                                                                         |
+| -------------- | ------------------------------------------------------------------------------------------------------------- |
+| `backend_type` | Required. `in_memory`, or the id of a table backend a plugin library provides. See [Backends](#backends). |
+| `primary_key`  | Required. Key columns must be in the SQL output. A null key value fails the pipeline.                         |
+| `window`       | Optional. A SQL predicate; the table keeps only the rows it is true for. See [Windows](#windows). |
+| `lookup_versions` | Default `journal`: a lookup reads the table as of its batch (see [Lookups](#lookups)). `latest`: every lookup reads the latest rows. |
+| `journal_trim` | Default `on_finalize`: the earlier versions lookups read are dropped once a checkpoint finalizes. `never` keeps every version; on `in_memory` the table's memory grows without bound, and startup logs a warning. |
+| `on_schema_change` | Default `fail`. What happens when a backend kept the table across a restart and the table's columns or primary key changed: `fail` stops startup, `reset` drops the stored table and its aggregates, logs a warning and starts empty. `in_memory` ignores it, and a durable backend accepts only `fail`; see [Table recovery](#table-recovery). |
+| `sql` | Required. Use projections and filters over one source or transform. |
+| `reduce_list` | Optional. Reduce a complete list of structs with a grouped query over `items` before storing the parent row. |
+| `telemetry` | Optional. Standard rules apply. |
+
+The table is applied inside the node its SQL reads, before that node hands the batch to anyone else. On a source with a `filter`, the table gets only the rows the filter keeps.
+
+Each partition of that node applies its own batches. Keep all versions of a key in one partition (for Kafka, key the topic by the table's primary key); otherwise the table keeps whichever version is applied last.
+
+### Applying and reading
+
+Each row of the SQL output is applied by primary key, in order. A row whose `_gs_op` is `i`, `c`, `r` or `u` replaces the key's row, or inserts it. A `d` removes the key's row, if there is one. Matching is case-insensitive. Any other `_gs_op` value fails the pipeline.
+
+A row that the table's `WHERE`, or its source's `filter`, drops is not applied: the key keeps the row it had. So with `WHERE balance > 0`, an update of a balance to 0 leaves the old balance in the table and in its aggregates. Filter in the table only on values that never change for a key, and put a condition on a value that can change in the `WHERE` of the [`table_agg`](#aggregates), which always sees the key's latest row.
+
+`FROM tokens` in a SQL transform, or `from: tokens` on a sink, handler, script or plugin, reads the table's SQL output unchanged, `_gs_op` included. The SQL runs once per batch, so these are the rows that were applied to the table, also when it calls `random()` or a lookup. Joins against a table are not supported yet; use [lookups](#lookups) for primary-key lookups. A table with no readers is still maintained and still takes part in checkpointing.
+
+### Lookups
+
+Three functions read the row in `table` whose primary key `key` equals the values:
+
+| Function | Returns |
+| --- | --- |
+| `lookup_eq(table, key, value_1, ..., value_n, column)` | `column` of the row, or `NULL` if no row matches. |
+| `lookup_row(table, key, value_1, ..., value_n)` | A struct of the row's columns, or `NULL` if no row matches. Read a field with `lookup_row(...)['amount']`. |
+| `lookup_exists(table, key, value_1, ..., value_n)` | `true` if a row matches, otherwise `false`. Never `NULL`. |
+
+```yaml
+transforms:
+  rates_mapping:
+    type: table
+    backend_type: in_memory
+    primary_key: address
+    sql: SELECT address, amount FROM rates
+  enriched:
+    type: sql
+    primary_key: id
+    sql: SELECT *, lookup_eq('rates_mapping', 'address', address, 'amount') AS calc_amount FROM transactions
+  balances:
+    type: table
+    backend_type: in_memory
+    primary_key: address,token
+    sql: SELECT address, token, amount, updated_at FROM balance_events
+  payments_enriched:
+    type: sql
+    primary_key: id
+    sql: >-
+      SELECT *,
+        lookup_row('balances', 'address,token', sender, token) AS sender_balance,
+        lookup_exists('balances', 'address,token', receiver, token) AS receiver_holds_token
+      FROM payments
+```
+
+- `table`, `key` and `column` are string literals. `key` is the table's whole primary key, comma-separated as in its `primary_key`, and one value follows per key column, in that order. Invalid calls fail at startup.
+- Each value is cast to its key column's type. A `NULL` value, or one that cannot be cast, in any position is a miss: `NULL`, or `false` from `lookup_exists`.
+- `lookup_row`'s struct holds every column `lookup_eq` can read, with the table's column types. A `lookup_row` call probes the table once for all of them, where each `lookup_eq` call probes it again.
+- A lookup from a node downstream of the table's input, such as a SQL transform reading the same source (a self-join), reads the table as it was when the input applied the batch being processed: every row up to and including that batch, and nothing later, however far the input has run ahead of its readers. With several input partitions, that moment includes what the other partitions had applied by then. Every key, and every [`table_agg`](#aggregates) over the table, is read at that same moment. This holds for any number of readers. Its limits:
+  - Within a batch, a row also sees the rows after it in the same batch.
+  - With several input partitions, what the other partitions had applied depends on how their applies interleave, so results can differ between runs.
+  - A script, handler or plugin transform with a `batch_size` or `batch_flush_interval` merges batches. A lookup that reads batches it merged after the table's input applied them reads the table as of the last batch merged, so a row also sees the batches merged after its own, up to that transform's `batch_size` rows or `batch_flush_interval`, whichever comes first.
+- Lookups from other inputs read the table's latest state, not synchronized with it: a row processed before its key reaches the table gets `NULL`. This includes rows processed right after startup, and a node that reads the same source as the table's input without reading through it. For example, when the table reads transform `clean`, a transform reading `clean`'s source directly isn't synchronized.
+- With `lookup_versions: latest`, every lookup reads the latest rows instead, like a lookup from another input.
+- The table keeps the earlier versions of rows that changed, and the dropped chunks they live in, for a checkpoint interval plus the time to finalize the checkpoint (with `journal_trim: never`, for good). A checkpoint that doesn't finalize, such as one stuck on a slow sink, holds them until the next one does. The final checkpoint starts once all sources have ended, not when the first one does; the versions of later changes are kept until the pipeline stops. `table_versions` and `table_retired_bytes` show what's held.
+- After a restart, a table on a durable backend holds its last committed rows. An `in_memory` table starts empty, so a lookup of a key that hasn't been written since the last checkpoint returns `NULL` until the key is written again.
+
+### Windows
+
+`window` is a boolean SQL expression over the table's columns. Rows it is `false` or `NULL` for are garbage collected:
+
+```yaml
+window: block_time >= watermark(block_time) - interval '1 hour'
+```
+
+- Columns must be in the table's SQL output. `_gs_op` is not stored, so it can't be used.
+- `watermark(column)` is the largest value of `column` the table has stored, so the window follows the data's own time. Use it whenever the data has an event-time column. See [Event time](#event-time-watermark).
+- `now()` is wall-clock time, evaluated on each GC pass. When replaying data older than the window, such as with `starting_offsets: earliest`, rows are evicted as soon as a GC pass runs, so lookups during the replay miss them. `watermark()` doesn't have this problem.
+- `__timestamp` is the wall-clock time the row was applied to the table, for when the data has no event-time column: `window: __timestamp >= now() - interval '1 hour'`. An upsert refreshes it. The SQL output cannot contain a `__timestamp` column. During a replay every row is fresh, so the table holds everything applied in the last hour.
+- `__timestamp` can't be read by lookups, and isn't in `lookup_row`'s struct.
+- GC passes run as the table's input delivers batches:
+  - with `watermark()`, inside every apply that stores rows, so a batch's rows are evicted as soon as they're outside the window;
+  - for any window, at the end of an apply, at most once per `table.window_gc_interval` in the app config (default `1s`, override with `STREAMLING__TABLE__WINDOW_GC_INTERVAL`). An idle input still delivers empty batches, at least one per checkpoint, so collection doesn't wait for new data. Until a row is collected, a lookup can still return it.
+- A window that compares a column, or a `CAST` of one, with an expression of `now()` or `watermark()` is a range: a GC pass evicts the rows below the bound, and skips stored batches wholly inside the window by the min, max and null count each keeps of that column:
+  - `block_time >= watermark(block_time) - interval '1 hour'` for a timestamp column
+  - `block_timestamp >= watermark(block_timestamp) - 3600` for integer epoch seconds
+  - `block_time >= now() - interval '1 hour'`
+  - `block_timestamp >= extract(epoch from now() - interval '1 hour')`
+
+  Any other window, such as a function of the column (`to_timestamp(block_timestamp) >= now() - interval '1 hour'`) or several comparisons, still works, but every pass evaluates every stored row; startup logs a warning. Skipping pays off when rows arrive roughly in time order.
+- Eviction only changes the table's storage. The table's SQL output, which other nodes read, doesn't emit anything for evicted rows.
+
+#### Event time (`watermark`)
+
+`watermark(column)` takes one column of the table. It starts `NULL` and rises to the largest non-null value of the column in every row the table stores, upserts and deletes alike. It never goes down: deleting, updating or evicting the row that set it doesn't lower it.
+
+With `window: block_time >= watermark(block_time) - interval '1 hour'`, applying in order:
+
+| Apply | Watermark | Effect |
+| --- | --- | --- |
+| A@10:00, B@10:20 | 10:20 | Both kept. |
+| C@11:10 | 11:10 | A is evicted: it's before 10:10. |
+| late D@09:30 | 11:10 | D is stored and evicted in the same apply. No lookup sees it. |
+| B updated to @10:05 | 11:10 | B's old row is replaced, and the new one is outside the window, so B is gone. |
+| C deleted | 11:10 | The watermark stays. |
+| input idle for 3 hours | 11:10 | Nothing is evicted. |
+| restart | 11:10, or `NULL` | A durable backend restores the committed watermark. On `in_memory` the replay rebuilds it. |
+
+- A lookup sees the window as it was at its own batch. Rows evicted by that batch or earlier ones are gone; rows evicted by later batches are still visible.
+- During a replay, the table holds the window that ends at the latest stored time, and a lookup reads the table [as of its own batch](#lookups). So lookups and [aggregates](#aggregates) give the results they gave live, within the limits there: rows later in the same batch, and how other partitions interleave.
+- All partitions of the table's input share one watermark. A partition behind the others has its rows older than the window evicted as they arrive.
+- An out-of-order allowance is a larger interval: `watermark(block_time) - interval '1 hour 5 minutes'`.
+- One timestamp far in the future moves the watermark there for good and evicts everything else. Cap it with the wall clock: `block_time >= least(watermark(block_time), now()) - interval '1 hour'`.
+- `watermark()` can only be used in a `window`.
+
+### Backends
+
+A backend stores the table and its aggregates. It decides what stays in memory, what it evicts, and whether the table survives a restart.
+
+`in_memory` is built in. It keeps every row in memory and nothing on disk. After a restart the table starts empty and its source replays from the last committed offsets, so keys written before the last checkpoint are missing until they are written again. It has one setting, `max_dead_ratio`, default `0.25`: storage stays within about (1 + `max_dead_ratio`) × the live rows. Each batch cleans up to (1 + 1/`max_dead_ratio`) stored rows per written row, at least 1024. Lower values use less memory and more CPU.
+
+Other backends come from plugin libraries (see [Table Backends](#table-backends) under the plugin system). `backend_type` takes the backend's id. The settings of a backend go in the app config, not the pipeline, so credentials stay out of pipelines:
+
+```yaml
+# config.yaml
+table:
+  backends:
+    in_memory:
+      max_dead_ratio: "0.1"
+    my_backend:
+      host: localhost
+      port: "5432"
+```
+
+Each setting reaches the backend as a string, and env vars override them: `STREAMLING__TABLE__BACKENDS__MY_BACKEND__PASSWORD`. All tables on a backend share its settings, and whatever limits it applies, such as a memory budget. The backend's documentation lists them. A `backend_type` that no loaded plugin provides fails startup, listing the backends that are loaded.
+
+A pipeline can mix `in_memory` tables with tables on one plugin backend. Two different plugin backends in one pipeline are rejected.
+
+### Table recovery
+
+A durable backend commits its tables together with the pipeline's checkpoints and the positions of the sources:
+
+1. A source notes its position, then sends a checkpoint's marker right after the rows that the position covers. A table waits until the marker has arrived on every live partition of its input, then has the backend prepare its changes, which are exactly those of these rows.
+2. Once every table and sink has acknowledged the checkpoint, the backend commits the changes of all its tables and the positions of all sources at once.
+3. Only then is the checkpoint finalized, which is when sources save their positions to the state backend, and Kafka sources commit their offsets, as in any other pipeline.
+
+A checkpoint that every table prepared doesn't time out, however long a sink takes to acknowledge it, and the next one starts only after it commits. `checkpoint_timeout_sec` applies while a table still waits for the marker.
+
+After a restart the tables hold their last committed rows and every source reads on from the position committed with them, whatever the state backend or the broker says. So the tables take every row once, and the rows sent after a restart have values that a run without one could have sent. Rows sent after the last commit are sent again: sinks see them at least once, and so do external side effects. The exception is a source that follows a chain: if blocks sent after the last commit are reorged while the pipeline is down, the source reads the new blocks and doesn't know of the old ones, so their rows stay in the sinks. The tables aren't affected. A `confirmation_depth`, on sources that have it, makes this less likely. A failed commit stops the pipeline without finalizing the checkpoint. A backend can ask for a checkpoint before the next interval, for example to free memory.
+
+When a source ends, the next checkpoint commits its last rows, and the checkpoints go on while another source reads. When all have ended, one last checkpoint commits the remaining rows. So does a shutdown if `drain_policy` has the pipeline drain, and every source stops where it can read on. A ClickHouse source inside a page can't: the tables then stay at the last committed checkpoint, a warning names the source, and a restart replays the rows after it. The process exits cleanly either way.
+
+At startup:
+
+- A source that feeds a table and has no position in the tables' checkpoint is an error. A source that only feeds sinks starts from the state backend then, or where it is configured to.
+- If the tables have no checkpoint yet, sources start from the state backend. A warning says if one that feeds a table has a position there: the tables were lost or replaced, and miss all rows before it. Use a new application ID to read them.
+- A plugin source takes part if it [reports its position](#source-positions). For one that doesn't, a crash between the commit and the save of its position applies the rows of that checkpoint to the tables again, so totals can come out too high. A warning names each such source that feeds a table.
+
+With a table on a durable backend, Kafka sources assign themselves their partitions instead of joining the consumer group, so run one process per application ID. A partition added to a topic is read from its first row, within 5 minutes or after a restart.
+
+A topic must keep its rows until a checkpoint has committed them. If it deletes rows that a Kafka source still has to read, the pipeline fails, at startup or while it runs, and names the topic, the partition and both offsets: going on would lose these rows for good. Set the topic's retention well above the longest time the pipeline can be down or behind. To go on, use a new application ID, which replays what the topic still has. Without a table on a durable backend, the source goes on where `starting_offsets` says.
+
+A pipeline with a table on a durable backend is also checked at startup:
+
+- Transforms must be `sql`, `table`, `table_agg`, or a plugin that declares that it [keeps no state](#source-positions).
+- Sinks must be `blackhole`, or `postgres` with `on_conflict: update` and a primary key, so replayed rows overwrite themselves.
+- `on_schema_change: reset` is rejected.
+- What decides the content of the stored rows must be the same as when they were stored. The error names what changed; undo it, or use a new application ID and replay the input. See below.
+
+The backend saves the pipeline's definition with the rows, and compares it on a restart. The definition holds, for the tables on the backend and every node their rows come from, by a `FROM` or a lookup:
+
+| Node | Compared |
+| --- | --- |
+| `table` | `backend_type`, `primary_key`, `sql`, `window`, `reduce_list` |
+| `table_agg` on such a table | `sql` |
+| `sql` | `primary_key`, `sql`, `preserve_identifier_case` |
+| `kafka` source | `topic`, `starting_offsets`, `include_metadata`, `filter`, `primary_key`, `data_format`, `schema` |
+| `clickhouse` source | `table_name`, `filter`, `start_at`, `columns`, `primary_key` |
+| `hybrid` source | The same of both phases, `offset_table`, `primary_key` |
+| `file` source | `path`, `format`, `primary_key`, and whether `mode` is `bounded` |
+| Plugin source, plugin transform | `type`, `from`, `primary_key`, and every option except those below |
+
+- Names of nodes count, since positions and tables are saved under them. The layout of SQL, comments, and the case of keywords and unquoted names don't.
+- Everything else can change between runs: sinks, other branches of the pipeline, parallelism, batching, telemetry, the `kafka` options that get past an unreadable schema, the settings of the table backends, and a table's `lookup_versions` and `journal_trim`.
+- A plugin's option is left out if its name, before a unit such as `_ms` or `_secs`, ends in `batch_size`, `page_size`, `buffer_size`, `buffered_items`, `blocks_per_batch`, `concurrency`, `parallelism`, `timeout`, `retries`, `backoff`, or `poll_`, `polling_`, `flush_` or `batch_interval`; or if it ends in `password`, `passwd`, `secret`, `secrets`, `credentials`, `api_key`, `access_key`, `access_key_id`, `secret_key`, `private_key`, `api_token`, `auth_token` or `access_token`. Any other option counts. An `http`, `https`, `ws` or `wss` URL, or a list of them with commas, counts by its scheme, host (with the port) and the path segments shorter than 16 characters: `http://erpc/main/evm/1` and `http://erpc/main/evm/8453` are two chains. Longer segments, the query and the user info are left out, since they can hold a key that is rotated. So a change there is not noticed, even if it selects another chain, as `?network=` does. The URL of an object store counts with its path. The value is saved as a hash unless it is a number or a boolean, since it could hold a credential.
+
+`in_memory` tables take no part in this, and pipelines without a durable backend have none of these restrictions.
+
+A source must send markers on every live partition, idle ones included, and must save its position only on finalization. A plugin source must save the position it had when `process_checkpoint_marker` was called for that checkpoint, which covers the batches that `generate_batch` returned until then and no others. One built with `streamling-plugin` 0.2.5 or older has to be rebuilt: its marker lets the next batch into the checkpoint. Where its position is stored is configured separately (see `state`), and must survive a restart too.
+
+### Aggregates
+
+A `table_agg` transform keeps `SELECT <key>, <aggregates> FROM <table> GROUP BY <key>` over a table's rows, updated as the table changes. [Lookups](#lookups) read it by the GROUP BY key. Over a [windowed](#windows) table it's a sliding aggregate: a row stops counting when the window evicts it.
+
+```yaml
+transforms:
+  hour_window:
+    type: table
+    backend_type: in_memory
+    primary_key: tx_hash
+    window: block_time >= watermark(block_time) - interval '1 hour'
+    sql: SELECT tx_hash, address, amount, block_time FROM transfers
+  hour_volumes:
+    type: table_agg
+    sql: SELECT address, sum(amount) AS hour_volume, count(*) AS transfers FROM hour_window GROUP BY address
+  enriched:
+    type: sql
+    primary_key: id
+    sql: SELECT *, lookup_eq('hour_volumes', 'address', sender, 'hour_volume') AS sender_hour_volume FROM transactions
+```
+
+| Field       | Notes                                 |
+| ----------- | ------------------------------------- |
+| `sql`       | Required. See below.                  |
+| `telemetry` | Optional. Standard rules.             |
+
+The SQL is `SELECT <key>, <select expressions> FROM <table> [WHERE ...] GROUP BY <key>`:
+
+- `FROM` names one `table`.
+- There is exactly one GROUP BY expression, and the SQL selects it. That column is the key lookups use. For a composite key, group by a concatenation: `SELECT address || ':' || token AS key, ... GROUP BY 1`.
+- The aggregates are `count(*)`, `count(expr)`, `sum(expr)` and `avg(expr)`, without `DISTINCT`, `FILTER` or `ORDER BY`. Select expressions can combine them: `sum(amount) / count(*) AS mean`.
+- `WHERE` filters the table's rows before they are grouped. A row that an update makes it reject leaves its group, unlike in the `WHERE` of the [table](#applying-and-reading).
+- Every function must be deterministic, so `now()`, `random()` and lookups are rejected.
+- `_gs_op` can't be read: tables don't store it.
+- `HAVING`, joins, subqueries, `ORDER BY`, `LIMIT` and window functions are rejected.
+
+How it's maintained:
+
+- The aggregate always equals its SQL run over the table's current rows. An upsert retracts the key's previous row and adds the new one. A delete or a window eviction retracts the row.
+- A group exists while it has rows, including rows whose aggregate arguments are `NULL`. Once its last row goes, lookups return `NULL`.
+- Rows with a `NULL` key aren't aggregated.
+- It's updated inside the table's apply, so a lookup has the same guarantees as a lookup on the table, and reads the aggregate at the same moment as a lookup on the table from the same batch: the aggregate equals its SQL over the table's rows at that moment, whichever partitions they came from. Evictions follow the table's GC passes: an expired row counts until a pass evicts it.
+- Retracting floating-point values accumulates rounding error, and a sum or average that saw a NaN or an infinity stays NaN after that row is gone, until the group is empty. Integers and decimals, `decimal_arb` included, are exact.
+- Only lookups read a `table_agg`. Naming it in `FROM` or `from:` is rejected.
+- It shares its table's backend, so after a restart both resume from the same checkpoint, or on `in_memory` both start empty.
+
 ## Side Outputs
 
 Side outputs allow emitting data to a "side" processor without modifying the main data flow. They're not part of the topology definition
 (not visible in the LogicalPlan). The implementation can slightly differ between operators, but the general idea is that side outputs are executed
 right before the data is emitted (by receiving a `RecordBatch`).
 
-Currently, the only use case for side outputs is populating dynamic tables (when a SQL query is defined).
+Side outputs populate dynamic tables (when a SQL query is defined) and tables. On a source with a `filter`, side outputs see every row the source reads, except a table's, which sees only the rows the filter keeps. A source with a table or a dynamic table reads all of its columns, not only the ones its readers select.
 
 ## Checkpointing
 
@@ -1103,6 +1407,8 @@ The [checkpoint protocol](rfcs/0001-checkpointing.md) assigns each checkpoint a 
 2. Transforms forward the marker even if they filter out every row.
 3. Each sink flushes pending writes through the marker, then acknowledges the epoch.
 4. After all acknowledgements arrive, the coordinator sends a finalizer. Sources commit the recorded positions and forward the finalizer downstream.
+
+A source that ends, such as a `bounded` file source, waits for the next checkpoint, which covers its last rows. Later checkpoints leave it out and go on for the other sources, and a restart doesn't read it again. When the last source ends, a final checkpoint follows at once.
 
 In this Kafka → SQL → Print example, the source commits offsets for epoch 1. It skips the commit for epoch 2 because the offsets haven't changed.
 
@@ -1146,6 +1452,8 @@ one pipeline and distinct IDs for unrelated pipelines sharing a backend. The CLI
 - Uses SQLite for state storage
 - Good for single-node deployments or local development
 - Persists data to a local file
+- The engine and each plugin library take turns at the file, through a lock file beside it (`state.db-lock`). They
+  corrupt it otherwise, so rebuild plugins that were built with an SDK from before the lock file existed
 - Schema:
   ```sql
   CREATE TABLE state (
@@ -1750,10 +2058,14 @@ pub trait SourcePlugin: SupportsGracefulShutdown + Send + Sync {
     /// successfully, and the mark should be propagated downstream.
     async fn process_checkpoint_marker(&self, epoch: CheckpointEpoch) -> Result<(), PluginError>;
     async fn process_checkpoint_finalizer(&self, epoch: CheckpointEpoch) -> Result<(), PluginError>;
+    /// See "Source positions". `None` by default.
+    fn restorable(&self) -> Option<&dyn RestorableSource>;
 }
 
 #[async_trait]
 pub trait TransformPlugin: SupportsGracefulShutdown + Send + Sync {
+    /// See "Source positions". `true` by default.
+    fn keeps_state(&self) -> bool;
     async fn initialize(&self) -> Result<(), PluginError>;
     fn output_schema(&self) -> Result<SchemaRef, PluginError>;
     /// Return an empty batch to indicate missing data if needed.
@@ -1878,6 +2190,7 @@ Helper macros make it easy to implement the plugin interface:
 - `register_plugin_udf!(<ScalarUDFImpl>);` to register a UDF from a type implementing `ScalarUDFImpl` + `Default`.
 - `register_plugin_udf_fn!(<factory_fn>);` to register a UDF from a factory function returning `ScalarUDF`.
 - `register_plugin_side_output!("<id>", <SideOutputPlugin>);` to register a side output plugin.
+- `register_plugin_table_backend!("<id>", <TableBackendPlugin>);` to register a table backend; see [Table Backends](#table-backends).
 - `init_plugin!();` or `init_plugin_with_async_runtime!();` to finalize the plugin definition. The latter creates a plugin-specific Tokio runtime.
 
 Plugin id consists of a namespace (optional) and a name, separated by a dot (e.g., `basic_plugin.random_source`). The namespace allows grouping related plugins together, which can help avoid naming conflicts and organize plugins logically.
@@ -1907,6 +2220,46 @@ fn new(
     options: HashMap<String, String>,
 ) -> Self
 ```
+
+### Table Backends
+
+A table backend stores the [`table`](#tables) transforms that select it with `backend_type: <id>`, and their aggregates. The host does the rest: it parses the changelog, runs the windows, maintains the aggregates and aligns checkpoint markers. What stays in memory, what is evicted and how tables survive a restart is up to the backend.
+
+Implement `streamling_plugin::api::table::TableBackendPlugin` and register it with `register_plugin_table_backend!`. There is one instance per pipeline, created with the app config's `table.backends.<id>` as options. Its `table(name)` returns each table's `TableBackend`, so tables can share a memory limit and one atomic commit:
+
+| Call | Purpose |
+| --- | --- |
+| `create(context, options, metrics)` | Checks the options. Must not connect: a dry run stops here. |
+| `durable()` | Whether tables survive a restart; default `true`. A durable backend's pipelines get the checks under [Table recovery](#table-recovery). |
+| `open()` | Takes ownership of the application's rows and returns the last committed epoch, with the source positions of that commit. Retried while it fails retriably, for example while the previous process still holds a lock. |
+| `table(name)` | The storage of one table, holding its last committed rows. |
+| `commit(epoch, live, positions)` | Makes every prepared change durable at once, together with `positions`, which replace those of the last commit. The finalizer is sent only after it returns `true`; `false` means a later prepared epoch covers this one. An error fails the pipeline. |
+| `checkpoint_wanted()` | Resolves when the backend wants a checkpoint early. |
+
+`context.definition` is what decides the content of the rows, as JSON (see [Table recovery](#table-recovery)). A durable backend must save it and refuse rows of another definition, which `table_store::check_definition` does with an error that says what changed.
+
+A store holds namespaces: keyed sets of rows with a schema. Every apply is one transaction (`begin`, then `write`, `evict_below`, `scan`, `get` and `set_meta`, then `commit`), and gets the next version; the mark of version `v` is `v + 1`. The contract:
+
+1. **Atomicity.** A transaction's writes become visible at `commit` all at once, or never. Lookups never see uncommitted writes, and dropping a transaction rolls it back.
+2. **Ordering.** The host never begins two transactions on one store at once. Versions only increase, across restarts too; a rolled-back version may be reused.
+3. **As-of reads.** `lookup` at mark `M` returns each key's state before the first version at or after `M` that changed it, or its current row. Reads are repeatable.
+4. **Journal.** A versioned namespace journals each changed key once per transaction, with its row before it; evictions are journaled like deletes. Unversioned namespaces keep no journal.
+5. **Floor.** `finalize(horizon, trim: true)` drops the journal below `horizon` and raises the floor to it; a read below the floor fails, atomically with the read. Without `trim` the floor stays. The floor never goes down.
+6. **Single writer.** A durable backend never lets two processes write one store: `open` waits for the store, failing retriably, and an apply fails once another writer shows up.
+7. **Errors** carry a `retriable` flag. Connection failures are retriable. A retriable failure leaves the store as if the transaction never began, or, after an unknown commit outcome, committed: the host re-runs the same apply either way.
+8. **Meta** is opaque bytes per key, written in transactions and returned by `open`.
+9. **Durability.** `prepare(epoch)` stages every version committed so far; nothing commits until it returns. Once the plugin's `commit(epoch, ..)` returns, those versions survive a crash, together with every other table's. After a restart a store holds exactly the rows of the last committed epoch, and `open` returns exactly its positions.
+
+#### Building on `table_store`
+
+`streamling_plugin::table_store` is an in-memory implementation of this contract to build on:
+
+- `InMemoryBackend` is a complete `TableBackend` that never evicts, with a no-op `prepare`. It is what `in_memory` runs on.
+- `EvictingTable` adds eviction and checkpoints for a durable backend. It tracks which rows changed since the last commit, and drops committed rows from memory, least recently used first, while the tables sharing its `Budget` are over their limit. Changed rows stay in memory until they are committed, so usage can exceed the limit until the next checkpoint. The backend supplies `ColdStorage`: fetch encoded rows by key hash, page through them, and optionally `scan_range`, which pages through the rows below a bound by the `SavedRow::range` they were saved with. Index that value: a window's pass then reads only the rows it expires, and without it every row that isn't in memory. A read of storage that has moved to another epoch fails rather than mixing rows. Rows are saved as JSON that reads back bit for bit; a namespace with a type that can't, such as an interval or a map without string keys, is refused when it is created.
+
+In a backend's `prepare`, lock the table with `EvictingTable::lock`, write `changes()`, `dropped_namespaces()` and `catalog()` to storage, then call `mark_staged(epoch)`. After its transaction commits, call `mark_committed(epoch)`. On restart, load the catalog and the key hashes with `restore` and `restore_key`. `Budget::pressure` resolves when evicting needs a checkpoint first, which is what `checkpoint_wanted` should wait for.
+
+With the `table-testing` feature, `table_store::testing::conformance` checks a backend against the contract above, and `testing::MemoryTables` is a small durable backend to copy from.
 
 ### Partitioned Plugins
 
@@ -2228,6 +2581,20 @@ Checkpoint messages travel alongside data.
 2. `CheckpointAck` confirms a successful flush. The sink dispatcher sends it when `process_checkpoint_marker` returns success, so wait for writes to complete before returning.
 3. `CheckpointFinalizer` tells sources they can commit their recorded positions.
 
+#### Source positions
+
+Beside [tables on a durable backend](#table-recovery), the position of a source belongs in the commit of the tables. A source plugin takes part by returning itself from `SourcePlugin::restorable()` and implementing `RestorableSource`:
+
+- `position()` returns, as JSON, the position right behind the batches that `generate_batch` returned so far: not a row less, not a row more. It is called after each `process_checkpoint_marker`, and once more when the source ends. A source that can take rows back, for example after a reorg, includes what it needs to do so after a restart.
+- After a restart, `get()` of the state backend that `state_backend_factory.create()` made returns that position, so it has to be the JSON of what the source saves there. The state backend's own copy, which can be older or newer, is not read. The first `put()` ends this.
+- An instance of a partitioned source does the same for its partition. Such a source has to keep its `parallelism` as long as the tables live.
+
+`has_durable_tables()` on the factory and its backends tells whether the pipeline has such tables. Without them, `position()` is never called and nothing changes.
+
+After a restart, a transform only gets the rows behind the last commit, so one that remembers anything from earlier rows would put wrong rows into the tables. `TransformPlugin::keeps_state()` says so by default, and the host then refuses the transform beside tables on a durable backend. Return `false` if the output for a batch depends on that batch and the options only.
+
+Both work between any two versions of host and SDK: a plugin built with an SDK without them counts as a source without a position, or as a transform with state, and an older host ignores them.
+
 A restart can replay writes, including calls to external services. Make these operations idempotent, for example by passing a stable event ID as an idempotency key.
 
 ### Channel Capacity Tuning
@@ -2384,17 +2751,21 @@ Environment variables can also be used:
 
 The following table shows all supported components and the metrics they emit:
 
-| Component                  | Tags/Labels | Metric Name           | Metric Type | Description                                          |
-| -------------------------- | ----------- | --------------------- | ----------- | ---------------------------------------------------- |
-| **Kafka Source**           | `topic`     | `output_rows`         | Counter     | Total number of rows consumed from Kafka topics      |
-|                            |             | `output_rows_rate`    | Gauge       | Current rate of rows being consumed per time window  |
-|                            |             | `output_rows_latency` | Histogram   | Time taken to process Kafka message batches (ms)     |
-| **HTTP Handler Transform** |             | `output_rows`         | Counter     | Total number of rows processed by HTTP handlers      |
-|                            |             | `output_rows_rate`    | Gauge       | Current rate of rows being processed per time window |
-|                            |             | `output_rows_latency` | Histogram   | Time taken for HTTP request/response cycles (ms)     |
-| **Blackhole Sink**         |             | `output_rows`         | Counter     | Total number of rows discarded                       |
-|                            |             | `output_rows_rate`    | Gauge       | Current rate of rows being discarded per time window |
-|                            |             | `output_rows_latency` | Histogram   | Time taken to process and discard batches (ms)       |
+| Component                  | Tags/Labels | Metric Name           | Metric Type | Description                                              |
+| -------------------------- | ----------- | --------------------- | ----------- | -------------------------------------------------------- |
+| **Kafka Source**           | `topic`     | `output_rows`         | Counter     | Total number of rows consumed from Kafka topics          |
+|                            |             | `output_rows_rate`    | Gauge       | Current rate of rows being consumed per time window      |
+|                            |             | `output_rows_latency` | Histogram   | Time taken to process Kafka message batches (ms)         |
+| **HTTP Handler Transform** |             | `output_rows`         | Counter     | Total number of rows processed by HTTP handlers          |
+|                            |             | `output_rows_rate`    | Gauge       | Current rate of rows being processed per time window     |
+|                            |             | `output_rows_latency` | Histogram   | Time taken for HTTP request/response cycles (ms)         |
+| **Blackhole Sink**         |             | `output_rows`         | Counter     | Total number of rows discarded                           |
+|                            |             | `output_rows_rate`    | Gauge       | Current rate of rows being discarded per time window     |
+|                            |             | `output_rows_latency` | Histogram   | Time taken to process and discard batches (ms)           |
+| **Table Transform**        |             | `table_live_rows`     | Gauge       | Rows currently stored in the table                       |
+|                            |             | `table_memory_bytes`  | Gauge       | Bytes held by the table's chunks and key index           |
+|                            |             | `table_versions`      | Gauge       | History entries kept for positioned reads                |
+|                            |             | `table_retired_bytes` | Gauge       | Bytes of dropped chunks that earlier versions still read |
 
 **Note**
 

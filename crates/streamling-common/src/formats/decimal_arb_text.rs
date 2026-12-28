@@ -30,7 +30,7 @@ pub(crate) fn field_contains_decimal_arb(field: &Field) -> bool {
 
 /// Does a container type hold a `decimal_arb` field anywhere below it? (A
 /// bare `DataType` cannot itself carry the extension metadata.)
-fn type_contains_decimal_arb(data_type: &DataType) -> bool {
+pub(crate) fn type_contains_decimal_arb(data_type: &DataType) -> bool {
     match data_type {
         DataType::Struct(children) => children.iter().any(|f| field_contains_decimal_arb(f)),
         DataType::List(c)

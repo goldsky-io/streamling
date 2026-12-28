@@ -4,10 +4,11 @@
 use crate::checkpoints::checkpoint_management::CheckpointMessage;
 use crossbeam::channel;
 use once_cell::sync::Lazy;
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockWriteGuard};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::Notify;
 
 /// Unique identifier for a subscriber
 pub type SubscriberId = u64;
@@ -17,6 +18,8 @@ static NEXT_SUBSCRIBER_ID: AtomicU64 = AtomicU64::new(0);
 pub struct BroadcastChannels<T> {
     senders: HashMap<String, HashMap<SubscriberId, channel::Sender<T>>>,
     completed_sources: HashSet<String>,
+    /// The marker in flight per channel, which later subscribers get too.
+    in_flight: HashMap<String, T>,
 }
 
 impl<T: 'static + Clone + Send + Sync> Default for BroadcastChannels<T> {
@@ -30,12 +33,16 @@ impl<T: 'static + Clone + Send + Sync> BroadcastChannels<T> {
         Self {
             senders: HashMap::new(),
             completed_sources: HashSet::new(),
+            in_flight: HashMap::new(),
         }
     }
 }
 
 static CHECKPOINT_CHANNELS: Lazy<Arc<RwLock<BroadcastChannels<CheckpointMessage>>>> =
     Lazy::new(|| Arc::new(RwLock::new(BroadcastChannels::new())));
+
+/// Notified after every change of `CHECKPOINT_CHANNELS`.
+static CHANGED: Notify = Notify::const_new();
 
 /// Subscribe to a checkpoint channel using the reference name of the operator.
 pub fn subscribe(id: &str) -> channel::Receiver<CheckpointMessage> {
@@ -49,6 +56,9 @@ pub fn subscribe_with_id(id: &str) -> (channel::Receiver<CheckpointMessage>, Sub
     let mut channels = CHECKPOINT_CHANNELS.write();
 
     let (tx, rx) = channel::unbounded();
+    if let Some(marker) = channels.in_flight.get(id) {
+        let _ = tx.send(marker.clone());
+    }
     let subscriber_id = NEXT_SUBSCRIBER_ID.fetch_add(1, Ordering::SeqCst);
 
     if let Some(senders) = channels.senders.get_mut(id) {
@@ -62,6 +72,21 @@ pub fn subscribe_with_id(id: &str) -> (channel::Receiver<CheckpointMessage>, Sub
     (rx, subscriber_id)
 }
 
+/// Waits for the next message, `None` once the channel is gone. Unlike a
+/// blocking receive on another thread, it can be cancelled without losing one.
+pub async fn next_message(
+    receiver: &channel::Receiver<CheckpointMessage>,
+) -> Option<CheckpointMessage> {
+    loop {
+        let changed = CHANGED.notified();
+        match receiver.try_recv() {
+            Ok(message) => return Some(message),
+            Err(channel::TryRecvError::Disconnected) => return None,
+            Err(channel::TryRecvError::Empty) => changed.await,
+        }
+    }
+}
+
 /// Unsubscribe from a checkpoint channel. This should be called before dropping the receiver
 /// to avoid SendError when other senders try to broadcast to this channel.
 pub fn unsubscribe(id: &str, subscriber_id: SubscriberId) {
@@ -70,6 +95,24 @@ pub fn unsubscribe(id: &str, subscriber_id: SubscriberId) {
     if let Some(senders) = channels.senders.get_mut(id) {
         senders.remove(&subscriber_id);
     }
+    CHANGED.notify_waiters();
+}
+
+/// [`send`] for a marker that whoever subscribes before the epoch finalizes gets
+/// too. Without it, a source that starts later never sends the marker, and the
+/// epoch blocks the next ones until it times out.
+pub(crate) fn send_marker_in_flight(
+    id: &str,
+    marker: CheckpointMessage,
+) -> Result<usize, channel::SendError<CheckpointMessage>> {
+    let mut channels = CHECKPOINT_CHANNELS.write();
+    channels.in_flight.insert(id.to_string(), marker.clone());
+    broadcast(channels, id, marker)
+}
+
+/// Later subscribers of the channel get no marker that was sent before.
+pub(crate) fn forget_marker_in_flight(id: &str) {
+    CHECKPOINT_CHANNELS.write().in_flight.remove(id);
 }
 
 /// Send a checkpoint message to all subscribers of the checkpoint channel using the reference name of the operator.
@@ -87,8 +130,22 @@ pub fn send(
     id: &str,
     message: CheckpointMessage,
 ) -> Result<usize, channel::SendError<CheckpointMessage>> {
-    let mut channels = CHECKPOINT_CHANNELS.write();
+    broadcast(CHECKPOINT_CHANNELS.write(), id, message)
+}
+
+fn broadcast(
+    mut channels: RwLockWriteGuard<'_, BroadcastChannels<CheckpointMessage>>,
+    id: &str,
+    message: CheckpointMessage,
+) -> Result<usize, channel::SendError<CheckpointMessage>> {
     let mut successful_sends = 0;
+
+    if let CheckpointMessage::Finalizer(finalized) = &message
+        && let Some(CheckpointMessage::Marker { epoch, .. }) = channels.in_flight.get(id)
+        && epoch <= finalized
+    {
+        channels.in_flight.remove(id);
+    }
 
     // Handle SourceComplete message - mark source as completed and allow cleanup
     if let CheckpointMessage::SourceComplete(source_name) = &message {
@@ -129,6 +186,8 @@ pub fn send(
         }
     }
 
+    drop(channels);
+    CHANGED.notify_waiters();
     Ok(successful_sends)
 }
 
@@ -136,6 +195,26 @@ pub fn send(
 mod tests {
     use super::*;
     use crate::checkpoints::checkpoint_management::{CheckpointEpoch, CheckpointMessage};
+
+    #[tokio::test]
+    async fn a_cancelled_wait_for_a_message_loses_none() {
+        const CHANNEL: &str = "channels_test_next_message";
+        let (receiver, id) = subscribe_with_id(CHANNEL);
+        let next = || Box::pin(next_message(&receiver));
+        let mut cancelled = next();
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        let mut waiting = next();
+        assert!(futures::poll!(&mut waiting).is_pending());
+        let finalizer = CheckpointMessage::Finalizer(CheckpointEpoch(1));
+        send(CHANNEL, finalizer).unwrap();
+        drop(cancelled);
+        assert!(waiting.await.is_some(), "woken by the send");
+
+        let mut waiting = next();
+        assert!(futures::poll!(&mut waiting).is_pending());
+        unsubscribe(CHANNEL, id);
+        assert!(waiting.await.is_none());
+    }
 
     #[test]
     fn send_delivers_to_all_live_subscribers_despite_a_dead_one() {

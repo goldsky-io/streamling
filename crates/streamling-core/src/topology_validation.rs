@@ -6,16 +6,10 @@
 //! Post-deserialization: validates configuration constraints (e.g. job_mode requires
 //! hybrid sources).
 
-use crate::sql_parse::extract_table_references_from_sql;
+use crate::sql_parse::{extract_table_references_from_sql, referenced_tables};
 use crate::streamling_user_err;
 use crate::topology::{FileSourceMode, PipelineTopology, Source};
 use std::collections::HashMap;
-
-fn strip_sql_quotes(name: &str) -> &str {
-    name.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(name)
-}
 
 /// Validates that all sources and transforms have at least one consumer.
 /// Runs on the raw config before preprocessing.
@@ -69,12 +63,16 @@ pub fn validate_no_orphan_nodes(config: &str) -> crate::error::Result<()> {
         // Skip dynamic_table transforms — they are consumed via dynamic_table_check()
         // UDF calls in SQL WHERE clauses, not via FROM clauses or `from:` fields.
         // They have dedicated validation in validate_dynamic_table_usage().
-        let is_dynamic_table = transform_val
+        // Skip table transforms too: their driver always consumes them. And
+        // table_agg transforms, which only lookup calls read.
+        let transform_type = transform_val
             .as_mapping()
             .and_then(|m| m.get("type"))
-            .and_then(|v| v.as_str())
-            == Some("dynamic_table");
-        if !is_dynamic_table {
+            .and_then(|v| v.as_str());
+        if !matches!(
+            transform_type,
+            Some("dynamic_table" | "table" | "table_agg")
+        ) {
             node_consumers.insert(name.to_lowercase(), 0);
         }
     }
@@ -85,16 +83,19 @@ pub fn validate_no_orphan_nodes(config: &str) -> crate::error::Result<()> {
             None => continue,
         };
         if let Some(sql) = mapping.get("sql").and_then(|v| v.as_str()) {
-            match extract_table_references_from_sql(sql) {
-                Ok(table_names) => {
+            // Only the latter finds the tables of subqueries.
+            let table_names = extract_table_references_from_sql(sql)
+                .ok()
+                .and_then(|_| referenced_tables(sql, false).ok());
+            match table_names {
+                Some(table_names) => {
                     for name in table_names {
-                        let key = strip_sql_quotes(&name).to_lowercase();
-                        if let Some(count) = node_consumers.get_mut(&key) {
+                        if let Some(count) = node_consumers.get_mut(&name.to_lowercase()) {
                             *count += 1;
                         }
                     }
                 }
-                Err(_) => {
+                None => {
                     // SQL parser can't handle this query (recursive CTEs, JOINs, etc.).
                     // Skip validation entirely — false positives would block valid pipelines.
                     return Ok(());
@@ -213,6 +214,22 @@ sinks:
         let err = result.unwrap_err();
         assert!(err.to_string().contains("instructions"));
         assert!(err.to_string().contains("no consumers"));
+    }
+
+    #[test]
+    fn a_source_is_read_under_any_name_the_sql_gives_it() {
+        for table in ["\"eth\".\"logs\"", "`eth`.`logs`", "Eth.LOGS", "eth.logs"] {
+            let config = format!(
+                "sources:\n  Eth.logs: {{ type: kafka, topic: t }}\ntransforms:\n  tx: {{ type: sql, primary_key: id, sql: 'SELECT * FROM {table}' }}\nsinks:\n  out: {{ type: print, from: tx }}\n"
+            );
+            validate_no_orphan_nodes(&config).expect(table);
+        }
+    }
+
+    #[test]
+    fn a_source_that_only_a_subquery_reads_is_used() {
+        let config = "sources:\n  a: { type: kafka, topic: t }\n  b: { type: kafka, topic: t }\ntransforms:\n  tx: { type: sql, primary_key: id, sql: 'SELECT id, (SELECT x FROM b LIMIT 1) AS x FROM a' }\nsinks:\n  out: { type: print, from: tx }\n";
+        validate_no_orphan_nodes(config).unwrap();
     }
 
     #[test]
@@ -841,5 +858,60 @@ sinks:
             validate_job_mode(true, &topology).is_ok(),
             "job_mode with a plugin source should succeed"
         );
+    }
+
+    #[test]
+    fn table_agg_read_only_by_lookups_is_not_an_orphan() {
+        for lookup in [
+            "lookup_eq('volumes', 'address', address, 'n')",
+            "lookup_row('volumes', 'address', address)",
+            "lookup_exists('volumes', 'address', address)",
+        ] {
+            let config = format!(
+                r#"
+sources:
+  src:
+    type: kafka
+    topic: test
+transforms:
+  tokens:
+    type: table
+    backend_type: in_memory
+    primary_key: id
+    sql: "SELECT id, address FROM src"
+  volumes:
+    type: table_agg
+    sql: "SELECT address, count(*) AS n FROM tokens GROUP BY address"
+  reader:
+    type: sql
+    primary_key: id
+    sql: "SELECT id, {lookup} AS looked_up FROM src"
+sinks:
+  out:
+    type: print
+    from: reader
+"#
+            );
+            assert!(validate_no_orphan_nodes(&config).is_ok(), "{lookup}");
+        }
+    }
+
+    #[test]
+    fn table_without_readers_is_not_an_orphan() {
+        // Also proves the table counts as a consumer of `src`.
+        let config = r#"
+sources:
+  src:
+    type: kafka
+    topic: test
+transforms:
+  tokens:
+    type: table
+    backend_type: in_memory
+    primary_key: id
+    sql: "SELECT id FROM src"
+sinks: {}
+"#;
+        assert!(validate_no_orphan_nodes(config).is_ok());
     }
 }

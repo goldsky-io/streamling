@@ -29,6 +29,7 @@ num-traits.workspace = true
 uint.workspace = true
 chrono.workspace = true
 regex.workspace = true
+recursive.workspace = true
 bigdecimal.workspace = true
 
 # Serialization

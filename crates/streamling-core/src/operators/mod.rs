@@ -16,15 +16,16 @@ pub mod projection;
 pub mod rebatch;
 pub mod repartition;
 pub mod scan_sharing;
+pub mod table_output;
 pub mod unnest;
 pub mod wasm_runner;
 pub mod wrapping;
 
 use crate::checkpoints::checkpoint_management::{
-    CheckpointEpoch, CheckpointMessage, MarkerAligner, enrich_batch_metadata_with_checkpoints,
-    extract_checkpoint_messages, last_marker_epoch, strip_checkpoint_messages,
+    CheckpointEpoch, CheckpointMessage, LastDelivered, MarkerAligner,
+    enrich_batch_metadata_with_checkpoints, extract_checkpoint_messages, last_marker_epoch,
+    strip_checkpoint_messages,
 };
-use crate::telemetry::delivery;
 use crate::telemetry::task_wait::TaskWaitMeter;
 use arrow::record_batch::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
@@ -124,25 +125,21 @@ pub(crate) fn spawn_marker_preserving_forwarder(
         while let Some(batch) = stream.next().await {
             match batch {
                 Ok(batch) => {
-                    // Extract checkpoint messages from input batch metadata
-                    let checkpoint_messages =
-                        extract_checkpoint_messages(batch.schema().metadata());
-
-                    // Create output batch with checkpoint messages preserved in schema metadata
-                    // Preserve existing metadata from output_schema and merge with checkpoint messages
-                    let output_batch = if !checkpoint_messages.is_empty() {
-                        let tokens = delivery::tokens(batch.schema().metadata());
-                        let output_batch = RecordBatch::try_new(
-                            schema_with_messages(&output_schema, &checkpoint_messages),
+                    let schema = batch.schema();
+                    let output_batch = if extract_checkpoint_messages(schema.metadata()).is_empty()
+                    {
+                        batch
+                    } else {
+                        // The output schema's metadata, and the batch's own: its checkpoint
+                        // messages, delivery tokens and table marks.
+                        let mut metadata = output_schema.metadata().clone();
+                        metadata.extend(schema.metadata().clone());
+                        let fields = output_schema.fields().clone();
+                        RecordBatch::try_new(
+                            Arc::new(Schema::new_with_metadata(fields, metadata)),
                             batch.columns().to_vec(),
                         )
-                        .unwrap_or(batch);
-                        match tokens {
-                            Some(tokens) => delivery::with_tokens(output_batch, &tokens),
-                            None => output_batch,
-                        }
-                    } else {
-                        batch
+                        .unwrap_or(batch)
                     };
 
                     // Forward the batch to the output stream
@@ -195,7 +192,7 @@ pub(crate) fn spawn_aligning_forwarder(
 
     builder.spawn(async move {
         let mut stream = data;
-        let mut last_delivered = None;
+        let mut last_delivered = LastDelivered::default();
 
         while let Some(batch) = stream.next().await {
             match batch {
@@ -216,7 +213,7 @@ pub(crate) fn spawn_aligning_forwarder(
                     {
                         return Ok(());
                     }
-                    last_delivered = last_delivered.max(last_marker_epoch(&messages));
+                    last_delivered.add(&messages);
                     let released = aligner.lock().observe(messages);
                     if !released.is_empty()
                         && tx

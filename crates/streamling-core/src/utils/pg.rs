@@ -720,8 +720,23 @@ pub async fn create_schema_and_table_if_needed(
     Ok(())
 }
 
-/// Truncate finalized checkpoint data from the table
-/// This is a best-effort operation - errors are logged but don't fail the pipeline
+/// The last digits of a stamp in a landing table say which sink of which run wrote
+/// the row.
+pub const STAMP_RUNS: u64 = 1_000_000;
+
+/// The rows of a landing table that a sink can delete, by their stamp.
+#[derive(Debug)]
+pub struct FinalizedStamps {
+    /// The sink's own rows from before this stamp.
+    pub before: u64,
+    /// What its stamps are modulo [`STAMP_RUNS`].
+    pub run: u64,
+    /// Also the rows of any sink and run from before this one.
+    pub of_any_run_before: u64,
+}
+
+/// Deletes the `finalized` rows of a landing table. Best effort: an error is
+/// logged, and the next Finalizer covers the rows too.
 ///
 /// The DELETE runs inline in the sink's batch loop, so it carries the same
 /// client-side bound as data statements (`execute_bounded`) — an unbounded
@@ -730,36 +745,21 @@ pub async fn truncate_finalized_checkpoint_data(
     pool: &PgPool,
     schema: &str,
     table: &str,
-    finalized_epoch: u64,
+    finalized: FinalizedStamps,
     statement_timeout: Option<Duration>,
-) -> Result<()> {
+) {
     let delete_sql = format!(
-        r#"DELETE FROM "{}"."{}" WHERE "_gs_checkpoint_epoch" <= $1"#,
-        schema, table
+        r#"DELETE FROM "{schema}"."{table}"
+           WHERE ("_gs_checkpoint_epoch" < $1 AND "_gs_checkpoint_epoch" % {STAMP_RUNS} = $2)
+               OR "_gs_checkpoint_epoch" < $3"#,
     );
-
-    debug!(
-        "Truncating landing table {}.{} for epochs <= {}",
-        schema, table, finalized_epoch
-    );
-
-    let query = sqlx::query(&delete_sql).bind(finalized_epoch as i64);
+    let query = sqlx::query(&delete_sql)
+        .bind(finalized.before as i64)
+        .bind(finalized.run as i64)
+        .bind(finalized.of_any_run_before as i64);
     match execute_bounded(pool, query, statement_timeout).await {
-        Ok(rows_deleted) => {
-            info!(
-                "Truncated {} rows from {}.{} for epoch {}",
-                rows_deleted, schema, table, finalized_epoch
-            );
-            Ok(())
-        }
-        Err(e) => {
-            // Log error but don't fail the pipeline - truncation is best-effort cleanup
-            error!(
-                "Failed to truncate landing table {}.{} for epoch {}: {}",
-                schema, table, finalized_epoch, e
-            );
-            Ok(()) // Return Ok to not block the pipeline
-        }
+        Ok(rows_deleted) => info!("Truncated {rows_deleted} rows from {schema}.{table}"),
+        Err(e) => error!("Failed to truncate landing table {schema}.{table}: {e}"),
     }
 }
 

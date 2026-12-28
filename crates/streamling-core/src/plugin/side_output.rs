@@ -70,15 +70,24 @@ impl fmt::Debug for PluginSideOutputAdapter {
 
 #[async_trait]
 impl SourceSideOutput for PluginSideOutputAdapter {
-    async fn process(&self, batch: &RecordBatch) -> datafusion::common::Result<()> {
+    async fn process(
+        &self,
+        batch: &RecordBatch,
+    ) -> datafusion::common::Result<HashMap<String, String>> {
         let batch_data: SafeArrowArray = batch.clone().into();
         match (self.process_batch_fn)(RString::from(self.source_name.as_str()), batch_data) {
-            RResult::ROk(()) => Ok(()),
+            RResult::ROk(()) => Ok(HashMap::new()),
             RResult::RErr(msg) => Err(DataFusionError::Execution(format!(
                 "Side output plugin error: {}",
                 msg
             ))),
         }
+    }
+
+    /// It reports on what its source yields. An enabled one is on every source,
+    /// so asking for whole rows would end projection pushdown everywhere.
+    fn needs_whole_rows(&self) -> bool {
+        false
     }
 }
 

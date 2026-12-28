@@ -55,6 +55,10 @@ impl CheckpointInbox {
         Ok(source_complete)
     }
 
+    pub(super) fn receiver(&self) -> crossbeam::channel::Receiver<CheckpointMessage> {
+        self.receiver.clone()
+    }
+
     /// Attaches the buffered messages to `batch` and clears the buffer.
     pub(super) fn attach(&mut self, batch: RecordBatch) -> RecordBatch {
         let batch = enrich_with_checkpoints(batch, &self.buffer);

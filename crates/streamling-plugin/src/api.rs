@@ -62,6 +62,8 @@
 //! fast remote releases → exit. Anything slower than a second or two in
 //! `terminate()` is usually a bug.
 
+pub mod table;
+
 use crate::r#async::PluginAsyncRuntimeObj;
 use crate::ffi::PluginMetricsRecorder;
 use crate::{
@@ -73,16 +75,21 @@ use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use arrow::error::ArrowError;
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt::{self, Debug};
 use std::io;
 use std::sync::{Arc, RwLock};
 use streamling_config::StateBackendConfig;
 use streamling_state::{
-    StateBackendError, StateBackendFactories, StateKey, StateOperatorBackend,
-    StateOperatorBackendFactory,
+    StateBackendError, StateBackendErrorKind, StateBackendFactories, StateKey,
+    StateOperatorBackend, StateOperatorBackendFactory,
 };
+
+/// Source positions by the state key each was saved under.
+pub type SourcePositionsByKey = HashMap<String, Value>;
 
 pub static STREAMLING_COLUMN_NAME_OP: &str = "_gs_op";
 
@@ -134,10 +141,17 @@ pub struct PluginStateBackendFactory {
     /// Set for a partition instance of a partitioned plugin; scopes `create`
     /// to that partition.
     partition_index: Option<u32>,
+    /// The positions of this node in the last commit of the pipeline's tables,
+    /// until the plugin writes the key. `None` without tables on a durable
+    /// backend.
+    committed: Option<Arc<Mutex<SourcePositionsByKey>>>,
 }
 
 impl PluginStateBackendFactory {
     pub fn new(config: PluginStateBackendConfig) -> Self {
+        let committed = config
+            .committed_positions()
+            .expect("Failed to deserialize the committed source positions");
         let state_backend_config: StateBackendConfig =
             serde_json::from_str(&config.serialized_config)
                 .expect("Failed to deserialize StateBackendConfig");
@@ -150,7 +164,14 @@ impl PluginStateBackendFactory {
             application_namespace: config.application_namespace.into_rust(),
             plugin_reference_name: config.plugin_reference_name.into_rust(),
             partition_index: None,
+            committed: committed.map(|positions| Arc::new(Mutex::new(positions))),
         }
+    }
+
+    /// Whether the pipeline has tables on a durable backend, whose commits ask
+    /// a source for its position. See [`RestorableSource`].
+    pub fn has_durable_tables(&self) -> bool {
+        self.committed.is_some()
     }
 
     /// Factory for one partition instance: `create` is scoped to the
@@ -201,7 +222,12 @@ impl PluginStateBackendFactory {
         V: Serialize + for<'de> Deserialize<'de> + Send + Sync + Unpin + Clone + Debug + 'static,
     {
         let inner = self.factories.create(&self.application_namespace);
-        Arc::new(PluginStateBackend::new(inner, reference_name))
+        Arc::new(PluginStateBackend {
+            inner,
+            reference_name,
+            kv_prefix: RwLock::new(None),
+            committed: self.committed.clone(),
+        })
     }
 }
 
@@ -218,17 +244,23 @@ where
     inner: Arc<dyn StateOperatorBackend<V>>,
     reference_name: String,
     kv_prefix: RwLock<Option<String>>,
+    /// See [`PluginStateBackendFactory::committed`].
+    committed: Option<Arc<Mutex<SourcePositionsByKey>>>,
 }
 
 impl<V> PluginStateBackend<V>
 where
     V: Serialize + for<'de> Deserialize<'de> + Send + Sync + Clone + Debug + 'static,
 {
-    fn new(inner: Arc<dyn StateOperatorBackend<V>>, reference_name: String) -> Self {
-        Self {
-            inner,
-            reference_name,
-            kv_prefix: RwLock::new(None),
+    /// See [`PluginStateBackendFactory::has_durable_tables`].
+    pub fn has_durable_tables(&self) -> bool {
+        self.committed.is_some()
+    }
+
+    /// From the first write on, the state backend has the newer value.
+    fn forget_committed(&self) {
+        if let Some(committed) = &self.committed {
+            committed.lock().remove(&self.reference_name);
         }
     }
 
@@ -254,15 +286,30 @@ where
         *p = prefix.map(|s| s.to_string());
     }
 
+    /// The saved value. Beside tables on a durable backend, a source starts with
+    /// the position that their last commit holds.
     pub async fn get(&self) -> Result<Option<V>, StateBackendError> {
+        let committed = self.committed.as_ref();
+        let committed = committed.and_then(|c| c.lock().get(&self.reference_name).cloned());
+        if let Some(position) = committed {
+            return serde_json::from_value(position).map(Some).map_err(|error| {
+                StateBackendError::with_source(
+                    StateBackendErrorKind::Serialization,
+                    "the position in the last checkpoint of the tables can't be read",
+                    error,
+                )
+            });
+        }
         self.inner.get(self.default_key()).await
     }
 
     pub async fn put(&self, value: V) -> Result<(), StateBackendError> {
+        self.forget_committed();
         self.inner.put(self.default_key(), value).await
     }
 
     pub async fn remove(&self) -> Result<(), StateBackendError> {
+        self.forget_committed();
         self.inner.remove(self.default_key()).await
     }
 
@@ -280,7 +327,7 @@ where
 
     /// Clear the state for the current reference_name (removes the default key)
     pub async fn clear(&self) -> Result<(), StateBackendError> {
-        self.inner.remove(self.default_key()).await
+        self.remove().await
     }
 }
 
@@ -368,6 +415,10 @@ pub trait SourcePlugin: SupportsGracefulShutdown + Send + Sync {
     async fn generate_batch(&self) -> Result<RecordBatch, PluginError>;
     /// Returning a successful result indicates that the checkpoint marker was processed
     /// successfully, and the mark should be propagated downstream.
+    ///
+    /// The epoch holds the batches that `generate_batch` returned so far, and no
+    /// others. The position to save for it must cover exactly their rows, or a restart
+    /// gives tables on a durable backend rows again that they already hold.
     async fn process_checkpoint_marker(&self, epoch: CheckpointEpoch) -> Result<(), PluginError>;
     /// Called when `epoch` finalized end-to-end (every live sink acked it).
     /// Contract: MUST be idempotent, MUST NOT block, and MUST NEVER wait for
@@ -377,6 +428,29 @@ pub trait SourcePlugin: SupportsGracefulShutdown + Send + Sync {
     /// gates on an exact epoch will stall the shutdown drain.
     async fn process_checkpoint_finalizer(&self, epoch: CheckpointEpoch)
     -> Result<(), PluginError>;
+    /// Implement it to resume tables on a durable backend exactly. Without it, a
+    /// crash right after they commit applies the last rows to them twice, and the
+    /// host warns at startup.
+    fn restorable(&self) -> Option<&dyn RestorableSource> {
+        None
+    }
+}
+
+/// A source whose position goes into the commits of tables on a durable backend,
+/// in one transaction with their rows. Those commits, and not the state backend,
+/// decide where the source resumes.
+#[async_trait]
+pub trait RestorableSource: Send + Sync {
+    /// The position right behind the batches that `generate_batch` returned so
+    /// far: not a row less, not a row more. Called after each
+    /// `process_checkpoint_marker`, and once more when the source stopped running
+    /// by itself. Only called if [`PluginStateBackendFactory::has_durable_tables`].
+    ///
+    /// After a restart, `get` of the backend that
+    /// [`PluginStateBackendFactory::create`] made returns this value, so it is the
+    /// JSON of what the source saves there. A source that can take rows back has
+    /// to include what it needs to do so after a restart.
+    async fn position(&self) -> Result<Value, PluginError>;
 }
 
 /// Optional, non-FFI trait for the plugins to implement transform support.
@@ -387,6 +461,13 @@ pub trait TransformPlugin: SupportsGracefulShutdown + Send + Sync {
     /// See `SourcePlugin::labels`.
     fn labels(&self) -> Vec<PluginLabel> {
         Vec::new()
+    }
+    /// Whether the output for a batch depends on the batches before it, on time or
+    /// on an outside system. The host runs such a transform beside tables on a
+    /// durable backend only if this is `false`: after a restart, it gets just the
+    /// rows behind the tables' last commit.
+    fn keeps_state(&self) -> bool {
+        true
     }
     /// Return an empty batch to indicate missing data if needed.
     async fn process_batch(&self, data: RecordBatch) -> Result<RecordBatch, PluginError>;

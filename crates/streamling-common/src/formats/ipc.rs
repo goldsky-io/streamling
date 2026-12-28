@@ -52,7 +52,9 @@ impl FromArrowToIpcConverter {
                 new_fields.push(nf);
                 new_columns.push(na);
             }
-            RecordBatch::try_new(Arc::new(Schema::new(new_fields)), new_columns)?
+            let metadata = batch.schema().metadata().clone();
+            let schema = Schema::new_with_metadata(new_fields, metadata);
+            RecordBatch::try_new(Arc::new(schema), new_columns)?
         } else {
             batch.clone()
         };

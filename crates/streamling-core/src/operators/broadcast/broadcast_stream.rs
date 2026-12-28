@@ -243,6 +243,7 @@ impl BroadcastStream {
             let next_item = tokio::select! {
                 biased;
                 () = self.stop_token.cancelled() => break,
+                () = self.all_consumers_gone() => break,
                 item = source_stream.next() => item,
             };
 
@@ -359,6 +360,16 @@ impl BroadcastStream {
         // Cleanup: clear all consumers so they see an end-of-stream
         let mut guard = self.inner.consumers.lock().unwrap();
         guard.clear(); // dropping all senders => all receivers get None
+    }
+
+    async fn all_consumers_gone(&self) {
+        loop {
+            let consumers = self.inner.consumers.lock().unwrap().clone();
+            let Some(live) = consumers.iter().find(|slot| !slot.tx.is_closed()) else {
+                return;
+            };
+            live.tx.closed().await;
+        }
     }
 
     /// Add a new consumer. Returns a handle that can receive from this broadcast.
@@ -1099,6 +1110,36 @@ mod tests {
         }
 
         broadcast.stop();
+    }
+
+    /// Nobody would take what the driver of a shared scan reads once its last
+    /// consumer is gone, and an idle source would never tell it.
+    #[tokio::test]
+    async fn run_broadcast_ends_with_its_last_consumer() {
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+
+        let schema = one_row_batch().schema();
+        let broadcast = BroadcastStream::new(schema.clone(), 1);
+        let first = broadcast.add_consumer("first".to_string());
+        let mut last = broadcast.add_consumer("last".to_string());
+        let (batches, source) = channel::<DFResult<RecordBatch>>(1);
+        broadcast.start(
+            Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                tokio_stream::wrappers::ReceiverStream::new(source),
+            )),
+            &test_scope(),
+        );
+
+        drop(first);
+        batches.send(Ok(one_row_batch())).await.unwrap();
+        assert!(last.next().await.expect("the source is open").is_ok());
+
+        drop(last);
+        tokio::time::timeout(Duration::from_secs(2), batches.closed())
+            .await
+            .expect("the driver must drop the source stream");
+        assert!(!broadcast.is_eof());
     }
 
     /// Upstream errors must wake `wait_upstream_error` immediately even when

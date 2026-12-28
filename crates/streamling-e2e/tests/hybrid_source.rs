@@ -1028,7 +1028,9 @@ sinks:
         .run_pipeline_with_opts(
             &pipeline_run1,
             PipelineOpts::new()
-                .record_limit(800)
+                // At one row a page, these take longer than the first checkpoint:
+                // 800 took less than a second in CI.
+                .record_limit(2400)
                 .timeout(std::time::Duration::from_secs(240))
                 .env("STREAMLING__APPLICATION_ID", &application_id)
                 .env("STREAMLING__STATE_BACKEND__BACKEND_TYPE", "Postgres")

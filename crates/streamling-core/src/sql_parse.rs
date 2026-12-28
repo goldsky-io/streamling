@@ -1,93 +1,65 @@
-use datafusion::logical_expr::sqlparser::ast::{SetExpr, Statement, TableFactor};
+use crate::session::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+use datafusion::logical_expr::sqlparser::ast::{ObjectName, SetExpr, Statement, TableFactor, With};
 use datafusion::logical_expr::sqlparser::parser::ParserError;
+use datafusion::sql::TableReference;
+use datafusion::sql::parser::DFParser;
+use datafusion::sql::planner::object_name_to_table_reference;
+use datafusion::sql::resolve::resolve_table_references;
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::Parser;
-use std::collections::HashMap;
-use std::collections::HashSet;
+use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+use std::collections::{HashMap, HashSet};
 
-fn extract_from_setexpr(expr: &SetExpr, tables: &mut Vec<String>) -> Result<(), ParserError> {
-    match expr {
-        SetExpr::Select(select) if select.from.len() == 1 => {
-            let table_with_joins = select
-                .from
-                .first()
-                .expect("expected at least one FROM <table>");
-            if !table_with_joins.joins.is_empty() {
-                return Err(ParserError::ParserError(
-                    "JOINs are not supported for table reference extraction".into(),
-                ));
-            }
-            match &table_with_joins.relation {
-                TableFactor::Table { name, .. } => {
-                    let table_name = name.to_string();
-                    tables.push(table_name);
-                    Ok(())
-                }
-                TableFactor::Derived { subquery, .. } => {
-                    // Resolve the base table of the subquery
-                    extract_from_setexpr(&subquery.body, tables)
-                }
-                _ => Err(ParserError::ParserError(
-                    "Only tables with from <table_name> is supported".into(),
-                )),
-            }
-        }
-        SetExpr::Select(_) => Err(ParserError::ParserError(
-            "Expected single query with FROM".into(),
-        )),
-        SetExpr::SetOperation { left, right, .. } => {
-            extract_from_setexpr(left, tables)?;
-            extract_from_setexpr(right, tables)?;
-            Ok(())
-        }
-        _ => Err(ParserError::ParserError(
-            "Only SELECT query supported".into(),
-        )),
-    }
+/// `name` as the session resolves it: unquoted parts in lower case unless
+/// `preserve_identifier_case`.
+pub(crate) fn table_reference(
+    name: &ObjectName,
+    preserve_identifier_case: bool,
+) -> Result<TableReference, ParserError> {
+    object_name_to_table_reference(name.clone(), !preserve_identifier_case)
+        .map_err(|e| ParserError::ParserError(e.to_string()))
 }
 
-fn extract_from_setexpr_with_ctes(
+/// Adds the tables that `expr` reads to `tables`, one entry for each read. For
+/// one of the `ctes`, those that the CTE reads.
+pub(crate) fn extract_from_setexpr(
     expr: &SetExpr,
-    cte_base_table_by_name: &HashMap<String, String>,
-    tables: &mut Vec<String>,
+    ctes: &HashMap<TableReference, Vec<TableReference>>,
+    preserve_identifier_case: bool,
+    tables: &mut Vec<TableReference>,
 ) -> Result<(), ParserError> {
     match expr {
-        SetExpr::Select(select) if select.from.len() == 1 => {
-            let table_with_joins = select
-                .from
-                .first()
-                .expect("expected at least one FROM <table>");
-            if !table_with_joins.joins.is_empty() {
+        SetExpr::Select(select) => {
+            let [from] = select.from.as_slice() else {
                 return Err(ParserError::ParserError(
-                    "JOINs are not supported for table reference extraction".into(),
+                    "Expected single query with FROM".into(),
+                ));
+            };
+            if !from.joins.is_empty() {
+                return Err(ParserError::ParserError(
+                    "JOIN queries not supported".into(),
                 ));
             }
-            match &table_with_joins.relation {
+            match &from.relation {
                 TableFactor::Table { name, .. } => {
-                    let name_str = name.to_string();
-                    if let Some(base) = cte_base_table_by_name.get(&name_str) {
-                        tables.push(base.clone());
-                    } else {
-                        tables.push(name_str);
+                    let table = table_reference(name, preserve_identifier_case)?;
+                    match ctes.get(&table) {
+                        Some(read) => tables.extend(read.iter().cloned()),
+                        None => tables.push(table),
                     }
                     Ok(())
                 }
                 TableFactor::Derived { subquery, .. } => {
-                    // Resolve the base table of the subquery
-                    extract_from_setexpr_with_ctes(&subquery.body, cte_base_table_by_name, tables)
+                    extract_from_setexpr(&subquery.body, ctes, preserve_identifier_case, tables)
                 }
                 _ => Err(ParserError::ParserError(
                     "Only tables with from <table_name> is supported".into(),
                 )),
             }
         }
-        SetExpr::Select(_) => Err(ParserError::ParserError(
-            "Expected single query with FROM".into(),
-        )),
         SetExpr::SetOperation { left, right, .. } => {
-            extract_from_setexpr_with_ctes(left, cte_base_table_by_name, tables)?;
-            extract_from_setexpr_with_ctes(right, cte_base_table_by_name, tables)?;
-            Ok(())
+            extract_from_setexpr(left, ctes, preserve_identifier_case, tables)?;
+            extract_from_setexpr(right, ctes, preserve_identifier_case, tables)
         }
         _ => Err(ParserError::ParserError(
             "Only SELECT query supported".into(),
@@ -95,61 +67,119 @@ fn extract_from_setexpr_with_ctes(
     }
 }
 
-pub fn extract_table_references_from_sql(sql: &str) -> Result<Vec<String>, ParserError> {
-    let dialect = GenericDialect {};
-    let statements = Parser::parse_sql(&dialect, sql)?;
+/// The different tables that each CTE of `with` reads. A CTE can read the ones
+/// before it.
+pub(crate) fn tables_of_ctes(
+    with: Option<&With>,
+    preserve_identifier_case: bool,
+) -> Result<HashMap<TableReference, Vec<TableReference>>, ParserError> {
+    let mut ctes = HashMap::new();
+    let Some(with) = with else {
+        return Ok(ctes);
+    };
+    if with.recursive {
+        return Err(ParserError::ParserError(
+            "Recursive CTEs are not supported".into(),
+        ));
+    }
+    for cte in &with.cte_tables {
+        let mut tables = Vec::new();
+        extract_from_setexpr(
+            &cte.query.body,
+            &ctes,
+            preserve_identifier_case,
+            &mut tables,
+        )?;
+        let mut seen = HashSet::new();
+        tables.retain(|table| seen.insert(table.clone()));
+        let name = ObjectName::from(vec![cte.alias.name.clone()]);
+        ctes.insert(table_reference(&name, preserve_identifier_case)?, tables);
+    }
+    Ok(ctes)
+}
 
-    if statements.len() != 1 {
+/// `sql` as rendered from its AST, so two texts that differ only in layout,
+/// comments, or the case of keywords and unquoted identifiers are equal. The
+/// case of identifiers is kept with `preserve_identifier_case`.
+pub fn canonical_sql(sql: &str, preserve_identifier_case: bool) -> Result<String, ParserError> {
+    let statements = Parser::parse_sql(&GenericDialect {}, sql)?;
+    let statements: Vec<String> = statements.iter().map(ToString::to_string).collect();
+    canonical_case(statements.join("; "), preserve_identifier_case)
+}
+
+/// [`canonical_sql`] for an expression.
+pub fn canonical_expr(expr: &str, preserve_identifier_case: bool) -> Result<String, ParserError> {
+    let mut parser = Parser::new(&GenericDialect {}).try_with_sql(expr)?;
+    let parsed = parser.parse_expr()?;
+    parser.expect_token(&Token::EOF)?;
+    canonical_case(parsed.to_string(), preserve_identifier_case)
+}
+
+fn canonical_case(sql: String, preserve_identifier_case: bool) -> Result<String, ParserError> {
+    if preserve_identifier_case {
+        return Ok(sql);
+    }
+    let tokens = Tokenizer::new(&GenericDialect {}, &sql)
+        .with_unescape(false)
+        .tokenize()?;
+    let render = |token: Token| match token {
+        Token::Word(word) if word.quote_style.is_none() => word.value.to_lowercase(),
+        token => token.to_string(),
+    };
+    Ok(tokens.into_iter().map(render).collect())
+}
+
+/// The name of the node that the session resolves `table` to.
+fn node_name(table: &TableReference) -> String {
+    let table = table
+        .clone()
+        .resolve(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+    if *table.catalog != *DEFAULT_CATALOG_NAME {
+        table.to_string()
+    } else if *table.schema == *DEFAULT_SCHEMA_NAME {
+        table.table.to_string()
+    } else {
+        format!("{}.{}", table.schema, table.table)
+    }
+}
+
+/// The names of the nodes that `sql` reads, subqueries included. As in the
+/// session, unquoted names are in lower case unless `preserve_identifier_case`.
+pub fn referenced_tables(
+    sql: &str,
+    preserve_identifier_case: bool,
+) -> datafusion::error::Result<Vec<String>> {
+    let mut tables = Vec::new();
+    for statement in DFParser::parse_sql_with_dialect(sql, &GenericDialect {})? {
+        let (read, _) = resolve_table_references(&statement, !preserve_identifier_case)?;
+        tables.extend(read.iter().map(node_name));
+    }
+    Ok(tables)
+}
+
+/// The names of the nodes that `sql` reads in `FROM`, one for each read. An error
+/// for SQL that a SQL transform does not support, or with a CTE over several tables.
+pub fn extract_table_references_from_sql(sql: &str) -> Result<Vec<String>, ParserError> {
+    let statements = Parser::parse_sql(&GenericDialect {}, sql)?;
+    let [statement] = statements.as_slice() else {
         return Err(ParserError::ParserError(
             "Only single SQL statement supported".into(),
         ));
-    }
-
-    let statement = &statements[0];
-    let mut tables = Vec::new();
-
-    match statement {
-        Statement::Query(query) => {
-            // Resolve CTEs (non-recursive) to their underlying base tables
-            let mut cte_base_table_by_name: HashMap<String, String> = HashMap::new();
-            if let Some(with) = &query.with {
-                if with.recursive {
-                    return Err(ParserError::ParserError(
-                        "Recursive CTEs are not supported".into(),
-                    ));
-                }
-                for cte in &with.cte_tables {
-                    // Each CTE can reference previously defined CTEs, so resolve in order
-                    let mut cte_tables = Vec::new();
-                    extract_from_setexpr_with_ctes(
-                        &cte.query.body,
-                        &cte_base_table_by_name,
-                        &mut cte_tables,
-                    )?;
-                    // Deduplicate to find unique base tables (CTEs can have UNION ALL with same table)
-                    let unique_cte_tables: HashSet<String> = cte_tables.into_iter().collect();
-                    if unique_cte_tables.len() == 1 {
-                        let base = unique_cte_tables.into_iter().next().unwrap();
-                        let cte_name = cte.alias.name.to_string();
-                        cte_base_table_by_name.insert(cte_name, base);
-                    } else {
-                        return Err(ParserError::ParserError(
-                            "CTEs must reference exactly one base table".into(),
-                        ));
-                    }
-                }
-            }
-            if cte_base_table_by_name.is_empty() {
-                extract_from_setexpr(&query.body, &mut tables)?;
-            } else {
-                extract_from_setexpr_with_ctes(&query.body, &cte_base_table_by_name, &mut tables)?;
-            }
-            Ok(tables)
-        }
-        _ => Err(ParserError::ParserError(
+    };
+    let Statement::Query(query) = statement else {
+        return Err(ParserError::ParserError(
             "Only SELECT query supported".into(),
-        )),
+        ));
+    };
+    let ctes = tables_of_ctes(query.with.as_ref(), false)?;
+    if ctes.values().any(|tables| tables.len() > 1) {
+        return Err(ParserError::ParserError(
+            "CTEs must reference exactly one base table".into(),
+        ));
     }
+    let mut tables = Vec::new();
+    extract_from_setexpr(&query.body, &ctes, false, &mut tables)?;
+    Ok(tables.iter().map(node_name).collect())
 }
 
 #[cfg(test)]
@@ -185,7 +215,7 @@ mod tests {
         let sql = "SELECT * FROM \"my_table\"";
         let result = extract_table_references_from_sql(sql);
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), vec!["\"my_table\""]);
+        assert_eq!(result.unwrap(), vec!["my_table"]);
     }
 
     #[test]
@@ -201,7 +231,7 @@ mod tests {
         let sql = "select * from Products";
         let result = extract_table_references_from_sql(sql);
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), vec!["Products"]);
+        assert_eq!(result.unwrap(), vec!["products"]);
     }
 
     #[test]
@@ -466,5 +496,44 @@ mod tests {
         let result = extract_table_references_from_sql(sql);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), vec!["raw_blocks"]);
+    }
+
+    #[test]
+    fn referenced_tables_are_those_behind_the_ctes() {
+        let sql = "WITH a AS (SELECT id FROM Src UNION ALL SELECT id FROM \"B-1\"), \
+                   c AS (SELECT * FROM a UNION ALL SELECT * FROM a) \
+                   SELECT id FROM c WHERE id IN (SELECT id FROM d)";
+        assert_eq!(referenced_tables(sql, false).unwrap(), ["B-1", "d", "src"]);
+        assert_eq!(referenced_tables(sql, true).unwrap(), ["B-1", "Src", "d"]);
+        referenced_tables("SELECT id FROM (", false).unwrap_err();
+    }
+
+    #[test]
+    fn canonical_sql_ignores_layout_and_the_case_of_names() {
+        let sql = |sql: &str| canonical_sql(sql, false).unwrap();
+        let first = sql("SELECT id, CAST(num AS BIGINT) AS n FROM src WHERE kind = 'It''s A'");
+        assert_eq!(
+            first,
+            sql(
+                "select ID,cast(Num as bigint) as N -- a comment\nfrom   SRC\n where kind='It''s A'"
+            )
+        );
+        assert_ne!(first, sql(&first.replace("It''s A", "it''s a")));
+        assert_ne!(sql("SELECT a FROM src"), sql("SELECT \"A\" FROM src"));
+        assert_ne!(sql("SELECT a, b FROM src"), sql("SELECT b, a FROM src"));
+
+        let exact = |sql: &str| canonical_sql(sql, true).unwrap();
+        assert_eq!(exact("select Id  from src"), exact("SELECT Id FROM src"));
+        assert_ne!(exact("SELECT Id FROM src"), exact("SELECT id FROM src"));
+    }
+
+    #[test]
+    fn canonical_expr_reads_one_whole_expression() {
+        let window = |expr| canonical_expr(expr, false);
+        assert_eq!(
+            window("ts >= watermark(ts) - INTERVAL '1 Hour'").unwrap(),
+            window("TS>=Watermark( ts )-interval '1 Hour'").unwrap()
+        );
+        window("ts > 1 ts").unwrap_err();
     }
 }

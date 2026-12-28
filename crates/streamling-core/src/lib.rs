@@ -15,7 +15,9 @@ pub mod utils;
 
 pub mod admin_api;
 pub mod app_config;
+mod batch_query;
 pub mod checkpoints;
+mod declared_schema;
 pub mod dynamic_table;
 pub mod functions;
 pub mod node_context;
@@ -29,6 +31,8 @@ pub mod session;
 pub mod shutdown;
 pub mod side_output;
 pub mod sql_parse;
+mod subqueries;
+pub mod table;
 pub mod telemetry;
 pub mod topology;
 pub mod topology_validation;

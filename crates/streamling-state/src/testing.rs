@@ -34,6 +34,7 @@ where
 {
     inner: Arc<dyn StateOperatorBackend<V>>,
     put_condition: Arc<RwLock<FailCondition>>,
+    puts: AtomicUsize,
 }
 
 impl<V> Debug for FailableStateBackend<V>
@@ -53,7 +54,13 @@ where
         Self {
             inner,
             put_condition: Arc::new(RwLock::new(FailCondition::Never)),
+            puts: AtomicUsize::new(0),
         }
+    }
+
+    /// How many entries were written, or failed to be.
+    pub fn puts(&self) -> usize {
+        self.puts.load(Ordering::SeqCst)
     }
 
     pub fn with_put_condition(mut self, condition: FailCondition) -> Self {
@@ -72,6 +79,7 @@ where
     }
 
     async fn put(&self, key: StateKey, value: V) -> Result<(), StateBackendError> {
+        self.puts.fetch_add(1, Ordering::SeqCst);
         {
             let condition = self.put_condition.read().unwrap();
             if condition.should_fail(&key.0) {

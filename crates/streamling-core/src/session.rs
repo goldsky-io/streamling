@@ -1,7 +1,12 @@
+use crate::declared_schema::declare_produced_schema;
 use crate::dynamic_table::DynamicTableRegistry;
+use crate::error::ResultExt;
 use crate::functions::StreamlingFunctions;
 use crate::operators::planner::StreamlingQueryPlanner;
+use crate::operators::scan_sharing::SharedSourceRegistry;
+use crate::operators::wrapping::{inputs_through_nodes, wrapping_node};
 use crate::optimizer::StreamlingPhysicalOptimizerRules;
+use crate::table::TableRegistry;
 use crate::types::bigint_sql_preprocessor::{preprocess_bigint_predicate, preprocess_bigint_sql};
 use crate::utils::batch_accumulator::DEFAULT_MAX_BATCH_BYTES;
 use crate::{streamling_err, streamling_user_err};
@@ -10,7 +15,9 @@ use datafusion::catalog::empty::EmptyTable;
 use datafusion::catalog::memory::MemorySchemaProvider;
 use datafusion::catalog::{SchemaProvider, Session, TableProvider};
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{Column, DFSchema, config::ConfigExtension, extensions_options};
+use datafusion::common::{
+    Column, DFSchema, DFSchemaRef, config::ConfigExtension, extensions_options,
+};
 use datafusion::datasource::provider_as_source;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionStateDefaults;
@@ -20,8 +27,9 @@ use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::lit;
 use datafusion::logical_expr::planner::ExprPlanner;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
-use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, ScalarUDF, col};
+use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, SubqueryAlias, Unnest, col};
 use datafusion::physical_expr::{PhysicalExpr, create_physical_expr};
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use datafusion::scalar::ScalarValue;
 use datafusion::sql::sqlparser::ast::ExprWithAlias as SQLExprWithAlias;
@@ -30,14 +38,11 @@ use std::sync::Arc;
 use streamling_common::functions::decimal_arb_aggregates::{
     DecimalArbArrayAggUdaf, DecimalArbAvgUdaf, DecimalArbExtremeUdaf, DecimalArbSumUdaf,
 };
+use streamling_common::functions::decimal_arb_analyzer::DecimalArbAnalyzer;
 use streamling_common::functions::decimal_arb_coercion::DecimalArbExprPlanner;
-use streamling_common::functions::decimal_arb_ops::{
-    DecimalArbStripMetaFunc, DecimalArbWithMetaFunc,
-};
-use streamling_common::functions::decimal_arb_predicate_optimizer::DecimalArbExprRewrite;
 use streamling_common::functions::decimal_arb_scale_unify::DecimalArbScaleUnifyRule;
 use streamling_common::functions::decimal_arb_sort_optimizer::DecimalArbSortRewriteRule;
-use streamling_common::types::decimal_arb::DecimalArbType;
+use streamling_common::functions::struct_field::StructFieldRewrite;
 use streamling_flink_compat::{register_json_functions, register_string_aliases};
 
 pub static DEFAULT_CATALOG_NAME: &str = "default";
@@ -51,12 +56,35 @@ fn decimal_arb_expr_planners() -> Vec<Arc<dyn ExprPlanner>> {
     planners
 }
 
+/// Compiles `expr`, which the analyzer has been through, over `schema`.
+pub(crate) fn compile_analyzed_expr(
+    session_state: &SessionState,
+    expr: &Expr,
+    schema: &DFSchemaRef,
+) -> Result<Arc<dyn PhysicalExpr>> {
+    let context = simplify_context(session_state, Arc::clone(schema));
+    let expr = simplify_functions(expr.clone(), &context)?;
+    create_physical_expr(&expr, schema, session_state.execution_props())
+}
+
+pub(crate) fn simplify_context(
+    session_state: &SessionState,
+    schema: DFSchemaRef,
+) -> SimplifyContext {
+    SimplifyContext::builder()
+        .with_schema(schema)
+        .with_config_options(Arc::clone(session_state.config_options()))
+        .with_query_execution_start_time(session_state.execution_props().query_execution_start_time)
+        .build()
+}
+
 /// SessionManager is a thin wrapper around a DataFusion SessionContext that provides
 /// catalog DDL methods and other functionality.
 /// A clone of a SessionManager is a shallow copy of a SessionContext with the same session id and state.
 #[derive(Clone)]
 pub struct SessionManager {
     ctx: SessionContext,
+    tables: TableRegistry,
 }
 
 #[derive(Clone, Copy)]
@@ -216,9 +244,13 @@ impl SessionManager {
                 "datafusion.execution.listing_table_ignore_subdirectory",
                 false,
             )
-            .with_option_extension(StreamlingConfig::new(internal_buffer_size as usize));
+            // The optimizer rules that would choose how to partition a join don't run.
+            .set_bool("datafusion.optimizer.repartition_joins", false)
+            .with_option_extension(StreamlingConfig::new(internal_buffer_size as usize))
+            .with_extension(Arc::new(SharedSourceRegistry::default()));
 
         let runtime = Arc::new(RuntimeEnv::default());
+        let scales = || DecimalArbScaleUnifyRule::new().with_inputs(inputs_through_nodes);
 
         let state = SessionStateBuilder::new()
             .with_default_features()
@@ -232,15 +264,18 @@ impl SessionManager {
             // an operand is decimal_arb.
             .with_expr_planners(decimal_arb_expr_planners())
             .with_physical_optimizer_rules(StreamlingPhysicalOptimizerRules::rules())
+            // Settle what is decimal_arb, ahead of type coercion, which would
+            // fail to reconcile its LargeBinary with other numbers.
+            .with_analyzer_rules(DecimalArbAnalyzer::new(scales()).ahead_of_default())
             // Rewrite ORDER BY decimal_arb_col -> ORDER BY
             // decimal_arb_to_sort_key(...) so DataFusion's bytewise
             // sort over the canonical encoding produces correct
             // numeric ordering across signs.
             .with_optimizer_rule(Arc::new(DecimalArbSortRewriteRule::new()))
             // Bring decimal_arb columns to one scale where DataFusion matches
-            // rows on raw bytes: UNION branches and JOIN keys (incl. the
-            // semi/anti joins `IN (SELECT …)` decorrelates into).
-            .with_optimizer_rule(Arc::new(DecimalArbScaleUnifyRule::new()))
+            // rows on raw bytes: JOIN keys (incl. the semi/anti joins
+            // `IN (SELECT …)` decorrelates into).
+            .with_optimizer_rule(Arc::new(scales()))
             .build();
 
         let mut ctx = SessionContext::new_with_state(state);
@@ -248,7 +283,8 @@ impl SessionManager {
         register_json_functions(&ctx)?;
         register_string_aliases(&ctx)?;
 
-        for udf in StreamlingFunctions::functions(dynamic_table_registry) {
+        let tables = TableRegistry::default();
+        for udf in StreamlingFunctions::functions(dynamic_table_registry, tables.clone()) {
             // This can override a built-in function with the same name
             ctx.register_udf(udf);
         }
@@ -263,18 +299,12 @@ impl SessionManager {
         // array_agg keeps the built-in's collection but declares the element
         // metadata, so the list is a list of decimals rather than of bytes.
         ctx.register_udaf(DecimalArbArrayAggUdaf::into_udaf());
-        // Rewrite `BETWEEN` / `IN` over decimal_arb into the decimal_arb
-        // comparison UDFs (F1b). Registered as a FunctionRewrite so it runs in
-        // the analyzer *before* TypeCoercion — which would otherwise fail to
-        // reconcile LargeBinary against the Int64 bounds before any optimizer
-        // rule could rewrite the Between/InList node.
-        ctx.register_function_rewrite(Arc::new(DecimalArbExprRewrite::new()))?;
-
+        ctx.register_function_rewrite(Arc::new(StructFieldRewrite::default()))?;
         if include_plugin_udfs {
             crate::plugin::udf::register_plugin_udfs(&ctx);
         }
 
-        Ok(SessionManager { ctx })
+        Ok(SessionManager { ctx, tables })
     }
 
     /// Returns the set of lowercased DataFusion and Streamling built-in SQL
@@ -342,8 +372,6 @@ impl SessionManager {
         sql: String,
         preserve_identifier_case: bool,
     ) -> Result<(LogicalPlan, String)> {
-        // Pre-process SQL for bigint (casts + binary ops)
-        let processed_sql_bigint = preprocess_bigint_sql(&self.ctx, &sql).await?;
         let mut state = self.ctx.state();
         if preserve_identifier_case {
             state
@@ -352,101 +380,17 @@ impl SessionManager {
                 .sql_parser
                 .enable_ident_normalization = false;
         }
+        // Pre-process SQL for bigint (casts + binary ops)
+        let ctx = SessionContext::new_with_state(state.clone());
+        let processed_sql_bigint = preprocess_bigint_sql(&ctx, &sql).await?;
         let logical_plan = state.create_logical_plan(&processed_sql_bigint).await?;
 
         // Ensure _gs_op transparently propagates through SQL projections
         let logical_plan = Self::append_gs_op_to_projection_if_missing(logical_plan);
 
-        let logical_plan = self.declare_resolved_decimal_arb_fields(logical_plan)?;
-
-        Self::validate_plan_and_extract_source_name(&logical_plan, SubqueryHandling::Recurse)
-            .map(|name| (logical_plan, name))
-    }
-
-    /// Make the schema a transform is declared with match the schema it produces.
-    ///
-    /// DataFusion derives the output field of a `CASE` over decimal_arb as a bare `LargeBinary`.
-    /// The analyzer restores the decimal metadata with `decimal_arb_with_meta`, but the plan
-    /// returned here is the unanalyzed one: a pipeline registers each SQL transform as a view over
-    /// it, and the extension nodes around it capture its schema. Everything planned downstream
-    /// then reads the column as raw bytes: `CAST(v AS VARCHAR)` decodes the encoding as UTF-8,
-    /// `v + 1` does not plan, and a sink treats the column as binary.
-    ///
-    /// Resolve the plan the way execution will. For every output column that comes out as a
-    /// decimal_arb different from what was declared, put the same `decimal_arb_with_meta` relabel
-    /// on top of the declared plan. It passes the bytes through untouched, so it only changes the
-    /// declared field. Likewise, a column declared with decimal_arb metadata it does not produce
-    /// (a cast of decimal_arb to `BIGINT`, `DOUBLE`, `DECIMAL(p, s)` or `TEXT`) gets the metadata
-    /// dropped with `decimal_arb_strip_meta`. A plan that needs no relabelling is returned as is.
-    fn declare_resolved_decimal_arb_fields(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
-        // A plan that cannot be resolved fails later with its usual context, not from here.
-        let Ok(resolved) = self.ctx.state().optimize(&plan) else {
-            return Ok(plan);
-        };
-        let declared = plan.schema();
-        if declared.fields().len() != resolved.schema().fields().len() {
-            return Ok(plan);
-        }
-
-        let with_meta = Arc::new(ScalarUDF::from(DecimalArbWithMetaFunc::new()));
-        let strip_meta = Arc::new(ScalarUDF::from(DecimalArbStripMetaFunc::new()));
-        let mut relabelled = false;
-        let exprs: Vec<Expr> = declared
-            .iter()
-            .zip(resolved.schema().fields())
-            .map(|((qualifier, declared_field), resolved_field)| {
-                let column = Expr::Column(Column::new(qualifier.cloned(), declared_field.name()));
-                let Some((precision, scale)) =
-                    DecimalArbType::precision_scale_from_field(resolved_field)
-                else {
-                    // A cast of decimal_arb to a number or to text is declared with its
-                    // operand's decimal_arb metadata (DataFusion copies a cast operand's
-                    // metadata, and a UNION keeps the keys its non-empty inputs agree on); the
-                    // lowered cast produces none. Drop it from the declared field, or a reader
-                    // of the metadata alone would take an `Int64` or a `Utf8` for a
-                    // decimal_arb. Only the `LargeBinary` storage can carry the metadata.
-                    if declared_field.data_type() != &arrow::datatypes::DataType::LargeBinary
-                        && DecimalArbType::without_decimal_arb_metadata(declared_field.metadata())
-                            .is_some()
-                    {
-                        relabelled = true;
-                        return strip_meta
-                            .call(vec![column])
-                            .alias_qualified(qualifier.cloned(), declared_field.name());
-                    }
-                    return column;
-                };
-                let hint = DecimalArbType::native_int_kind_from_field(resolved_field)
-                    .filter(|_| scale == 0);
-                if DecimalArbType::precision_scale_from_field(declared_field)
-                    == Some((precision, scale))
-                    && DecimalArbType::native_int_kind_from_field(declared_field) == hint
-                {
-                    return column;
-                }
-                relabelled = true;
-                let mut args = vec![column, lit(i64::from(precision)), lit(i64::from(scale))];
-                if let Some(kind) = hint {
-                    args.push(lit(kind.as_str()));
-                }
-                with_meta
-                    .call(args)
-                    .alias_qualified(qualifier.cloned(), declared_field.name())
-            })
-            .collect();
-
-        if !relabelled {
-            return Ok(plan);
-        }
-        // Keep the plan as it was if the relabelling projection cannot be built (for instance
-        // duplicate output names): the declared schema is then as wrong as before, not worse.
-        match LogicalPlanBuilder::from(plan.clone())
-            .project(exprs)
-            .and_then(|builder| builder.build())
-        {
-            Ok(relabelled) => Ok(relabelled),
-            Err(_) => Ok(plan),
-        }
+        let name =
+            Self::validate_plan_and_extract_source_name(&logical_plan, SubqueryHandling::Recurse)?;
+        Ok((declare_produced_schema(&state, logical_plan).await?, name))
     }
 
     /// Same as create_supported_logical_plan, but without validation. It doesn't return the source name.
@@ -475,12 +419,14 @@ impl SessionManager {
                 subquery_handling,
             ),
             LogicalPlan::SubqueryAlias(subquery) => match subquery_handling {
-                SubqueryHandling::Recurse => Self::validate_plan_and_extract_source_name(
+                // The alias of a transform is its name. Others are given in the SQL.
+                SubqueryHandling::Return if wrapping_node(&subquery.input).is_some() => {
+                    Ok(String::from(subquery.alias.table()))
+                }
+                _ => Self::validate_plan_and_extract_source_name(
                     subquery.input.as_ref(),
                     subquery_handling,
                 ),
-                // This can be used to extract the transform name (not the underlying source name)
-                SubqueryHandling::Return => Ok(String::from(subquery.alias.table())),
             },
             LogicalPlan::Unnest(unnest) => Self::validate_plan_and_extract_source_name(
                 unnest.input.as_ref(),
@@ -494,25 +440,49 @@ impl SessionManager {
                     subquery_handling,
                 )
             }
-            LogicalPlan::Extension(extension) => {
-                let name = extension.node.name();
-                match name {
-                    "WrappingNode" => Self::validate_plan_and_extract_source_name(
-                        extension.node.inputs()[0],
-                        subquery_handling,
-                    ),
-                    "Checkpointable" => Self::validate_plan_and_extract_source_name(
-                        extension.node.inputs()[0],
-                        subquery_handling,
-                    ),
-                    "Plugin" => Self::validate_plan_and_extract_source_name(
-                        extension.node.inputs()[0],
-                        subquery_handling,
-                    ),
-                    _ => Err(streamling_user_err!("unsupported extension: {}", name).into()),
-                }
+            // What the other nodes of the pipeline are made of.
+            LogicalPlan::Extension(_) if !inputs_through_nodes(plan).is_empty() => {
+                Self::validate_plan_and_extract_source_name(
+                    inputs_through_nodes(plan)[0],
+                    subquery_handling,
+                )
             }
             _ => Err(streamling_user_err!("unsupported plan: {}", plan.display()).into()),
+        }
+    }
+
+    /// Who shares the scans of this pipeline. [`Self::plan_pipeline`] decides it.
+    pub fn scan_sharing(&self) -> SharedSourceRegistry {
+        let state = self.ctx.state_ref();
+        let registry = state
+            .read()
+            .config()
+            .get_extension::<SharedSourceRegistry>();
+        registry.as_deref().cloned().unwrap_or_default()
+    }
+
+    /// The physical plans of `queries`, each with the context to run it in, and
+    /// with the nodes shared that several of them read. They are to be all queries
+    /// of the pipeline, by what they feed: a scan waits for its readers in them.
+    pub async fn plan_pipeline(
+        &self,
+        queries: &[(String, LogicalPlan)],
+    ) -> crate::error::Result<Vec<(Arc<dyn ExecutionPlan>, Arc<TaskContext>)>> {
+        let scan_sharing = self.scan_sharing();
+        loop {
+            let mut plans = Vec::with_capacity(queries.len());
+            for (name, query) in queries {
+                let df = self.new_df(query.clone());
+                let context = Arc::new(df.task_ctx());
+                let plan = df.create_physical_plan().await;
+                let plan = plan.streamling_with_context(|| {
+                    format!("failed to plan {name}: the query plan would fail at runtime")
+                })?;
+                plans.push((plan, context));
+            }
+            if scan_sharing.settle(plans.iter().map(|(plan, _)| plan)) {
+                return Ok(plans);
+            }
         }
     }
 
@@ -521,9 +491,12 @@ impl SessionManager {
     }
 
     /// Recursively rewrite a plan to transparently propagate `_gs_op` through
-    /// projections and across unions. For projections that omit `_gs_op` while
-    /// the child still has it, append it. For unions, ensure all inputs carry
-    /// `_gs_op` consistently by projecting it into inputs that dropped it.
+    /// projections, CTEs and subqueries, and across unions. For projections that
+    /// omit `_gs_op` while the child still has it, append it. For unions, ensure
+    /// all inputs carry `_gs_op` consistently by projecting it into inputs that
+    /// dropped it.
+    // A chain of CTEs and a union are as deep as they are long, so this grows the stack.
+    #[recursive::recursive]
     fn append_gs_op_to_projection_if_missing(plan: LogicalPlan) -> LogicalPlan {
         match plan {
             LogicalPlan::Projection(proj) => {
@@ -638,7 +611,11 @@ impl SessionManager {
                     .and_then(|b| b.build())
                     .unwrap_or(LogicalPlan::Filter(filter))
             }
-            // For other node types (including SubqueryAlias/Unnest), keep as-is.
+            LogicalPlan::SubqueryAlias(SubqueryAlias { ref input, .. })
+            | LogicalPlan::Unnest(Unnest { ref input, .. }) => {
+                let input = Self::append_gs_op_to_projection_if_missing(input.as_ref().clone());
+                plan.with_new_exprs(vec![], vec![input]).unwrap_or(plan)
+            }
             // Default: return the plan unchanged
             other => other,
         }
@@ -650,6 +627,11 @@ impl SessionManager {
 
     pub fn session_context(&self) -> SessionContext {
         self.ctx.clone()
+    }
+
+    /// The `table` and `table_agg` transforms lookups can read.
+    pub fn tables(&self) -> &TableRegistry {
+        &self.tables
     }
 
     /// Plans a source's `filter` over the rows of `schema` with the SQL
@@ -682,14 +664,7 @@ impl SessionManager {
         else {
             return Err(streamling_err!("analyzed source filter is not a filter plan").into());
         };
-        let input_schema = filter.input.schema();
-        let context = SimplifyContext::builder()
-            .with_schema(Arc::clone(input_schema))
-            .with_config_options(Arc::clone(state.config_options()))
-            .with_query_execution_start_time(state.execution_props().query_execution_start_time)
-            .build();
-        let predicate = simplify_functions(filter.predicate, &context)?;
-        create_physical_expr(&predicate, input_schema, state.execution_props())
+        compile_analyzed_expr(&state, &filter.predicate, filter.input.schema())
     }
 
     fn source_filter_expr(state: &SessionState, filter: &str, schema: &SchemaRef) -> Result<Expr> {
@@ -780,6 +755,166 @@ mod tests {
     use arrow::array::{Float64Array, Int64Array, RecordBatch};
     use arrow::datatypes::{DataType, Field, Schema};
 
+    mod plan_pipeline {
+        use super::*;
+        use crate::operators::wrapping::{WrappingNode, WrappingSourceTableProvider};
+        use arrow::array::{ArrayRef, AsArray};
+        use arrow::datatypes::Int64Type;
+        use datafusion::datasource::MemTable;
+        use datafusion::logical_expr::Extension;
+        use datafusion::physical_plan::{collect, displayable};
+        use futures::future::try_join_all;
+        use std::time::Duration;
+
+        type Plans = Vec<(Arc<dyn ExecutionPlan>, Arc<TaskContext>)>;
+
+        /// A session with the source `src`, which has the ids 1 to 3.
+        fn session(shares_scans: bool) -> SessionManager {
+            let session = SessionManager::new(1024, 10, DynamicTableRegistry::new(), 1).unwrap();
+            let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+            let rows = RecordBatch::try_from_iter([("id", Arc::clone(&ids)), ("num", ids)]);
+            let rows = rows.unwrap();
+            let table = MemTable::try_new(rows.schema(), vec![vec![rows]]).unwrap();
+            let sharing = shares_scans.then(|| session.scan_sharing());
+            let source = WrappingSourceTableProvider::new(
+                Arc::new(table),
+                "app::src".to_string(),
+                sharing,
+                None,
+            );
+            session.register_table("src", Arc::new(source)).unwrap();
+            session
+        }
+
+        async fn plans(session: SessionManager, queries: &[&str]) -> Plans {
+            let mut plans = Vec::new();
+            for query in queries {
+                // Not through `create_logical_plan`, which refuses a join.
+                let plan = session.ctx.state().create_logical_plan(query).await;
+                plans.push((query.to_string(), plan.unwrap()));
+            }
+            session.plan_pipeline(&plans).await.unwrap()
+        }
+
+        /// How many rows each of `plans` yields.
+        async fn rows_of(plans: Plans) -> Vec<usize> {
+            let runs = plans
+                .into_iter()
+                .map(|(plan, context)| collect(plan, context));
+            let run = tokio::time::timeout(Duration::from_secs(10), try_join_all(runs));
+            let results = run.await.expect("every reader must be counted").unwrap();
+            let rows = |batches: &Vec<RecordBatch>| -> usize {
+                batches.iter().map(RecordBatch::num_rows).sum()
+            };
+            results.iter().map(rows).collect()
+        }
+
+        fn shared_scans(plan: &Arc<dyn ExecutionPlan>) -> usize {
+            let plan = displayable(plan.as_ref()).indent(true).to_string();
+            plan.matches("BroadcastingExec").count()
+        }
+
+        #[tokio::test]
+        async fn both_sides_of_a_self_join_read_one_scan() {
+            let queries = [
+                "SELECT a.id, b.id AS other FROM src a JOIN src b ON a.id > b.id",
+                "SELECT id FROM src",
+                "SELECT id FROM src WHERE false",
+            ];
+            let plans = plans(session(true), &queries).await;
+            let scans: Vec<usize> = plans.iter().map(|(plan, _)| shared_scans(plan)).collect();
+            assert_eq!(scans, [2, 1, 0]);
+            assert_eq!(rows_of(plans).await, [3, 3, 0]);
+        }
+
+        /// The final plans can have fewer readers than the ones that decided
+        /// what is shared.
+        #[tokio::test]
+        async fn a_shared_scan_waits_for_the_readers_that_are_left() {
+            let (one, none) = ("SELECT id FROM src", "SELECT id FROM src WHERE false");
+            for (query, rows) in [(one, 3), (none, 0)] {
+                let session = session(true);
+                session.scan_sharing().mark_shared("app::src");
+                let plans = plans(session, &[query]).await;
+                assert_eq!(shared_scans(&plans[0].0), usize::from(rows > 0));
+                assert_eq!(rows_of(plans).await, [rows]);
+            }
+        }
+
+        /// Runs the transform `sql` beside another reader of `src`.
+        async fn transform(sql: &str) -> Result<Vec<RecordBatch>> {
+            let session = session(true);
+            let (plan, _) = session.create_supported_logical_plan(sql.into()).await?;
+            let node = WrappingNode::new(plan, "app::t".to_string(), None);
+            let node = LogicalPlan::Extension(Extension {
+                node: Arc::new(node),
+            });
+            let other = session.create_logical_plan("SELECT id FROM src".into());
+            let queries = [("t".to_string(), node), ("other".to_string(), other.await?)];
+            let plans = session.plan_pipeline(&queries).await?;
+            let runs = plans
+                .into_iter()
+                .map(|(plan, context)| collect(plan, context));
+            let run = tokio::time::timeout(Duration::from_secs(10), try_join_all(runs));
+            Ok(run.await.expect("the pipeline must end")?.remove(0))
+        }
+
+        #[tokio::test]
+        async fn a_subquery_over_constants_runs_over_a_source_with_other_readers() {
+            for subquery in [
+                "SELECT max(x) FROM (VALUES (1), (3)) v(x)",
+                "SELECT max(x) FROM (VALUES (1), (3), (4)) v(x) WHERE x IN (SELECT 3)",
+                "SELECT max(value) FROM generate_series(1, 3)",
+            ] {
+                let sql = format!("SELECT id, CAST(({subquery}) AS BIGINT) AS top FROM src");
+                let batches = transform(&sql).await.expect(subquery);
+                let top = batches[0].column(1).as_primitive::<Int64Type>();
+                assert_eq!(top.values(), &[3, 3, 3], "{subquery}");
+            }
+            let folded = "SELECT id FROM src WHERE false AND id IN (SELECT num FROM src)";
+            assert!(transform(folded).await.unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_query_that_reads_a_stream_twice_or_to_its_end_is_refused() {
+            for sql in [
+                "SELECT id FROM src WHERE id IN (SELECT num FROM src)",
+                "SELECT id FROM src WHERE id IN (SELECT 3)",
+                "SELECT id FROM src WHERE id NOT IN (SELECT num FROM src LIMIT 1)",
+                "SELECT id FROM src WHERE EXISTS (SELECT 1 FROM src b WHERE b.num = src.id)",
+                "SELECT id, (SELECT num FROM src LIMIT 1) AS top FROM src",
+                "SELECT id FROM src WHERE num = (SELECT max(num) FROM (SELECT num FROM src LIMIT 3))",
+                "SELECT id, (SELECT x + (SELECT num FROM src LIMIT 1) FROM (VALUES (1)) v(x)) AS top FROM src",
+                "SELECT id, (SELECT max(num) FROM src) AS top FROM src",
+                "SELECT id, (SELECT num FROM src ORDER BY num LIMIT 1) AS top FROM src",
+                "SELECT id, (SELECT sum(num) OVER () FROM src LIMIT 1) AS top FROM src",
+                "SELECT id, (SELECT max(b.num) FROM src b WHERE b.id = src.id) AS top FROM src",
+                "SELECT id, (SELECT v.x FROM (VALUES (1)) v(x), src WHERE num = v.x LIMIT 1) AS top FROM src",
+                "SELECT id, (SELECT v.x FROM (VALUES (1)) v(x), src WHERE num > v.x LIMIT 1) AS top FROM src",
+                "SELECT id, (SELECT v.x FROM (VALUES (1)) v(x) WHERE EXISTS (SELECT 1 FROM src) LIMIT 1) AS top FROM src",
+                "SELECT id FROM src UNION ALL SELECT id FROM src WHERE id IN (SELECT 3)",
+                "SELECT id FROM src UNION ALL SELECT max(id) AS id FROM src",
+                "SELECT id, id IN (SELECT num FROM src) AS known FROM src",
+            ] {
+                let err = transform(sql).await.expect_err(sql).to_string();
+                assert!(err.contains("`dynamic_table_check`"), "{sql}: {err}");
+            }
+        }
+
+        #[tokio::test]
+        async fn the_only_reader_of_a_source_is_planned_as_without_sharing() {
+            let query = "SELECT id FROM src WHERE id > 1 UNION ALL SELECT id FROM src WHERE false";
+            let mut displayed = Vec::new();
+            for shares_scans in [true, false] {
+                let plans = plans(session(shares_scans), &[query]).await;
+                let plan = &plans[0].0;
+                assert_eq!(shared_scans(plan), 0);
+                displayed.push(displayable(plan.as_ref()).indent(true).to_string());
+            }
+            assert_eq!(displayed[0], displayed[1]);
+        }
+    }
+
     mod identifier_case {
         use super::*;
         use datafusion::datasource::MemTable;
@@ -804,7 +939,52 @@ mod tests {
                 table(vec![Field::new("id", DataType::Int64, false)]),
             )
             .unwrap();
+            for name in ["my-source", "eth.logs", "MySource"] {
+                sm.register_table(name, table(vec![Field::new("id", DataType::Int64, false)]))
+                    .unwrap();
+            }
             sm
+        }
+
+        /// The first table of a query went through the decimal_arb rewrite as it
+        /// was written, so it was only found in lower case and without quotes.
+        #[tokio::test]
+        async fn a_table_can_be_named_in_every_way_the_session_resolves() {
+            for table in [
+                "SRC",
+                "\"src\"",
+                "`src`",
+                "default.src",
+                "\"my-source\"",
+                "`my-source`",
+                "ETH.Logs",
+                "\"eth\".\"logs\"",
+                "\"MySource\"",
+            ] {
+                for sql in [
+                    format!("SELECT id FROM {table}"),
+                    format!("SELECT s.id FROM {table} AS s"),
+                    format!("SELECT id FROM (SELECT id FROM {table}) x"),
+                    format!("WITH C AS (SELECT id FROM {table}) SELECT id FROM c"),
+                    format!("WITH \"C d\" AS (SELECT id FROM {table}) SELECT id FROM \"C d\""),
+                    format!("SELECT id FROM {table} UNION ALL SELECT id FROM src"),
+                    format!("SELECT id FROM src UNION ALL SELECT id FROM {table}"),
+                ] {
+                    let columns = columns(&sql, false).await;
+                    assert_eq!(columns.expect(&sql)[0], "id", "{sql}");
+                }
+            }
+            columns("SELECT id FROM MySource", true).await.unwrap();
+            for (sql, preserve) in [
+                ("SELECT id FROM MySource", false),
+                ("SELECT id FROM SRC", true),
+                ("SELECT id FROM \"SRC\"", false),
+                ("SELECT id FROM \"eth.logs\"", false),
+                ("WITH \"C\" AS (SELECT id FROM src) SELECT id FROM C", false),
+            ] {
+                let err = columns(sql, preserve).await.expect_err(sql).to_string();
+                assert!(err.contains("not found"), "{sql}: {err}");
+            }
         }
 
         async fn columns(sql: &str, preserve_identifier_case: bool) -> Result<Vec<String>> {
@@ -874,6 +1054,42 @@ mod tests {
                     .await
                     .unwrap(),
                 ["v", "_gs_op"]
+            );
+        }
+
+        /// A subquery that leaves `_gs_op` out used to lose it for good, and the
+        /// sinks need it.
+        #[tokio::test]
+        async fn gs_op_is_carried_out_of_ctes_and_subqueries() {
+            for sql in [
+                "SELECT id FROM src",
+                "SELECT id FROM (SELECT id, amount FROM src) x WHERE amount > 1",
+                "SELECT * FROM (SELECT id FROM (SELECT id, amount FROM src) x) y",
+                "WITH c AS (SELECT id, amount FROM src WHERE amount > 1) SELECT id FROM c",
+                "WITH c(id, v) AS (SELECT id, amount FROM src) SELECT d.id FROM c AS d",
+                "WITH c AS (SELECT id FROM src), d AS (SELECT id FROM c) SELECT id FROM d",
+                "SELECT unnest(make_array(id, amount)) AS id FROM src",
+                "WITH c AS (SELECT unnest(make_array(id, amount)) AS id FROM src) SELECT id FROM c",
+                "SELECT id FROM (SELECT id FROM src) x UNION ALL SELECT id FROM src",
+            ] {
+                let columns = columns(sql, false).await.expect(sql);
+                assert_eq!(columns, ["id", "_gs_op"], "{sql}");
+            }
+            // The rows of a branch keep their operation.
+            let sql = "SELECT id FROM (SELECT id FROM src) x UNION ALL SELECT id FROM src";
+            let (plan, _) = session()
+                .create_supported_logical_plan(sql.to_string())
+                .await
+                .unwrap();
+            assert!(!plan.display_indent().to_string().contains("Utf8(\"i\")"));
+            // One that the SQL computes is left alone.
+            let sql = "SELECT id, 'd' AS _gs_op FROM (SELECT id FROM src) x";
+            assert_eq!(columns(sql, false).await.unwrap(), ["id", "_gs_op"]);
+            assert_eq!(
+                columns("SELECT id FROM (SELECT id FROM no_op) x", false)
+                    .await
+                    .unwrap(),
+                ["id"]
             );
         }
 
@@ -1008,6 +1224,7 @@ mod tests {
                     vec!["a", "d"],
                 ),
                 ("coalesce(name, 'none') = 'none'", vec!["b"]),
+                ("arrow_cast(decimals, 'Int64') = 6", vec!["c"]),
                 ("total_supply IN (0, 2)", vec!["b", "d"]),
             ];
             let mut failures = Vec::new();
@@ -1460,6 +1677,50 @@ mod tests {
                 expected_val,
                 "wrong result for `{sql}`"
             );
+        }
+    }
+
+    /// The SQL planner types a UNION's columns after its first input, while execution
+    /// coerces them to a type every input converts to: here `Utf8` and `CAST(.. AS VARCHAR)`'s
+    /// `Utf8View` give `Utf8View`, and `INT` and `BIGINT` give `BIGINT`. A transform must be
+    /// declared with the latter, or a reader that trusts the declared schema, such as a
+    /// table's side output or a sink that creates its columns from it, gets batches that don't
+    /// match it.
+    #[tokio::test]
+    async fn union_is_declared_with_the_types_it_produces() {
+        use arrow::array::StringArray;
+        use datafusion::datasource::MemTable;
+
+        let sm = SessionManager::new(8192, 10, DynamicTableRegistry::new(), 1).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, false)]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec!["a"]))])
+                .unwrap();
+        let table = MemTable::try_new(schema, vec![vec![batch]]).unwrap();
+        sm.register_table("t", Arc::new(table)).unwrap();
+
+        let sql = "SELECT name, CAST(1 AS INT) AS amount FROM t
+                   UNION ALL
+                   SELECT CAST(NULL AS VARCHAR) AS name, CAST(2 AS BIGINT) AS amount FROM t";
+        let (plan, _) = sm.create_supported_logical_plan(sql.into()).await.unwrap();
+        // Executed as a node inside a pipeline, not as the root whose view types are
+        // expanded at output.
+        let mut state = sm.session_state();
+        state
+            .config_mut()
+            .options_mut()
+            .optimizer
+            .expand_views_at_output = false;
+        let batches = DataFrame::new(state, plan.clone()).collect().await.unwrap();
+
+        let types = |schema: &Schema| -> Vec<_> {
+            let fields = schema.fields().iter();
+            fields.map(|field| field.data_type().clone()).collect()
+        };
+        let expected = [DataType::Utf8View, DataType::Int64];
+        assert_eq!(types(plan.schema().as_arrow()), expected);
+        for batch in batches {
+            assert_eq!(types(&batch.schema()), expected);
         }
     }
 

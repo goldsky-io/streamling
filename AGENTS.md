@@ -197,7 +197,7 @@ Every `node_wait` series carries `id=<node>`, `state`, and `downstream_id` (empt
 
 Because only one of these emitters (wrapper yield→resume, task output send, `BroadcastStream` send) ever times a given edge, no single edge is ever counted twice, and `... by (downstream_id)` is always the correct per-consumer signal. A fan-out producer sends to all consumers concurrently (`join_all`), so its per-edge blocked spans overlap: for the producer's own blocked time take the slowest edge, `max by (id) (sum by (id, downstream_id) (rate(...)))`. The only `downstream_id=""` blocked series is a rare fallback where a linear node's downstream name can't be resolved.
 
-**`streamling_node_empty_batches_total`** counts zero-row data batches a `WrappingExec` emitted. A zero-row batch that carries checkpoint messages is control traffic and is not counted. A node with a rising empty count and flat `output_rows` runs but moves no rows. A source-level `filter` runs between the source's `SourceInput` wrapper (side outputs, `node_wait`, empty batches: pre-filter) and its `SourceOutput` wrapper (`output_rows`: post-filter), so the batches it empties count on the consumer, and its compute is the consumer's `starved`; check the source's filter before blaming the consumer. Each stream banks this count and sends it with `node_wait`: once per second, and when the stream ends or is dropped.
+**`streamling_node_empty_batches_total`** counts zero-row data batches a `WrappingExec` emitted. A zero-row batch that carries checkpoint messages is control traffic and is not counted. A node with a rising empty count and flat `output_rows` runs but moves no rows. A source-level `filter` runs between the source's `SourceInput` wrapper (`node_wait`, empty batches: pre-filter) and its `SourceOutput` wrapper (`output_rows`: post-filter), so the batches it empties count on the consumer, and its compute is the consumer's `starved`; check the source's filter before blaming the consumer. A `SideOutputExec` between the two wrappers runs the side outputs: dynamic tables and plugins before the filter, `table`s after it. Their work counts as `SourceInput`'s. Each stream banks this count and sends it with `node_wait`: once per second, and when the stream ends or is dropped.
 
 Blocked attribution is stamped by the `DownstreamAttributionRule` physical-optimizer pass (`optimizer.rs`); scan-sharing producers are suppressed at construction (they are unreachable by the pass).
 
@@ -214,10 +214,9 @@ Blocked attribution is stamped by the `DownstreamAttributionRule` physical-optim
 | `kafka_assignment` | `id` | `subscribe` | the rebalance that first gives the instance a partition |
 | `kafka_assignment_wait` | `id` | that rebalance | the startup wait for the assignment returns |
 | `kafka_state_read` | `id` | the startup wait for the assignment returns | the state backend read of the assigned partitions' offsets returns |
-| `kafka_seek` | `id` | seek to the state or configured offsets starts | it returns |
 | `first_batch` | `id` | the source's `SourceInput` stream starts | its first batch with rows |
 
-The process phases record once per start, each as it ends (the ones that end before the metrics recorder exists record when it is created), so a start that fails during planning still reports the phases before it. The four Kafka phases are contiguous, from `subscribe` to the end of the seek. The source phases record once per stream: a source with parallelism N records N observations. A hybrid source records `first_batch` on its own id only.
+The process phases record once per start, each as it ends (the ones that end before the metrics recorder exists record when it is created), so a start that fails during planning still reports the phases before it. The three Kafka phases are contiguous, from `subscribe` to the end of the state read. The source phases record once per stream: a source with parallelism N records N observations. A hybrid source records `first_batch` on its own id only.
 
 ## Key Architecture Concepts
 

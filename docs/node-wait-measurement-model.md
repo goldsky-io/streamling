@@ -256,6 +256,9 @@ filter and `SourceOutput` above it.
   fan-out stamps. Its `blocked` includes the filter's work.
 - `SourceOutput` counts output rows only. `DownstreamAttributionRule` passes
   through it.
+- Side outputs run between the two, in a `SideOutputExec` below or above the
+  filter: dynamic tables see every row, tables only the rows the filter keeps.
+  Their work counts as `SourceInput`'s own per-batch work.
 
 ## Plugin boundaries
 

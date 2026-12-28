@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
 
 use crate::error::ResultExt;
+use crate::table::{JournalTrim, OnSchemaChange, VersionRetention};
 use config::Config;
 use indexmap::IndexMap;
 use once_cell::sync::Lazy;
@@ -10,6 +11,7 @@ use serde::de;
 use serde::{Deserialize, Deserializer};
 use streamling_config::{
     ClickHouseCompression, DynamicTableBackendType, GzipCompressionLevel, KafkaCompression,
+    TableBackendType,
 };
 use tracing::log::info;
 
@@ -23,7 +25,7 @@ use tracing::log::info;
 /// Note: nanoseconds is intentionally omitted — integer columns rarely carry
 /// nanosecond precision in practice. Use an Arrow `Timestamp(Nanosecond)`
 /// column instead, which the `EventTimeReader` handles natively.
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum EventTimeUnit {
     /// Seconds since the unix epoch. Typical for blockchain
@@ -46,7 +48,7 @@ pub enum EventTimeUnit {
 /// its own series, letting operators observe how freshness evolves across
 /// pipeline stages (e.g. source watermark vs sink watermark reveals
 /// transform+batch-flush delay).
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct EventTimeConfig {
     /// Name of the node's output column carrying the event timestamp.
@@ -61,7 +63,9 @@ pub struct EventTimeConfig {
 /// without affecting its runtime behavior. Today: `event_time` (drives
 /// `streamling_event_time_*` series) and `labels` (attaches identity tags
 /// to every metric the node emits).
-#[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    serde::Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord,
+)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct Telemetry {
     pub event_time: Option<EventTimeConfig>,
@@ -86,7 +90,7 @@ impl Telemetry {
     }
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct HybridBoundedSource {
     pub source_type: String,
@@ -96,7 +100,7 @@ pub struct HybridBoundedSource {
     pub start_at: Option<String>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct HybridUnboundedSource {
     pub source_type: String,
@@ -121,14 +125,14 @@ pub struct HybridUnboundedSource {
 /// sharing a name across versions). Applied at decode time before Avro parsing — the bytes
 /// at positions 1..5 of a payload whose embedded id matches `from` are rewritten to `to`,
 /// causing the decoder to fetch and use schema `to` instead.
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct SchemaIdOverride {
     pub from: u32,
     pub to: u32,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct HybridOffsetTable {
     pub topic_name: String,
@@ -150,7 +154,7 @@ impl HybridOffsetTable {
     }
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct KafkaSource {
     pub topic: String,
@@ -210,7 +214,7 @@ pub struct KafkaSource {
     pub skip_schema_resolution_for_reader_schema_ids: Option<Vec<u32>>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct ClickhouseSource {
     pub table_name: String,
@@ -221,7 +225,7 @@ pub struct ClickhouseSource {
     pub telemetry: Option<Telemetry>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct HybridSource {
     pub bounded_sources: Vec<HybridBoundedSource>,
@@ -231,7 +235,7 @@ pub struct HybridSource {
     pub telemetry: Option<Telemetry>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone)]
 pub struct PluginSource {
     pub r#type: String,
     pub options: Option<HashMap<String, serde_yaml::Value>>,
@@ -254,7 +258,7 @@ impl PluginSource {
 /// local path or a remote object store URL (`s3://`, `gs://`); remote
 /// credentials come from the environment. The `mode` selects between a
 /// continuous poll-for-new-files read (the default) and a bounded one-shot read.
-#[derive(Deserialize, Debug, Clone)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct FileSource {
     pub path: String,
@@ -288,7 +292,7 @@ fn default_file_poll_interval() -> String {
 ///   checkpointed per file, so a restarted job resumes where the last finalized
 ///   checkpoint left it; rerunning a finished job is a no-op until its state is
 ///   cleared.
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum FileSourceMode {
     Bounded,
@@ -311,7 +315,7 @@ impl Default for FileSourceMode {
 
 /// Named `FileSourceFormat` to avoid colliding with DataFusion's `FileFormat`
 /// trait. A closed enum so unknown formats fail at config-parse time.
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FileSourceFormat {
     Parquet,
@@ -477,7 +481,7 @@ macro_rules! define_typed_enum {
 
 define_typed_enum!(
     #[allow(non_camel_case_types)]
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, serde::Serialize)]
     pub enum Source {
         kafka(KafkaSource),
         clickhouse(ClickhouseSource),
@@ -544,6 +548,55 @@ pub struct DynamicTableTransform {
     /// then to 20. Each Postgres dynamic table opens its own pool.
     #[serde(default)]
     pub max_connections: Option<NonZeroU32>,
+    pub telemetry: Option<Telemetry>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ListReduction {
+    /// Name of the projected list column, replaced by the grouped result.
+    pub column: String,
+    /// A grouped SELECT over the relation `items`.
+    pub sql: String,
+}
+
+/// A primary-keyed table maintained from a stateless SQL query. Other nodes
+/// read its SQL output by name.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct TableTransform {
+    pub backend_type: TableBackendType,
+    /// Reduce each list of structs independently before storing its parent row.
+    pub reduce_list: Option<ListReduction>,
+    /// Comma-separated for composite keys.
+    pub primary_key: String,
+    /// SQL predicate over the table's columns, `__timestamp`, the wall-clock
+    /// time a row was applied, and `watermark(column)`, the largest value of
+    /// `column` stored. The table keeps the rows it is true for and
+    /// garbage-collects the rest.
+    pub window: Option<String>,
+    /// Which version lookups read.
+    #[serde(default)]
+    pub lookup_versions: VersionRetention,
+    /// When the journal of earlier versions is trimmed.
+    #[serde(default)]
+    pub journal_trim: JournalTrim,
+    /// What a backend that kept the table across a restart does when its
+    /// columns or primary key changed. `in_memory` never keeps it.
+    #[serde(default)]
+    pub on_schema_change: OnSchemaChange,
+    /// Projection and filter over one source or transform.
+    pub sql: String,
+    pub telemetry: Option<Telemetry>,
+}
+
+/// `SELECT <key>, <aggregates> FROM <table> GROUP BY <key>` over a table's
+/// live rows, maintained incrementally. Only lookups read it, keyed by
+/// the GROUP BY expression.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct TableAggTransform {
+    pub sql: String,
     pub telemetry: Option<Telemetry>,
 }
 
@@ -638,6 +691,8 @@ define_typed_enum!(
     #[derive(Debug, Clone)]
     pub enum Transform {
         dynamic_table(DynamicTableTransform),
+        table(TableTransform),
+        table_agg(TableAggTransform),
         sql(SqlTransform),
         handler(HandlerTransform),
         script(ScriptTransform),
@@ -651,6 +706,8 @@ impl Transform {
     pub fn telemetry(&self) -> Option<&Telemetry> {
         match self {
             Transform::dynamic_table(t) => t.telemetry.as_ref(),
+            Transform::table(t) => t.telemetry.as_ref(),
+            Transform::table_agg(t) => t.telemetry.as_ref(),
             Transform::sql(t) => t.telemetry.as_ref(),
             Transform::handler(t) => t.telemetry.as_ref(),
             Transform::script(t) => t.telemetry.as_ref(),
@@ -660,14 +717,15 @@ impl Transform {
 
     /// Requested output width for this transform.
     ///
-    /// `dynamic_table` is a `SinglePartition` operator.
+    /// `dynamic_table` and `table` are `SinglePartition` operators, and a
+    /// `table_agg` runs inside its table's apply.
     pub fn parallelism(&self) -> Option<usize> {
         match self {
             Transform::sql(t) => t.parallelism,
             Transform::handler(t) => t.parallelism,
             Transform::script(t) => t.parallelism,
             Transform::plugin(t) => t.parallelism,
-            Transform::dynamic_table(_) => None,
+            Transform::dynamic_table(_) | Transform::table(_) | Transform::table_agg(_) => None,
         }
     }
 }
@@ -1076,7 +1134,11 @@ fn transform_per_type_reserved_keys(transform: &Transform) -> &'static [&'static
     match transform {
         Transform::script(_) => &["language"],
         Transform::plugin(_) => &["type"],
-        Transform::sql(_) | Transform::handler(_) | Transform::dynamic_table(_) => &[],
+        Transform::sql(_)
+        | Transform::handler(_)
+        | Transform::dynamic_table(_)
+        | Transform::table(_)
+        | Transform::table_agg(_) => &[],
     }
 }
 
@@ -3637,5 +3699,108 @@ sinks: {}
                 .as_deref(),
             Some(&[99u32][..])
         );
+    }
+
+    #[test]
+    fn table_transform_parses_with_defaults() {
+        let yaml = r#"
+sources:
+  src: { type: kafka, topic: t, primary_key: id }
+transforms:
+  tokens:
+    type: table
+    backend_type: in_memory
+    primary_key: chain, address
+    sql: SELECT chain, address, symbol FROM src
+sinks: {}
+"#;
+        let topology = PipelineTopology::load_from_string(yaml).unwrap();
+        let Transform::table(table) = &topology.transforms["tokens"] else {
+            panic!("expected a table transform");
+        };
+        assert_eq!(table.backend_type, TableBackendType::InMemory);
+        assert_eq!(table.primary_key, "chain, address");
+        assert_eq!(table.on_schema_change, OnSchemaChange::Fail);
+        assert_eq!(table.window, None);
+        assert_eq!(table.lookup_versions, VersionRetention::Journal);
+        assert_eq!(table.journal_trim, JournalTrim::OnFinalize);
+        assert_eq!(topology.transforms["tokens"].parallelism(), None);
+    }
+
+    #[test]
+    fn table_transform_parses_lookup_versions_and_journal_trim() {
+        let parse = |fields: &str| {
+            PipelineTopology::load_from_string(&format!(
+                "sources:\n  src: {{ type: kafka, topic: t, primary_key: id }}\ntransforms:\n  tokens:\n    type: table\n    backend_type: in_memory\n    primary_key: id\n{fields}    sql: SELECT id FROM src\nsinks: {{}}\n"
+            ))
+        };
+        let topology = parse(
+            "    lookup_versions: latest\n    journal_trim: never\n    on_schema_change: reset\n",
+        )
+        .unwrap();
+        let Transform::table(table) = &topology.transforms["tokens"] else {
+            panic!("expected a table transform");
+        };
+        assert_eq!(table.lookup_versions, VersionRetention::Latest);
+        assert_eq!(table.journal_trim, JournalTrim::Never);
+        assert_eq!(table.on_schema_change, OnSchemaChange::Reset);
+        for invalid in [
+            "    lookup_versions: per_batch\n",
+            "    journal_trim: always\n",
+            "    on_schema_change: keep\n",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn table_agg_transform_parses_and_rejects_unknown_fields() {
+        const SQL: &str = "SELECT address, count(*) AS n FROM tokens GROUP BY address";
+        let parse = |extra: &str| {
+            PipelineTopology::load_from_string(&format!(
+                "sources:\n  src: {{ type: kafka, topic: t, primary_key: id }}\ntransforms:\n  volumes:\n    type: table_agg\n    sql: {SQL}\n{extra}sinks: {{}}\n"
+            ))
+        };
+
+        let topology = parse("").unwrap();
+        let Transform::table_agg(aggregate) = &topology.transforms["volumes"] else {
+            panic!("expected a table_agg transform");
+        };
+        assert_eq!(aggregate.sql, SQL);
+        assert_eq!(topology.transforms["volumes"].parallelism(), None);
+
+        let unknown = parse("    primary_key: address\n").unwrap_err().to_string();
+        assert!(unknown.contains("unknown field `primary_key`"), "{unknown}");
+    }
+
+    #[test]
+    fn table_transform_rejects_unknown_and_missing_fields() {
+        const REQUIRED: [&str; 3] = ["backend_type", "primary_key", "sql"];
+        let valid =
+            "    backend_type: in_memory\n    primary_key: id\n    sql: SELECT id FROM src\n";
+        let parse = |body: &str| {
+            let yaml = format!(
+                "sources:\n  src: {{ type: kafka, topic: t, primary_key: id }}\ntransforms:\n  tokens:\n    type: table\n{body}sinks: {{}}\n"
+            );
+            PipelineTopology::load_from_string(&yaml)
+                .err()
+                .map(|err| err.to_string())
+        };
+
+        assert_eq!(parse(valid), None);
+        let unknown = parse(&format!("{valid}    parallelism: 2\n")).expect("must fail");
+        assert!(unknown.contains("unknown field `parallelism`"), "{unknown}");
+        for field in REQUIRED {
+            let body: String = valid
+                .lines()
+                .filter(|line| !line.trim_start().starts_with(field))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            let missing = parse(&body).expect("must fail");
+            assert!(
+                missing.contains(&format!("missing field `{field}`")),
+                "{missing}"
+            );
+        }
     }
 }

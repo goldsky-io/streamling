@@ -386,6 +386,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8506ad465ebb9483bb6efa1e2e78a313549122c6dd67dc2f7087297b762eaede"
 dependencies = [
  "bitflags",
+ "serde",
  "serde_core",
  "serde_json",
 ]
@@ -4362,6 +4363,7 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "rdkafka",
+ "recursive",
  "regex",
  "serde_json",
  "sha3",
@@ -4393,20 +4395,24 @@ dependencies = [
 
 [[package]]
 name = "streamling-plugin"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "abi_stable",
  "arrow",
  "arrow-data",
+ "arrow-schema",
  "async-ffi",
  "async-trait",
  "crossbeam-channel",
  "datafusion",
  "datafusion-ffi",
  "futures",
+ "hashlink 0.10.0",
+ "parking_lot",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "streamling-common",
  "streamling-config",
  "streamling-plugin-derive",
