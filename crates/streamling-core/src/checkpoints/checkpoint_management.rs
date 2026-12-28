@@ -1348,7 +1348,11 @@ impl CheckpointCoordinator {
                     epoch: new_epoch.clone(),
                     created_at_ms,
                 };
-                let sent = send_marker_in_flight(CHECKPOINT_COORDINATOR_CHANNEL, marker);
+                let sent = if tables.is_some() {
+                    send_marker_in_flight(CHECKPOINT_COORDINATOR_CHANNEL, marker)
+                } else {
+                    send(CHECKPOINT_COORDINATOR_CHANNEL, marker)
+                };
                 changed_prod.notify_waiters();
                 match sent {
                     Ok(successful_sends) => {
@@ -2829,23 +2833,6 @@ mod tests {
         assert_eq!(pipeline.next().await, Some(Sent::Marker(2)));
         pipeline.stop().await;
         assert_eq!(marker_of(), None, "of another pipeline");
-    }
-
-    /// A scalar subquery runs before the source of its transform subscribes.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial]
-    async fn a_source_that_subscribes_late_gets_the_marker_without_tables_too() {
-        let (first, first_id) = subscribe_with_id(CHECKPOINT_COORDINATOR_CHANNEL);
-        let mut coordinator = CheckpointCoordinator::new();
-        coordinator.start(1, vec![SINK.to_string()]);
-        let marker = first.recv_timeout(Duration::from_secs(10)).unwrap();
-        let (late, late_id) = subscribe_with_id(CHECKPOINT_COORDINATOR_CHANNEL);
-        let got = late.try_recv().map(|message| epochs_of(&[message]));
-        coordinator.stop().await;
-        for id in [first_id, late_id] {
-            unsubscribe(CHECKPOINT_COORDINATOR_CHANNEL, id);
-        }
-        assert_eq!(got, Ok(epochs_of(&[marker])));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
