@@ -89,7 +89,10 @@ impl InstanceReads {
         for element in revoked.elements() {
             let partition = element.partition();
             let start = reads.starts.remove(&partition);
-            let Some(position) = position else { continue };
+            let Some(position) = position else {
+                released.remove(&partition);
+                continue;
+            };
             let read_up_to = position
                 .find_partition(element.topic(), partition)
                 .map(|element| element.offset())
@@ -109,14 +112,41 @@ impl InstanceReads {
         }
     }
 
-    /// Has the partitions `assigned` in the group's `generation` start where an
-    /// instance of this process stopped, and returns how many do. The others
-    /// start at the offset they have in `assigned`.
-    pub(super) fn take(
-        &self,
-        assigned: &TopicPartitionList,
-        generation: i32,
-    ) -> KafkaResult<usize> {
+    /// The group assigned `partitions` to this instance in `generation`, and
+    /// [`Self::take`] follows if there are any. A released partition that no
+    /// instance got is read by another process.
+    pub(super) fn assigned(&self, partitions: &TopicPartitionList, generation: i32) {
+        let own: BTreeSet<i32> = partitions
+            .elements()
+            .iter()
+            .map(|p| p.partition())
+            .collect();
+        lock(&self.handover.released).retain(|partition, released| {
+            // An instance can be so late that this is still the assignment of the
+            // generation in which another one had the partition.
+            if !own.contains(partition) && generation > released.generation {
+                released.awaited.remove(&self.instance);
+            }
+            !released.awaited.is_empty()
+        });
+    }
+
+    /// The `assigned` partitions that no instance of this process gave up.
+    pub(super) fn not_released(&self, assigned: &TopicPartitionList) -> TopicPartitionList {
+        let released = lock(&self.handover.released);
+        let mut others = TopicPartitionList::new();
+        for element in assigned.elements() {
+            if !released.contains_key(&element.partition()) {
+                others.add_partition(element.topic(), element.partition());
+            }
+        }
+        others
+    }
+
+    /// Has the `assigned` partitions start where an instance of this process
+    /// stopped, and returns how many do. The others start at the offset they have
+    /// in `assigned`.
+    pub(super) fn take(&self, assigned: &TopicPartitionList) -> KafkaResult<usize> {
         let mut reads = lock(&self.reads);
         let mut released = lock(&self.handover.released);
         let mut taken = 0;
@@ -138,14 +168,6 @@ impl InstanceReads {
                 }
             }
         }
-        released.retain(|_, partition| {
-            // An instance can be so late that this is still the assignment of the
-            // generation in which another one had the partition.
-            if generation > partition.generation {
-                partition.awaited.remove(&self.instance);
-            }
-            !partition.awaited.is_empty()
-        });
         Ok(taken)
     }
 
@@ -209,13 +231,14 @@ mod tests {
     fn reading(handover: &Handover, instance: usize, assigned: &[i32]) -> InstanceReads {
         let reads = handover.instance(instance);
         let start: Vec<_> = assigned.iter().map(|p| (*p, Offset::Offset(0))).collect();
-        reads.take(&list(&start), 1).unwrap();
+        reads.take(&list(&start)).unwrap();
         reads
     }
 
     fn taken(reads: &InstanceReads, generation: i32, assigned: &[i32]) -> Vec<(i32, Offset)> {
         let assigned = partitions(assigned);
-        reads.take(&assigned, generation).unwrap();
+        reads.assigned(&assigned, generation);
+        reads.take(&assigned).unwrap();
         offsets(&assigned)
     }
 
@@ -240,7 +263,7 @@ mod tests {
         // The second instance is still starting: a saved offset is older.
         let second = handover.instance(1);
         let first_ones = list(&[(1, Offset::Offset(3)), (2, Offset::Beginning)]);
-        second.take(&first_ones, 2).unwrap();
+        second.take(&first_ones).unwrap();
         let expected = [(1, Offset::Offset(9)), (2, Offset::Offset(0))];
         assert_eq!(offsets(&first_ones), expected);
         let idle = [(1, Offset::Invalid), (2, Offset::Invalid)];
@@ -285,6 +308,14 @@ mod tests {
         // The group had removed the first instance before it noticed.
         first.release(&partitions(&[0]), None, 3);
         assert_eq!(taken(&second, 4, &[0]), [(0, Offset::Invalid)]);
+
+        // Also before it took a partition that the second one had given up.
+        let position = list(&[(0, Offset::Offset(7))]);
+        second.release(&partitions(&[0]), Some(&position), 4);
+        first.assigned(&partitions(&[0]), 5);
+        assert_eq!(first.not_released(&partitions(&[0, 1])), partitions(&[1]));
+        first.release(&partitions(&[0]), None, 5);
+        assert_eq!(taken(&first, 6, &[0]), [(0, Offset::Invalid)]);
     }
 
     /// The second instance gets its partitions of generation 2 only after the
