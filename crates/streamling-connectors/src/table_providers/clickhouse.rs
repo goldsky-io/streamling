@@ -331,7 +331,7 @@ fn comparable_key_expression(
         "UUID" => Some(format!("toString({key})")),
         // Nested in a Tuple or Array, their bytes would misorder rows. This also
         // matches the unsigned types.
-        _ if base.contains("Int128") || base.contains("Int256") => {
+        _ if contains_nested_wide_integer(base) => {
             return Err(streamling_err!(
                 "ClickHouse source cannot order rows by sorting key '{}' of type {}: \
                  128-bit and 256-bit integers are not supported inside another type",
@@ -341,6 +341,19 @@ fn comparable_key_expression(
         }
         _ => None,
     })
+}
+
+/// Match type tokens, not named tuple members or quoted enum values.
+fn contains_nested_wide_integer(key_type: &str) -> bool {
+    static QUOTED: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r#"(?s)'(?:\\.|''|[^'])*'|"(?:\\.|""|[^"])*"|`(?:\\.|``|[^`])*`"#)
+            .expect("valid quoted type token regex")
+    });
+    static WIDE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"\bU?Int(?:128|256)\s*[,)]").expect("valid wide integer type regex")
+    });
+    let unquoted = QUOTED.replace_all(key_type, "");
+    WIDE.is_match(&unquoted.replace("\\n", " "))
 }
 
 /// A fully read page, emitted in the order of the table's sorting keys.
@@ -4776,10 +4789,19 @@ mod tests {
                 .to_string();
             assert!(error.contains("'t'") && error.contains(key_type), "{error}");
         }
-        assert_eq!(
-            comparable_key_expression("t", "Tuple(a UInt64, b String)").expect("supported"),
-            None
-        );
+        for key_type in [
+            "Tuple(a UInt64, b String)",
+            "Tuple(amount_UInt256 UInt64)",
+            "Tuple(UInt256 UInt64)",
+            "Tuple(`Int128` UInt64)",
+            "Tuple(e Enum8('Int256)' = 1))",
+        ] {
+            assert_eq!(
+                comparable_key_expression("t", key_type).expect("supported"),
+                None,
+                "{key_type}"
+            );
+        }
     }
 
     #[test]

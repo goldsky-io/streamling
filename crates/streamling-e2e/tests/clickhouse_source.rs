@@ -1153,9 +1153,10 @@ async fn test_clickhouse_source_orders_by_unselected_sorting_keys() {
                     amount UInt64,
                     insert_timestamp DateTime,
                     trace UUID,
-                    id_length UInt64 MATERIALIZED length(id)
+                    id_length UInt64 MATERIALIZED length(id),
+                    readable Tuple(amount_UInt256 UInt64) MATERIALIZED tuple(amount)
                 ) ENGINE = {engine}
-                ORDER BY (block_number, log_index, cityHash64(id, amount), id_length, trace)"
+                ORDER BY (block_number, log_index, cityHash64(id, amount), id_length, trace, readable)"
             ))
             .await
             .expect("Failed to create source table");
@@ -1360,18 +1361,24 @@ sinks:
     table: nested_key_latest
     primary_key: id
 "#;
-    let error = ctx
-        .run_pipeline_with_opts(
+    let output = ctx
+        .run_pipeline_raw(
             pipeline,
             PipelineOpts::new()
                 .record_limit(1)
                 .timeout(std::time::Duration::from_secs(120)),
         )
         .await
-        .expect_err("the source must refuse to start")
-        .to_string();
+        .expect("pipeline output");
+    assert!(!output.status.success(), "the source must refuse to start");
     assert!(
-        error.contains("exited with status: Some(1)"),
-        "expected a startup error, not a timeout: {error}"
+        output
+            .stderr
+            .contains("cannot order rows by sorting key 't'")
+            && output
+                .stderr
+                .contains("128-bit and 256-bit integers are not supported inside another type"),
+        "expected the nested key error: {}",
+        output.stderr
     );
 }
